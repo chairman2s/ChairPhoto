@@ -27,8 +27,8 @@
 //!
 //! Every control produces the next record ([`Darkroom::apply`], the record maths in
 //! `chairphoto_model::darkroom::controls`). Each change goes to the [`DarkroomStage`] (fast
-//! frames while dragging, the full frame after it settles), schedules the tone strip's zone
-//! masses after the settle, and — after [`AUTOSAVE_QUIET`] — commits a history step to the
+//! frames while dragging, the full frame after it settles), follows the tone strip's zone masses from each taken fast frame (#271) and measures them
+//! for the full record after the settle, and — after [`AUTOSAVE_QUIET`] — commits a history step to the
 //! active version through core (`app::editing::write_version_then_refresh_monochrome`), on a
 //! worker, one commit at a time. A photo with no version gets "Version N" on its first
 //! change. While the RAW is being prepared the autosave waits (the engine a save is stamped
@@ -83,7 +83,7 @@
 //! written one at a time per key, in the order made (`Darkroom::write_in_order`), so a stale
 //! write can never land after a newer one in the catalog or on screen.
 
-use super::stage::{DarkroomStage, FrameTier, SETTLE};
+use super::stage::{DarkroomStage, FrameMasses, FrameTier, SETTLE};
 use crate::image_store::{ClaimId, ImageStore, Submit};
 use crate::model::{AppModel, AppModelEvent};
 use crate::shell::state::{RowsLanded, ShellState, Surface};
@@ -219,7 +219,10 @@ pub struct OpenPhoto {
     pub show_clipping: bool,
     /// The tone strip's zone masses for the settled record (empty until measured).
     pub masses: Vec<f32>,
-    masses_seq: u64,
+    pub(super) masses_seq: u64,
+    /// The stage generation the bars' masses describe (a taken fast frame's, or the settled
+    /// record's). A fast frame's masses apply only while newer than this (#271).
+    masses_gen: u64,
     masses_timer: Option<Task<()>>,
     /// The loupe print's settle (`Darkroom::schedule_print`).
     print_timer: Option<Task<()>>,
@@ -236,7 +239,7 @@ pub struct OpenPhoto {
     /// so its row's face is read again once the photo is left within Develop — the filmstrip
     /// shows the face its row names.
     saved: bool,
-    _stage_observer: Subscription,
+    _stage_watch: Vec<Subscription>,
 }
 
 impl OpenPhoto {
@@ -508,7 +511,7 @@ impl Darkroom {
         let photo_id = photo.id;
         let pin = photo.cover_pin;
         let stage = self.new_stage(photo_id, from, SourceToken::Preview, None, cx);
-        let _stage_observer = cx.observe(&stage, |_, _, cx| cx.notify());
+        let _stage_watch = Self::watch_stage(&stage, cx);
         let committed_json = working.to_json();
         let active = version.as_ref().map(|v| v.id);
         // A commit of this photo's earlier open still on the worker: the pool may run a read
@@ -545,6 +548,7 @@ impl Darkroom {
             show_clipping: false,
             masses: Vec::new(),
             masses_seq: 0,
+            masses_gen: 0,
             masses_timer: None,
             print_timer: None,
             autosave_timer: None,
@@ -553,7 +557,7 @@ impl Darkroom {
             commit_again: false,
             saving: false,
             saved: false,
-            _stage_observer,
+            _stage_watch,
         };
         self.open = Some(open);
         self.error = None;
@@ -588,6 +592,27 @@ impl Darkroom {
                 stage
             }
         })
+    }
+
+    /// Follow the open photo's stage: its frames redraw the view, and a taken fast frame's
+    /// masses move the tone strip's bars (#271).
+    fn watch_stage(stage: &Entity<DarkroomStage>, cx: &mut Context<Self>) -> Vec<Subscription> {
+        vec![
+            cx.observe(stage, |_, _, cx| cx.notify()),
+            cx.subscribe(stage, |this, _, m: &FrameMasses, cx| this.adopt_frame_masses(m.generation, m.masses, cx)),
+        ]
+    }
+
+    /// A taken fast frame's masses (#271): the bars follow a drag between settles. Applied only
+    /// while the frame is newer than what the bars show, so a late frame never overwrites a
+    /// newer fast frame's masses or the settled measurement of its own or a later record.
+    pub(super) fn adopt_frame_masses(&mut self, generation: u64, masses: [f32; 8], cx: &mut Context<Self>) {
+        let Some(open) = self.open.as_mut() else { return };
+        if generation > open.masses_gen {
+            open.masses_gen = generation;
+            open.masses = masses.to_vec();
+            cx.notify();
+        }
     }
 
     /// Run `work` on a worker; `done` runs with its answer only while open `seq` is.
@@ -839,7 +864,9 @@ impl Darkroom {
             let stage = self.new_stage(photo_id, from, token, None, cx);
             let open = self.open.as_mut().expect("open");
             let old = std::mem::replace(&mut open.stage, stage.clone());
-            open._stage_observer = cx.observe(&stage, |_, _, cx| cx.notify());
+            open._stage_watch = Self::watch_stage(&stage, cx);
+            // The new stage counts its generations from zero.
+            open.masses_gen = 0;
             old.update(cx, |s, cx| s.close(cx));
             let had_clip = open.clip_stage.take().map(|c| c.update(cx, |s, cx| s.close(cx))).is_some();
             open.show_clipping = false;
@@ -917,23 +944,31 @@ impl Darkroom {
     fn measure_masses(&mut self, masses_seq: u64, cx: &mut Context<Self>) {
         let Some(open) = self.open.as_ref() else { return };
         let (seq, from, photo_id) = (open.seq, open.from, open.photo.id);
+        let record_gen = open.stage.read(cx).generation();
         let full = open.stamped(&open.working).to_json();
         let token = open.source_token().map(str::to_string);
         self.run(
             seq,
             move |state| editing::zone_masses(state, Some(from), photo_id, &full, token.as_deref()),
             move |this, result, cx| {
-                let Some(open) = this.open.as_mut() else { return };
                 // Cosmetic: a failure leaves the last fill.
                 if let Ok(m) = result {
-                    if open.masses_seq == masses_seq {
-                        open.masses = m.to_vec();
-                        cx.notify();
-                    }
+                    this.adopt_settled_masses(masses_seq, record_gen, m, cx);
                 }
             },
             cx,
         );
+    }
+
+    /// The full record's masses (the settle's measurement, authoritative): applied only if no
+    /// change was made since it started (`masses_seq`), whatever the bars show now.
+    pub(super) fn adopt_settled_masses(&mut self, masses_seq: u64, record_gen: u64, masses: [f32; 8], cx: &mut Context<Self>) {
+        let Some(open) = self.open.as_mut() else { return };
+        if open.masses_seq == masses_seq {
+            open.masses_gen = open.masses_gen.max(record_gen);
+            open.masses = masses.to_vec();
+            cx.notify();
+        }
     }
 
     /// The ◩ Clipping toggle: a second stage renders the sensor-clipping overlay for the

@@ -608,6 +608,13 @@ impl Darkroom {
     /// newer fast frame's masses or the settled measurement of its own or a later record.
     pub(super) fn adopt_frame_masses(&mut self, generation: u64, masses: [f32; 8], cx: &mut Context<Self>) {
         let Some(open) = self.open.as_mut() else { return };
+        // The stage renders without the crop (and un-warped while the perspective handles are
+        // up) but the settled masses are of the full record: with either, a fast frame's
+        // masses describe another picture, so the bars wait for the settle.
+        let framed = !matches!(open.working.crop, chairphoto_model::editing::Field::Absent | chairphoto_model::editing::Field::Null);
+        if framed || open.perspective_mode {
+            return;
+        }
         if generation > open.masses_gen {
             open.masses_gen = generation;
             open.masses = masses.to_vec();

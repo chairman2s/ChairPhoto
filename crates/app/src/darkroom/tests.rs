@@ -279,6 +279,175 @@ fn a_slider_writes_the_record_and_asks_for_fast_then_full_frames(cx: &mut TestAp
     assert_eq!(slider.read_with(cx, |s, _| s.value().start()), 0.0);
 }
 
+// --- tone strip bars follow a drag (#271) -------------------------------------------------
+
+/// A fast frame of one flat colour: all its pixels in one tone zone.
+fn flat_frame(value: u8) -> crate::image_store::Loaded {
+    let mut frame = pixels(8, 8);
+    frame.image = crate::image_store::to_bgra(image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+        8,
+        8,
+        image::Rgb([value, value, value]),
+    )));
+    frame
+}
+
+fn masses(rig: &Rig, cx: &mut TestAppContext) -> Vec<f32> {
+    rig.darkroom(cx).read_with(cx, |d, _| d.open.as_ref().unwrap().masses.clone())
+}
+
+/// The settle's measurement landing (the rig's photos have no pixels to render, so the
+/// worker's own answer is replaced by the call it makes).
+fn settled(rig: &Rig, masses: [f32; 8], cx: &mut TestAppContext) {
+    let d = rig.darkroom(cx);
+    d.update(cx, |d, cx| {
+        let (seq, gen) = (d.open.as_ref().unwrap().masses_seq, d.open.as_ref().unwrap().stage.read(cx).generation());
+        d.adopt_settled_masses(seq, gen, masses, cx);
+    });
+}
+
+/// While a control is dragged the bars follow the taken fast frames, before SETTLE has
+/// elapsed; the settled measurement then replaces them.
+#[gpui_kit::test]
+fn the_bars_follow_fast_frames_before_the_settle(cx: &mut TestAppContext) {
+    let rig = rig("dk-bars-follow", 1, cx);
+    advance(cx, SETTLE * 2);
+    work(cx);
+    let before = masses(&rig, cx);
+
+    rig.slide(Control::Tone(ToneKey::Ev), 0.5, cx);
+    let key = rig.pool.last_batch()[0].clone();
+    rig.pool.finish(&key, Ok(flat_frame(255))); // the whole frame in the top zone
+    cx.run_until_parked();
+    let dragged = masses(&rig, cx);
+    assert_eq!(dragged[7], 1.0, "the bars show the fast frame's masses, no settle yet: {dragged:?}");
+    assert_ne!(dragged, before);
+
+    // Another step of the drag, a dark frame: the bars move again, still inside the settle.
+    advance(cx, Duration::from_millis(40));
+    rig.slide(Control::Tone(ToneKey::Ev), -0.5, cx);
+    let key = rig.pool.last_batch()[0].clone();
+    rig.pool.finish(&key, Ok(flat_frame(0)));
+    cx.run_until_parked();
+    assert_eq!(masses(&rig, cx)[0], 1.0);
+
+    // The settle's full-record measurement is the final value.
+    settled(&rig, [0.125; 8], cx);
+    assert_eq!(masses(&rig, cx), vec![0.125; 8]);
+}
+
+/// A fast frame answering after the settled measurement landed (its mass is late) never
+/// overwrites it, nor an older fast frame a newer one.
+#[gpui_kit::test]
+fn a_late_fast_frame_mass_does_not_overwrite_a_settled_one(cx: &mut TestAppContext) {
+    let rig = rig("dk-bars-late", 1, cx);
+    advance(cx, SETTLE * 2);
+    work(cx);
+    rig.slide(Control::Tone(ToneKey::Ev), 0.5, cx);
+    let fast_key = rig.pool.last_batch()[0].clone(); // held: it answers late
+    advance(cx, SETTLE);
+    settled(&rig, [0.125; 8], cx);
+
+    rig.pool.finish(&fast_key, Ok(flat_frame(255)));
+    cx.run_until_parked();
+    assert_eq!(masses(&rig, cx), vec![0.125; 8], "the late fast frame's masses were dropped");
+
+    // Directly: a mass of an older generation than the one on show is dropped as well.
+    let d = rig.darkroom(cx);
+    let gen = d.read_with(cx, |d, cx| d.open.as_ref().unwrap().stage.read(cx).generation());
+    d.update(cx, |d, cx| d.adopt_frame_masses(gen + 5, [0.5; 8], cx));
+    d.update(cx, |d, cx| d.adopt_frame_masses(gen + 4, [0.25; 8], cx));
+    assert_eq!(masses(&rig, cx), vec![0.5; 8]);
+}
+
+/// The stage renders without the crop, the settled masses are of the full record: with a
+/// crop set, a fast frame during a tone drag leaves the bars alone until the settle.
+#[gpui_kit::test]
+fn a_crop_keeps_the_bars_for_the_settle(cx: &mut TestAppContext) {
+    let rig = rig("dk-bars-crop", 1, cx);
+    advance(cx, SETTLE * 2);
+    work(cx);
+    rig.darkroom(cx).update(cx, |d, cx| {
+        let w = d.open.as_ref().unwrap().working.clone();
+        let next = chairphoto_model::darkroom::geometry::apply_aspect(&w, "Free", None).unwrap();
+        d.apply(next, None, cx)
+    });
+    assert!(rig.working(cx).get("crop").is_some());
+    advance(cx, SETTLE);
+    settled(&rig, [0.125; 8], cx);
+
+    rig.slide(Control::Tone(ToneKey::Ev), 0.5, cx);
+    let key = rig.pool.last_batch()[0].clone();
+    rig.pool.finish(&key, Ok(flat_frame(255)));
+    cx.run_until_parked();
+    assert_eq!(masses(&rig, cx), vec![0.125; 8], "uncropped fast masses do not move the bars");
+}
+
+/// A crop-only drag takes fast frames of an unchanged stage record: the bars stay at the
+/// settled values instead of flicking to the uncropped picture and back.
+#[gpui_kit::test]
+fn a_crop_only_drag_leaves_the_bars_at_the_settled_values(cx: &mut TestAppContext) {
+    let rig = rig("dk-bars-crop-drag", 1, cx);
+    advance(cx, SETTLE * 2);
+    work(cx);
+    let d = rig.darkroom(cx);
+    let crop = |aspect: &'static str, cx: &mut TestAppContext| {
+        d.update(cx, |d, cx| {
+            let w = d.open.as_ref().unwrap().working.clone();
+            let next = chairphoto_model::darkroom::geometry::apply_aspect(&w, aspect, Some((100.0, 60.0))).unwrap();
+            d.apply(next, None, cx)
+        });
+        cx.run_until_parked();
+    };
+    crop("Free", cx);
+    advance(cx, SETTLE);
+    settled(&rig, [0.125; 8], cx);
+    let before = rig.working(cx)["crop"].clone();
+    crop("1:1", cx);
+    assert_ne!(rig.working(cx)["crop"], before, "the crop moved");
+    let key = rig.pool.last_batch()[0].clone();
+    rig.pool.finish(&key, Ok(flat_frame(255)));
+    cx.run_until_parked();
+    assert_eq!(masses(&rig, cx), vec![0.125; 8]);
+}
+
+/// A new stage (the RAW arriving) counts its generations from zero: the old stage's
+/// `masses_gen` must not make the new stage's fast masses look stale.
+#[cfg(feature = "raw")]
+#[gpui_kit::test]
+fn a_restage_resets_the_masses_generation(cx: &mut TestAppContext) {
+    let rig = rig("dk-bars-restage", 1, cx);
+    advance(cx, SETTLE * 2);
+    work(cx);
+    for v in [0.1, 0.2, 0.3, 0.4] {
+        rig.slide(Control::Tone(ToneKey::Ev), v, cx);
+        advance(cx, Duration::from_millis(40));
+    }
+    let key = rig.pool.last_batch()[0].clone();
+    rig.pool.finish(&key, Ok(flat_frame(255)));
+    cx.run_until_parked();
+    assert_eq!(masses(&rig, cx)[7], 1.0);
+
+    let photo = rig.ids[0];
+    let raw = DevelopSource::Raw {
+        camera: "Sony ILCE-7RM5".into(),
+        megapixels: 61.0,
+        bits: 16,
+        decoder: "0.22".into(),
+        token: Some(format!("w:{photo}:7")),
+        camera_ev: Some(-0.5),
+        as_shot_wb: Some([5300.0, 2.0]),
+        lens: None,
+    };
+    rig.app.state.send(CoreEvent::DevelopSource(DevelopSourceEvent { photo_id: photo, job: 7, source: raw }));
+    cx.run_until_parked();
+    let key = rig.pool.last_batch()[0].clone();
+    assert_eq!(rig.last_edit_job().source, SourceToken::Working { photo_id: photo, generation: 7 });
+    rig.pool.finish(&key, Ok(flat_frame(0)));
+    cx.run_until_parked();
+    assert_eq!(masses(&rig, cx)[0], 1.0, "the new stage's first fast frame moved the bars");
+}
+
 /// The autosave: AUTOSAVE_QUIET after the last change, one history step into a new
 /// "Version 1" through core; the same control again within the amend window amends it; the
 /// shell's active version follows.

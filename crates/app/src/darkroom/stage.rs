@@ -43,6 +43,13 @@
 //! sensor-clipping overlay (`EditJob::clip`) instead of the render; it is the same frame
 //! source, so its frames are just as ordered and as catalog-bound.
 //!
+//! **Frame masses (#271).** A fast frame taken as the stage's frame also reports its eight
+//! tone-zone masses ([`FrameMasses`], an event): computed on the background executor from the
+//! frame's pixels (`plugins::edit::zone_masses`, the maths of the settled measurement), so the
+//! tone strip's bars follow a drag. The event carries the frame's generation; the session
+//! decides whether it is still newer than what the bars show. Full frames report nothing: the
+//! settled measurement is the authoritative one.
+//!
 //! The Darkroom view (`super::view`) draws these frames; `super::session` owns the stage.
 
 use crate::image_store::{Loaded, Submit};
@@ -99,6 +106,30 @@ pub struct StageFrame {
     pub image: Arc<RenderImage>,
     pub generation: u64,
     pub tier: FrameTier,
+}
+
+/// A taken fast frame's zone masses (#271): the share of its pixels in each of the eight tone
+/// zones, for the tone strip's bars while the record is still changing.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FrameMasses {
+    /// The generation of the record the frame rendered.
+    pub generation: u64,
+    pub masses: [f32; 8],
+}
+
+impl gpui_kit::EventEmitter<FrameMasses> for DarkroomStage {}
+
+/// The zone masses of a BGRA frame: the settled measurement's maths on the frame's pixels.
+/// O(pixels) (a 720 px frame is about half a megapixel): call it off the UI thread.
+pub fn frame_masses(image: &RenderImage) -> [f32; 8] {
+    let size = image.size(0);
+    let (w, h) = (size.width.0 as u32, size.height.0 as u32);
+    let bgra = image.as_bytes(0).unwrap_or(&[]);
+    let rgb = bgra.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0]]).collect::<Vec<u8>>();
+    match image::RgbImage::from_raw(w, h, rgb) {
+        Some(img) => chairphoto_core::plugins::edit::zone_masses(&img),
+        None => [0.0; 8],
+    }
 }
 
 /// The newest record's render failed. The frame on the stage, if any, is older than the
@@ -466,6 +497,20 @@ impl DarkroomStage {
                 }
                 if self.failure.as_ref().is_some_and(|f| done.generation >= f.generation) {
                     self.failure = None;
+                }
+                if done.tier == FrameTier::Fast && !self.clip {
+                    let (image, generation) = (self.frame.as_ref().expect("just set").image.clone(), done.generation);
+                    let task = cx.background_executor().spawn(async move { frame_masses(&image) });
+                    cx.spawn(async move |this, cx| {
+                        let masses = task.await;
+                        this.update(cx, |stage, cx| {
+                            if stage.closed_at.is_none() {
+                                cx.emit(FrameMasses { generation, masses });
+                            }
+                        })
+                        .ok();
+                    })
+                    .detach();
                 }
                 cx.notify();
             }

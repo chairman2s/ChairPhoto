@@ -724,6 +724,32 @@ impl DarkroomView {
         stage.into_any_element()
     }
 
+    /// The zone's offset handle (#271), over the fill: a faint centre line for 0 EV and a thin
+    /// bar at [`tone_strip::marker_position`], in the accent (it reads on every `ZONE_FILLS`
+    /// colour's neighbourhood and on the well). Dim at 0, full while that zone is dragged.
+    fn zone_marker(i: usize, dz: f64, dragging: bool, colors: Colors) -> impl IntoElement {
+        let bar = if dragging { colors.accent } else if dz == 0.0 { colors.accent.opacity(0.45) } else { colors.accent.opacity(0.8) };
+        let thick = if dragging { 3. } else { 2. };
+        div()
+            .absolute()
+            .top(px(1.))
+            .bottom(px(1.))
+            .w_full()
+            .child(div().absolute().top(gpui_kit::relative(0.5)).w_full().h(px(1.)).bg(colors.accent.opacity(0.25)))
+            .child(
+                div()
+                    .id(SharedString::from(format!("dk-zone-{i}-marker")))
+                    .absolute()
+                    .top(gpui_kit::relative(tone_strip::marker_position(dz) as f32))
+                    .mt(px(-thick / 2.))
+                    .w_full()
+                    .h(px(thick))
+                    .rounded(px(1.))
+                    .bg(bar)
+                    .test_support(),
+            )
+    }
+
     fn render_tone_strip(&self, d: &Darkroom, colors: Colors, cx: &Context<Self>) -> AnyElement {
         let Some(open) = d.open.as_ref() else { return div().into_any_element() };
         let heights = tone_strip::fill_heights(&open.masses);
@@ -732,6 +758,7 @@ impl DarkroomView {
         for i in 0..ZONE_COUNT {
             let dz = zones.as_ref().filter(|z| z.len() == ZONE_COUNT).map_or(0.0, |z| z[i]);
             let zones_now = zones.clone();
+            let dragging = matches!(self.drag, Some(Drag::Zone { zone, .. }) if zone == i);
             strip = strip.child(
                 div()
                     .id(SharedString::from(format!("dk-zone-{i}")))
@@ -762,6 +789,7 @@ impl DarkroomView {
                         div().absolute().top(px(2.)).w_full().flex().justify_center().text_size(px(10.)).text_color(colors.txt).child(l)
                     }))
                     .child(div().w_full().h(gpui_kit::relative(heights[i] as f32)).rounded(px(3.)).bg(rgb(ZONE_FILLS[i])))
+                    .child(Self::zone_marker(i, dz, dragging, colors))
                     .test_support(),
             );
         }

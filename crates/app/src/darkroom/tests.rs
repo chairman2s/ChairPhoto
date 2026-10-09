@@ -3635,3 +3635,45 @@ fn a_frame_refused_across_a_re_root_is_asked_again_for_the_new_rows(cx: &mut Tes
     work(cx);
     assert_eq!(look(&rig, photo, cx).map(|l| l.from), Some(b));
 }
+
+// --- ToneStrip drag marker (#271) ---
+
+/// Each zone draws a marker at its offset: centred at 0 EV, at the zone's top for +2 EV and
+/// its bottom for -2 EV, always inside the zone's box. This asserts the drawn position, not
+/// the pointer path.
+#[gpui_kit::test]
+fn each_tone_zone_draws_a_marker_at_its_offset(cx: &mut TestAppContext) {
+    let rig = rig("dk-zone-marker", 1, cx);
+    advance(cx, SETTLE * 2);
+    work(cx);
+    let d = rig.darkroom(cx);
+    d.update(cx, |d, cx| {
+        let next = chairphoto_model::darkroom::controls::set_zones(
+            &d.open.as_ref().unwrap().working,
+            vec![0.0, 2.0, -2.0, 1.0, 9.0, -9.0, 0.0, 0.0],
+        );
+        d.apply(next, None, cx)
+    });
+    cx.run_until_parked();
+    rig.render(cx);
+    let geometry = |i: usize, cx: &mut TestAppContext| {
+        cx.update_window(rig.app.window(), |_, window, _| {
+            (window.find(format!("dk-zone-{i}")).bounds(), window.find(format!("dk-zone-{i}-marker")).bounds())
+        })
+        .unwrap()
+    };
+    let mid = |b: gpui_kit::Bounds<gpui_kit::Pixels>| f32::from(b.origin.y) + f32::from(b.size.height) / 2.0;
+    let near = |a: f32, b: f32| (a - b).abs() < 1.5;
+    let (z, m) = geometry(0, cx);
+    assert!(near(mid(m), mid(z)), "0 EV sits on the centre: {m:?} in {z:?}");
+    let (z, m) = geometry(1, cx);
+    assert!(m.top() >= z.top() && near(f32::from(m.top()), f32::from(z.top()) + 1.0), "+2 EV is at the top: {m:?} in {z:?}");
+    let (z, m) = geometry(2, cx);
+    assert!(m.bottom() <= z.bottom() && near(f32::from(m.bottom()), f32::from(z.bottom()) - 1.0), "-2 EV is at the bottom: {m:?} in {z:?}");
+    let (z, m) = geometry(3, cx);
+    assert!(mid(m) < mid(z) && mid(m) > f32::from(z.top()), "+1 EV is above the centre: {m:?} in {z:?}");
+    let (z, m) = geometry(4, cx);
+    assert!(m.top() >= z.top(), "clamped inside the zone's top: {m:?} in {z:?}");
+    let (z, m) = geometry(5, cx);
+    assert!(m.bottom() <= z.bottom(), "clamped inside the zone's bottom: {m:?} in {z:?}");
+}

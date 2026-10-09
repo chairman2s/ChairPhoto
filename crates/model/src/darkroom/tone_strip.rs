@@ -52,6 +52,16 @@ pub fn delta_label(dz: f64) -> Option<String> {
     (dz != 0.0).then(|| format!("{}{}", if dz > 0.0 { "+" } else { "" }, crate::js_compat::to_fixed(dz, 1)))
 }
 
+/// Where a zone's drag marker sits in the zone's box, as a share of its height from the top
+/// (0 = top, 1 = bottom): centre for 0 EV, top for +[`MAX_ZONE_EV`], bottom for
+/// -[`MAX_ZONE_EV`], linear between and clamped beyond (a malformed offset reads as 0).
+pub fn marker_position(ev: f64) -> f64 {
+    if !ev.is_finite() {
+        return 0.5;
+    }
+    0.5 - crate::js_compat::clamp(ev, -MAX_ZONE_EV, MAX_ZONE_EV) / (2.0 * MAX_ZONE_EV)
+}
+
 #[cfg(test)]
 mod tests {
     // --- src/components/darkroom/__tests__/toneStrip.test.ts (4 cases) ---
@@ -99,5 +109,19 @@ mod tests {
         assert_eq!(delta_label(0.0), None);
         assert_eq!(delta_label(0.5).as_deref(), Some("+0.5"));
         assert_eq!(delta_label(-1.25).as_deref(), Some("-1.3"));
+    }
+
+    // --- the drag marker (#271) ---
+
+    #[test]
+    fn marker_position_maps_the_offset_linearly_and_clamps() {
+        assert_eq!(marker_position(0.0), 0.5, "neutral is the centre");
+        assert_eq!(marker_position(MAX_ZONE_EV), 0.0, "+2 EV is the top");
+        assert_eq!(marker_position(-MAX_ZONE_EV), 1.0, "-2 EV is the bottom");
+        assert_eq!(marker_position(1.0), 0.25);
+        assert_eq!(marker_position(-1.0), 0.75);
+        assert_eq!(marker_position(99.0), 0.0, "clamped beyond the top");
+        assert_eq!(marker_position(-99.0), 1.0, "clamped beyond the bottom");
+        assert_eq!(marker_position(f64::NAN), 0.5);
     }
 }

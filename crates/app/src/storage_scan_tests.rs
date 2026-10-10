@@ -2,7 +2,7 @@
 //! newer scan superseding an older one. Scan work runs on `Runner::manual` (see
 //! `storage_tests`), so each test decides when the worker runs.
 
-use super::storage_tests::{card, dialog, work};
+use super::storage_tests::{card, dialog, photo_count, switch_catalog_now, work};
 use super::*;
 use crate::storage::open::StorageDialog;
 use chairphoto_core::app::CardScanProgress;
@@ -114,4 +114,86 @@ fn a_newer_scan_supersedes_the_older_and_only_its_result_shows(cx: &mut TestAppC
         assert!(!p.scanning && p.error.is_none());
     });
     assert_eq!(bench_line(&app, cx), None);
+}
+
+// --- a listing belongs to the catalog it was made against (#272 review M2) ---------------
+
+/// A card of two photos listed in a fresh panel, both selected.
+fn listed_panel(
+    app: &App,
+    dir: &TempDir,
+    cx: &mut TestAppContext,
+) -> Entity<crate::storage::import_panel::ImportPanel> {
+    let source = card(dir, 2).to_string_lossy().to_string();
+    let panel = open_panel(app, cx);
+    panel.update(cx, |p, cx| p.scan(Some(source), cx));
+    work(cx);
+    panel.read_with(cx, |p, _| {
+        assert_eq!(p.cards.as_ref().map(Vec::len), Some(2));
+        assert_eq!(p.selected.len(), 2);
+    });
+    panel
+}
+
+/// **Forced interleaving, `catalog:switched` delivered.** The catalog is switched after the
+/// card was listed: the listing's flags are the left catalog's, so the dialog drops the
+/// listing and the selection, and Import hands nothing off.
+#[gpui_kit::test]
+fn a_switch_drops_the_listing_and_nothing_is_imported_into_the_new_catalog(cx: &mut TestAppContext) {
+    let dir = TempDir::new("scan-switch");
+    let app = start(cx);
+    open_catalog(&app, &dir, cx);
+    let panel = listed_panel(&app, &dir, cx);
+
+    switch_catalog_now(&app, &dir, cx); // delivers catalog:switched
+    panel.read_with(cx, |p, _| {
+        assert!(p.cards.is_none() && p.selected.is_empty(), "the left catalog's listing is gone");
+    });
+    panel.update(cx, |p, cx| p.run(cx));
+    work(cx);
+    app.wired.storage.read_with(cx, |s, _| assert!(s.import.is_none(), "no import was started"));
+    assert_eq!(photo_count(&app), 0, "nothing landed in the new catalog");
+}
+
+/// **Forced interleaving, `catalog:switched` not yet delivered** (the swap publishes the new
+/// catalog before the event reaches the UI). The listing is still on screen, but Import checks
+/// the catalog it was listed against and fails closed: no import, the listing dropped, the
+/// message says why.
+#[gpui_kit::test]
+fn an_import_from_a_listing_of_another_catalog_fails_closed_before_the_switch_arrives(cx: &mut TestAppContext) {
+    let dir = TempDir::new("scan-swap");
+    let app = start(cx);
+    open_catalog(&app, &dir, cx);
+    let panel = listed_panel(&app, &dir, cx);
+
+    let root = dir.0.join("other-root");
+    std::fs::create_dir_all(&root).unwrap();
+    let other = Catalog::open(&dir.0.join("other.chairphoto"), &root).unwrap();
+    *app.state.catalog.lock().unwrap() = Some(other);
+
+    panel.update(cx, |p, cx| p.run(cx));
+    work(cx);
+    panel.read_with(cx, |p, _| {
+        assert!(p.error.as_deref().is_some_and(|e| e.starts_with(chairphoto_core::app::CATALOG_CHANGED)), "{:?}", p.error);
+        assert!(p.cards.is_none() && p.selected.is_empty());
+    });
+    app.wired.storage.read_with(cx, |s, _| assert!(s.import.is_none(), "no import was started"));
+    assert_eq!(photo_count(&app), 0, "nothing landed in the new catalog");
+    assert_eq!(app.wired.shell.read_with(cx, |s, _| s.jobs.import_job), None);
+}
+
+/// A scan the panel drops by any route trips its own claim, so the core stops reading: here a
+/// switch with the scan still running.
+#[gpui_kit::test]
+fn a_switch_during_a_scan_trips_its_claim(cx: &mut TestAppContext) {
+    let dir = TempDir::new("scan-switch-running");
+    let app = start(cx);
+    open_catalog(&app, &dir, cx);
+    let source = card(&dir, 2).to_string_lossy().to_string();
+    let panel = open_panel(&app, cx);
+    panel.update(cx, |p, cx| p.scan(Some(source), cx));
+    let claim = panel.read_with(cx, |p, _| p.scan_claim()).unwrap();
+    app.wired.storage.update(cx, |s, cx| s.on_core_event(&CoreEvent::CatalogSwitched("other".into()), cx));
+    assert!(claim.abort.load(Ordering::Relaxed), "the dialog tripped the scan it dropped");
+    panel.read_with(cx, |p, _| assert!(!p.scanning && p.scan_status().is_none()));
 }

@@ -73,7 +73,7 @@ pub(super) fn card(dir: &TempDir, n: usize) -> PathBuf {
 
 /// Switch the open catalog for real (the core's two-phase switch, which trips every job), to
 /// a fresh catalog; the event goes out through the app's sink but is not delivered yet.
-fn switch_catalog_now(app: &App, dir: &TempDir, cx: &mut TestAppContext) {
+pub(super) fn switch_catalog_now(app: &App, dir: &TempDir, cx: &mut TestAppContext) {
     let path = dir.0.join("other/other.chairphoto");
     chairphoto_core::app::catalogs::switch_catalog_in(
         &app.state,

@@ -19,7 +19,9 @@ use crate::shell::style::Colors;
 use crate::loupe::zoom::fitted;
 use super::state::StorageEvent;
 use chairphoto_core::app::scans::{self, CardScanClaim};
-use chairphoto_core::app::{expand_home, with_catalog, AppState, CardScanProgress};
+use chairphoto_core::app::{
+    catalog_identity, expand_home, with_catalog, AppState, CardScanProgress, CatalogIdentity, CATALOG_CHANGED,
+};
 use chairphoto_core::scanner::{CardPhoto, CARD_SCAN_CANCELLED};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::*;
@@ -74,6 +76,9 @@ pub struct ImportPanel {
     listing: u64,
     /// The running scan, `Some` exactly while [`Self::scanning`].
     scan: Option<ScanRun>,
+    /// The catalog [`Self::cards`] was listed against: the duplicate and offloaded flags are
+    /// that catalog's, so an import is handed off only while it is still the open one.
+    listed_from: Option<CatalogIdentity>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -98,9 +103,15 @@ impl ImportPanel {
                     cx.notify();
                 }
             }
-            // The catalog the scan listed against is gone; the core tripped the scan.
+            // The catalog the listing was made against is gone: the core tripped the scan, and
+            // a finished listing's flags (duplicate, offloaded) are the left catalog's. Drop
+            // it, and everything chosen from it.
             StorageEvent::CatalogSwitched => {
-                this.listing += 1; // a listing of the left catalog is not shown
+                this.listing += 1;
+                this.cards = None;
+                this.selected.clear();
+                this.thumbs.clear();
+                this.listed_from = None;
                 this.end_scan(cx)
             }
             _ => {}
@@ -125,6 +136,7 @@ impl ImportPanel {
             thumbs: HashMap::new(),
             listing: 0,
             scan: None,
+            listed_from: None,
             _subscriptions: vec![enter, followed, closed],
         };
         this.restore(window, cx);
@@ -170,6 +182,7 @@ impl ImportPanel {
         self.error = None;
         self.scanning = true;
         self.cards = None;
+        self.listed_from = None;
         self.thumbs.clear();
         self.listing += 1;
         let listing = self.listing;
@@ -180,7 +193,11 @@ impl ImportPanel {
         self.storage.update(cx, |s, cx| s.set_bench_card_scan(Some(job), cx));
         let state = self.app.clone();
         let path = expand_home(&source);
-        let rx = Runner::get(cx).run(move || scans::list_card_photos_claimed(&state, &claim, &path));
+        let rx = Runner::get(cx).run(move || {
+            // The catalog the flags will be computed against, named before the listing reads it.
+            let from = catalog_identity(&state)?;
+            scans::list_card_photos_claimed(&state, &claim, &path).map(|list| (from, list))
+        });
         cx.spawn(async move |this, cx| {
             let Ok(result) = rx.await else { return };
             this.update(cx, |s, cx| {
@@ -189,7 +206,8 @@ impl ImportPanel {
                 }
                 s.end_scan(cx);
                 match result {
-                    Ok(list) => {
+                    Ok((from, list)) => {
+                        s.listed_from = Some(from);
                         s.selected = list.iter().filter(|c| !c.is_duplicate).map(|c| c.path.clone()).collect();
                         s.load_thumbs(&list, cx);
                         s.cards = Some(list);
@@ -224,7 +242,8 @@ impl ImportPanel {
     /// The scan is over (it ended, or was stopped): clear the dialog's and the bench's readout.
     fn end_scan(&mut self, cx: &mut Context<Self>) {
         self.scanning = false;
-        if self.scan.take().is_some() {
+        if let Some(run) = self.scan.take() {
+            run.claim.abort.store(true, Ordering::Relaxed);
             self.storage.update(cx, |s, cx| s.set_bench_card_scan(None, cx));
         }
         cx.notify();
@@ -364,6 +383,17 @@ impl ImportPanel {
         self.error = None;
         if self.selected.is_empty() {
             self.error = Some("Select at least one photo to import.".into());
+            cx.notify();
+            return;
+        }
+        // The flags the selection came from are the listing catalog's. A switch the dialog was
+        // not told of yet (the event trails the swap) fails closed here.
+        if self.listed_from.is_none() || catalog_identity(&self.app).ok() != self.listed_from {
+            self.cards = None;
+            self.selected.clear();
+            self.thumbs.clear();
+            self.listed_from = None;
+            self.error = Some(format!("{CATALOG_CHANGED}: scan the card again."));
             cx.notify();
             return;
         }

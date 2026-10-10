@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use walkdir::WalkDir;
 
+pub mod drive;
 pub mod free_name;
 pub mod same_photo;
 pub mod sidecars;
@@ -671,7 +672,7 @@ pub fn list_card_photos_abortable(
     progress(CardScanPhase::Metadata, 0, total);
     let reads = crate::metadata::light::read_card_files(
         &sources,
-        crate::metadata::light::default_readers(),
+        drive::card_readers(source),
         abort,
         &|done, total| progress(CardScanPhase::Metadata, done, total),
     )

@@ -273,16 +273,28 @@ pub struct Arrival {
 /// (L-e of the second #246 review). Reads every file's stamp in one batched pass. `None`
 /// once `abort` is set.
 pub fn find_already_imported(arrivals: &[Arrival], abort: &AtomicBool) -> Option<Vec<Vec<PathBuf>>> {
+    find_already_imported_known(arrivals, &HashMap::new(), abort)
+}
+
+/// [`find_already_imported`], taking the stamps of the files in `known` as read (the card
+/// scan's light read, #272) instead of reading them again: only the files not in `known` —
+/// the library's candidates — are read.
+pub fn find_already_imported_known(
+    arrivals: &[Arrival],
+    known: &HashMap<PathBuf, CaptureStamp>,
+    abort: &AtomicBool,
+) -> Option<Vec<Vec<PathBuf>>> {
     let mut paths: Vec<PathBuf> = Vec::new();
     let mut seen = HashSet::new();
     for a in arrivals {
         for p in std::iter::once(&a.file).chain(&a.candidates) {
-            if seen.insert(p.clone()) {
+            if !known.contains_key(p) && seen.insert(p.clone()) {
                 paths.push(p.clone());
             }
         }
     }
-    let stamps = read_capture_stamps(&paths, abort)?;
+    let mut stamps = read_capture_stamps(&paths, abort)?;
+    stamps.extend(known.iter().map(|(p, s)| (p.clone(), s.clone())));
     let none = CaptureStamp::default();
     let stamp = |p: &Path| stamps.get(p).unwrap_or(&none);
     let mut out = Vec::with_capacity(arrivals.len());

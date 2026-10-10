@@ -11,6 +11,7 @@
 //! (correction-parameter arrays, etc.) are skipped.
 
 pub mod heif;
+pub mod light;
 
 use crate::catalog::{MetadataEntry, PromotedMetadata};
 use std::collections::HashMap;

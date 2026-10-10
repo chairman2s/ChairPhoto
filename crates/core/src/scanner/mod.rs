@@ -15,6 +15,9 @@ pub mod free_name;
 pub mod same_photo;
 pub mod sidecars;
 
+#[cfg(test)]
+mod card_scan_tests;
+
 /// Commit a scan's writes every this many files rather than in one giant transaction, so
 /// the WAL write lock is released periodically (concurrent edits get a window) and new rows
 /// become visible in the grid as the scan progresses.
@@ -575,7 +578,7 @@ pub fn ingest_from_card(
 }
 
 /// One importable photo on a card, with whether it's already in the library.
-#[derive(serde::Serialize)]
+#[derive(Debug, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CardPhoto {
     pub path: String,
@@ -590,56 +593,119 @@ pub struct CardPhoto {
     pub offloaded: bool,
 }
 
+/// What a listing's `progress` callback says it is doing (#272).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CardScanPhase {
+    /// Walking the folder; `done` is the photos found so far, `total` is 0 (not known yet).
+    Finding,
+    /// Reading each photo's capture time and camera serial; `done` of `total` files.
+    Metadata,
+    /// Checking the photos against the library; counts are 0.
+    Checking,
+}
+
+impl CardScanPhase {
+    /// The phase's name on the `card_scan:progress` wire.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CardScanPhase::Finding => "finding",
+            CardScanPhase::Metadata => "metadata",
+            CardScanPhase::Checking => "checking",
+        }
+    }
+}
+
+/// The error a card scan stopped by its abort flag returns (a Cancel, a newer scan, a catalog
+/// switch). A front end that asked for the stop drops it silently.
+pub const CARD_SCAN_CANCELLED: &str = "Scan cancelled";
+
 /// List the importable photos on a card/source folder, flagging each as a duplicate when the
 /// library already holds it at its computed date-tree destination under `dest_base`, by the
 /// same rule the copy uses (#246, [`same_photo`]). With `catalog` (the catalog the import
 /// would index into, on its own connection) a file whose row's photo was offloaded is flagged
 /// too, as the copy will skip it (#231 F5). Call off the UI thread.
 pub fn list_card_photos(source: &Path, dest_base: &Path, catalog: Option<&Catalog>) -> Result<Vec<CardPhoto>, String> {
+    list_card_photos_abortable(source, dest_base, catalog, &AtomicBool::new(false), &|_, _, _| {})
+}
+
+/// [`list_card_photos`] that reports its phase through `progress(phase, done, total)` and
+/// stops, with [`CARD_SCAN_CANCELLED`], once `abort` is set: between directory entries while
+/// walking, between exiftool chunks while reading (the running exiftool is killed), and
+/// while checking the library.
+///
+/// The scan reads, per file, only what it uses — the capture time, its sub-second and the
+/// camera serial, in one targeted pass (`metadata::light`) — and the duplicate check reuses
+/// those stamps for the card's files; only library candidates are read again. It runs one
+/// reader on a rotational or USB source drive (`drive::card_readers`). The import itself
+/// (`copy_from_card_abortable`) still reads full metadata, which it indexes.
+pub fn list_card_photos_abortable(
+    source: &Path,
+    dest_base: &Path,
+    catalog: Option<&Catalog>,
+    abort: &AtomicBool,
+    progress: &(dyn Fn(CardScanPhase, usize, usize) + Sync),
+) -> Result<Vec<CardPhoto>, String> {
+    let cancelled = || abort.load(Ordering::Relaxed);
     if !source.is_dir() {
         return Err(format!("Not a directory: {}", source.display()));
     }
-    let sources: Vec<PathBuf> = WalkDir::new(source)
-        .into_iter()
-        .filter_entry(|e| !is_hidden(e.path()))
-        .filter_map(|e| e.ok())
-        .map(|e| e.path().to_path_buf())
-        .filter(|p| p.is_file() && is_supported_image(p))
-        .collect();
-    let meta = extract_batch(&sources);
+    if cancelled() {
+        return Err(CARD_SCAN_CANCELLED.into());
+    }
+    let mut sources: Vec<PathBuf> = Vec::new();
+    progress(CardScanPhase::Finding, 0, 0);
+    for entry in WalkDir::new(source).into_iter().filter_entry(|e| !is_hidden(e.path())).filter_map(|e| e.ok()) {
+        if cancelled() {
+            return Err(CARD_SCAN_CANCELLED.into());
+        }
+        let path = entry.into_path();
+        if path.is_file() && is_supported_image(&path) {
+            sources.push(path);
+            if sources.len() % 100 == 0 {
+                progress(CardScanPhase::Finding, sources.len(), 0);
+            }
+        }
+    }
+    progress(CardScanPhase::Finding, sources.len(), 0);
+    let total = sources.len();
+    progress(CardScanPhase::Metadata, 0, total);
+    let reads = crate::metadata::light::read_card_files(
+        &sources,
+        crate::metadata::light::default_readers(),
+        abort,
+        &|done, total| progress(CardScanPhase::Metadata, done, total),
+    )
+    .ok_or(CARD_SCAN_CANCELLED)?;
+    progress(CardScanPhase::Checking, 0, 0);
     // The copy's own plan, earlier files of the listing included: a file the copy would skip
     // as the same photo as one it copies first is flagged too (#246 review, N-a).
-    let planned = plan_card(&sources, &meta, dest_base);
-    let duplicates = already_imported(&sources, planned.iter().map(|p| &p.candidates), &AtomicBool::new(false))
-        .unwrap_or_default();
+    let planned = plan_card(&sources, &|src| reads.get(src).and_then(|r| r.capture_time.clone()), dest_base);
+    let known: HashMap<PathBuf, same_photo::CaptureStamp> =
+        reads.iter().map(|(p, r)| (p.clone(), r.stamp.clone())).collect();
+    let duplicates = already_imported(&sources, planned.iter().map(|p| &p.candidates), &known, abort)
+        .ok_or(CARD_SCAN_CANCELLED)?;
     let mut names = catalog.map(free_name::CatalogNames::new);
-    let mut out: Vec<CardPhoto> = sources
-        .iter()
-        .zip(planned)
-        .enumerate()
-        .map(|(i, (src, CardPlan { dir, capture, size, .. }))| {
-            let duplicate = duplicates.get(i).is_some_and(|found| !found.is_empty());
-            // The copy's F5 rule, asked only of a file it would not skip as a duplicate.
-            let offloaded = !duplicate
-                && names.as_mut().zip(src.file_name()).is_some_and(|(names, file)| {
-                    let stamp = meta.get(src).map(|m| {
-                        same_photo::stamp_from_metadata(
-                            m.entries.iter().map(|e| (e.key.as_str(), e.group_name.as_str(), e.value.as_str())),
-                        )
-                    });
-                    let arriving = free_name::Arriving::Capture(stamp.unwrap_or_default());
-                    names.kept_elsewhere(&dir.join(file), &arriving).is_some()
-                });
-            CardPhoto {
-                path: src.to_string_lossy().into_owned(),
-                name: src.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default(),
-                size: size as i64,
-                capture_time: capture,
-                is_duplicate: duplicate || offloaded,
-                offloaded,
-            }
-        })
-        .collect();
+    let mut out: Vec<CardPhoto> = Vec::with_capacity(total);
+    for (i, (src, CardPlan { dir, capture, size, .. })) in sources.iter().zip(planned).enumerate() {
+        if cancelled() {
+            return Err(CARD_SCAN_CANCELLED.into());
+        }
+        let duplicate = duplicates.get(i).is_some_and(|found| !found.is_empty());
+        // The copy's F5 rule, asked only of a file it would not skip as a duplicate.
+        let offloaded = !duplicate
+            && names.as_mut().zip(src.file_name()).is_some_and(|(names, file)| {
+                let stamp = known.get(src).cloned().unwrap_or_default();
+                names.kept_elsewhere(&dir.join(file), &free_name::Arriving::Capture(stamp)).is_some()
+            });
+        out.push(CardPhoto {
+            path: src.to_string_lossy().into_owned(),
+            name: src.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default(),
+            size: size as i64,
+            capture_time: capture,
+            is_duplicate: duplicate || offloaded,
+            offloaded,
+        });
+    }
     out.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(out)
 }
@@ -699,8 +765,8 @@ pub fn copy_from_card_abortable(
 
     // Which collisions are the same photo is read in one batched pass before anything is
     // copied.
-    let planned = plan_card(&sources, &meta, dest_base);
-    let Some(imported_before) = already_imported(&sources, planned.iter().map(|p| &p.candidates), abort) else {
+    let planned = plan_card(&sources, &|src| meta.get(src).and_then(|m| m.promoted.capture_time.clone()), dest_base);
+    let Some(imported_before) = already_imported(&sources, planned.iter().map(|p| &p.candidates), &HashMap::new(), abort) else {
         return Ok((ScanResult::default(), Vec::new(), true));
     };
 
@@ -798,17 +864,13 @@ struct CardPlan {
 /// ([`copy_from_card_abortable`]) and the import dialog's listing ([`list_card_photos`])
 /// decide by, so the dialog's "already imported" agrees with what the copy skips. Nothing is
 /// copied while planning, so each folder is listed once for the whole plan.
-fn plan_card(
-    sources: &[PathBuf],
-    meta: &HashMap<PathBuf, crate::metadata::PhotoMetadata>,
-    dest_base: &Path,
-) -> Vec<CardPlan> {
+fn plan_card(sources: &[PathBuf], capture_of: &dyn Fn(&Path) -> Option<String>, dest_base: &Path) -> Vec<CardPlan> {
     let mut listings = same_photo::FolderListings::default();
     let mut bound_for: HashMap<(PathBuf, u64), Vec<PathBuf>> = HashMap::new();
     sources
         .iter()
         .map(|src| {
-            let capture = meta.get(src).and_then(|m| m.promoted.capture_time.clone());
+            let capture = capture_of(src);
             let md = std::fs::metadata(src).ok();
             let dir = dest_base.join(date_subdir(capture.as_deref(), mtime_secs(md.as_ref())));
             let size = md.map(|m| m.len()).unwrap_or(0);
@@ -1057,6 +1119,7 @@ fn mtime_secs(md: Option<&std::fs::Metadata>) -> i64 {
 fn already_imported<'a>(
     sources: &[PathBuf],
     candidates: impl Iterator<Item = &'a Vec<PathBuf>>,
+    known: &HashMap<PathBuf, same_photo::CaptureStamp>,
     abort: &AtomicBool,
 ) -> Option<Vec<Vec<PathBuf>>> {
     let mut out = vec![Vec::new(); sources.len()];
@@ -1070,7 +1133,7 @@ fn already_imported<'a>(
     if arrivals.is_empty() {
         return Some(out);
     }
-    for (i, found) in index.into_iter().zip(same_photo::find_already_imported(&arrivals, abort)?) {
+    for (i, found) in index.into_iter().zip(same_photo::find_already_imported_known(&arrivals, known, abort)?) {
         out[i] = found;
     }
     Some(out)

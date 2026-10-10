@@ -136,9 +136,14 @@ pub fn read_capture_stamps(paths: &[PathBuf], abort: &AtomicBool) -> Option<Hash
         let mut cmd = stamp_command();
         cmd.arg("--");
         cmd.args(chunk);
-        // No exiftool, or a chunk it could not read: those files have no capture time.
-        let Ok(output) = cmd.output() else { continue };
-        let Ok(serde_json::Value::Array(objects)) = serde_json::from_slice(&output.stdout) else {
+        // No exiftool, or a chunk it could not read: those files have no capture time. An
+        // abort kills the running exiftool (#272) rather than waiting out its chunk.
+        let stdout = match crate::metadata::light::run_killable(&mut cmd, abort) {
+            crate::metadata::light::Ran::Done(stdout) => stdout,
+            crate::metadata::light::Ran::Failed => continue,
+            crate::metadata::light::Ran::Aborted => return None,
+        };
+        let Ok(serde_json::Value::Array(objects)) = serde_json::from_slice(&stdout) else {
             continue;
         };
         for obj in objects.iter().filter_map(|v| v.as_object()) {
@@ -273,16 +278,28 @@ pub struct Arrival {
 /// (L-e of the second #246 review). Reads every file's stamp in one batched pass. `None`
 /// once `abort` is set.
 pub fn find_already_imported(arrivals: &[Arrival], abort: &AtomicBool) -> Option<Vec<Vec<PathBuf>>> {
+    find_already_imported_known(arrivals, &HashMap::new(), abort)
+}
+
+/// [`find_already_imported`], taking the stamps of the files in `known` as read (the card
+/// scan's light read, #272) instead of reading them again: only the files not in `known` —
+/// the library's candidates — are read.
+pub fn find_already_imported_known(
+    arrivals: &[Arrival],
+    known: &HashMap<PathBuf, CaptureStamp>,
+    abort: &AtomicBool,
+) -> Option<Vec<Vec<PathBuf>>> {
     let mut paths: Vec<PathBuf> = Vec::new();
     let mut seen = HashSet::new();
     for a in arrivals {
         for p in std::iter::once(&a.file).chain(&a.candidates) {
-            if seen.insert(p.clone()) {
+            if !known.contains_key(p) && seen.insert(p.clone()) {
                 paths.push(p.clone());
             }
         }
     }
-    let stamps = read_capture_stamps(&paths, abort)?;
+    let mut stamps = read_capture_stamps(&paths, abort)?;
+    stamps.extend(known.iter().map(|(p, s)| (p.clone(), s.clone())));
     let none = CaptureStamp::default();
     let stamp = |p: &Path| stamps.get(p).unwrap_or(&none);
     let mut out = Vec::with_capacity(arrivals.len());

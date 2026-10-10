@@ -1099,6 +1099,19 @@ Two modes over the same core location model:
   optional **Import name** that labels the batch (defaults to the source folder); the batch
   keeps its stable UUID underneath. (Cross-volume "import once" by UUID is handled by bundle merge.)
 
+**The dialog's card scan (#272).** The listing behind the import dialog (`scanner::list_card_photos_abortable`)
+reads far less than the import does: per file only the capture time, its sub-second and the
+camera serial, in one targeted exiftool pass (`metadata::light`, no AF-point pass), and the
+duplicate check reuses those stamps for the card's files (only library candidates are read
+again). The import still reads full metadata, which it indexes. On a rotational or USB source
+drive (`scanner::drive`, Linux sysfs; unknown means today's parallelism) it runs one exiftool
+at a time. The scan is its own job family (`JobRegistry::card_scan`, claimed by
+`scans::claim_card_scan` on the UI thread): a newer scan, the dialog's Cancel, closing the
+dialog and a catalog switch trip it; it starts no further chunk and kills the exiftool it is
+running, and a tripped scan returns `CARD_SCAN_CANCELLED`, never a listing. Its phases
+(`card_scan:progress`: finding N, reading metadata n / N, checking against the library) carry
+the job id and show under the source field and on the bench.
+
 **Stopping an import.** Cancel, a newer import and a catalog switch all trip the import's
 abort flag, which is checked between files in every phase. During the copy (or a bundle's
 unpack) the import stops before the next file and indexes nothing; the copies stay in the

@@ -24,6 +24,7 @@ pub mod trash;
 pub mod ui;
 pub mod volumes;
 
+pub use import_panel::card_scan_line;
 pub use runner::Runner;
 pub use state::StorageState;
 

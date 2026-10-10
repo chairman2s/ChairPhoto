@@ -880,6 +880,10 @@ fn reads_started_before_a_catalog_switch_are_dropped(cx: &mut TestAppContext) {
 #[path = "storage_tests.rs"]
 mod storage_tests;
 
+// The import dialog's card scan (#272).
+#[path = "storage_scan_tests.rs"]
+mod storage_scan_tests;
+
 // Preferences (#113).
 #[path = "preferences_tests.rs"]
 mod preferences_tests;

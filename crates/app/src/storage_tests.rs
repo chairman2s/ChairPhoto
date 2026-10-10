@@ -28,7 +28,7 @@ pub(super) fn work_once(cx: &mut TestAppContext) -> usize {
     cx.update(|cx| Runner::get(cx).run_pending())
 }
 
-fn dialog(app: &App, cx: &mut TestAppContext) -> StorageDialog {
+pub(super) fn dialog(app: &App, cx: &mut TestAppContext) -> StorageDialog {
     settle(app, cx);
     app.wired.storage.read_with(cx, |s, _| s.last_dialog.clone()).expect("a storage dialog opened")
 }
@@ -62,7 +62,7 @@ pub(super) fn photo_count(app: &App) -> usize {
 }
 
 /// A card folder with `n` small files the scanner takes for JPEGs.
-fn card(dir: &TempDir, n: usize) -> PathBuf {
+pub(super) fn card(dir: &TempDir, n: usize) -> PathBuf {
     let card = dir.0.join("card");
     std::fs::create_dir_all(&card).unwrap();
     for i in 0..n {
@@ -73,7 +73,7 @@ fn card(dir: &TempDir, n: usize) -> PathBuf {
 
 /// Switch the open catalog for real (the core's two-phase switch, which trips every job), to
 /// a fresh catalog; the event goes out through the app's sink but is not delivered yet.
-fn switch_catalog_now(app: &App, dir: &TempDir, cx: &mut TestAppContext) {
+pub(super) fn switch_catalog_now(app: &App, dir: &TempDir, cx: &mut TestAppContext) {
     let path = dir.0.join("other/other.chairphoto");
     chairphoto_core::app::catalogs::switch_catalog_in(
         &app.state,

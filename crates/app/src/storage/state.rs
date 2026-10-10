@@ -107,6 +107,9 @@ pub enum StorageEvent {
     /// `catalog:switched` arrived and [`StorageState::epoch`] has moved on: whatever a dialog
     /// read from the old catalog names other photos now.
     CatalogSwitched,
+    /// A card scan's `card_scan:progress` (#272), of any job: the dialog that claimed the job
+    /// shows it and drops the rest.
+    CardScan(chairphoto_core::app::CardScanProgress),
 }
 
 pub struct StorageState {
@@ -217,6 +220,16 @@ impl StorageState {
         });
     }
 
+    /// Put the bench on the import dialog's card scan `job` (its `card_scan:progress` events
+    /// move it), or clear it (#272).
+    pub(crate) fn set_bench_card_scan(&self, job: Option<u64>, cx: &mut Context<Self>) {
+        self.shell.update(cx, |s, cx| {
+            s.jobs.card_scan_job = job;
+            s.jobs.card_scan = job.map(|_| ("finding".to_string(), 0, 0));
+            cx.notify();
+        });
+    }
+
     // --- events -----------------------------------------------------------------------
 
     pub(crate) fn on_core_event(&mut self, event: &CoreEvent, cx: &mut Context<Self>) {
@@ -239,6 +252,7 @@ impl StorageState {
                 cx.emit(StorageEvent::CatalogSwitched);
                 cx.notify();
             }
+            CoreEvent::CardScanProgress(p) => cx.emit(StorageEvent::CardScan(p.clone())),
             CoreEvent::IdentityRepairProgress(p) => {
                 if self.repair.running && self.repair.job == Some(p.job) {
                     self.repair.progress = Some((p.done, p.total));

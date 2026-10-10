@@ -599,8 +599,8 @@ pub struct JobRegistry {
     /// metadata read and the duplicate check. Claimed on the UI thread under this lock alone
     /// (one abort, released before the catalog is read); a newer scan, the dialog's Cancel or
     /// a catalog switch trips it, and the scan then stops before its next exiftool chunk and
-    /// kills the exiftool processes it is running. No status slot — the run returns its
-    /// own terminal result.
+    /// kills the exiftool processes it is running. No status slot — its `card_scan:progress`
+    /// events carry the job id and the run returns its own terminal result.
     pub card_scan: AbortGeneration,
     /// The Develop session's working image (docs/plans/raw-foundation): one claim per
     /// opened photo; a switch, exit or catalog change trips it and the image is released.

@@ -4,17 +4,23 @@
 //! name the import, and hand off to the background import ([`StorageState::start_card_import`]),
 //! which shows its progress on the bench and can be cancelled there.
 //!
-//! The listing (`scans::list_card_photos`) and every thumbnail (`thumbnails::thumbnail_bytes`,
+//! The listing (`scans::list_card_photos_claimed`) and every thumbnail (`thumbnails::thumbnail_bytes`,
 //! at most [`THUMB_WORKERS`] at once, as React's `cardThumbnail` limit of 6) run on the
-//! [`Runner`]; a newer listing drops an older one's results. The last source is kept in the
+//! [`Runner`]; a newer listing drops an older one's results. A listing is a card-scan job
+//! (#272): it claims the core's card-scan generation when it starts (so a newer scan, Cancel
+//! and a catalog switch stop the older scan's exiftool work), shows the phase and counts of
+//! its `card_scan:progress` under the source field — with the elapsed time once it is slow —
+//! and mirrors them on the bench. The last source is kept in the
 //! catalog setting `import.lastSource`, as React did.
 
 use super::ui;
 use super::{CloseDialog, Runner, StorageState};
 use crate::shell::style::Colors;
 use crate::loupe::zoom::fitted;
-use chairphoto_core::app::{expand_home, with_catalog, AppState};
-use chairphoto_core::scanner::CardPhoto;
+use super::state::StorageEvent;
+use chairphoto_core::app::scans::{self, CardScanClaim};
+use chairphoto_core::app::{expand_home, with_catalog, AppState, CardScanProgress};
+use chairphoto_core::scanner::{CardPhoto, CARD_SCAN_CANCELLED};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::*;
 use gpui_kit::TestSupportExt as _;
@@ -23,12 +29,35 @@ use gpui_kit::{
     Subscription, Window,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 /// Settings key for the last-used source folder.
 pub const LAST_SOURCE: &str = "import.lastSource";
 /// Card thumbnails decoding at once.
 pub const THUMB_WORKERS: usize = 6;
+/// A scan that has run this long shows its elapsed time.
+pub const ELAPSED_AFTER: Duration = Duration::from_secs(10);
+
+/// The line a card scan's phase reads as, in the dialog and on the bench (#272).
+pub fn card_scan_line(phase: &str, done: usize, total: usize) -> String {
+    use crate::shell::style::grouped;
+    match phase {
+        "finding" if done > 0 => format!("Finding photos… {} found", grouped(done)),
+        "metadata" => format!("Reading metadata {} / {}", grouped(done), grouped(total)),
+        "checking" => "Checking against your library…".into(),
+        _ => "Finding photos…".into(),
+    }
+}
+
+/// The card scan this panel runs: its claim on the core's generation, what its job last
+/// reported, and when it began.
+struct ScanRun {
+    claim: CardScanClaim,
+    progress: Option<CardScanProgress>,
+    started: Instant,
+}
 
 pub struct ImportPanel {
     app: AppState,
@@ -43,6 +72,8 @@ pub struct ImportPanel {
     thumbs: HashMap<String, Arc<Image>>,
     /// Bumped by every listing; results of an older one are dropped.
     listing: u64,
+    /// The running scan, `Some` exactly while [`Self::scanning`].
+    scan: Option<ScanRun>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -60,6 +91,27 @@ impl ImportPanel {
                 this.scan(None, cx);
             }
         });
+        let followed = cx.subscribe(&storage, |this: &mut Self, _, event: &StorageEvent, cx| match event {
+            StorageEvent::CardScan(p) => {
+                if let Some(run) = this.scan.as_mut().filter(|run| run.claim.job == p.job) {
+                    run.progress = Some(p.clone());
+                    cx.notify();
+                }
+            }
+            // The catalog the scan listed against is gone; the core tripped the scan.
+            StorageEvent::CatalogSwitched => {
+                this.listing += 1; // a listing of the left catalog is not shown
+                this.end_scan(cx)
+            }
+            _ => {}
+        });
+        let closed = cx.on_release(|this: &mut Self, cx| {
+            // The dialog is gone: nobody will read the listing, so stop reading the card.
+            if let Some(run) = this.scan.take() {
+                run.claim.abort.store(true, Ordering::Relaxed);
+                this.storage.update(cx, |s, cx| s.set_bench_card_scan(None, cx));
+            }
+        });
         let mut this = ImportPanel {
             app,
             storage,
@@ -72,7 +124,8 @@ impl ImportPanel {
             selected: HashSet::new(),
             thumbs: HashMap::new(),
             listing: 0,
-            _subscriptions: vec![enter],
+            scan: None,
+            _subscriptions: vec![enter, followed, closed],
         };
         this.restore(window, cx);
         this
@@ -106,28 +159,43 @@ impl ImportPanel {
             cx.notify();
             return;
         }
+        let claim = match scans::claim_card_scan(&self.app) {
+            Ok(claim) => claim,
+            Err(e) => {
+                self.error = Some(e);
+                cx.notify();
+                return;
+            }
+        };
         self.error = None;
         self.scanning = true;
         self.cards = None;
         self.thumbs.clear();
         self.listing += 1;
         let listing = self.listing;
+        // Claiming tripped any older scan of this panel (and any other): its result is dropped
+        // by the listing number, its exiftool work stopped by the core.
+        self.scan = Some(ScanRun { claim: claim.clone(), progress: None, started: Instant::now() });
+        let job = claim.job;
+        self.storage.update(cx, |s, cx| s.set_bench_card_scan(Some(job), cx));
         let state = self.app.clone();
         let path = expand_home(&source);
-        let rx = Runner::get(cx).run(move || chairphoto_core::app::scans::list_card_photos(&state, &path));
+        let rx = Runner::get(cx).run(move || scans::list_card_photos_claimed(&state, &claim, &path));
         cx.spawn(async move |this, cx| {
             let Ok(result) = rx.await else { return };
             this.update(cx, |s, cx| {
                 if s.listing != listing {
                     return;
                 }
-                s.scanning = false;
+                s.end_scan(cx);
                 match result {
                     Ok(list) => {
                         s.selected = list.iter().filter(|c| !c.is_duplicate).map(|c| c.path.clone()).collect();
                         s.load_thumbs(&list, cx);
                         s.cards = Some(list);
                     }
+                    // Stopped by the Cancel button, a newer scan or a switch: nothing to show.
+                    Err(e) if e == CARD_SCAN_CANCELLED => {}
                     Err(e) => s.error = Some(e),
                 }
                 cx.notify();
@@ -135,7 +203,61 @@ impl ImportPanel {
             .ok();
         })
         .detach();
+        // The elapsed time ticks once a second while the scan runs.
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor().timer(Duration::from_secs(1)).await;
+            let alive = this.update(cx, |s, cx| {
+                let alive = s.listing == listing && s.scanning;
+                if alive {
+                    cx.notify();
+                }
+                alive
+            });
+            if !alive.unwrap_or(false) {
+                return;
+            }
+        })
+        .detach();
         cx.notify();
+    }
+
+    /// The scan is over (it ended, or was stopped): clear the dialog's and the bench's readout.
+    fn end_scan(&mut self, cx: &mut Context<Self>) {
+        self.scanning = false;
+        if self.scan.take().is_some() {
+            self.storage.update(cx, |s, cx| s.set_bench_card_scan(None, cx));
+        }
+        cx.notify();
+    }
+
+    /// The Cancel button: stop the scan — its exiftool is killed — and drop its result.
+    pub fn cancel_scan(&mut self, cx: &mut Context<Self>) {
+        let Some(run) = &self.scan else { return };
+        run.claim.abort.store(true, Ordering::Relaxed);
+        self.listing += 1; // whatever the worker still returns is not shown
+        self.end_scan(cx);
+    }
+
+    /// The running scan's claim: its job id and abort flag.
+    pub fn scan_claim(&self) -> Option<CardScanClaim> {
+        self.scan.as_ref().map(|run| run.claim.clone())
+    }
+
+    /// The running scan's job id.
+    pub fn scan_job(&self) -> Option<u64> {
+        self.scan.as_ref().map(|run| run.claim.job)
+    }
+
+    /// What the scan under the source field says: its phase and counts, with the time it has
+    /// taken once that passes [`ELAPSED_AFTER`]. `None` when no scan runs.
+    pub fn scan_status(&self) -> Option<String> {
+        let run = self.scan.as_ref()?;
+        let line = match &run.progress {
+            Some(p) => card_scan_line(&p.phase, p.done, p.total),
+            None => card_scan_line("finding", 0, 0),
+        };
+        let elapsed = run.started.elapsed();
+        Some(if elapsed >= ELAPSED_AFTER { format!("{line} · {} s", elapsed.as_secs()) } else { line })
     }
 
     /// A card thumbnail as [`Self::load_thumbs`] would land it, without decoding a file (which
@@ -275,12 +397,19 @@ impl Render for ImportPanel {
                         true,
                         cx.listener(|s, _, window, cx| s.browse(window, cx)),
                     ))
-                    .child(ui::clickable(
-                        ui::chip("import-scan", if self.scanning { "Scanning…" } else { "Scan" }, !self.scanning, colors),
-                        !self.scanning,
-                        cx.listener(|s, _, _, cx| s.scan(None, cx)),
-                    )),
+                    .child(if self.scanning {
+                        ui::clickable(
+                            ui::chip("import-scan-cancel", "Cancel", true, colors),
+                            true,
+                            cx.listener(|s, _, _, cx| s.cancel_scan(cx)),
+                        )
+                    } else {
+                        ui::clickable(ui::chip("import-scan", "Scan", true, colors), true, cx.listener(|s, _, _, cx| s.scan(None, cx)))
+                    }),
             );
+        if let Some(status) = self.scan_status() {
+            body = body.child(div().id("import-scan-status").child(ui::sub(status, colors)).test_support());
+        }
         if let Some(cards) = &self.cards {
             let total = cards.len();
             let new = cards.iter().filter(|c| !c.is_duplicate).count();

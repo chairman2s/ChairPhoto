@@ -60,6 +60,8 @@ macro_rules! core_events {
 core_events! {
     ScanProgress(crate::scanner::ScanProgress) = "scan:progress",
     ImportProgress(ImportProgress) = "import:progress",
+    /// The import dialog's card scan: its phase and counts (`scans::list_card_photos_claimed`).
+    CardScanProgress(CardScanProgress) = "card_scan:progress",
     /// An export's progress (`exports`): photos to a folder, or a batch as a bundle.
     ExportProgress(ExportProgress) = "export:progress",
     CacheProgress(CacheProgress) = "cache:progress",
@@ -145,6 +147,20 @@ pub struct ImportProgress {
     /// drop a superseded or switched-away import's stragglers. Ids start at 1; `0` is
     /// bundle export, which reuses this event and is no import job.
     pub job: u64,
+    pub done: usize,
+    pub total: usize,
+}
+
+/// Progress event payload for the import dialog's card scan, emitted as `card_scan:progress`.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CardScanProgress {
+    /// The scan this belongs to (`scans::claim_card_scan`), so a front end drops a superseded
+    /// scan's stragglers. Ids start at 1.
+    pub job: u64,
+    /// `"finding"` (`done` photos found so far), `"metadata"` (`done` of `total` read) or
+    /// `"checking"` (against the library).
+    pub phase: String,
     pub done: usize,
     pub total: usize,
 }

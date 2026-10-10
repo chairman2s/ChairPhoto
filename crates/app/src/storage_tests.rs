@@ -28,7 +28,7 @@ pub(super) fn work_once(cx: &mut TestAppContext) -> usize {
     cx.update(|cx| Runner::get(cx).run_pending())
 }
 
-fn dialog(app: &App, cx: &mut TestAppContext) -> StorageDialog {
+pub(super) fn dialog(app: &App, cx: &mut TestAppContext) -> StorageDialog {
     settle(app, cx);
     app.wired.storage.read_with(cx, |s, _| s.last_dialog.clone()).expect("a storage dialog opened")
 }
@@ -62,7 +62,7 @@ pub(super) fn photo_count(app: &App) -> usize {
 }
 
 /// A card folder with `n` small files the scanner takes for JPEGs.
-fn card(dir: &TempDir, n: usize) -> PathBuf {
+pub(super) fn card(dir: &TempDir, n: usize) -> PathBuf {
     let card = dir.0.join("card");
     std::fs::create_dir_all(&card).unwrap();
     for i in 0..n {

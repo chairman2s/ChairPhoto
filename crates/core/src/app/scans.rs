@@ -132,14 +132,15 @@ fn scan_nas_folder_in(
 /// the catalog on its own connection, never under the shared lock past the first read.
 ///
 /// Claims the card-scan generation itself ([`claim_card_scan`]); a front end that wants to
-/// A front end that wants to Cancel it claims first and calls
+/// Cancel it, or to follow its `card_scan:progress`, claims first and calls
 /// [`list_card_photos_claimed`].
 pub fn list_card_photos(state: &AppState, source: &Path) -> Result<Vec<crate::scanner::CardPhoto>, String> {
     let claim = claim_card_scan(state)?;
     list_card_photos_claimed(state, &claim, source)
 }
 
-/// A card scan's ownership: its generation of the card-scan abort flag, and its job id.
+/// A card scan's ownership: its generation of the card-scan abort flag, and the job id its
+/// `card_scan:progress` events carry.
 #[derive(Clone)]
 pub struct CardScanClaim {
     pub abort: std::sync::Arc<AtomicBool>,
@@ -160,7 +161,8 @@ pub fn cancel_card_scan(state: &AppState) -> Result<(), String> {
     state.jobs.card_scan.trip()
 }
 
-/// [`list_card_photos`] under a claim the caller made ([`claim_card_scan`]). Stops with
+/// [`list_card_photos`] under a claim the caller made ([`claim_card_scan`]). Streams
+/// `card_scan:progress` for the claim's job and stops with
 /// [`crate::scanner::CARD_SCAN_CANCELLED`] once the claim is tripped — including a scan that
 /// finished in the instant it was superseded: a superseded scan returns no listing.
 pub fn list_card_photos_claimed(
@@ -178,7 +180,17 @@ pub fn list_card_photos_claimed(
         (catalog.db_path().to_path_buf(), catalog.root().to_path_buf())
     };
     let catalog = crate::catalog::Catalog::open_secondary(&db_path, &dest).map_err(|e| e.to_string())?;
-    let listed = crate::scanner::list_card_photos_abortable(source, &dest, Some(&catalog), &claim.abort, &|_, _, _| {})?;
+    let job = claim.job;
+    let listed = crate::scanner::list_card_photos_abortable(source, &dest, Some(&catalog), &claim.abort, &|phase, done, total| {
+        if !claim.abort.load(Ordering::Relaxed) {
+            state.send(CoreEvent::CardScanProgress(super::CardScanProgress {
+                job,
+                phase: phase.as_str().to_string(),
+                done,
+                total,
+            }));
+        }
+    })?;
     if claim.abort.load(Ordering::Relaxed) {
         return cancelled();
     }
@@ -407,6 +419,49 @@ mod tests {
         let import = claim_import(&state).unwrap();
         cancel_card_scan(&state).unwrap();
         assert!(!import.abort.load(Ordering::Relaxed));
+    }
+
+    /// The scan's progress carries its job id and walks finding, metadata, checking; a scan
+    /// tripped while it checks (a Cancel, a newer scan) has read the whole card and still
+    /// returns no listing and sends nothing after the trip.
+    #[test]
+    fn a_card_scan_streams_its_phases_and_a_trip_after_the_last_read_still_returns_nothing() {
+        use crate::scanner::CARD_SCAN_CANCELLED;
+        struct Events(Mutex<Vec<(u64, String)>>, Mutex<Option<AppState>>);
+        impl EventSink for Events {
+            fn send(&self, event: CoreEvent) {
+                let CoreEvent::CardScanProgress(p) = event else { return };
+                self.0.lock().unwrap().push((p.job, p.phase.clone()));
+                if p.phase == "checking" {
+                    if let Some(state) = self.1.lock().unwrap().as_ref() {
+                        cancel_card_scan(state).unwrap();
+                    }
+                }
+            }
+        }
+        let (_dir, shared, _names, card) = setup("card-scan-phases", 3);
+        // A second state sharing the catalog and the jobs, with a sink of this test's own.
+        let state = AppState { catalog: shared.catalog.clone(), jobs: shared.jobs.clone(), ..AppState::default() };
+        let events = Arc::new(Events(Mutex::default(), Mutex::default()));
+        state.set_events(events.clone());
+
+        let claim = claim_card_scan(&state).unwrap();
+        let listed = list_card_photos_claimed(&state, &claim, &card).unwrap();
+        assert_eq!(listed.len(), 3);
+        let seen = events.0.lock().unwrap().clone();
+        assert!(seen.iter().all(|(job, _)| *job == claim.job), "{seen:?}");
+        let phases: Vec<&str> = seen.iter().map(|(_, p)| p.as_str()).collect();
+        assert_eq!(phases.first(), Some(&"finding"));
+        assert!(phases.contains(&"metadata"));
+        assert_eq!(phases.last(), Some(&"checking"));
+
+        // Now the same, with a Cancel landing as the check starts.
+        *events.1.lock().unwrap() = Some(state.clone());
+        events.0.lock().unwrap().clear();
+        let claim = claim_card_scan(&state).unwrap();
+        assert_eq!(list_card_photos_claimed(&state, &claim, &card).unwrap_err(), CARD_SCAN_CANCELLED);
+        let after: Vec<String> = events.0.lock().unwrap().iter().map(|(_, p)| p.clone()).collect();
+        assert_eq!(after.last().map(String::as_str), Some("checking"), "nothing is sent after the trip: {after:?}");
     }
 
     // --- the names a copy finds taken (#247) ----------------------------------------------

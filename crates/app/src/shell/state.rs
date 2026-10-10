@@ -175,6 +175,12 @@ pub struct Jobs {
     pub import_job: Option<u64>,
     /// `scan:progress` — cleared by its `done` phase.
     pub scan: Option<(String, usize, usize)>,
+    /// The import dialog's card scan the bench follows (#272), set and cleared by the dialog
+    /// that claimed it. `card_scan` is the last `card_scan:progress` of that job as
+    /// `(phase, done, total)`; progress of any other job — a superseded scan's, or one from
+    /// the catalog that was left — moves nothing.
+    pub card_scan_job: Option<u64>,
+    pub card_scan: Option<(String, usize, usize)>,
     /// `develop:progress` — `(phase, editor)`, cleared by done/nochange/error.
     pub develop: Option<(String, String)>,
     /// The photo export the bench follows (`export:progress` of kind `photos` and this job),
@@ -212,6 +218,10 @@ impl Jobs {
                 return Some(Progress { label, done: t.done, total: (t.total > 0).then_some(t.total) });
             }
         }
+        if let Some((phase, done, total)) = &self.card_scan {
+            let label = crate::storage::card_scan_line(phase, *done, *total);
+            return Some(Progress { label, done: *done, total: (phase == "metadata" && *total > 0).then_some(*total) });
+        }
         if let Some((phase, done, total)) = &self.scan {
             let label = match phase.as_str() {
                 "metadata" => format!(
@@ -245,6 +255,9 @@ impl Jobs {
                     Some(t) if t.job == p.job => (t.done, t.total) = (p.done, p.total),
                     _ => return false,
                 }
+            }
+            CoreEvent::CardScanProgress(p) if self.card_scan_job == Some(p.job) => {
+                self.card_scan = Some((p.phase.clone(), p.done, p.total))
             }
             CoreEvent::ScanProgress(p) if p.phase == "done" => self.scan = None,
             CoreEvent::ScanProgress(p) => self.scan = Some((p.phase.clone(), p.done, p.total)),

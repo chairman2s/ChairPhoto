@@ -97,23 +97,31 @@ fn whole_disk(sys: PathBuf, depth: u32) -> PathBuf {
     sys
 }
 
-/// The `/dev/…` source of the mount holding `path`: the longest mount point that prefixes it.
+/// The `/dev/…` source of the mount holding `path` (canonical).
 fn mount_source(path: &Path) -> Option<PathBuf> {
     let path = std::fs::canonicalize(path).ok()?;
     let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").ok()?;
-    let mut best: Option<(usize, PathBuf)> = None;
+    block_source_in(&mountinfo, &path)
+}
+
+/// The mount that actually contains `path` — the longest mount point prefixing it, over
+/// **all** mounts, network, FUSE and tmpfs included — and its source when that is a `/dev`
+/// block device. A path on a mount with no block device (cifs, nfs, fuse, tmpfs) is `None`:
+/// unknown, never the enclosing local disk it merely sits under.
+fn block_source_in(mountinfo: &str, path: &Path) -> Option<PathBuf> {
+    let mut best: Option<(usize, &str)> = None;
     for line in mountinfo.lines() {
-        let (before, after) = line.split_once(" - ")?;
-        let mount_point = unescape(before.split(' ').nth(4)?);
-        let source = after.split(' ').nth(1)?;
-        if source.starts_with("/dev/") && path.starts_with(&mount_point) {
+        let Some((before, after)) = line.split_once(" - ") else { continue };
+        let (Some(mount_point), Some(source)) = (before.split(' ').nth(4), after.split(' ').nth(1)) else { continue };
+        let mount_point = unescape(mount_point);
+        if path.starts_with(&mount_point) {
             let len = mount_point.len();
-            if best.as_ref().is_none_or(|(l, _)| len >= *l) {
-                best = Some((len, PathBuf::from(source)));
+            if best.is_none_or(|(l, _)| len >= l) {
+                best = Some((len, source));
             }
         }
     }
-    best.map(|(_, s)| s)
+    best.map(|(_, source)| source).filter(|s| s.starts_with("/dev/")).map(PathBuf::from)
 }
 
 /// mountinfo escapes space, tab, newline and backslash as `\040`-style octal.
@@ -180,6 +188,32 @@ mod tests {
         assert_eq!(major_minor((8 << 8) | 33), (8, 33));
         assert_eq!(major_minor(259 << 8), (259, 0));
         assert_eq!(major_minor(0), (0, 0));
+    }
+
+    // --- which mount holds a path (#272 review M1) ---
+
+    const MOUNTINFO: &str = "\
+25 1 0:23 / / rw,relatime - btrfs /dev/nvme0n1p2 rw,subvolid=5
+26 25 0:24 / /home rw,relatime shared:2 - btrfs /dev/nvme0n1p2 rw,subvolid=256
+27 26 0:60 / /home/u/ZimaCube rw,relatime - cifs //zima/share rw,vers=3.0
+28 25 0:61 / /run/media/u/My\\040Passport rw,nosuid - exfat /dev/sdc1 rw,iocharset=utf8
+29 25 0:62 / /dev/shm rw,nosuid - tmpfs tmpfs rw
+30 25 0:63 / /proc rw - proc proc rw
+";
+
+    #[test]
+    fn a_mount_without_a_block_device_is_unknown_not_the_disk_it_sits_under() {
+        let source = |p: &str| block_source_in(MOUNTINFO, Path::new(p));
+        assert_eq!(source("/home/u/ZimaCube/2026/raw"), None, "a NAS under a local /home");
+        assert_eq!(source("/dev/shm/x"), None, "tmpfs");
+        assert_eq!(source("/proc/self"), None);
+        assert_eq!(source("/home/u/Pictures"), Some(PathBuf::from("/dev/nvme0n1p2")), "the enclosing disk itself");
+        assert_eq!(
+            source("/run/media/u/My Passport/DCIM"),
+            Some(PathBuf::from("/dev/sdc1")),
+            "an escaped mount point is unescaped",
+        );
+        assert_eq!(source("/home/u/ZimaCubeX"), Some(PathBuf::from("/dev/nvme0n1p2")), "a prefix is by component");
     }
 
     #[test]

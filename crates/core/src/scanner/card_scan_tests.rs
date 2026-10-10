@@ -1,8 +1,9 @@
 //! The import dialog's card scan (#272): the light listing agrees with the full-read one it
-//! replaced.
+//! replaced, and a scan stops when its flag is set.
 
 use super::*;
 use same_photo::test_files::{exiftool_available, stamped_jpeg};
+use std::sync::atomic::AtomicUsize;
 
 /// `list_card_photos` as it was before #272 — every tag of every file (`extract_batch`, AF
 /// pass included), the stamps for the duplicate check read again — kept as the reference the
@@ -169,6 +170,67 @@ fn a_listing_reports_finding_then_metadata_then_checking() {
     assert_eq!(seen.last(), Some(&(CardScanPhase::Checking, 0, 0)));
     let order: Vec<_> = seen.iter().map(|(p, _, _)| *p).collect();
     assert!(order.windows(2).all(|w| (w[0] as u8) <= (w[1] as u8)), "phases never go back: {seen:?}");
+}
+
+// --- cancel (#272) ------------------------------------------------------------------------
+
+/// A flag set before the scan starts: nothing is read, no chunk is started.
+#[test]
+fn a_tripped_scan_starts_no_chunk() {
+    let (_catalog, _dir, root, card) = rig("tripped");
+    std::fs::create_dir_all(&card).unwrap();
+    std::fs::write(card.join("IMG.jpg"), b"\xff\xd8x").unwrap();
+    let phases = AtomicUsize::new(0);
+    let err = list_card_photos_abortable(&card, &root, None, &AtomicBool::new(true), &|_, _, _| {
+        phases.fetch_add(1, Ordering::SeqCst);
+    })
+    .unwrap_err();
+    assert_eq!(err, CARD_SCAN_CANCELLED);
+    assert_eq!(phases.load(Ordering::SeqCst), 0, "not even the first phase was announced");
+}
+
+/// **Forced interleaving.** The flag is set as the first chunk lands (100 files, two chunks
+/// at one reader): the scan stops with the cancel error and starts no second chunk.
+#[test]
+fn a_scan_cancelled_after_a_chunk_starts_no_further_chunk() {
+    if !exiftool_available("a_scan_cancelled_after_a_chunk_starts_no_further_chunk") {
+        return;
+    }
+    let (_catalog, _dir, _root, card) = rig("midway");
+    std::fs::create_dir_all(&card).unwrap();
+    let total = crate::metadata::light::LIGHT_BATCH * 3;
+    for i in 0..total {
+        std::fs::write(card.join(format!("IMG_{i:04}.jpg")), b"\xff\xd8x").unwrap();
+    }
+    let paths: Vec<PathBuf> = (0..total).map(|i| card.join(format!("IMG_{i:04}.jpg"))).collect();
+    let abort = AtomicBool::new(false);
+    let landed = AtomicUsize::new(0);
+    let read = crate::metadata::light::read_card_files(&paths, 1, &abort, &|_, _| {
+        landed.fetch_add(1, Ordering::SeqCst);
+        abort.store(true, Ordering::SeqCst);
+    });
+    assert!(read.is_none(), "a stopped read delivers nothing");
+    assert_eq!(landed.load(Ordering::SeqCst), 1, "one chunk landed, no second was started");
+}
+
+/// The running exiftool is killed, not waited for: a stand-in that sleeps for a minute is
+/// gone within a second of the flag.
+#[test]
+fn a_running_child_is_killed_when_the_flag_is_set() {
+    let abort = AtomicBool::new(false);
+    let started = std::time::Instant::now();
+    let outcome = std::thread::scope(|s| {
+        let run = s.spawn(|| {
+            let mut cmd = std::process::Command::new("sleep");
+            cmd.arg("60");
+            matches!(crate::metadata::light::run_killable(&mut cmd, &abort), crate::metadata::light::Ran::Aborted)
+        });
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        abort.store(true, Ordering::SeqCst);
+        run.join().unwrap()
+    });
+    assert!(outcome, "reported as aborted");
+    assert!(started.elapsed() < std::time::Duration::from_secs(5), "{:?}", started.elapsed());
 }
 
 // --- the duplicate check reuses the stamps (#272) -----------------------------------------

@@ -136,9 +136,14 @@ pub fn read_capture_stamps(paths: &[PathBuf], abort: &AtomicBool) -> Option<Hash
         let mut cmd = stamp_command();
         cmd.arg("--");
         cmd.args(chunk);
-        // No exiftool, or a chunk it could not read: those files have no capture time.
-        let Ok(output) = cmd.output() else { continue };
-        let Ok(serde_json::Value::Array(objects)) = serde_json::from_slice(&output.stdout) else {
+        // No exiftool, or a chunk it could not read: those files have no capture time. An
+        // abort kills the running exiftool (#272) rather than waiting out its chunk.
+        let stdout = match crate::metadata::light::run_killable(&mut cmd, abort) {
+            crate::metadata::light::Ran::Done(stdout) => stdout,
+            crate::metadata::light::Ran::Failed => continue,
+            crate::metadata::light::Ran::Aborted => return None,
+        };
+        let Ok(serde_json::Value::Array(objects)) = serde_json::from_slice(&stdout) else {
             continue;
         };
         for obj in objects.iter().filter_map(|v| v.as_object()) {

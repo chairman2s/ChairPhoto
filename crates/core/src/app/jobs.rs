@@ -32,7 +32,7 @@
 //! the declaration order of [`JobRegistry`]: scan, face indexing, face matching, sharpness,
 //! pHash, trash, import, reconcile, Smart Tagging, identity repair, identity conflict
 //! resolution, burst analysis, export, bundle export, slideshow, LocalSend send, the Flickr,
-//! SmugMug and Instagram uploads, the cache warm-up.
+//! SmugMug and Instagram uploads, the cache warm-up, the import dialog's card scan.
 //!
 //! Every nested acquisition in the backend obeys it:
 //!
@@ -53,7 +53,7 @@
 //! | `uploads::claim_upload` (a Flickr/SmugMug upload or an Instagram post start) | catalog → that service's upload abort, joined ([`AbortGeneration::join_numbered`]), never tripped |
 //! | [`AbortGeneration::install_fresh_if_owner`] (a card import committing to index) | the scan abort → the import abort |
 //! | [`AbortGeneration::install_fresh_if_newer`] (a burst-analysis worker's claim) | one abort, released before the catalog is read |
-//! | `exports::claim_export`, `exports::claim_bundle_export`, `cache::claim_cache` | one abort, released before the catalog is read |
+//! | `exports::claim_export`, `exports::claim_bundle_export`, `cache::claim_cache`, `scans::claim_card_scan` | one abort, released before the catalog is read |
 //! | `exports::export_bundle_claimed_with`'s publish (its last abort check and the bundle's rename into place) | the bundle-export abort alone, after the catalog was released |
 //! | [`AbortGeneration::trip`] (every Cancel command) | one abort |
 //! | [`JobSlot`] writes (workers) | one slot |
@@ -595,6 +595,13 @@ pub struct JobRegistry {
     /// stop before their next photo and a tripped pass stores nothing. No status slot — its
     /// `cache:progress` events carry the job id and the run returns its own terminal result.
     pub cache: AbortGeneration,
+    /// The import dialog's card scan (`scans::claim_card_scan`, #272): the walk, the one light
+    /// metadata read and the duplicate check. Claimed on the UI thread under this lock alone
+    /// (one abort, released before the catalog is read); a newer scan, the dialog's Cancel or
+    /// a catalog switch trips it, and the scan then stops before its next exiftool chunk and
+    /// kills the exiftool processes it is running. No status slot — the run returns its
+    /// own terminal result.
+    pub card_scan: AbortGeneration,
     /// The Develop session's working image (docs/plans/raw-foundation): one claim per
     /// opened photo; a switch, exit or catalog change trips it and the image is released.
     #[cfg(all(feature = "raw", feature = "edit"))]
@@ -648,6 +655,7 @@ impl JobRegistry {
             upload_smugmug: _,
             upload_instagram: _,
             cache: _,
+            card_scan: _,
             #[cfg(all(feature = "raw", feature = "edit"))]
             develop,
             develop_order: _,
@@ -701,6 +709,7 @@ impl JobRegistry {
             upload_smugmug,
             upload_instagram,
             cache,
+            card_scan,
             #[cfg(all(feature = "raw", feature = "edit"))]
             develop,
             develop_order: _,
@@ -731,6 +740,7 @@ impl JobRegistry {
             upload_smugmug: upload_smugmug.lock()?,
             upload_instagram: upload_instagram.lock()?,
             cache: cache.lock()?,
+            card_scan: card_scan.lock()?,
             #[cfg(all(feature = "raw", feature = "edit"))]
             develop: develop.abort.lock()?,
         })
@@ -764,6 +774,7 @@ pub struct AbortGuards<'a> {
     upload_smugmug: MutexGuard<'a, Arc<AtomicBool>>,
     upload_instagram: MutexGuard<'a, Arc<AtomicBool>>,
     cache: MutexGuard<'a, Arc<AtomicBool>>,
+    card_scan: MutexGuard<'a, Arc<AtomicBool>>,
     #[cfg(all(feature = "raw", feature = "edit"))]
     develop: MutexGuard<'a, Arc<AtomicBool>>,
 }
@@ -797,6 +808,7 @@ impl AbortGuards<'_> {
             upload_smugmug,
             upload_instagram,
             cache,
+            card_scan,
             #[cfg(all(feature = "raw", feature = "edit"))]
             develop,
         } = self;
@@ -825,6 +837,7 @@ impl AbortGuards<'_> {
         upload_smugmug.store(true, Ordering::Relaxed);
         upload_instagram.store(true, Ordering::Relaxed);
         cache.store(true, Ordering::Relaxed);
+        card_scan.store(true, Ordering::Relaxed);
         #[cfg(all(feature = "raw", feature = "edit"))]
         develop.store(true, Ordering::Relaxed);
     }
@@ -875,6 +888,7 @@ impl AbortGuards<'_> {
             ref mut upload_smugmug,
             ref mut upload_instagram,
             ref mut cache,
+            ref mut card_scan,
             #[cfg(all(feature = "raw", feature = "edit"))]
                 ref mut develop,
         } = self;
@@ -911,6 +925,7 @@ impl AbortGuards<'_> {
         **upload_smugmug = Arc::new(AtomicBool::new(false));
         **upload_instagram = Arc::new(AtomicBool::new(false));
         **cache = Arc::new(AtomicBool::new(false));
+        **card_scan = Arc::new(AtomicBool::new(false));
         #[cfg(all(feature = "raw", feature = "edit"))]
         {
             **develop = Arc::new(AtomicBool::new(false));
@@ -1325,6 +1340,7 @@ mod tests {
         let uploads = [&registry.upload_flickr, &registry.upload_smugmug, &registry.upload_instagram]
             .map(|g| g.join_numbered().unwrap().0);
         let (cache, _) = registry.cache.install_fresh_numbered().unwrap();
+        let (card_scan, _) = registry.card_scan.install_fresh_numbered().unwrap();
 
         let identity = begin_identity(&registry, &catalog).unwrap();
         let resolve = registry
@@ -1343,6 +1359,7 @@ mod tests {
         assert!(sharpness.load(Ordering::Relaxed), "phase one must trip sharpness too");
         assert!(burst.load(Ordering::Relaxed), "and a burst analysis");
         assert!(cache.load(Ordering::Relaxed), "and a cache warm-up");
+        assert!(card_scan.load(Ordering::Relaxed), "and a card scan");
         #[cfg(feature = "slideshow")]
         assert!(slideshow.load(Ordering::Relaxed), "and a slideshow render");
         #[cfg(feature = "localsend")]

@@ -130,14 +130,59 @@ fn scan_nas_folder_in(
 /// holds it at its date-tree destination (the same name, size and capture, #246), or as
 /// offloaded when its row's photo was offloaded (#231 F5) — as the copy will decide. Reads
 /// the catalog on its own connection, never under the shared lock past the first read.
+///
+/// Claims the card-scan generation itself ([`claim_card_scan`]); a front end that wants to
+/// A front end that wants to Cancel it claims first and calls
+/// [`list_card_photos_claimed`].
 pub fn list_card_photos(state: &AppState, source: &Path) -> Result<Vec<crate::scanner::CardPhoto>, String> {
+    let claim = claim_card_scan(state)?;
+    list_card_photos_claimed(state, &claim, source)
+}
+
+/// A card scan's ownership: its generation of the card-scan abort flag, and its job id.
+#[derive(Clone)]
+pub struct CardScanClaim {
+    pub abort: std::sync::Arc<AtomicBool>,
+    pub job: u64,
+}
+
+/// Claim the card-scan generation: trip the running card scan (its exiftool is killed, its
+/// result is never delivered), install a fresh flag and number the job. One abort lock, never
+/// the catalog's — cheap enough for a UI thread, so a Cancel or a switch before the worker
+/// starts still stops it.
+pub fn claim_card_scan(state: &AppState) -> Result<CardScanClaim, String> {
+    let (abort, job) = state.jobs.card_scan.install_fresh_numbered()?;
+    Ok(CardScanClaim { abort, job })
+}
+
+/// Stop the running card scan. A no-op when none runs.
+pub fn cancel_card_scan(state: &AppState) -> Result<(), String> {
+    state.jobs.card_scan.trip()
+}
+
+/// [`list_card_photos`] under a claim the caller made ([`claim_card_scan`]). Stops with
+/// [`crate::scanner::CARD_SCAN_CANCELLED`] once the claim is tripped — including a scan that
+/// finished in the instant it was superseded: a superseded scan returns no listing.
+pub fn list_card_photos_claimed(
+    state: &AppState,
+    claim: &CardScanClaim,
+    source: &Path,
+) -> Result<Vec<crate::scanner::CardPhoto>, String> {
+    let cancelled = || Err(crate::scanner::CARD_SCAN_CANCELLED.to_string());
+    if claim.abort.load(Ordering::Relaxed) {
+        return cancelled();
+    }
     let (db_path, dest) = {
         let guard = state.catalog.lock().map_err(|e| e.to_string())?;
         let catalog = guard.as_ref().ok_or("No catalog is open")?;
         (catalog.db_path().to_path_buf(), catalog.root().to_path_buf())
     };
     let catalog = crate::catalog::Catalog::open_secondary(&db_path, &dest).map_err(|e| e.to_string())?;
-    crate::scanner::list_card_photos(source, &dest, Some(&catalog))
+    let listed = crate::scanner::list_card_photos_abortable(source, &dest, Some(&catalog), &claim.abort, &|_, _, _| {})?;
+    if claim.abort.load(Ordering::Relaxed) {
+        return cancelled();
+    }
+    Ok(listed)
 }
 
 /// What an import stopped by [`cancel_import`], a newer import or a catalog switch reports.
@@ -334,6 +379,34 @@ mod tests {
         let names = names.0.lock().unwrap();
         assert_eq!(names.iter().filter(|n| *n == "import:progress").count(), 3);
         assert_eq!(names.last().map(String::as_str), Some("scan:progress"), "the terminal done");
+    }
+
+    // --- the card scan's ownership (#272) -------------------------------------------------
+
+    /// A newer scan trips the older one, and so does Cancel: a tripped scan starts no chunk and
+    /// returns the cancel error, never a listing — whatever it had read. The newest lists.
+    #[test]
+    fn a_superseded_or_cancelled_card_scan_returns_no_listing() {
+        use crate::scanner::CARD_SCAN_CANCELLED;
+        let (_dir, state, _names, card) = setup("card-scan-claims", 3);
+        let older = claim_card_scan(&state).unwrap();
+        let newer = claim_card_scan(&state).unwrap();
+        assert!(newer.job > older.job, "ids follow the order of the starts");
+        assert!(older.abort.load(Ordering::Relaxed), "the newer claim tripped the older");
+        assert!(!newer.abort.load(Ordering::Relaxed));
+        assert_eq!(list_card_photos_claimed(&state, &older, &card).unwrap_err(), CARD_SCAN_CANCELLED);
+
+        let listed = list_card_photos_claimed(&state, &newer, &card).unwrap();
+        assert_eq!(listed.len(), 3, "the newest scan lists the card");
+
+        let cancelled = claim_card_scan(&state).unwrap();
+        cancel_card_scan(&state).unwrap();
+        assert!(cancelled.abort.load(Ordering::Relaxed));
+        assert_eq!(list_card_photos_claimed(&state, &cancelled, &card).unwrap_err(), CARD_SCAN_CANCELLED);
+        // Cancelling a scan does not stop an import: the families are separate.
+        let import = claim_import(&state).unwrap();
+        cancel_card_scan(&state).unwrap();
+        assert!(!import.abort.load(Ordering::Relaxed));
     }
 
     // --- the names a copy finds taken (#247) ----------------------------------------------

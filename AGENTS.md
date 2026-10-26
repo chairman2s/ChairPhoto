@@ -15,7 +15,7 @@ Read only the documents triggered by the task:
 
 | Work area | Read first |
 |---|---|
-| Storage, catalog roots, import, backup, merge | `docs/storage-and-import.md` |
+| Storage, catalog roots, import, backup, merge, sidecars, IPTC, identity debt | `docs/storage-and-import.md` |
 | Tags, vocabulary, XMP keywords | `docs/taxonomy.md` |
 | Modules and host API | `docs/plugin-system.md` |
 | What third-party modules can/cannot do, and why | `docs/module-capabilities.md` |
@@ -37,19 +37,16 @@ Read only the documents triggered by the task:
 
 ### Photo identity
 
-- Assign every photo a UUID v4 on first import.
-- One exception: a non-UUID value that already served as a photo's identity (a foreign
-  DAM id from a sidecar, an old bundle, or a pre-#141 catalog) is re-minted as
-  `catalog::legacy_photo_identity`, a UUID v5 under the fixed `LEGACY_IDENTITY_NAMESPACE`,
-  which must never change, so independent catalogs agree on it. See
-  `docs/storage-and-import.md`.
+- Assign every photo a UUID v4 on first import. The one exception: a non-UUID value that
+  already served as a photo's identity is re-minted as `catalog::legacy_photo_identity`, a
+  UUID v5 under `LEGACY_IDENTITY_NAMESPACE`, which must never change.
 - Store identities lowercase; never store a non-UUID or blank `photos.uuid`.
-- Persist the identity in both SQLite and `xmp:Identifier`; never skip the sidecar write.
-  The one exception: a photo whose name leaves no room for a sidecar (`xmp::sidecar_fits`
-  fails, a 212 to 251 byte name from a folder scan or the old import rule) cannot carry
-  `xmp:Identifier`. Its debt reads `name_too_long`, is not retried as a write, and clears only
-  when the file is renamed.
+- Persist the identity in both SQLite and `xmp:Identifier`; never skip the sidecar write
+  (a name too long for a sidecar is the one exception, recorded as `name_too_long` debt).
 - Catalog merge matches photos by UUID, not path.
+- Before changing identity minting, re-minting or sidecar debt, read
+  `docs/storage-and-import.md` ("Identity that fails to reach the disk", and "A re-minted
+  legacy identity is a UUID v5").
 
 ### Paths and storage
 
@@ -69,38 +66,24 @@ Read only the documents triggered by the task:
   included, is left as the sidecar has it), `write_keywords` through its local set,
   identifier/import/GPS through their named elements, and face regions by Name + Area
   match. Preserve every other element/attribute and foreign namespace.
-- An existing row's IPTC changes only through `Catalog::set_iptc`, which records
-  the fields it changed as owed (`pending_sidecar_iptc`) in the transaction that
-  stores them. (Bundle import uses `set_iptc_carried`, which does not owe a field the
-  bundled sidecar already has a value for; a catalog merge inserting a new row carries
-  IPTC without owing it.) A caller resolves the original's path before that store, so
-  an unreachable original changes nothing; writes the returned owed set (this change
-  plus any earlier write that never landed) off the lock; and clears it only through
-  `settle_iptc_write`'s compare-and-set, never directly. The one other clear is a user's
-  Dismiss (`dismiss_owed_iptc`), itself a compare-and-set on the generation and UUID the
-  user was shown. A save or geocode fill takes
-  the sidecar's write turn (`xmp::lock::WriteOrder`) before that store and keeps it
-  through the write, so overlapping saves store and write in one order. A write that
-  fails after the commit stays owed, and the next save of the photo or the identity
-  repair pass writes it. A front end reports such a save as saved to the catalog with
-  the sidecar pending, never as saved to the sidecar.
+- An existing row's IPTC changes only through `Catalog::set_iptc`, which records the changed
+  fields as owed (`pending_sidecar_iptc`) in the same transaction. Owed fields clear only
+  through `settle_iptc_write`'s compare-and-set or the user's Dismiss (`dismiss_owed_iptc`),
+  never directly. A save whose sidecar write failed is reported as saved to the catalog with
+  the sidecar pending, never as saved to the sidecar. Before changing any IPTC store, write,
+  settle or dismiss path, read `docs/storage-and-import.md` ("IPTC that fails to reach the
+  disk"): it covers resolving the path first, the write turn (`xmp::lock::WriteOrder`), and
+  `set_iptc_carried` for bundles.
 - Sidecars are `<original_filename>.xmp`, alongside the original.
 - Before ChairPhoto's first in-library write to an existing sidecar, back it up if it lacks
   `chairphoto:LastWrite`. Export-only destination copies are not subject to this rule.
 - Face-region writes replace or remove only regions carrying the writing catalog's own
-  `chairphoto:FaceId` marker, `<catalog UUID>/<face id>` (a stable format, see
-  `docs/face-tagging.md`) for a face that catalog knows on that photo, or, for pre-marker
-  regions, matching the catalog's record of what it exported. Every other region — another
-  catalog's or a copied catalog's included — is foreign and preserved.
-  MWG areas use normalized center coordinates in the stored frame — the image before its EXIF
-  Orientation is applied (the MWG 2.0 guidelines' region rule; section and wording unverified,
-  see `docs/face-tagging.md`) — and `AppliedToDimensions` is the stored pixel size;
-  ChairPhoto's face boxes are in the oriented preview's frame and are converted on export and
-  import. A HEIF's turn is its container's `irot`/`imir`. An unknown orientation is never
-  guessed; a HEIF whose container and EXIF disagree, or a preview whose aspect is not the
-  recorded size so turned, writes and imports no region. An existing `AppliedToDimensions` is
-  never rewritten: ChairPhoto writes into the frame it declares or refuses the write. When
-  uncertain, preserve.
+  `chairphoto:FaceId` marker for a face it knows on that photo (or, for pre-marker regions,
+  matching its record of what it exported). Every other region is foreign and preserved. An
+  existing `AppliedToDimensions` is never rewritten, and an unknown orientation is never
+  guessed. Before changing region import or export, read `docs/face-tagging.md` ("XMP face
+  regions"): it covers the stored vs. oriented frame, HEIF `irot`/`imir`, and the marker
+  format. When uncertain, preserve.
 
 ### Background work and ownership
 
@@ -108,9 +91,8 @@ Read only the documents triggered by the task:
   are async or moved to a blocking worker; they must not block the UI thread.
 - A newer job start or catalog switch must make older workers abortable and unreachable as
   owners. Job status/progress/terminal mutation is scoped to the current job id.
-- Where a subsystem exposes a queryable job-status slot (currently Faces, Smart Tagging,
-  identity repair and the bulk identity-conflict resolution, `identity_resolve`), clear it
-  before the terminal event and only if that job still owns it.
+- Where a subsystem exposes a queryable job-status slot, clear it before the terminal event
+  and only if that job still owns it.
 - Acquire every lock needed for an ownership transition before the first mutation. Keep a
   documented global lock order; do not repair one side of a start/switch protocol in isolation.
 - Event listeners are resources: give each async registration an owner, stop late registrations,
@@ -131,9 +113,8 @@ Read only the documents triggered by the task:
 
 ### Performance
 
-- Thumbnail/grid work never decodes on the UI thread.
 - Pixels reach the screen through `ImageStore` (`crates/app/src/image_store.rs`) as GPU
-  textures, decoded on the image pool.
+  textures, decoded on the image pool, never on the UI thread.
 - Navigation loads the requested photo first, then preloads N-1 and N+1. Target display latency
   is under 50 ms when preloaded and under 500 ms cold.
 - Scans, indexing, export, and model work expose progress without making progress events a
@@ -158,8 +139,6 @@ crates/app/src/         GPUI front end, the only UI (`chairphoto-app`, bin `chai
 crates/model/src/       UI logic with no I/O, unit-tested on its own (`chairphoto-model`)
 ```
 
-The GPUI app is the only front end; all UI work goes here.
-
 The Rust side is a Cargo workspace rooted at the repository root, of the three crates above.
 The core crate has no UI dependency, GPUI included; `crates/app` links the core directly and
 forwards each of its features to the core's feature of the same name — except `tag-graph` and
@@ -169,48 +148,11 @@ The core owns file access, catalog queries, image decoding, XMP, and external pr
 The GPUI app calls the core directly (`crates/core/src/app/` services, through `AppState`)
 and never reads photo files itself; blocking calls run on a worker or the storage `Runner`.
 
-### Backend map
-
-Paths are under `crates/core/src/`.
-
-| Path | Responsibility |
-|---|---|
-| `app/` | The service layer GPUI calls: `AppState`, `with_catalog*` and `CatalogIdentity` (`mod.rs`), job families and the documented lock order (`jobs.rs`), events (`events.rs`), and one file per domain (`iptc.rs`, `faces.rs`, `scans.rs`, `uploads.rs`, …). |
-| `catalog/` | SQLite schema, migrations, lifecycle, locations/resolver, vocabulary (incl. tag maintenance), albums, and merge. |
-| `scanner/`, `thumbnails/`, `image_pool/` | Import/index, preview generation/cache, and bounded decode work. |
-| `xmp/` | Merge-safe sidecar reads/writes. |
-| `raw/`, `export/`, `bundle/` | Full RAW decode, one-way export, and portable catalogs. |
-| `burst*`, `phash*`, `sharpness*` | Derived culling signals and grouping. |
-| `plugins/*` | Feature-gated module backends and their prefixed tables. |
-| `flickr/`, `smugmug/`, `instagram/`, `localsend/`, `oauth1/` | Publishing, web automation, LAN send, and shared OAuth. |
-
-### GPUI front-end map
-
-Paths are under `crates/app/src/`.
-
-| Path | Responsibility |
-|---|---|
-| `lib.rs`, `view.rs`, `model.rs` | Startup and wiring (`run`, `wire`), the root view, app-wide state. |
-| `shell/`, `keymap.rs` | Title bar, menus, command pill, bench, collection browser, splash, `ShellState`; actions, key contexts and bindings. |
-| `library/` | The virtualised grid, its context menu (`grid_menu.rs`) and photo commands (`photo_actions.rs`). |
-| `loupe/`, `darkroom/`, `inspector/`, `tags/` | Loupe/Compare/Cull/pop-out, Develop, the inspector column, tags. |
-| `storage/`, `albums/`, `export/`, `preferences/` | Import, catalogs, identity debt (`identity_debt.rs`), the `Runner` (`runner.rs`); albums; export; Preferences. |
-| `image_store.rs` | `ImageStore`: thumbnail/preview/zoom tiers as textures, claims, looks, catalog binding. |
-| `events.rs` | Core events into GPUI entities. |
-| `modules/` | The `Module` trait, `registry.rs`, and one directory per first-party module. |
-| `*_tests.rs`, `*/tests.rs` | Headless GPUI tests (TestAppContext) per area; `tests.rs` holds the shared rig. |
-
-`crates/model/src/` holds the pure logic behind these views (library session/query, darkroom,
-editing, presets, tag tree/graph, statistics, deep links, theme), ported from the TypeScript
-with its vitest cases.
-
 ## Working Agreements
 
 ### Understand before changing
 
 - Start with `git status`, the relevant domain doc, neighboring code, and the full call path.
-- Prefer existing module boundaries and helpers. Add an abstraction only when it removes real
-  duplication or protects a binding invariant.
 - Keep the change scoped to the stated behavior. Record adjacent defects separately unless
   leaving them unfixed would make the requested change incorrect.
 
@@ -239,8 +181,8 @@ all add there conflict, and twice in October 2026 the merge dropped a closing br
 Tests that cannot run on a given machine — no ONNX Runtime, no `ffmpeg`, no model behind
 `SMARTTAGS_TEST_MODEL`, no loopback multicast — skip rather than fail, and announce it as
 `SKIPPED: <test_name> — <why>`. `cargo test` captures that line for a *passing* test, so run
-`cargo test --workspace -- --nocapture` when you need to know what actually executed. A plain green run
-does not distinguish "passed" from "never ran".
+`cargo test --workspace -- --nocapture` when you need to know what actually executed. A plain
+green run does not distinguish "passed" from "never ran".
 
 ### Agent worktrees
 
@@ -267,15 +209,14 @@ Commit messages, reviews, and status reports are part of the engineering record.
   relevant interleaving or state why the gap remains untested.
 - Never explain away a failure because a rerun passes. Capture the failing test/output and
   reproduce or report it unresolved.
-- **Cite or qualify.** Attach factual claims to command output or `file:line`; label hypotheses
-  and inferences. Scope negative claims to the exact paths/searches checked.
-- **Separate evidence from inference.** "I observed X" and "therefore Y" are different claims.
+- **Cite or qualify.** Attach factual claims to command output or `file:line`. "I observed X"
+  and "therefore Y" are different claims; label the second a hypothesis, however convenient.
+  Unresolved is more accurate than an untested diagnosis. Scope negative claims to the exact
+  paths/searches checked.
 - **Open the source before describing it.** Do not infer Rust behavior from TypeScript types,
   current behavior from a design doc, or parent behavior from the current tree.
 - **Attribution requires comparison.** "Introduced here" and "pre-existing" require checking
   the parent or another fixed point.
-- **A convenient explanation is still a hypothesis.** Unresolved is more accurate than an
-  untested diagnosis.
 - **Wrong twice means rewrite from sources.** Do not keep patching a sentence or implementation
   whose premise was wrong.
 - **Verify completion by construction.** Re-run the grep, diff, count, or test that proves the
@@ -283,7 +224,9 @@ Commit messages, reviews, and status reports are part of the engineering record.
 
 ### Git discipline
 
-- Run `git diff --check` and inspect the final diff.
+- Inspect the final diff. `.githooks/pre-commit` refuses whitespace errors
+  (`git diff --cached --check`) and commits directly on `main`; enable it once per clone with
+  `git config core.hooksPath .githooks`. Fix what it reports rather than bypassing it.
 - One logical, verified change per commit. Separate unrelated fixes while the work is in progress,
   not after they become tangled.
 - Work on a feature/WIP branch, never directly on the default branch. Commit completed units
@@ -298,21 +241,9 @@ Commit messages, reviews, and status reports are part of the engineering record.
 
 ### Versioning
 
-Calendar versioning: `YEAR.MONTH.RELEASE` — e.g. `2026.8.0`, then `2026.8.1` for the next
-release that month, `2026.9.0` in September. `RELEASE` counts releases within the month and
-restarts at `0`, so it is not a patch/minor distinction and carries no compatibility promise.
-
-- **Never zero-pad the month.** `2026.08.0` is not valid semver ("invalid leading zero in
-  minor version number") and Cargo refuses to build. Write `2026.8.0`.
-- **One version source** (#167): `[workspace.package] version` in the root `Cargo.toml`. Every
-  member crate (`chairphoto-core`, `chairphoto-model`, `chairphoto-app`) pulls it with
-  `version.workspace = true` instead of carrying its own. `packaging/PKGBUILD`'s `pkgver`
-  must match it — `prepare()` asserts this on every build — so bump both together; there is
-  no other manifest to keep in step.
-- Tag a release `vYEAR.MONTH.RELEASE`, matching `Cargo.toml` and `PKGBUILD` exactly. The last
-  tagged release is `v2026.8.0`; `[workspace.package] version` and `pkgver` are already bumped
-  together to `2026.10.0` for the next one — tagging `v2026.10.0` is what's left (see
-  `packaging/README.md` "Cutting a release").
+Calendar versioning, `YEAR.MONTH.RELEASE`. **Never zero-pad the month** (`2026.08.0` is not
+valid semver and Cargo refuses to build). Bumping the version or cutting a release: see
+`packaging/README.md` "Cutting a release".
 
 ## Runtime Notes
 
@@ -329,10 +260,9 @@ LibRaw is a link-time dependency for full-resolution decode under the `raw` feat
 runtime fallback.
 
 Native code that can kill the process — LibRaw today, a GPU driver if a GPU backend lands —
-runs under a crash marker (`crates/core/src/crash_marker.rs`): `enter(kind, subject, label)`
-before the call, `blocked(kind, subject)` checked first. A subject that took the process down
-twice is skipped and the caller takes its fallback; a clean quit is not a crash. Choose the
-subject so a change (decoder version, file size/mtime, driver) earns a fresh chance.
+runs under a crash marker (`crates/core/src/crash_marker.rs`). A subject that took the process
+down twice is skipped and the caller takes its fallback. Choose the subject so a change
+(decoder version, file size/mtime, driver) earns a fresh chance.
 
 Optional `faces-cuda` accelerates face inference and must fall back to CPU without crashing.
 See `docs/face-tagging.md` before changing model execution or `indexing.speed`.

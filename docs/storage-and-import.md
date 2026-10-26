@@ -68,6 +68,11 @@ the identifier it has, and the divergence stays visible for a human rather than 
 resolved by clobbering somebody else's identity. A sidecar failure never aborts a
 scan: one unwritable file must not cost the user the other 99,999 rows.
 
+One debt is not retried (#264): a photo whose name leaves no room for a sidecar
+(`xmp::sidecar_fits` fails, a 212 to 251 byte name from a folder scan or the old import
+rule) cannot carry `xmp:Identifier`. Its debt reads `name_too_long`, is not retried as a
+write, and clears only when the file is renamed.
+
 ### How a sidecar is written, and when it is refused
 
 Every sidecar write (`xmp::document::SidecarDocument`, issue #149) reads the file, changes

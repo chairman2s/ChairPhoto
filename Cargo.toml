@@ -15,10 +15,10 @@
 members = ["crates/core", "crates/model", "crates/app"]
 resolver = "2"
 
-# The one version source (#167; AGENTS.md "Versioning"). Every member crate pulls this with
-# `version.workspace = true` instead of carrying its own; `packaging/PKGBUILD`'s `pkgver` must
-# match it. Bump it here for the next release, calendar-versioned (`YEAR.MONTH.RELEASE`, never
-# a zero-padded month).
+# The one version source (#167; packaging/README.md "Versioning"). Every member crate pulls
+# this with `version.workspace = true` instead of carrying its own; `packaging/PKGBUILD`'s
+# `pkgver` must match it. Bump it here for the next release, calendar-versioned
+# (`YEAR.MONTH.RELEASE`, never a zero-padded month).
 [workspace.package]
 version = "2026.10.0"
 

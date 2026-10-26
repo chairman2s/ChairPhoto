@@ -220,10 +220,27 @@ verification on new releases starts failing.
 
 ## Cutting a release
 
+### Versioning
+
+Calendar versioning: `YEAR.MONTH.RELEASE` — e.g. `2026.8.0`, then `2026.8.1` for the next
+release that month, `2026.9.0` in September. `RELEASE` counts releases within the month and
+restarts at `0`, so it is not a patch/minor distinction and carries no compatibility promise.
+
+- **Never zero-pad the month.** `2026.08.0` is not valid semver ("invalid leading zero in
+  minor version number") and Cargo refuses to build. Write `2026.8.0`.
+- **One version source** (#167): `[workspace.package] version` in the root `Cargo.toml`. Every
+  member crate (`chairphoto-core`, `chairphoto-model`, `chairphoto-app`) pulls it with
+  `version.workspace = true` instead of carrying its own. `packaging/PKGBUILD`'s `pkgver`
+  must match it — `prepare()` asserts this on every build — so bump both together; there is
+  no other manifest to keep in step.
+- Tag a release `vYEAR.MONTH.RELEASE`, matching `Cargo.toml` and `PKGBUILD` exactly. The last
+  tagged release is `v2026.8.0`; `[workspace.package] version` and `pkgver` are already bumped
+  together to `2026.10.0` for the next one — tagging `v2026.10.0` is what's left.
+
+### Steps
+
 1. Bump `[workspace.package] version` in the root `Cargo.toml` — the one version source
-   (#167; AGENTS.md "Versioning") every crate pulls with `version.workspace = true`.
-   Calendar versioning, unpadded month (`2026.8.0`, never `2026.08.0`, which is not valid
-   semver).
+   (see "Versioning" above).
 2. Tag and push. `-s` signs it; `tag.gpgsign` makes that the default, but being explicit
    documents the intent:
    ```bash

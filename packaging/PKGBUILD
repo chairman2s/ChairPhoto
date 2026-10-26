@@ -134,9 +134,10 @@ prepare() {
   cp -r "$srcdir/LibRaw-$_libraw_commit"* crates/core/vendor/LibRaw
 
   # The workspace's `[workspace.package] version` (Cargo.toml, #167) is the one version
-  # source every crate pulls with `version.workspace = true`; AGENTS.md "Versioning" says it
-  # must match pkgver. Catch a maintainer bumping one and not the other here, loudly, rather
-  # than shipping a binary whose own crates disagree with the package that carries them.
+  # source every crate pulls with `version.workspace = true`; packaging/README.md
+  # "Versioning" says it must match pkgver. Catch a maintainer bumping one and not the other
+  # here, loudly, rather than shipping a binary whose own crates disagree with the package
+  # that carries them.
   local ws_version
   ws_version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)
   if [[ $ws_version != "$pkgver" ]]; then

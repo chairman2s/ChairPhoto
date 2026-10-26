@@ -1,0 +1,17 @@
+#!/bin/sh
+# AGENTS.md "Git discipline": work on a feature/WIP branch, and commit no whitespace errors.
+# Enable once per clone: git config core.hooksPath .githooks
+#
+# Merges into main stay possible: `git merge` does not run pre-commit, and a merge concluded
+# with `git commit` (after conflicts or `--no-commit`) has MERGE_HEAD set.
+
+branch=$(git symbolic-ref --quiet --short HEAD)
+if [ "$branch" = "main" ] && ! git rev-parse --quiet --verify MERGE_HEAD >/dev/null; then
+	echo "pre-commit: refusing to commit directly on main; commit on a feature/WIP branch." >&2
+	exit 1
+fi
+
+if ! git diff --cached --check; then
+	echo "pre-commit: whitespace errors above; fix them and stage again." >&2
+	exit 1
+fi

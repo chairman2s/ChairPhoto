@@ -224,7 +224,9 @@ Commit messages, reviews, and status reports are part of the engineering record.
 
 ### Git discipline
 
-- Run `git diff --check` and inspect the final diff.
+- Inspect the final diff. `.githooks/pre-commit` refuses whitespace errors
+  (`git diff --cached --check`) and commits directly on `main`; enable it once per clone with
+  `git config core.hooksPath .githooks`. Fix what it reports rather than bypassing it.
 - One logical, verified change per commit. Separate unrelated fixes while the work is in progress,
   not after they become tangled.
 - Work on a feature/WIP branch, never directly on the default branch. Commit completed units

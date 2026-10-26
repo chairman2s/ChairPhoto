@@ -109,9 +109,13 @@ All quotations are from the
 - The list is deliberately **not copied into this repository**: read it at the source above.
   The individual names are Open Images' generic class names, but the choice of these 558 is
   Desert Ant's, and their repository is under their source-available licence.
-- Open Images' annotations are reported to be CC BY 4.0, by Google (secondary sources; the
-  official Open Images pages refused the fetch on 2026-10-26, so **verify**). **From memory:**
-  each class has a Freebase MID, which Wikidata links through property P646.
+- Open Images' own page says: "The annotations are licensed by Google LLC under CC BY 4.0
+  license. The images are listed as having a CC BY 2.0 license."
+  ([Open Images V7, Licenses](https://storage.googleapis.com/openimages/web/factsfigures_v7.html),
+  read 2026-10-26). **Inference:** the class names and the class hierarchy
+  (`bbox_labels_600_hierarchy.json`) are distributed as part of those annotations and fall
+  under the same CC BY 4.0. Each class has a Freebase MID (`/m/…`); **from memory**, Wikidata
+  links MIDs through property P646.
 - **Observations for ChairPhoto's taxonomy work** (`docs/taxonomy.md`, and the open photo
   taxonomy project):
   - the list mixes every axis the taxonomy keeps apart: subjects (Gull is absent, but Bird,

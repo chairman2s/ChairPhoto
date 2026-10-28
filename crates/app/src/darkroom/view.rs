@@ -505,6 +505,12 @@ impl DarkroomView {
 
 // --- render ----------------------------------------------------------------------------------
 
+/// The top bar's status hint: everything it can say (or nothing), in a box as wide as the longest
+/// at the bar's 11 px, so the items after it hold still as it changes or clears (#273).
+pub(super) const SAVING_HINT: &str = "saving…";
+pub(super) const RENDERING_HINT: &str = "rendering…";
+pub(super) const HINT_WIDTH: f32 = 80.;
+
 impl DarkroomView {
     fn render_bar(&self, d: &Darkroom, colors: Colors, cx: &Context<Self>) -> AnyElement {
         let open = d.open.as_ref();
@@ -514,9 +520,9 @@ impl DarkroomView {
             None => s.failure().is_none(),
         });
         let hint = if open.is_some_and(|o| o.saving) {
-            "saving…"
+            SAVING_HINT
         } else if rendering {
-            "rendering…"
+            RENDERING_HINT
         } else {
             ""
         };
@@ -545,7 +551,17 @@ impl DarkroomView {
             ))
             .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).child("Darkroom"))
             .children(self.render_shelf(d, colors))
-            .child(div().id("dk-hint").text_size(px(11.)).text_color(colors.mute).child(hint).test_support());
+            .child(
+                div()
+                    .id("dk-hint")
+                    .flex_none()
+                    .w(px(HINT_WIDTH))
+                    .whitespace_nowrap()
+                    .text_size(px(11.))
+                    .text_color(colors.mute)
+                    .child(hint)
+                    .test_support(),
+            );
         if let Some(open) = open {
             if let Some(source) = &open.source.source {
                 let (label, title, tone) = if open.engine1_version && open.source.token.is_some() {

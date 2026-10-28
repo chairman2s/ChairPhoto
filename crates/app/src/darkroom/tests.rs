@@ -279,6 +279,92 @@ fn a_slider_writes_the_record_and_asks_for_fast_then_full_frames(cx: &mut TestAp
     assert_eq!(slider.read_with(cx, |s, _| s.value().start()), 0.0);
 }
 
+// --- the top bar holds still while rendering (#273) -------------------------------------------
+
+/// The bar's items after the status hint keep their place whether a frame is rendering
+/// ("rendering…") or the stage is idle (no hint).
+#[cfg(feature = "raw")]
+#[gpui_kit::test]
+fn the_bar_items_do_not_move_when_the_rendering_hint_clears(cx: &mut TestAppContext) {
+    let rig = rig("dk-hint-width", 1, cx);
+    let photo = rig.ids[0];
+    // The RAW source: it brings the source badge and the clipping chip into the bar.
+    rig.app.state.send(CoreEvent::DevelopSource(DevelopSourceEvent {
+        photo_id: photo,
+        job: 7,
+        source: DevelopSource::Raw {
+            camera: "Sony ILCE-7RM5".into(),
+            megapixels: 61.0,
+            bits: 16,
+            decoder: "0.22".into(),
+            token: Some(format!("w:{photo}:7")),
+            camera_ev: Some(-0.5),
+            as_shot_wb: Some([5300.0, 2.0]),
+            lens: None,
+        },
+    }));
+    cx.run_until_parked();
+    let stage = rig.darkroom(cx).read_with(cx, |d, _| d.open.as_ref().unwrap().stage.clone());
+    let idle = |cx: &mut TestAppContext| {
+        stage.read_with(cx, |s, _| s.frame().is_some_and(|f| f.generation == s.generation() && f.tier == FrameTier::Full))
+    };
+    let ids = ["dk-source", "dk-clipping", "dk-loupe-print"];
+    let bounds = |cx: &mut TestAppContext| {
+        cx.update_window(rig.app.window(), |_, window, cx| {
+            window.render_frame(cx);
+            ids.map(|id| window.find(id).bounds())
+        })
+        .unwrap()
+    };
+
+    assert!(!idle(cx), "the new source's frame is still rendering");
+    let rendering = bounds(cx);
+
+    // Every queued frame answered, the settle elapsed and its full frame answered: idle.
+    for _ in 0..3 {
+        let keys: Vec<JobKey> = rig.pool.batches.lock().unwrap().iter().flatten().cloned().collect();
+        for key in &keys {
+            rig.pool.finish(key, Ok(pixels(8, 8)));
+        }
+        cx.run_until_parked();
+        advance(cx, SETTLE * 2);
+        work(cx);
+    }
+    assert!(idle(cx), "the settled frame is on the stage");
+    let settled = bounds(cx);
+
+    for (id, (a, b)) in ids.iter().zip(rendering.iter().zip(settled.iter())) {
+        assert_eq!(a, b, "{id} moved when the rendering hint cleared");
+    }
+}
+
+/// The space the hint keeps is wide enough for every word it can show, so a fixed width
+/// never cuts one off. The test platform's text system loads no font and gives every
+/// character 0.6 em, so this bounds the hint's length; Instrument Sans at 11 px measures
+/// "rendering…" at 57–60 px, under the 66 px this check allows.
+#[gpui_kit::test]
+fn the_reserved_hint_width_fits_every_hint(cx: &mut TestAppContext) {
+    use super::view::{HINT_WIDTH, RENDERING_HINT, SAVING_HINT};
+    let rig = rig("dk-hint-fits", 1, cx);
+    rig.render(cx);
+    cx.update_window(rig.app.window(), |_, window, _| {
+        assert_eq!(window.find("dk-hint").bounds().size.width, gpui_kit::px(HINT_WIDTH));
+        for hint in [SAVING_HINT, RENDERING_HINT] {
+            let run = gpui_kit::TextRun {
+                len: hint.len(),
+                font: window.text_style().font(),
+                color: gpui_kit::black(),
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            let line = window.text_system().shape_line(hint.into(), gpui_kit::px(11.), &[run], None);
+            assert!(line.width <= gpui_kit::px(HINT_WIDTH), "{hint:?} is {:?} wide", line.width);
+        }
+    })
+    .unwrap();
+}
+
 // --- tone strip bars follow a drag (#271) -------------------------------------------------
 
 /// A fast frame of one flat colour: all its pixels in one tone zone.

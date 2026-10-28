@@ -564,14 +564,8 @@ impl Catalog {
         let Some(write) = self.owed_iptc_write(photo_id)? else {
             return Ok(None);
         };
-        let (outcome, reachable) = match self.resolve_photo_path(photo_id)? {
-            Some(original) if !crate::xmp::sidecar_fits(&original) => {
-                (Err(super::identity::NAME_TOO_LONG_MESSAGE.to_string()), true)
-            }
-            Some(original) => (write.run(&original), true),
-            None => (Err(format!("no reachable copy of photo {photo_id}")), false),
-        };
-        Ok(Some((self.settle_iptc_write(&write, &outcome)?, reachable)))
+        let (outcome, reach) = write_to(&write, photo_id, self.resolve_photo_path(photo_id)?);
+        Ok(Some((self.settle_iptc_write(&write, &outcome)?, reach != OwedReach::Unreachable)))
     }
 
     /// The IPTC half of the repair pass: retry every photo owing IPTC, a keyset page at a
@@ -613,8 +607,9 @@ impl Catalog {
                     Ok(None) => summary.superseded += 1,
                     Ok(Some((IptcSettled::Written | IptcSettled::Unchanged, _))) => summary.iptc_written += 1,
                     Ok(Some((IptcSettled::Superseded, _))) => summary.superseded += 1,
-                    Ok(Some((IptcSettled::Failed(_), false))) => summary.iptc_unreachable += 1,
-                    Ok(Some((IptcSettled::Failed(_), true))) => summary.iptc_failed += 1,
+                    Ok(Some((IptcSettled::Failed(_), OwedReach::Unreachable))) => summary.iptc_unreachable += 1,
+                    Ok(Some((IptcSettled::Failed(_), OwedReach::NameTooLong))) => summary.iptc_name_too_long += 1,
+                    Ok(Some((IptcSettled::Failed(_), OwedReach::Reachable))) => summary.iptc_failed += 1,
                     // Locked through every retry: still owed, and the pass carries on (#182).
                     Err(e) if is_busy(&e) => summary.busy += 1,
                     Err(e) => return Err(e),
@@ -631,18 +626,39 @@ impl Catalog {
         &self,
         photo_id: i64,
         abort: &AtomicBool,
-    ) -> Result<Option<(IptcSettled, bool)>> {
+    ) -> Result<Option<(IptcSettled, OwedReach)>> {
         let Some(write) = retry_busy(abort, || self.owed_iptc_write(photo_id))? else {
             return Ok(None);
         };
-        let (outcome, reachable) = match retry_busy(abort, || self.resolve_photo_path(photo_id))? {
-            Some(original) if !crate::xmp::sidecar_fits(&original) => {
-                (Err(super::identity::NAME_TOO_LONG_MESSAGE.to_string()), true)
-            }
-            Some(original) => (write.run(&original), true),
-            None => (Err(format!("no reachable copy of photo {photo_id}")), false),
-        };
-        Ok(Some((retry_busy(abort, || self.settle_iptc_write(&write, &outcome))?, reachable)))
+        let (outcome, reach) = write_to(&write, photo_id, retry_busy(abort, || self.resolve_photo_path(photo_id))?);
+        Ok(Some((retry_busy(abort, || self.settle_iptc_write(&write, &outcome))?, reach)))
+    }
+}
+
+/// Where a retry of owed IPTC found the photo's original — what the repair pass tallies a
+/// failed write under.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OwedReach {
+    Reachable,
+    /// No copy of the photo is reachable: an unmounted volume, a normal state.
+    Unreachable,
+    /// The original's name leaves no room for a sidecar (#264): no write is attempted.
+    NameTooLong,
+}
+
+/// Write `write` beside `original` (the copy the resolver picked for `photo_id`), unless it is
+/// missing or its name is too long for a sidecar.
+fn write_to(
+    write: &IptcSidecarWrite,
+    photo_id: i64,
+    original: Option<std::path::PathBuf>,
+) -> (std::result::Result<(), String>, OwedReach) {
+    match original {
+        Some(original) if !crate::xmp::sidecar_fits(&original) => {
+            (Err(super::identity::NAME_TOO_LONG_MESSAGE.to_string()), OwedReach::NameTooLong)
+        }
+        Some(original) => (write.run(&original), OwedReach::Reachable),
+        None => (Err(format!("no reachable copy of photo {photo_id}")), OwedReach::Unreachable),
     }
 }
 
@@ -900,7 +916,12 @@ mod tests {
         assert_eq!(c.owed_iptc(id).unwrap(), IptcMask::TITLE);
 
         let summary = c.repair_pending_identity().unwrap();
-        assert_eq!((summary.iptc_written, summary.iptc_unreachable, summary.done()), (0, 0, 1), "{summary:?}");
+        assert_eq!(
+            (summary.iptc_written, summary.iptc_unreachable, summary.iptc_failed, summary.iptc_name_too_long),
+            (0, 0, 0, 1),
+            "{summary:?}"
+        );
+        assert_eq!(summary.done(), 1);
         assert_eq!(c.owed_iptc(id).unwrap(), IptcMask::TITLE);
         let row = c.list_owed_iptc_page(10, 0).unwrap().into_iter().find(|r| r.photo_id == id).unwrap();
         assert_eq!((row.error.as_str(), row.attempts), (reason, 2));

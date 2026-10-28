@@ -71,7 +71,8 @@ scan: one unwritable file must not cost the user the other 99,999 rows.
 One debt is not retried (#264): a photo whose name leaves no room for a sidecar
 (`xmp::sidecar_fits` fails, a 212 to 251 byte name from a folder scan or the old import
 rule) cannot carry `xmp:Identifier`. Its debt reads `name_too_long`, is not retried as a
-write, and clears only when the file is renamed.
+write, and clears only when the file is renamed. The repair pass counts it as `nameTooLong`,
+apart from `failed`.
 
 ### How a sidecar is written, and when it is refused
 
@@ -223,7 +224,9 @@ The debt is therefore a **set of fields per photo**, in `pending_sidecar_iptc`
   a photo's generation only grows.
 - **Retried by the repair pass.** After the identity queue, `run_identity_repair` drains the
   photos owing IPTC under the same job, abort flag and progress (`iptcWritten`,
-  `iptcUnreachable`, `iptcFailed` in its summary; `iptcOwed` in the panel's summary). The
+  `iptcUnreachable`, `iptcFailed`, `iptcNameTooLong` in its summary; `iptcOwed` in the
+  panel's summary). A photo whose name is too long for a sidecar is not written: its fields
+  stay owed with that reason, until the file is renamed or the debt dismissed. The
   per-photo record writes the sidecar of the copy the resolver picks, as a save does. The
   title-bar "identity debt" chip and menu badge count copies owing identity plus photos owing
   IPTC, and the panel's Start is enabled by either.

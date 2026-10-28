@@ -744,6 +744,10 @@ pub struct IdentityRepairSummary {
     /// Retried and is still genuinely failing (unwritable sidecar: read-only storage, an
     /// unparseable sidecar, a full disk). Left queued.
     pub failed: usize,
+    /// Queued copies whose name leaves no room for a sidecar (#264, `xmp::sidecar_fits`):
+    /// not written, since no write can land, and left queued until the file is renamed.
+    /// Kept out of `failed`: no retry will ever clear it.
+    pub name_too_long: usize,
     /// Rows somebody else decided while this pass held them: a conflict resolved, a copy
     /// dismissed, a scan re-recording the same copy (#34). The pass's own result for such a
     /// row is **discarded**, never written over the newer decision, so it is reported here
@@ -769,6 +773,9 @@ pub struct IdentityRepairSummary {
     /// Photos owing IPTC whose sidecar write still fails (read-only storage, an unparseable
     /// sidecar). Left owed.
     pub iptc_failed: usize,
+    /// Photos owing IPTC whose name leaves no room for a sidecar (#264): not written, left
+    /// owed until the file is renamed or the debt dismissed. Kept out of `iptc_failed`.
+    pub iptc_name_too_long: usize,
     /// Copies and photos left as they were because another connection held the catalog's
     /// write lock through every retry (#182) — a long bundle import, say. Still queued or
     /// owed, so the next pass takes them up; not a failure. A copy counted here may already
@@ -782,7 +789,8 @@ impl IdentityRepairSummary {
             SidecarIdentity::Bound => self.bound += 1,
             SidecarIdentity::Unreachable => self.unreachable += 1,
             SidecarIdentity::Conflict(_) => self.conflicts += 1,
-            SidecarIdentity::Unwritable(_) | SidecarIdentity::NameTooLong => self.failed += 1,
+            SidecarIdentity::Unwritable(_) => self.failed += 1,
+            SidecarIdentity::NameTooLong => self.name_too_long += 1,
         }
     }
 
@@ -793,10 +801,12 @@ impl IdentityRepairSummary {
             + self.unreachable
             + self.conflicts
             + self.failed
+            + self.name_too_long
             + self.superseded
             + self.iptc_written
             + self.iptc_unreachable
             + self.iptc_failed
+            + self.iptc_name_too_long
             + self.busy
     }
 }
@@ -2510,7 +2520,7 @@ mod tests {
             .unwrap();
 
         let summary = catalog.repair_pending_identity().unwrap();
-        assert_eq!((summary.bound, summary.failed), (0, 1), "{summary:?}");
+        assert_eq!((summary.bound, summary.failed, summary.name_too_long), (0, 0, 1), "{summary:?}");
         let pending = catalog.list_pending_identity().unwrap();
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].state, "name_too_long", "{pending:?}");
@@ -2614,7 +2624,7 @@ mod tests {
 
     /// `Conflict` is "not an error and not repairable by retrying" — `tally()` must route
     /// it to its own bucket, never into `failed`, so a post-repair summary never calls a
-    /// Conflict a failure.
+    /// Conflict a failure. Nor a name too long for a sidecar (#264): no retry clears it.
     #[test]
     fn repair_summary_tally_keeps_conflict_out_of_failed() {
         let mut summary = IdentityRepairSummary::default();
@@ -2622,10 +2632,13 @@ mod tests {
         summary.tally(&SidecarIdentity::Unreachable);
         summary.tally(&SidecarIdentity::Unwritable("disk full".to_string()));
         summary.tally(&SidecarIdentity::Conflict("other-uuid".to_string()));
+        summary.tally(&SidecarIdentity::NameTooLong);
 
         assert_eq!(summary.bound, 1);
         assert_eq!(summary.unreachable, 1);
         assert_eq!(summary.failed, 1, "only Unwritable is a genuine failure");
+        assert_eq!(summary.name_too_long, 1, "a name too long is no retry's to clear (#264)");
+        assert_eq!(summary.done(), 5);
         assert_eq!(
             summary.conflicts, 1,
             "Conflict needs a human, not a retry — must never land in `failed`"

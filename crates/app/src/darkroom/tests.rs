@@ -339,7 +339,9 @@ fn the_bar_items_do_not_move_when_the_rendering_hint_clears(cx: &mut TestAppCont
 }
 
 /// The space the hint keeps is wide enough for every word it can show, so a fixed width
-/// never cuts one off (measured in the font this machine resolves for the bar's 11 px).
+/// never cuts one off. The test platform's text system loads no font and gives every
+/// character 0.6 em, so this bounds the hint's length; Instrument Sans at 11 px measures
+/// "rendering…" at 57–60 px, under the 66 px this check allows.
 #[gpui_kit::test]
 fn the_reserved_hint_width_fits_every_hint(cx: &mut TestAppContext) {
     use super::view::{HINT_WIDTH, RENDERING_HINT, SAVING_HINT};

@@ -1288,6 +1288,41 @@ mod tests {
         assert_eq!(cat.count_photos(&Default::default()).unwrap(), 0);
     }
 
+    // --- photos the importer refused (#263, #270) ----------------------------------------
+
+    /// A photo the importer refused, at a path whose own name fits a sidecar (so
+    /// `xmp::sidecar_fits` would let it in): with no row of its identity it is not inserted,
+    /// and the outcome names it. The importer refuses such a photo when the name is held by a
+    /// file no row holds and no ` (n)` name beside it fits a sidecar
+    /// (`bundle::importer`'s `a_refused_original_at_a_short_name_held_by_a_rowless_file_gets_no_row`).
+    /// With a row of its identity it merges onto that row instead.
+    #[test]
+    fn a_refused_photo_whose_own_name_fits_gets_no_row_unless_it_has_one() {
+        let photo = &sample_manifest().photos[0];
+        let key = (photo.uuid.clone(), photo.relative_path.clone());
+        let (cat, root) = temp_catalog("refused-fits");
+        assert!(crate::xmp::sidecar_fits(&root.join(&photo.relative_path)), "only `refused` can refuse it");
+        let refused = HashSet::from([key.clone()]);
+        let out = cat.merge_bundle_into(&sample_manifest(), &HashSet::new(), &HashSet::new(), &refused).unwrap();
+        assert_eq!(out.refused, [key.clone()]);
+        assert_eq!((out.summary.photos_added, out.summary.photos_existing), (0, 0));
+        assert_eq!(out.summary.assignments_added, 0, "no row, so no tag lands anywhere");
+        assert_eq!(cat.count_photos(&Default::default()).unwrap(), 0, "no metadata-only row");
+
+        // The same photo with a row of its identity merges onto it, refused or not.
+        let (cat, _root) = temp_catalog("refused-fits-row");
+        cat.conn()
+            .execute(
+                "INSERT INTO photos(uuid, path, mtime_ns, size, extension, created_at, updated_at)
+                 VALUES(?1, 'elsewhere/local.ARW', 1, 1, 'arw', 1, 1)",
+                params![crate::catalog::photo_identity_for(&photo.uuid).unwrap()],
+            )
+            .unwrap();
+        let out = cat.merge_bundle_into(&sample_manifest(), &HashSet::new(), &HashSet::new(), &refused).unwrap();
+        assert!(out.refused.is_empty(), "{:?}", out.refused);
+        assert_eq!((out.summary.photos_added, out.summary.photos_existing), (0, 1));
+    }
+
     #[test]
     fn tag_unions_by_path_when_uuid_differs_and_keeps_existing() {
         let (cat, _root) = temp_catalog("pathmatch");

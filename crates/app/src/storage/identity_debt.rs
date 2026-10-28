@@ -712,7 +712,7 @@ pub fn repair_summary_line(s: &IdentityRepairSummary) -> String {
     ];
     // #264: no retry clears these, so they are not failures; named only when the pass met one.
     if s.name_too_long > 0 {
-        parts.push(format!("{} name too long for a sidecar (rename the file)", s.name_too_long));
+        parts.push(format!("name too long {} (rename the file)", s.name_too_long));
     }
     if s.superseded > 0 {
         parts.push(format!("{} decided elsewhere while the pass ran", s.superseded));
@@ -724,7 +724,7 @@ pub fn repair_summary_line(s: &IdentityRepairSummary) -> String {
             s.iptc_written, s.iptc_unreachable, s.iptc_failed
         );
         if s.iptc_name_too_long > 0 {
-            iptc += &format!(", name too long {}", s.iptc_name_too_long);
+            iptc += &format!(", name too long {} (rename the file)", s.iptc_name_too_long);
         }
         parts.push(iptc);
     }
@@ -1095,13 +1095,13 @@ mod tests {
         let s = IdentityRepairSummary { bound: 1, name_too_long: 2, total: 3, ..Default::default() };
         assert_eq!(
             repair_summary_line(&s),
-            "Finished — bound 1 · still unreachable 0 · conflict 0 · failed 0 · 2 name too long for a sidecar (rename the file)"
+            "Finished — bound 1 · still unreachable 0 · conflict 0 · failed 0 · name too long 2 (rename the file)"
         );
         let s = IdentityRepairSummary { iptc_name_too_long: 1, total: 1, aborted: true, ..Default::default() };
         let line = repair_summary_line(&s);
-        assert!(line.contains("IPTC written 0, still unreachable 0, failed 0, name too long 1"), "{line}");
+        assert!(line.contains("IPTC written 0, still unreachable 0, failed 0, name too long 1 (rename the file)"), "{line}");
         assert!(line.starts_with("Stopped after 1 of 1"), "{line}");
-        assert!(!line.contains("for a sidecar (rename"), "no copy owing identity had a long name: {line}");
+        assert!(!line.contains("· name too long"), "no copy owing identity had a long name: {line}");
     }
 
     #[test]

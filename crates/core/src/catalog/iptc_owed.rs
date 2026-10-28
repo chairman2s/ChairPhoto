@@ -876,6 +876,38 @@ mod tests {
         assert_eq!(c.count_owed_iptc().unwrap(), 0);
     }
 
+    // --- a name too long for a sidecar (#264, #270) --------------------------------------
+
+    /// A photo whose 220-byte name leaves no room for a sidecar (`xmp::sidecar_fits`) owes
+    /// IPTC that no write can pay. Neither a retry nor the repair pass attempts one: each
+    /// records the name-too-long reason, the fields stay owed, and nothing but the photo is
+    /// ever created beside it (no sidecar, temp or backup).
+    #[test]
+    fn owed_iptc_at_a_name_too_long_for_a_sidecar_is_never_written() {
+        let (dir, c, _, _) = photo("iptc-owed-name-too-long");
+        let folder = dir.join("library").join("long");
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join(format!("{}.ARW", "n".repeat(216)));
+        std::fs::write(&file, b"raw").unwrap();
+        assert!(!crate::xmp::sidecar_fits(&file));
+        let id = c.upsert_photo(&file, None, 0, 1).unwrap().id;
+        c.conn.execute("DELETE FROM pending_sidecar_identity", []).unwrap();
+        c.set_iptc(id, &titled("A")).unwrap();
+        let reason = super::super::identity::NAME_TOO_LONG_MESSAGE;
+
+        let retried = c.write_owed_iptc(id).unwrap();
+        assert_eq!(retried, Some((IptcSettled::Failed(reason.into()), true)));
+        assert_eq!(c.owed_iptc(id).unwrap(), IptcMask::TITLE);
+
+        let summary = c.repair_pending_identity().unwrap();
+        assert_eq!((summary.iptc_written, summary.iptc_unreachable, summary.done()), (0, 0, 1), "{summary:?}");
+        assert_eq!(c.owed_iptc(id).unwrap(), IptcMask::TITLE);
+        let row = c.list_owed_iptc_page(10, 0).unwrap().into_iter().find(|r| r.photo_id == id).unwrap();
+        assert_eq!((row.error.as_str(), row.attempts), (reason, 2));
+        let beside: Vec<_> = std::fs::read_dir(&folder).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(beside, [file.file_name().unwrap()], "only the photo");
+    }
+
     /// #153: the list names each owing photo once — its id, UUID, path, the owed fields by
     /// label, the last error and the generation — in id order, a page at a time. A photo
     /// whose debt was paid is not listed.

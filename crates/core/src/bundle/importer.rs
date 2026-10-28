@@ -2468,6 +2468,41 @@ mod tests {
         }
     }
 
+    /// #270: a name whose own sidecar fits, but no ` (n)` beside it does, held by a different
+    /// file that no row holds. The original is refused (no free name fits), and only the
+    /// merge's `refused` set stops a metadata-only row at that name — `xmp::sidecar_fits`
+    /// lets the name through, and no row is at the path to keep the photo apart. Without it
+    /// the bundle's identity would land on the other file's name.
+    #[test]
+    fn a_refused_original_at_a_short_name_held_by_a_rowless_file_gets_no_row() {
+        use crate::scanner::same_photo::{numbered, sidecar_name_fits};
+        const UUID: &str = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+        // The longest name that fits: its first ` (n)`, ` (2)`, does not.
+        let name = (180..250)
+            .map(|n| format!("{}.ARW", "S".repeat(n)))
+            .take_while(|n| sidecar_name_fits(Path::new(n)))
+            .last()
+            .unwrap();
+        assert!(!sidecar_name_fits(&numbered(Path::new(&name), 2)), "{}", name.len());
+        let (catalog, root) = temp_catalog("270-refused-fits");
+        let rel = format!("2026/06/28/{name}");
+        let other = root.join(&rel);
+        std::fs::create_dir_all(other.parent().unwrap()).unwrap();
+        std::fs::write(&other, b"ANOTHER PHOTO'S BYTES").unwrap();
+        let src_dir = temp_dir("270-refused-fits-src");
+        let src = src_dir.join("x.ARW");
+        std::fs::write(&src, b"FAKE RAW BYTES").unwrap();
+        let bundle_path = bundle_of("270-refused-fits", vec![(rated_photo(UUID, &rel), Some(src))]);
+
+        let (manifest, mut archive) = open_bundle(&bundle_path).unwrap();
+        let (extracted, partial) = extract_originals(&catalog, &manifest, &mut archive, &root, |_, _| {}).unwrap();
+        assert_eq!((partial.name_too_long, partial.copied, partial.errors), (1, 0, 0), "{partial:?}");
+        let result = index_bundle(&catalog, &manifest, &extracted, &root, partial).unwrap();
+        assert_eq!((result.name_too_long, result.merge.photos_added), (1, 0), "{result:?}");
+        assert!(photo_paths(&catalog).is_empty(), "no row at the other file's name");
+        assert_eq!(std::fs::read(&other).unwrap(), b"ANOTHER PHOTO'S BYTES", "the other file is left alone");
+    }
+
     #[test]
     fn progress_called_for_each_photo() {
         let bundle_path =

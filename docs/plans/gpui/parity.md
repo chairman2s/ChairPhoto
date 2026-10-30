@@ -3550,7 +3550,28 @@ No row has been checked in the running app yet. The resolution comments on #99, 
 #119, #121–#130 and #134 record the visual check as not run (or say nothing of one), so no
 row is `ported`.
 
-### Counts
+### Counts now (2026-10-30)
+
+Tallied from the [inventory](#inventory) status column at `feature/gpui` `31d8650a`, not
+from the audit.
+
+| Status | Rows |
+|---|---|
+| built, awaiting the visual check | 57 |
+| checked (ported) | 50 |
+| dropped | 7 |
+| partial | 0 |
+| to port | 0 |
+| **Total** | **114** |
+
+Per area (built / checked / dropped): Shell 12/8/3; Library 4/3/0; Inspector and tags 4/10/0;
+Loupe and cull 5/3/0; Darkroom 12/8/1; Preferences 0/3/0; Storage and import 2/5/0; Albums
+and export 0/4/0; Bundled modules 14/6/1; Module infrastructure and core API 4/0/2.
+
+### Counts at the audit (2026-10-03)
+
+The counts below are the audit's and are out of date; see the table above for the current
+ones.
 
 | Status | Rows |
 |---|---|

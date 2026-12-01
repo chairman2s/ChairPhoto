@@ -1,6 +1,9 @@
 # Plan: lens corrections from the camera's own tables
 
 Status: agreed with the user 2026-09-28 (scope, source and slice order, in conversation).
+**Current status (2026-12-01): active.** Slices 1–3 are in the code (`lens: { builtin }` in
+`crates/model/src/editing.rs`, `radial_pass` in `crates/core/src/plugins/edit/mod.rs`), whatever
+the slice notes below say about "not committed". Slice 4 is open.
 Branch `feature/lens-corrections`, cut from `feature/raw-foundation` at `3a78139`.
 
 ## What and why

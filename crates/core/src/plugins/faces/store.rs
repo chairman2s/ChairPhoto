@@ -498,6 +498,27 @@ pub fn face_boxes_for_photo(
     Ok(out)
 }
 
+/// The normalized `(x, y, w, h)` boxes, in the display frame, of the photo's *tagged* faces:
+/// those named with a person (not ignored). The EO1 module centres its default 9:16 crop on
+/// them (docs/eo1.md). Empty when the photo has none, or when nothing has been indexed yet
+/// (no `faces__faces` table): reading never creates the plugin's tables.
+pub fn tagged_face_boxes(conn: &Connection, photo_id: i64) -> rusqlite::Result<Vec<(f64, f64, f64, f64)>> {
+    if !table_exists(conn, "faces__faces")? {
+        return Ok(Vec::new());
+    }
+    let mut stmt = conn.prepare(
+        "SELECT bbox FROM faces__faces WHERE photo_id = ?1 AND person_tag_id IS NOT NULL AND state <> 'ignored'",
+    )?;
+    let rows = stmt.query_map([photo_id], |r| r.get::<_, String>(0))?;
+    let mut out = Vec::new();
+    for row in rows {
+        if let Ok([x, y, w, h]) = serde_json::from_str::<[f64; 4]>(&row?) {
+            out.push((x, y, w, h));
+        }
+    }
+    Ok(out)
+}
+
 // ── Build the initial queue from the catalog ──────────────────────────────────
 
 /// Populate `faces__queue` with every photo that has not yet been run through the detector

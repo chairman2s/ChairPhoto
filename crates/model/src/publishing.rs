@@ -3,7 +3,7 @@
 //! the shared publish panel (`publishing.tsx`). See docs/localsend.md and docs/publications.md.
 
 /// Snapchat story aspect: vertical 9:16 (1080×1920).
-pub const SNAP_ASPECT: f64 = 9.0 / 16.0;
+pub const SNAP_ASPECT: f64 = chairphoto_core::eo1::crop::PORTRAIT_9_16;
 /// Tolerance for "close enough to 9:16" (~±3 %).
 pub const ASPECT_TOLERANCE: f64 = 0.03;
 /// The warning the Snapchat target shows above Send. Non-blocking: the user can still send.
@@ -39,11 +39,9 @@ pub fn effective_aspect(width: Option<i64>, height: Option<i64>, edit_json: Opti
 }
 
 /// Whether `aspect` is within ±`tolerance` (fractional) of 9:16.
+/// The 9:16 geometry is the EO1 crop's (`chairphoto_core::eo1::crop`), at Snapchat's tolerance.
 pub fn is_near_snap_aspect(aspect: Option<f64>, tolerance: f64) -> bool {
-    match aspect {
-        Some(a) if a.is_finite() && a > 0.0 => (a - SNAP_ASPECT).abs() <= SNAP_ASPECT * tolerance,
-        _ => false,
-    }
+    aspect.is_some_and(|a| chairphoto_core::eo1::crop::within_aspect(a, SNAP_ASPECT, tolerance))
 }
 
 /// The Snapchat pre-flight: [`SNAPCHAT_WARNING`] when the effective aspect is known and not

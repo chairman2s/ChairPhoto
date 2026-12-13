@@ -19,7 +19,7 @@ name = "chairphoto_core"
 [features]
 # The same names as the GPUI app's features (`crates/app/Cargo.toml`), which forward to these.
 default = ["ai", "edit", "raw", "instagram", "collage", "slideshow", "localsend", "map", "faces", "smarttags", "eo1"]
-ai = ["dep:reqwest"]
+ai = ["dep:reqwest", "dep:base64"]
 # Send a photo to a device on the LAN over LocalSend's documented v2 HTTP protocol (UDP
 # multicast discovery + prepare-upload/upload). Send-only. Reuses `reqwest` (HTTP) and the
 # already-on tokio "full" (UDP via tokio::net::UdpSocket); `socket2`/`libc` and `rcgen` are
@@ -28,8 +28,8 @@ localsend = ["dep:reqwest", "dep:socket2", "dep:libc", "dep:rcgen"]
 # Publish to Flickr / SmugMug via their official OAuth 1.0a APIs (HMAC-SHA1 signing +
 # HTTP upload). Pure-Rust deps, so they compile anywhere. Each is a separate module, and
 # neither is in `default` — opt in with `--features flickr,smugmug`.
-flickr = ["dep:reqwest", "dep:hmac", "dep:sha1"]
-smugmug = ["dep:reqwest", "dep:hmac", "dep:sha1"]
+flickr = ["dep:reqwest", "dep:hmac", "dep:sha1", "dep:base64"]
+smugmug = ["dep:reqwest", "dep:hmac", "dep:sha1", "dep:base64"]
 # Browser automation to post an export to Instagram (drives a real Chrome over the
 # DevTools Protocol). Needs Chrome/Chromium at runtime. Pure-Rust deps, so it compiles
 # anywhere; build without it via `--no-default-features --features ai,edit,raw`.
@@ -114,6 +114,8 @@ test-hooks = []
 rusqlite = { version = "0.31", features = ["hooks"] }
 # A second, independent XMP reader for the face-region tests (namespace-aware, not xml-rs).
 roxmltree = "0.20"
+# The edit render bench (`plugins/edit/bench.rs`, test-only) times a base64 encode.
+base64 = "0.22"
 
 [build-dependencies]
 # Only used when the `raw` feature is on (gated inside build.rs by CARGO_FEATURE_RAW);
@@ -129,12 +131,11 @@ serde_json = "1"
 rusqlite = { version = "0.31", features = ["bundled"] }
 uuid = { version = "1", features = ["v4", "v5"] }
 walkdir = "2"
-quick-xml = { version = "0.37", features = ["serialize"] }
 tokio = { version = "1", features = ["full"] }
 image = "0.25"
-lru = "0.12"
 thiserror = "2"
-base64 = "0.22"
+# Base64 for the AI providers' image payloads and OAuth 1.0a signatures (ai, flickr, smugmug).
+base64 = { version = "0.22", optional = true }
 # `attribute-order`: attributes in an IndexMap, so a sidecar write keeps the file's attribute
 # order instead of reordering it on every parse (#143 review T6). indexmap 2 is already in the lock.
 xmltree = { version = "0.11", features = ["attribute-order"] }

@@ -2455,7 +2455,7 @@ fn rerooting_moves_the_catalog_root_volume() {
         let local = c.list_volumes().unwrap().into_iter()
             .find(|v| v.kind == VolumeKind::Local).unwrap();
         assert_eq!(local.base_path, root_a.to_string_lossy());
-        // Re-root: persist a new catalog_root, as set_library_root does.
+        // Re-root: persist a new catalog_root, as `app::catalogs::reroot_library` does.
         c.set_setting("catalog_root", &root_b.to_string_lossy()).unwrap();
     }
 
@@ -4793,9 +4793,10 @@ fn create_catalog_creates_new_file_and_data_survives_reopen() {
 // Reopening an existing catalog with a different root supplied to
 // Catalog::open does NOT override the stored root — the catalog
 // reads back the root it persisted on first open (ON CONFLICT DO
-// NOTHING). Changing the root requires set_library_root (which runs
-// an UPDATE). This test documents the correct behavior so nobody
-// accidentally "fixes" the wrong behavior.
+// NOTHING). Changing the root requires the re-root
+// (`app::catalogs::reroot_library`, which runs an UPDATE). This test
+// documents the correct behavior so nobody accidentally "fixes" the
+// wrong behavior.
 // -----------------------------------------------------------------
 #[test]
 fn open_catalog_keeps_stored_root_on_reopen() {
@@ -4822,7 +4823,7 @@ fn open_catalog_keeps_stored_root_on_reopen() {
     assert_ne!(
         catalog2.root(),
         root_b.as_path(),
-        "caller-supplied root must not override stored root without set_library_root"
+        "caller-supplied root must not override stored root without a re-root"
     );
 }
 

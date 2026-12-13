@@ -11,11 +11,15 @@ Use the narrowest authoritative source for the question:
 1. Current code, schema, and tests describe implemented behavior.
 2. The matching domain document describes design intent and binding invariants.
 
-Read only the documents triggered by the task:
+To find code, start at `docs/codemap.md`: each feature's files in every crate, and the symbol
+to hand to `codegraph explore`.
+
+Read only the documents the task triggers, and in a long doc only the sections it needs
+(`grep -n '^#' <doc>` lists them):
 
 | Work area | Read first |
 |---|---|
-| Storage, catalog roots, import, backup, merge, sidecars, IPTC, identity debt | `docs/storage-and-import.md` |
+| Storage, catalog roots, import, backup, merge, sidecars, IPTC, identity debt | `docs/storage-and-import.md` (1.5k lines; `docs/codemap.md` names the section per feature) |
 | Tags, vocabulary, XMP keywords | `docs/taxonomy.md` |
 | Modules and host API | `docs/plugin-system.md` |
 | What third-party modules can/cannot do, and why | `docs/module-capabilities.md` |
@@ -24,7 +28,9 @@ Read only the documents triggered by the task:
 | AI, Smart Tagging, faces, sharpness | `docs/ai-tagging.md`, `docs/face-tagging.md`, `docs/sharpness-culling.md` |
 | Map/geotagging | `docs/map-and-geotagging.md` |
 | Collage, slideshow, LocalSend | `docs/collage.md`, `docs/slideshow.md`, `docs/localsend.md` |
-
+| Appearance, smart albums, statistics, tag graph, Obsidian, perf harness | `docs/<feature>.md` of that name |
+| A plan in `docs/plans/` | `docs/plans/README.md` first: whether the plan is done, active or only discussed |
+| A domain term (home, master, satellite, at risk) | `CONTEXT.md` |
 
 ## Binding Invariants
 
@@ -56,7 +62,7 @@ Read only the documents triggered by the task:
 - A photo can have multiple locations. Missing/unmounted storage is a normal state, not
   evidence that the catalog row is invalid.
 - The catalog root, library folder, and local catalog-volume base are one concept, stored as
-  `settings.catalog_root` and changed through `set_library_root`. It defaults to
+  `settings.catalog_root` and changed through `catalogs::reroot_open_catalog_as`. It defaults to
   `~/Pictures/Raw`; the `.chairphoto` database lives separately under application data.
 
 ### XMP safety
@@ -147,6 +153,7 @@ forwards each of its features to the core's feature of the same name — except 
 The core owns file access, catalog queries, image decoding, XMP, and external processes.
 The GPUI app calls the core directly (`crates/core/src/app/` services, through `AppState`)
 and never reads photo files itself; blocking calls run on a worker or the storage `Runner`.
+The per-feature map of all three crates is `docs/codemap.md`.
 
 ## Working Agreements
 
@@ -213,8 +220,9 @@ Commit messages, reviews, and status reports are part of the engineering record.
   and "therefore Y" are different claims; label the second a hypothesis, however convenient.
   Unresolved is more accurate than an untested diagnosis. Scope negative claims to the exact
   paths/searches checked.
-- **Open the source before describing it.** Do not infer Rust behavior from TypeScript types,
-  current behavior from a design doc, or parent behavior from the current tree.
+- **Open the source before describing it.** Read current behavior from the code, not from a
+  design doc, a plan, or the React file a `//!` comment says it was ported from (that file is
+  gone). Read parent behavior from the parent, not from the current tree.
 - **Attribution requires comparison.** "Introduced here" and "pre-existing" require checking
   the parent or another fixed point.
 - **Wrong twice means rewrite from sources.** Do not keep patching a sentence or implementation

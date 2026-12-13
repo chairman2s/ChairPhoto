@@ -1,5 +1,9 @@
 # Program Design: Darkroom
 
+**Status: done (see `docs/plans/README.md`).** Written before the GPUI cutover (#165): the
+`src/`, `src-tauri/` and `.tsx` paths below no longer exist; `docs/codemap.md` maps the area
+to current files.
+
 ## Files
 
 **Frontend**

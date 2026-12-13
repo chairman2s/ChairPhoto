@@ -179,6 +179,8 @@ impl Render for Eo1Settings {
             (s.settings.clone(), s.saves, s.settings_from.is_some(), s.busy(), s.last_run.clone(), s.folder_problem)
         };
         let warning = self.state.read(cx).confirm_warning.clone();
+        // Use this folder acts on the saved folder: off while the field holds another one.
+        let saved_folder = stored.as_ref().and_then(|s| s.folder.as_ref()).map(|f| f.to_string_lossy().into_owned());
         if let Some(settings) = stored {
             let key = saves + 1;
             if self.shown != Some(key) {
@@ -191,6 +193,8 @@ impl Render for Eo1Settings {
                 self.quality.update(cx, |i, cx| i.set_value(settings.quality.to_string(), window, cx));
             }
         }
+        // After the refill above, so a field just filled from the stored settings counts.
+        let use_folder = !busy && m::same_folder(&self.folder.read(cx).value(), saved_folder.as_deref());
         let mut edges = ui::row().child(ui::label("Long edge", colors));
         for edge in m::LONG_EDGES {
             let on = self.long_edge == edge;
@@ -222,9 +226,12 @@ impl Render for Eo1Settings {
                 let mut row = ui::row().child(div().id("eo1-folder-problem").child(ui::sub(problem.message(), colors)).test_support());
                 if problem.confirmable() {
                     row = row.child(ui::clickable(
-                        ui::chip("eo1-use-folder", "Use this folder", !busy, colors),
-                        !busy,
-                        cx.listener(|v, _, _, cx| v.state.update(cx, |s, cx| s.confirm_folder(cx, false))),
+                        ui::chip("eo1-use-folder", "Use this folder", use_folder, colors),
+                        use_folder,
+                        cx.listener(|v, _, _, cx| {
+                            let input = v.folder.read(cx).value().to_string();
+                            v.state.update(cx, |s, cx| s.confirm_folder(&input, false, cx))
+                        }),
                     ));
                 }
                 b.child(row)
@@ -232,9 +239,12 @@ impl Render for Eo1Settings {
             .when_some(warning, |b, warning| {
                 b.child(
                     ui::row().child(ui::error("eo1-confirm-warning", warning, colors)).child(ui::clickable(
-                        ui::danger_chip("eo1-use-folder-anyway", "Use this folder anyway", !busy, colors),
-                        !busy,
-                        cx.listener(|v, _, _, cx| v.state.update(cx, |s, cx| s.confirm_folder(cx, true))),
+                        ui::danger_chip("eo1-use-folder-anyway", "Use this folder anyway", use_folder, colors),
+                        use_folder,
+                        cx.listener(|v, _, _, cx| {
+                            let input = v.folder.read(cx).value().to_string();
+                            v.state.update(cx, |s, cx| s.confirm_folder(&input, true, cx))
+                        }),
                     )),
                 )
             })

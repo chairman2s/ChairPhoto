@@ -279,11 +279,17 @@ impl Eo1State {
     /// Use this folder: confirm the stored EO1 folder as it is, adopting the share marker it
     /// holds or making it a share (the user says the share is mounted and this is it).
     /// Core refuses an empty folder where this catalog wrote files unless `force` (Use this
-    /// folder anyway): the refusal becomes [`Self::confirm_warning`].
-    pub fn confirm_folder(&mut self, cx: &mut Context<Self>, force: bool) {
+    /// folder anyway): the refusal becomes [`Self::confirm_warning`]. `input` is the folder
+    /// field: when it names another folder than the saved one, nothing is confirmed (Save
+    /// confirms a new folder), so the button never acts on a folder the user is not looking at.
+    pub fn confirm_folder(&mut self, input: &str, force: bool, cx: &mut Context<Self>) {
         let (Some(from), Some(folder)) = (self.settings_from, self.settings.as_ref().and_then(|s| s.folder.clone())) else {
             return;
         };
+        if !m::same_folder(input, Some(&folder.to_string_lossy())) {
+            self.status("EO1: the folder field differs from the saved folder: Save to use it (Save confirms a new folder).", cx);
+            return;
+        }
         self.confirm_warning = None;
         self.run(
             cx,

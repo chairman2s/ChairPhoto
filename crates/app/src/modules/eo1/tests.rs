@@ -432,7 +432,8 @@ fn a_folder_without_its_marker_says_so_until_use_this_folder_confirms_it(cx: &mu
     assert_eq!(rig.status(cx), format!("EO1: {NO_MARKER}"));
     assert!(rig.files("Christmas").is_empty());
 
-    rig.state.update(cx, |s, cx| s.confirm_folder(cx, false));
+    let saved = rig.folder.to_string_lossy().into_owned();
+    rig.state.update(cx, |s, cx| s.confirm_folder(&saved, false, cx));
     work(cx);
     assert!(rig.status(cx).contains("marked"), "{}", rig.status(cx));
     assert_eq!(rig.state.read_with(cx, |s, _| s.folder_problem), None);
@@ -453,15 +454,39 @@ fn use_this_folder_on_an_empty_mount_point_warns_until_anyway(cx: &mut TestAppCo
     rig.state.update(cx, |s, cx| s.reload(cx));
     work(cx);
     assert_eq!(rig.state.read_with(cx, |s, _| s.folder_problem), Some(ShareRefused::NoMarker));
-    rig.state.update(cx, |s, cx| s.confirm_folder(cx, false));
+    let saved = rig.folder.to_string_lossy().into_owned();
+    rig.state.update(cx, |s, cx| s.confirm_folder(&saved, false, cx));
     work(cx);
     let warning = rig.state.read_with(cx, |s, _| s.confirm_warning.clone()).expect("a warning");
     assert!(warning.contains("2 files") && warning.contains("not mounted"), "{warning}");
     assert_eq!(std::fs::read_dir(&rig.folder).unwrap().count(), 0, "a marker on the mount point");
 
-    rig.state.update(cx, |s, cx| s.confirm_folder(cx, true));
+    rig.state.update(cx, |s, cx| s.confirm_folder(&saved, true, cx));
     work(cx);
     assert_eq!(rig.state.read_with(cx, |s, _| (s.confirm_warning.clone(), s.folder_problem)), (None, None));
+    assert!(rig.folder.join(chairphoto_core::eo1::share::MARKER).exists());
+}
+
+/// Use this folder confirms the saved folder only: with another folder typed in the field
+/// and not saved, it does nothing and says to Save (which confirms a new folder). Review
+/// nit.
+#[gpui_kit::test]
+fn use_this_folder_with_an_unsaved_folder_in_the_field_does_nothing(cx: &mut TestAppContext) {
+    let rig = Rig::new("eo1-use-unsaved", 1, cx);
+    std::fs::remove_file(rig.folder.join(chairphoto_core::eo1::share::MARKER)).unwrap();
+    let typed = rig.dir.0.join("typed-share");
+    std::fs::create_dir_all(&typed).unwrap();
+    rig.state.update(cx, |s, cx| s.reload(cx));
+    work(cx);
+    rig.state.update(cx, |s, cx| s.confirm_folder(&typed.to_string_lossy(), false, cx));
+    work(cx);
+    assert!(rig.status(cx).contains("Save"), "{}", rig.status(cx));
+    assert!(!rig.folder.join(chairphoto_core::eo1::share::MARKER).exists(), "the saved folder was confirmed");
+    assert!(!typed.join(chairphoto_core::eo1::share::MARKER).exists(), "the typed folder was confirmed without Save");
+    // The same folder, written another way (a trailing slash), is the saved one.
+    let saved = format!("{}/", rig.folder.to_string_lossy());
+    rig.state.update(cx, |s, cx| s.confirm_folder(&saved, false, cx));
+    work(cx);
     assert!(rig.folder.join(chairphoto_core::eo1::share::MARKER).exists());
 }
 

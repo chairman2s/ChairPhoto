@@ -31,7 +31,8 @@ Behind the `eo1` Cargo feature (on by default), in core and app alike. Module id
 Under the folder, when something stands between it and a sync, the tab says what: the
 folder has no marker (is the share mounted?), holds another share, is offline, or was set
 before the marker existed. When confirming the folder as it is answers it, **Use this
-folder** does that.
+folder** does that. It acts on the saved folder only, and is off while the field holds
+another one: Save confirms a new folder.
 
 Below the settings, the linked albums ("Christmas → Christmas"), each with its last sync
 time and result and an **Unlink…** that asks whether to delete the module's files from

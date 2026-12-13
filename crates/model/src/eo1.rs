@@ -44,6 +44,14 @@ pub fn saved_line(confirmed: Option<bool>) -> String {
     }
 }
 
+/// Whether the folder field (`input`) names the saved EO1 folder (`stored`), however it is
+/// written (surrounding spaces, a trailing slash). Use this folder confirms the saved folder
+/// only; a different one in the field is confirmed by Save.
+pub fn same_folder(input: &str, stored: Option<&str>) -> bool {
+    let input = input.trim();
+    !input.is_empty() && stored.is_some_and(|s| std::path::Path::new(input) == std::path::Path::new(s.trim()))
+}
+
 /// "Last sync: 5 min ago — EO1: Jul — 3 written", or "Never synced".
 pub fn last_sync_line(now: i64, at: Option<i64>, result: &str) -> String {
     let Some(at) = at else { return "Never synced".into() };
@@ -131,6 +139,14 @@ mod tests {
         assert_eq!(saved_line(None), "EO1 settings saved");
         assert!(saved_line(Some(true)).contains("marked"));
         assert!(saved_line(Some(false)).contains("holds"));
+    }
+
+    #[test]
+    fn the_folder_field_matches_the_saved_folder_however_it_is_written() {
+        assert!(same_folder(" /mnt/nas/EO1/ ", Some("/mnt/nas/EO1")));
+        assert!(!same_folder("/mnt/nas/EO2", Some("/mnt/nas/EO1")));
+        assert!(!same_folder("/mnt/nas/EO1", None));
+        assert!(!same_folder("", None), "no folder: nothing to use");
     }
 
     #[test]

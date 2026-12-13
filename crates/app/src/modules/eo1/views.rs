@@ -2,7 +2,9 @@
 //! EO1…" ([`LinkDialog`]) and "Send selection to EO1…" ([`SendDialog`]).
 //!
 //! - Preferences: EO1 folder (Browse…), server address, long edge (3840 / 1920), JPEG quality
-//!   (80–95), Save; then the linked albums — "album → EO1 album", the last sync's time and
+//!   (80–95), Save — saving a new folder confirms it as the share; under the folder, what
+//!   stands between it and a sync (no marker: is the share mounted?) with Use this folder
+//!   when confirming the folder as it is answers it; then the linked albums — "album → EO1 album", the last sync's time and
 //!   result — each with Unlink, which asks whether to delete the module's files from that EO1
 //!   album or keep them; Sync now / Cancel while a sync runs.
 //! - Link: the catalog's albums and smart albums (read when the dialog opens, with the
@@ -172,10 +174,13 @@ impl Eo1Settings {
 impl Render for Eo1Settings {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = Colors::get(cx);
-        let (stored, saves, ready, busy, last_run) = {
+        let (stored, saves, ready, busy, last_run, problem) = {
             let s = self.state.read(cx);
-            (s.settings.clone(), s.saves, s.settings_from.is_some(), s.busy(), s.last_run.clone())
+            (s.settings.clone(), s.saves, s.settings_from.is_some(), s.busy(), s.last_run.clone(), s.folder_problem)
         };
+        let warning = self.state.read(cx).confirm_warning.clone();
+        // Use this folder acts on the saved folder: off while the field holds another one.
+        let saved_folder = stored.as_ref().and_then(|s| s.folder.as_ref()).map(|f| f.to_string_lossy().into_owned());
         if let Some(settings) = stored {
             let key = saves + 1;
             if self.shown != Some(key) {
@@ -188,6 +193,8 @@ impl Render for Eo1Settings {
                 self.quality.update(cx, |i, cx| i.set_value(settings.quality.to_string(), window, cx));
             }
         }
+        // After the refill above, so a field just filled from the stored settings counts.
+        let use_folder = !busy && m::same_folder(&self.folder.read(cx).value(), saved_folder.as_deref());
         let mut edges = ui::row().child(ui::label("Long edge", colors));
         for edge in m::LONG_EDGES {
             let on = self.long_edge == edge;
@@ -215,6 +222,32 @@ impl Render for Eo1Settings {
                     .child(div().w(px(360.)).child(Input::new(&self.folder)))
                     .child(ui::clickable(ui::chip("eo1-browse", "Browse…", true, colors), true, cx.listener(|v, _, window, cx| v.browse(window, cx)))),
             )
+            .when_some(problem, |b, problem| {
+                let mut row = ui::row().child(div().id("eo1-folder-problem").child(ui::sub(problem.message(), colors)).test_support());
+                if problem.confirmable() {
+                    row = row.child(ui::clickable(
+                        ui::chip("eo1-use-folder", "Use this folder", use_folder, colors),
+                        use_folder,
+                        cx.listener(|v, _, _, cx| {
+                            let input = v.folder.read(cx).value().to_string();
+                            v.state.update(cx, |s, cx| s.confirm_folder(&input, false, cx))
+                        }),
+                    ));
+                }
+                b.child(row)
+            })
+            .when_some(warning, |b, warning| {
+                b.child(
+                    ui::row().child(ui::error("eo1-confirm-warning", warning, colors)).child(ui::clickable(
+                        ui::danger_chip("eo1-use-folder-anyway", "Use this folder anyway", use_folder, colors),
+                        use_folder,
+                        cx.listener(|v, _, _, cx| {
+                            let input = v.folder.read(cx).value().to_string();
+                            v.state.update(cx, |s, cx| s.confirm_folder(&input, true, cx))
+                        }),
+                    )),
+                )
+            })
             .child(ui::label("Server address (optional: only used to ask the server to rescan)", colors))
             .child(div().w(px(360.)).child(Input::new(&self.server)))
             .child(edges)

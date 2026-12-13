@@ -13,9 +13,10 @@
 //! **What a run touches.** Only `<EO1 folder>/<EO1 album>/`, and there only names the module
 //! recorded in `eo1__files`:
 //!
-//! 1. Before anything is written the EO1 folder must exist, be writable, and — when the
-//!    module has written there before — not be empty (an unmounted share's mount point).
-//!    Otherwise the run stops with [`FOLDER_OFFLINE`]-style errors and the record is untouched.
+//! 1. Before anything is written the EO1 folder must exist, be writable, and hold the share
+//!    marker ([`crate::eo1::share`]) naming the share this catalog confirmed
+//!    ([`confirm_folder`]). An unmounted share's empty mount point has no marker. Otherwise
+//!    the run stops ([`ShareRefused`]) and the record is untouched.
 //! 2. Each photo whose file is missing, or whose render inputs changed, is rendered and
 //!    written as `<name>.part`, its record marked in progress, renamed into place, and its
 //!    record finished. A stop anywhere leaves whole JPEGs and `.part` leftovers only, and the
@@ -23,7 +24,9 @@
 //! 3. A link's records whose photo left the album (or now goes under another name) are
 //!    deleted, file first.
 //! 4. Files the module has no record of are never touched — a name already held by one is
-//!    skipped.
+//!    skipped. Nor is a recorded file another catalog wrote since ([`crate::eo1::stamp`]):
+//!    before replacing or deleting a file, a run reads the writer's stamp in it, and drops
+//!    its own stale record instead.
 //! 5. When anything changed and a server address is set, the server is asked to rescan
 //!    ([`crate::eo1::rescan`], the module's only network call).
 //!
@@ -54,6 +57,9 @@ pub const KEY_FOLDER: &str = "eo1.folder";
 pub const KEY_SERVER: &str = "eo1.server";
 pub const KEY_LONG_EDGE: &str = "eo1.long_edge";
 pub const KEY_QUALITY: &str = "eo1.quality";
+/// The share this catalog confirmed (the id in the EO1 folder's marker); written only by
+/// [`confirm_folder`], never by the preferences form.
+pub const KEY_SHARE: &str = "eo1.share";
 
 /// The long edges the module offers; the first is the default.
 pub const LONG_EDGES: [u32; 2] = [3840, 1920];
@@ -66,6 +72,9 @@ pub const DEFAULT_QUALITY: u8 = 90;
 pub struct Eo1Settings {
     /// The EO1 folder (the mounted share); `None` = not set, so nothing syncs.
     pub folder: Option<PathBuf>,
+    /// The share this catalog confirmed at `folder` ([`confirm_folder`]); `None` = not
+    /// confirmed, so nothing syncs until it is.
+    pub share: Option<String>,
     /// The server address for the rescan call; `None` = no network call at all.
     pub server: Option<String>,
     pub long_edge: u32,
@@ -92,10 +101,202 @@ pub fn read_settings(catalog: &Catalog) -> crate::catalog::Result<Eo1Settings> {
     };
     Ok(Eo1Settings {
         folder: text(KEY_FOLDER)?.map(PathBuf::from),
+        share: text(KEY_SHARE)?,
         server: text(KEY_SERVER)?,
         long_edge: parse_long_edge(text(KEY_LONG_EDGE)?.as_deref()),
         quality: parse_quality(text(KEY_QUALITY)?.as_deref()),
     })
+}
+
+// ── The share ─────────────────────────────────────────────────────────────────
+
+/// What confirming the EO1 folder did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Confirmed {
+    /// The share's id, now this catalog's.
+    pub share: String,
+    /// The folder had no marker: this confirmation made it a share.
+    pub created: bool,
+}
+
+/// Why a folder was not confirmed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Unconfirmed {
+    /// The folder is empty and has no marker, yet this catalog recorded `files` files there:
+    /// most likely the share is not mounted and this is its mount point. Confirming with
+    /// `force` makes it the share anyway.
+    MayBeUnmounted { files: usize },
+    Failed(String),
+}
+
+impl Unconfirmed {
+    pub fn message(&self) -> String {
+        match self {
+            Unconfirmed::MayBeUnmounted { files } => format!(
+                "The EO1 folder is empty, but this catalog wrote {files} {} there: the share is probably not mounted. \
+                 Mount it and click Use this folder again, or click Use this folder anyway if this empty folder really is the share now.",
+                if *files == 1 { "file" } else { "files" }
+            ),
+            Unconfirmed::Failed(e) => e.clone(),
+        }
+    }
+}
+
+impl From<String> for Unconfirmed {
+    fn from(e: String) -> Self {
+        Unconfirmed::Failed(e)
+    }
+}
+
+impl From<Unconfirmed> for String {
+    fn from(u: Unconfirmed) -> Self {
+        u.message()
+    }
+}
+
+/// Confirm `folder` as the EO1 folder of the catalog the caller read (`expected`): the user
+/// chose it (Save with a new folder, or Use this folder). Adopts the share marker the folder
+/// holds, adding this catalog to it, or creates one; then stores the folder and the share's
+/// id. The only path that creates a marker: a run never does, so an unmounted share's empty
+/// mount point is never taken for the share unless the user says so.
+///
+/// Re-confirming the folder the catalog already has, after its marker was lost, recreates
+/// the marker with the catalog's own share id, so its records there stay its own. And when
+/// that folder is empty while the catalog recorded files in it (its share is most likely
+/// down), nothing is confirmed unless `force`: [`Unconfirmed::MayBeUnmounted`].
+///
+/// Blocking (the share, then the catalog lock; never both at once): call it from a worker.
+pub fn confirm_folder(state: &AppState, expected: CatalogIdentity, folder: &Path, force: bool) -> Result<Confirmed, Unconfirmed> {
+    let same = |settings: &Eo1Settings| settings.folder.as_deref() == Some(folder);
+    let (catalog, before, recorded) = super::with_catalog_as(state, expected, |c| {
+        // Brings an older `eo1__files` up to date now: its migration is a transaction of its
+        // own, which cannot run inside the one below.
+        store::ensure_schema(c.conn())?;
+        let before = read_settings(c)?;
+        // The files this catalog recorded in this folder: on its share, or before markers.
+        let recorded = if same(&before) { store::count_on_share(c.conn(), before.share.as_deref().unwrap_or_default())? } else { 0 };
+        Ok((c.catalog_uuid()?, before, recorded))
+    })?;
+    check_writable(folder)?;
+    if !force && recorded > 0 && crate::eo1::share::read(folder) == crate::eo1::share::Found::Missing && folder_is_empty(folder) {
+        return Err(Unconfirmed::MayBeUnmounted { files: recorded });
+    }
+    let reuse = if same(&before) { before.share.as_deref() } else { None };
+    let (marker, created) = crate::eo1::share::confirm(folder, &catalog, reuse)?;
+    let folder_text = folder.to_string_lossy().into_owned();
+    // Records from before markers were written to the folder the catalog had then: the
+    // share it confirms there now is theirs. Another folder leaves them to no share.
+    let adopt = before.share.is_none() && same(&before);
+    let stored = super::with_catalog_as(state, expected, |c| {
+        let tx = c.conn().unchecked_transaction()?;
+        if adopt {
+            store::adopt_unshared(&tx, &marker.share)?;
+        }
+        c.set_setting(KEY_FOLDER, &folder_text)?;
+        c.set_setting(KEY_SHARE, &marker.share)?;
+        tx.commit()?;
+        Ok(())
+    });
+    if let Err(e) = stored {
+        // The catalog did not take the share: a marker this confirmation created names a
+        // share no catalog stored, so it goes again.
+        if created {
+            crate::eo1::share::take_back(folder, &marker);
+        }
+        return Err(e.into());
+    }
+    Ok(Confirmed { share: marker.share, created })
+}
+
+/// Whether `folder` has nothing in it (unreadable counts as not empty: no refusal on a
+/// guess).
+fn folder_is_empty(folder: &Path) -> bool {
+    std::fs::read_dir(folder).is_ok_and(|mut d| d.next().is_none())
+}
+
+/// Why a run (or Unlink) does not touch the EO1 folder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShareRefused {
+    /// A folder is set but this catalog never confirmed it (set before the marker existed).
+    NotConfirmed,
+    /// Not there, or not writable.
+    Offline,
+    /// No marker: an unmounted share's mount point, or a share not yet confirmed.
+    NoMarker,
+    /// The marker names another share than the one this catalog confirmed.
+    OtherShare,
+    /// The marker cannot be read.
+    Unreadable,
+}
+
+/// What a run answers for [`ShareRefused::NotConfirmed`].
+pub const NOT_CONFIRMED: &str =
+    "The EO1 folder is not set up for syncing yet: with the share mounted, click Use this folder in Preferences → EO1 frame.";
+/// What a run answers when the EO1 folder is not there or not writable.
+pub const FOLDER_OFFLINE: &str = "The EO1 folder is offline or not writable; nothing was written.";
+/// What a run answers for [`ShareRefused::NoMarker`].
+pub const NO_MARKER: &str = "The EO1 folder has no ChairPhoto marker (is the share mounted?); nothing was written. \
+     If it is mounted and is the right folder, click Use this folder in Preferences → EO1 frame.";
+/// What a run answers for [`ShareRefused::OtherShare`].
+pub const OTHER_SHARE: &str = "The EO1 folder holds another share than the one this catalog syncs to; nothing was written. \
+     If it is the right folder now, click Use this folder in Preferences → EO1 frame.";
+/// What a run answers for [`ShareRefused::Unreadable`] (followed by
+/// [`crate::eo1::share::UNREADABLE_RECOVERY`]).
+pub const MARKER_UNREADABLE: &str = "The EO1 folder's marker (.chairphoto-eo1) can't be read; nothing was written.";
+
+impl ShareRefused {
+    pub fn message(self) -> String {
+        match self {
+            ShareRefused::Unreadable => format!("{MARKER_UNREADABLE} {}", crate::eo1::share::UNREADABLE_RECOVERY),
+            other => other.text().to_string(),
+        }
+    }
+
+    fn text(self) -> &'static str {
+        match self {
+            ShareRefused::NotConfirmed => NOT_CONFIRMED,
+            ShareRefused::Offline => FOLDER_OFFLINE,
+            ShareRefused::NoMarker => NO_MARKER,
+            ShareRefused::OtherShare => OTHER_SHARE,
+            ShareRefused::Unreadable => MARKER_UNREADABLE,
+        }
+    }
+
+    /// Whether Use this folder (confirming the folder as it is) answers it.
+    pub fn confirmable(self) -> bool {
+        matches!(self, ShareRefused::NotConfirmed | ShareRefused::NoMarker | ShareRefused::OtherShare)
+    }
+}
+
+/// The EO1 folder exists and a file can be written into it.
+fn check_writable(folder: &Path) -> Result<(), String> {
+    if !folder.is_dir() {
+        return Err(FOLDER_OFFLINE.into());
+    }
+    let probe = folder.join(format!(".chairphoto-eo1-probe-{}.part", uuid::Uuid::new_v4().simple()));
+    std::fs::write(&probe, b"").map_err(|_| FOLDER_OFFLINE.to_string())?;
+    let _ = std::fs::remove_file(&probe);
+    Ok(())
+}
+
+/// Whether `folder` is share `share` now: there, writable, and holding a marker that names
+/// it. Blocking (reads the share).
+pub fn check_share(folder: &Path, share: &str) -> Result<(), ShareRefused> {
+    check_writable(folder).map_err(|_| ShareRefused::Offline)?;
+    match crate::eo1::share::read(folder) {
+        crate::eo1::share::Found::Marker(m) if m.share == share => Ok(()),
+        crate::eo1::share::Found::Marker(_) => Err(ShareRefused::OtherShare),
+        crate::eo1::share::Found::Missing => Err(ShareRefused::NoMarker),
+        crate::eo1::share::Found::Unreadable(_) => Err(ShareRefused::Unreadable),
+    }
+}
+
+/// What stands between `settings` and a sync, for the preferences tab: `None` when the
+/// folder is ready, or not set at all. Blocking (reads the share): call it from a worker.
+pub fn share_problem(settings: &Eo1Settings) -> Option<ShareRefused> {
+    let folder = settings.folder.as_deref()?;
+    let Some(share) = settings.share.as_deref() else { return Some(ShareRefused::NotConfirmed) };
+    check_share(folder, share).err()
 }
 
 // ── Links ─────────────────────────────────────────────────────────────────────
@@ -177,17 +378,33 @@ pub fn unlink(state: &AppState, expected: CatalogIdentity, link_id: i64, delete_
     super::with_catalog_as(state, expected, |_| Ok(()))?;
     state.jobs.eo1.trip()?;
     let _writer = WRITER.lock().unwrap_or_else(|e| e.into_inner());
-    let (settings, link, records) = super::with_catalog_as(state, expected, |c| {
+    let (settings, link, records, me) = super::with_catalog_as(state, expected, |c| {
         let link = store::link(c.conn(), link_id)?.ok_or_else(|| CatalogError::NotFound("That link no longer exists.".into()))?;
-        Ok((read_settings(c)?, link, store::link_records(c.conn(), link_id)?))
+        Ok((read_settings(c)?, link, store::link_records(c.conn(), link_id)?, c.catalog_uuid()?))
     })?;
     let mut done = Unlinked { deleted: 0, kept: 0 };
     if delete_files && !records.is_empty() {
         let folder = settings.folder.ok_or(NO_FOLDER)?;
-        check_folder(&folder, true)?;
+        let share = settings.share.ok_or(NOT_CONFIRMED)?;
+        check_share(&folder, &share).map_err(|r| r.message())?;
         let dir = folder.join(&link.eo1_album);
-        for record in records.iter().filter(|r| r.eo1_album == link.eo1_album) {
-            match std::fs::remove_file(dir.join(&record.file_name)) {
+        // Files on another share (the folder pointed elsewhere then) are out of reach: kept.
+        let (here, elsewhere): (Vec<&FileRecord>, Vec<&FileRecord>) =
+            records.iter().partition(|r| r.share == share && r.eo1_album == link.eo1_album);
+        done.kept += elsewhere.len();
+        for record in here {
+            let path = dir.join(&record.file_name);
+            let removed = match whose(&path, &me) {
+                Whose::Ours => std::fs::remove_file(&path),
+                // Another catalog wrote it since: its file, and this record is stale.
+                Whose::Theirs => {
+                    super::with_catalog_as(state, expected, |c| Ok(store::delete_record_if(c.conn(), record)?))?;
+                    done.kept += 1;
+                    continue;
+                }
+                Whose::Unknown(e) => Err(e),
+            };
+            match removed {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound && album_dir_readable(&dir) => {}
                 Err(e) => {
@@ -459,8 +676,6 @@ pub struct SyncOutcome {
 pub const SYNC_CANCELLED: &str = "EO1 sync cancelled";
 /// What a run answers when there is no EO1 folder to write to.
 pub const NO_FOLDER: &str = "Set the EO1 folder in Preferences first.";
-/// What a run answers when the EO1 folder is not there or not writable.
-pub const FOLDER_OFFLINE: &str = "The EO1 folder is offline or not writable; nothing was written.";
 /// The share went away during a run: it stops, and the next sync finishes the work.
 pub const SHARE_GONE: &str = "The EO1 folder went away during the sync (is the share mounted?); the rest is left for the next sync.";
 
@@ -489,8 +704,8 @@ pub struct Eo1Job {
     read: CatalogIdentity,
     settings: Eo1Settings,
     albums: Vec<PlannedAlbum>,
-    /// Whether the module had recorded any file before this run (the offline check).
-    had_records: bool,
+    /// This catalog's identity (`catalog_uuid`): the stamp in every file it writes.
+    me: String,
     abort: Arc<AtomicBool>,
     /// The run's job id: every `eo1:progress` it sends carries it.
     pub job: u64,
@@ -641,7 +856,7 @@ fn plan_photo(
         version_key,
         video: crate::scanner::is_video(Path::new(&photo.path)),
         frame: store::frame(catalog.conn(), photo_id, version_key, &edit_hash)?,
-        record: store::record(catalog.conn(), eo1_album, &file_name)?,
+        record: store::record(catalog.conn(), settings.share.as_deref().unwrap_or_default(), eo1_album, &file_name)?,
         item,
         edit_hash,
         crop: crop_plan,
@@ -715,9 +930,11 @@ fn plan_album(catalog: &Catalog, target: &Target, settings: &Eo1Settings, faces:
             let photos: Vec<PlannedPhoto> =
                 ids.iter().map(|&pid| plan_photo(catalog, pid, &link.eo1_album, settings, faces)).collect::<Result<_, _>>()?;
             let current: std::collections::HashMap<i64, &str> = photos.iter().map(|p| (p.photo_id, p.file_name.as_str())).collect();
+            // Only this share's records: another share's files are not here to delete.
+            let share = settings.share.as_deref().unwrap_or_default();
             let stale = store::link_records(catalog.conn(), link.id)?
                 .into_iter()
-                .filter(|r| r.eo1_album == link.eo1_album && current.get(&r.photo_id) != Some(&r.file_name.as_str()))
+                .filter(|r| r.share == share && r.eo1_album == link.eo1_album && current.get(&r.photo_id) != Some(&r.file_name.as_str()))
                 .collect();
             Ok(PlannedAlbum { link: Some(link.id), label, eo1_album: link.eo1_album, photos, stale, refused: None })
         }
@@ -738,6 +955,9 @@ pub fn claim_sync(state: &AppState, expected: Option<CatalogIdentity>, targets: 
     if settings.folder.is_none() {
         return Err(NO_FOLDER.into());
     }
+    if settings.share.is_none() {
+        return Err(NOT_CONFIRMED.into());
+    }
     let targets = match targets {
         Some(t) => t,
         None => store::links(catalog.conn()).map_err(|e| e.to_string())?.into_iter().map(|l| Target::Link(l.id)).collect(),
@@ -747,28 +967,11 @@ pub fn claim_sync(state: &AppState, expected: Option<CatalogIdentity>, targets: 
     }
     let faces = faces_enabled(catalog);
     let albums = targets.iter().map(|t| plan_album(catalog, t, &settings, faces)).collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
-    let had_records = store::record_count(catalog.conn()).map_err(|e| e.to_string())? > 0;
+    let me = catalog.catalog_uuid().map_err(|e| e.to_string())?;
     let (abort, job) = state.jobs.eo1.install_fresh_numbered()?;
     let read = super::identity_of(catalog);
     drop(guard);
-    Ok(Eo1Job { state: state.clone(), read, settings, albums, had_records, abort, job })
-}
-
-/// Whether the EO1 folder can be written to now (see the module docs, step 1).
-pub fn check_folder(folder: &Path, had_records: bool) -> Result<(), String> {
-    if !folder.is_dir() {
-        return Err(FOLDER_OFFLINE.into());
-    }
-    let probe = folder.join(format!(".chairphoto-eo1-probe-{}.part", uuid::Uuid::new_v4().simple()));
-    std::fs::write(&probe, b"").map_err(|_| FOLDER_OFFLINE.to_string())?;
-    let _ = std::fs::remove_file(&probe);
-    if had_records {
-        let empty = std::fs::read_dir(folder).map_err(|_| FOLDER_OFFLINE.to_string())?.next().is_none();
-        if empty {
-            return Err(format!("{FOLDER_OFFLINE} It is empty although ChairPhoto wrote there before: is the share mounted?"));
-        }
-    }
-    Ok(())
+    Ok(Eo1Job { state: state.clone(), read, settings, albums, me, abort, job })
 }
 
 impl Eo1Job {
@@ -795,12 +998,13 @@ impl Eo1Job {
         // A newer run tripped the older one when it was claimed; wait for that one to let go
         // of the share before touching it.
         let _writer = WRITER.lock().unwrap_or_else(|e| e.into_inner());
-        let Eo1Job { state, read, settings, albums, had_records, abort, job } = self;
+        let Eo1Job { state, read, settings, albums, me, abort, job } = self;
         if abort.load(Ordering::Relaxed) {
             return Err(SYNC_CANCELLED.into());
         }
         let folder = settings.folder.clone().ok_or(NO_FOLDER)?;
-        check_folder(&folder, had_records)?;
+        let share = settings.share.clone().ok_or(NOT_CONFIRMED)?;
+        check_share(&folder, &share).map_err(|r| r.message())?;
         let folder_id = folder_identity(&folder);
         let total: usize = albums.iter().map(|a| a.photos.len()).sum();
         let mut run = Run {
@@ -808,9 +1012,9 @@ impl Eo1Job {
             read,
             settings: &settings,
             folder: &folder,
+            share: &share,
+            me: &me,
             folder_id,
-            had_records,
-            wrote: std::cell::Cell::new(false),
             abort: &abort,
             job,
             render,
@@ -847,12 +1051,12 @@ struct Run<'a> {
     read: CatalogIdentity,
     settings: &'a Eo1Settings,
     folder: &'a Path,
+    /// The share this run writes to: the EO1 folder's marker must name it.
+    share: &'a str,
+    /// This catalog's identity, stamped in every file it writes ([`crate::eo1::stamp`]).
+    me: &'a str,
     /// The EO1 folder as this run found it ([`folder_identity`]).
     folder_id: Option<(u64, u64)>,
-    /// The module had written to the EO1 folder before this run (see [`check_folder`]).
-    had_records: bool,
-    /// This run has written a file into the EO1 folder.
-    wrote: std::cell::Cell<bool>,
     abort: &'a AtomicBool,
     job: u64,
     render: &'a FrameRenderer,
@@ -875,12 +1079,11 @@ impl Run<'_> {
         self.abort.load(Ordering::Relaxed)
     }
 
-    /// The EO1 folder is still the one this run started on, and still holds what it held:
-    /// a share that went away mid-run leaves an empty mount point (another directory at the
-    /// same path) that must not be written to or read as "deleted". `had_content`: the
-    /// module's files are known to be there (records, or this run wrote some).
-    fn still_the_share(&self, had_content: bool) -> Result<(), String> {
-        check_folder(self.folder, had_content || self.had_records || self.wrote.get()).map_err(|_| SHARE_GONE.to_string())?;
+    /// The EO1 folder is still the share this run started on: a share that went away mid-run
+    /// leaves an empty mount point (another directory at the same path, with no marker) that
+    /// must not be written to or read as "deleted".
+    fn still_the_share(&self) -> Result<(), String> {
+        check_share(self.folder, self.share).map_err(|_| SHARE_GONE.to_string())?;
         if self.folder_id.is_some() && folder_identity(self.folder) != self.folder_id {
             return Err(SHARE_GONE.into());
         }
@@ -952,7 +1155,7 @@ impl Run<'_> {
         // The share may have gone since the run started: check it again before reading "not
         // found" as "deleted".
         if !album.stale.is_empty() {
-            if let Err(e) = self.still_the_share(true) {
+            if let Err(e) = self.still_the_share() {
                 return Some(e);
             }
         }
@@ -972,7 +1175,20 @@ impl Run<'_> {
                 Ok(_) => continue,
                 Err(e) => return Some(e),
             }
-            match std::fs::remove_file(dir.join(&record.file_name)) {
+            let path = dir.join(&record.file_name);
+            let removed = match whose(&path, self.me) {
+                Whose::Ours => std::fs::remove_file(&path),
+                // Another catalog wrote it since: its file, and this record is stale.
+                Whose::Theirs => {
+                    if let Err(e) = self.record(|c| store::delete_record_if(c.conn(), record)) {
+                        return Some(e);
+                    }
+                    counts.skipped += 1;
+                    continue;
+                }
+                Whose::Unknown(e) => Err(e),
+            };
+            match removed {
                 Ok(()) => {}
                 // Gone already, if the album folder it was in is there to say so. Without
                 // it (removed by hand, or the share half gone) the record stays.
@@ -1013,6 +1229,19 @@ impl Run<'_> {
                 }
                 return Ok(Step::Unchanged);
             }
+            // Recorded, and there: replaced only if this catalog wrote it. Another catalog's
+            // write since makes the record stale (dropped; the file is that catalog's).
+            Some(r) if exists => match whose(&target, self.me) {
+                Whose::Ours => {}
+                Whose::Theirs => {
+                    self.record(|c| store::delete_record_if(c.conn(), r))?;
+                    return Ok(Step::Skipped);
+                }
+                Whose::Unknown(e) => {
+                    eprintln!("eo1: couldn't read {}: {e}", photo.file_name);
+                    return Ok(Step::Failed);
+                }
+            },
             Some(_) => {}
             // A file the module never wrote: not ours to replace.
             None if exists => return Ok(Step::Skipped),
@@ -1055,16 +1284,31 @@ impl Run<'_> {
         if !dir.is_dir() {
             // The share may have gone since the run started (an empty mount point left
             // behind): never create the album folder there.
-            self.still_the_share(false)?;
+            self.still_the_share()?;
             std::fs::create_dir(dir).map_err(|e| format!("couldn't create the EO1 album folder: {e}"))?;
         }
+        let bytes = match crate::eo1::stamp::stamp(&jpeg.bytes, self.me) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("eo1: couldn't stamp photo {}: {e}", photo.photo_id);
+                return Ok(Step::Failed);
+            }
+        };
         let part = dir.join(naming::part_name(&photo.file_name));
-        write_part(&part, &jpeg.bytes).map_err(|e| format!("couldn't write to the EO1 folder: {e}"))?;
+        write_part(&part, &bytes).map_err(|e| format!("couldn't write to the EO1 folder: {e}"))?;
         (self.on_part)(&part)?;
-        self.record(|c| store::begin_write(c.conn(), &album.eo1_album, &photo.file_name, photo.photo_id, photo.version_key, rect, album.link))?;
+        let write = store::NewWrite {
+            share: self.share,
+            eo1_album: &album.eo1_album,
+            file_name: &photo.file_name,
+            photo_id: photo.photo_id,
+            version_key: photo.version_key,
+            crop: rect,
+            link_id: album.link,
+        };
+        self.record(|c| store::begin_write(c.conn(), &write))?;
         std::fs::rename(&part, &target).map_err(|e| format!("couldn't write to the EO1 folder: {e}"))?;
-        self.wrote.set(true);
-        self.record(|c| store::finish_write(c.conn(), &album.eo1_album, &photo.file_name, &photo.inputs_hash))?;
+        self.record(|c| store::finish_write(c.conn(), self.share, &album.eo1_album, &photo.file_name, &photo.inputs_hash))?;
         Ok(Step::Written { soft: jpeg.soft })
     }
 
@@ -1091,6 +1335,27 @@ fn folder_identity(folder: &Path) -> Option<(u64, u64)> {
     {
         let _ = folder;
         None
+    }
+}
+
+/// Whose a recorded file on the share is ([`crate::eo1::stamp`]).
+enum Whose {
+    /// This catalog wrote it, or it carries no stamp (written before stamps: the record
+    /// decides, as it did then).
+    Ours,
+    /// Another catalog wrote it.
+    Theirs,
+    /// It could not be read (`NotFound`: it is gone).
+    Unknown(std::io::Error),
+}
+
+/// Whose the file at `path` is, for the catalog `me`. Blocking (reads the file's head).
+fn whose(path: &Path, me: &str) -> Whose {
+    match crate::eo1::stamp::writer(path) {
+        Ok(None) => Whose::Ours,
+        Ok(Some(writer)) if writer == me => Whose::Ours,
+        Ok(Some(_)) => Whose::Theirs,
+        Err(e) => Whose::Unknown(e),
     }
 }
 

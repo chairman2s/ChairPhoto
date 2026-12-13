@@ -33,6 +33,25 @@ pub fn server(text: &str) -> Result<String, String> {
     }
 }
 
+/// The status line after Save (or Use this folder): `confirmed` = the EO1 folder was
+/// confirmed, `Some(true)` marking it (a new share, or the catalog's own share whose marker
+/// was lost), `Some(false)` joining the share its marker names.
+pub fn saved_line(confirmed: Option<bool>) -> String {
+    match confirmed {
+        None => "EO1 settings saved".into(),
+        Some(true) => "EO1 settings saved; the EO1 folder is marked for syncing".into(),
+        Some(false) => "EO1 settings saved; syncing to the share this EO1 folder holds".into(),
+    }
+}
+
+/// Whether the folder field (`input`) names the saved EO1 folder (`stored`), however it is
+/// written (surrounding spaces, a trailing slash). Use this folder confirms the saved folder
+/// only; a different one in the field is confirmed by Save.
+pub fn same_folder(input: &str, stored: Option<&str>) -> bool {
+    let input = input.trim();
+    !input.is_empty() && stored.is_some_and(|s| std::path::Path::new(input) == std::path::Path::new(s.trim()))
+}
+
 /// "Last sync: 5 min ago — EO1: Jul — 3 written", or "Never synced".
 pub fn last_sync_line(now: i64, at: Option<i64>, result: &str) -> String {
     let Some(at) = at else { return "Never synced".into() };
@@ -117,6 +136,17 @@ mod tests {
         assert_eq!(last_sync_line(1000 + 300, Some(1000), ""), "Last sync: 5 min ago");
         assert_eq!(last_sync_line(200_000, Some(0), "x"), "Last sync: 2 days ago — x");
         assert_eq!(progress_line("Jul", 3, 12), "EO1: Jul — 3/12…");
+        assert_eq!(saved_line(None), "EO1 settings saved");
+        assert!(saved_line(Some(true)).contains("marked"));
+        assert!(saved_line(Some(false)).contains("holds"));
+    }
+
+    #[test]
+    fn the_folder_field_matches_the_saved_folder_however_it_is_written() {
+        assert!(same_folder(" /mnt/nas/EO1/ ", Some("/mnt/nas/EO1")));
+        assert!(!same_folder("/mnt/nas/EO2", Some("/mnt/nas/EO1")));
+        assert!(!same_folder("/mnt/nas/EO1", None));
+        assert!(!same_folder("", None), "no folder: nothing to use");
     }
 
     #[test]

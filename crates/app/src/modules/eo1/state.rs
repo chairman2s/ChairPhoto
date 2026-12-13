@@ -13,6 +13,13 @@
 //! before `catalog:switched` reaches the UI — they fail closed in core instead of acting on
 //! another catalog's albums and photos. Core's switch also trips a running sync.
 //!
+//! **The share** (docs/eo1.md "The share marker"). Saving a new EO1 folder is the user's
+//! confirmation of it, and Use this folder confirms the folder as it is: both go through
+//! core's `confirm_folder`, which adopts or creates the folder's marker. Saving with the
+//! folder unchanged never confirms it, so a share that is down when the user only changes
+//! the quality is not replaced by its empty mount point. [`Eo1State::folder_problem`] says
+//! what stands between the folder and a sync, read off the UI thread on every reload.
+//!
 //! **One sync at a time.** Sync, Link (which syncs once) and Send are refused while a run is
 //! going; Cancel trips that run's own abort flag (before its claim lands, the claimed job is
 //! dropped unrun).
@@ -21,8 +28,8 @@ use crate::model::{AppModel, AppModelEvent};
 use crate::shell::ShellState;
 use crate::storage::Runner;
 use chairphoto_core::app::eo1::{
-    self as core_eo1, claim_sync, list_links, no_part_hook, Eo1Job, Eo1Settings, FrameRenderer, LinkRow, SyncOutcome, Target,
-    Unlinked,
+    self as core_eo1, claim_sync, list_links, no_part_hook, Eo1Job, Eo1Settings, FrameRenderer, LinkRow, ShareRefused,
+    SyncOutcome, Target, Unlinked,
 };
 use chairphoto_core::app::{with_catalog_as, AppState, CatalogIdentity, CoreEvent};
 use chairphoto_core::eo1::store::Source;
@@ -73,6 +80,13 @@ pub struct Eo1State {
     /// The catalog the settings and links were read from.
     pub settings_from: Option<CatalogIdentity>,
     pub links: Vec<LinkRow>,
+    /// What stands between the EO1 folder and a sync (no marker, another share, offline),
+    /// as last read; `None` = ready, or no folder set.
+    pub folder_problem: Option<ShareRefused>,
+    /// Use this folder was refused because the folder is empty where this catalog wrote
+    /// files (its share is probably not mounted): the warning, until the user mounts the
+    /// share or clicks Use this folder anyway.
+    pub confirm_warning: Option<String>,
     pub running: Option<Running>,
     attempt: u64,
     /// The newest status line a run produced (the summary), for the preferences tab.
@@ -100,6 +114,8 @@ impl Eo1State {
             settings: None,
             settings_from: None,
             links: Vec::new(),
+            folder_problem: None,
+            confirm_warning: None,
             running: None,
             attempt: 0,
             last_run: None,
@@ -170,6 +186,8 @@ impl Eo1State {
         self.settings = None;
         self.settings_from = None;
         self.links.clear();
+        self.folder_problem = None;
+        self.confirm_warning = None;
         // Core's switch tripped the run; its answer is about the old catalog's share writes
         // and still reaches the status line, but this catalog has no run going.
         self.running = None;
@@ -192,20 +210,27 @@ impl Eo1State {
             cx,
             move |app| {
                 let settings = with_catalog_as(app, from, core_eo1::read_settings)?;
-                Ok::<_, String>((from, settings, list_links(app, from)?))
+                let links = list_links(app, from)?;
+                // Reads the share: here, on the worker, off the catalog lock.
+                let problem = core_eo1::share_problem(&settings);
+                Ok::<_, String>((from, settings, links, problem))
             },
             |s, result, _| match result {
-                Ok((from, settings, links)) => {
+                Ok((from, settings, links, problem)) => {
                     s.settings_from = Some(from);
                     s.settings = Some(settings);
                     s.links = links;
+                    s.folder_problem = problem;
                 }
                 Err(e) => eprintln!("eo1: settings not read: {e}"),
             },
         );
     }
 
-    /// Save the preferences form, validated, into the catalog it was read from.
+    /// Save the preferences form, validated, into the catalog it was read from. A folder that
+    /// differs from the stored one is confirmed first (`confirm_folder`: the user just chose
+    /// it); if that fails nothing is saved. An unchanged folder is left as it is, confirmed
+    /// or not.
     pub fn save_settings(&mut self, folder: &str, server: &str, long_edge: u32, quality: &str, cx: &mut Context<Self>) -> Result<(), String> {
         let server = m::server(server)?;
         let quality = m::quality(quality)?;
@@ -214,7 +239,6 @@ impl Eo1State {
         };
         let folder = folder.trim().to_string();
         let pairs = [
-            (core_eo1::KEY_FOLDER, folder),
             (core_eo1::KEY_SERVER, server),
             (core_eo1::KEY_LONG_EDGE, long_edge.to_string()),
             (core_eo1::KEY_QUALITY, quality.to_string()),
@@ -222,22 +246,66 @@ impl Eo1State {
         self.run(
             cx,
             move |app| {
-                with_catalog_as(app, from, |c| {
+                let stored = with_catalog_as(app, from, core_eo1::read_settings)?;
+                let chosen = (!folder.is_empty()).then(|| std::path::PathBuf::from(&folder));
+                let mut confirmed = None;
+                if chosen != stored.folder {
+                    match &chosen {
+                        Some(path) => confirmed = Some(core_eo1::confirm_folder(app, from, path, false).map_err(String::from)?),
+                        None => with_catalog_as(app, from, |c| c.set_settings(&[(core_eo1::KEY_FOLDER, ""), (core_eo1::KEY_SHARE, "")]))?,
+                    }
+                }
+                let settings = with_catalog_as(app, from, |c| {
                     let pairs: Vec<(&str, &str)> = pairs.iter().map(|(k, v)| (*k, v.as_str())).collect();
                     c.set_settings(&pairs)?;
                     core_eo1::read_settings(c)
-                })
+                })?;
+                let problem = core_eo1::share_problem(&settings);
+                Ok::<_, String>((settings, confirmed, problem))
             },
             |s, result, cx| match result {
-                Ok(settings) => {
+                Ok((settings, confirmed, problem)) => {
                     s.settings = Some(settings);
+                    s.folder_problem = problem;
                     s.saves += 1;
-                    s.status("EO1 settings saved", cx);
+                    s.status(m::saved_line(confirmed.map(|c| c.created)), cx);
                 }
                 Err(e) => s.status(format!("EO1: could not save the settings: {e}"), cx),
             },
         );
         Ok(())
+    }
+
+    /// Use this folder: confirm the stored EO1 folder as it is, adopting the share marker it
+    /// holds or making it a share (the user says the share is mounted and this is it).
+    /// Core refuses an empty folder where this catalog wrote files unless `force` (Use this
+    /// folder anyway): the refusal becomes [`Self::confirm_warning`]. `input` is the folder
+    /// field: when it names another folder than the saved one, nothing is confirmed (Save
+    /// confirms a new folder), so the button never acts on a folder the user is not looking at.
+    pub fn confirm_folder(&mut self, input: &str, force: bool, cx: &mut Context<Self>) {
+        let (Some(from), Some(folder)) = (self.settings_from, self.settings.as_ref().and_then(|s| s.folder.clone())) else {
+            return;
+        };
+        if !m::same_folder(input, Some(&folder.to_string_lossy())) {
+            self.status("EO1: the folder field differs from the saved folder: Save to use it (Save confirms a new folder).", cx);
+            return;
+        }
+        self.confirm_warning = None;
+        self.run(
+            cx,
+            move |app| core_eo1::confirm_folder(app, from, &folder, force),
+            |s, result, cx| {
+                match result {
+                    Ok(c) => s.status(m::saved_line(Some(c.created)), cx),
+                    Err(e @ core_eo1::Unconfirmed::MayBeUnmounted { .. }) => {
+                        s.status("EO1: the EO1 folder is empty; is the share mounted?", cx);
+                        s.confirm_warning = Some(e.message());
+                    }
+                    Err(e) => s.status(format!("EO1: could not use that folder: {}", e.message()), cx),
+                }
+                s.reload(cx);
+            },
+        );
     }
 
     // --- albums ---------------------------------------------------------------------------

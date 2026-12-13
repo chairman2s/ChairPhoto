@@ -4,8 +4,9 @@
 //! - `eo1__links` — a ChairPhoto album or smart album linked to an EO1 album (a folder under
 //!   the EO1 folder), with the last sync's time and result. One link per EO1 album, so two
 //!   links never own one file.
-//! - `eo1__files` — the record: one row per file the module wrote, keyed by EO1 album and
-//!   file name, with the photo, version, crop and a hash of the render inputs, and the link
+//! - `eo1__files` — the record: one row per file the module wrote, keyed by the share it
+//!   was written to (the id in the EO1 folder's marker, `crate::eo1::share`; empty for a
+//!   record from before markers), EO1 album and file name, with the photo, version, crop and a hash of the render inputs, and the link
 //!   that wrote it (`NULL` for Send selection, or a link's file kept on Unlink). The module
 //!   only ever replaces or deletes a file that has a row here. A row whose `inputs_hash` is
 //!   empty is a write in progress: the file may or may not have reached its name, so the
@@ -22,9 +23,43 @@
 use super::crop::CropRect;
 use rusqlite::{params, Connection, OptionalExtension};
 
-/// Create the module's tables if they are missing. Idempotent.
+/// `eo1__files` as created now (and as [`ensure_schema`] rebuilds an older one into).
+const FILES_TABLE: &str = "
+        CREATE TABLE IF NOT EXISTS eo1__files (
+            id            INTEGER PRIMARY KEY AUTOINCREMENT,
+            share         TEXT    NOT NULL DEFAULT '',
+            eo1_album     TEXT    NOT NULL,
+            file_name     TEXT    NOT NULL,
+            photo_id      INTEGER NOT NULL,
+            version_key   INTEGER NOT NULL,
+            crop          TEXT    NOT NULL,
+            inputs_hash   TEXT    NOT NULL,
+            link_id       INTEGER REFERENCES eo1__links(id) ON DELETE SET NULL,
+            written_at    INTEGER NOT NULL,
+            UNIQUE (share, eo1_album, file_name)
+        );
+        CREATE INDEX IF NOT EXISTS eo1__files_link ON eo1__files (link_id, photo_id);";
+
+/// Create the module's tables if they are missing, and bring an older `eo1__files` (from
+/// before records named their share) up to date: its records keep an empty share. Idempotent.
 pub fn ensure_schema(conn: &Connection) -> rusqlite::Result<()> {
-    conn.execute_batch(
+    let has_share = conn
+        .prepare("SELECT 1 FROM pragma_table_info('eo1__files') WHERE name = 'share'")?
+        .exists([])?;
+    let has_files = conn.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'eo1__files'")?.exists([])?;
+    if has_files && !has_share {
+        let tx = conn.unchecked_transaction()?;
+        tx.execute_batch(&format!(
+            "ALTER TABLE eo1__files RENAME TO eo1__files_old;
+             DROP INDEX IF EXISTS eo1__files_link;
+             {FILES_TABLE}
+             INSERT INTO eo1__files (id, share, eo1_album, file_name, photo_id, version_key, crop, inputs_hash, link_id, written_at)
+                SELECT id, '', eo1_album, file_name, photo_id, version_key, crop, inputs_hash, link_id, written_at FROM eo1__files_old;
+             DROP TABLE eo1__files_old;"
+        ))?;
+        tx.commit()?;
+    }
+    conn.execute_batch(&format!(
         "
         CREATE TABLE IF NOT EXISTS eo1__links (
             id            INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -37,19 +72,7 @@ pub fn ensure_schema(conn: &Connection) -> rusqlite::Result<()> {
             UNIQUE (source_kind, source_id)
         );
         CREATE UNIQUE INDEX IF NOT EXISTS eo1__links_album ON eo1__links (eo1_album COLLATE NOCASE);
-        CREATE TABLE IF NOT EXISTS eo1__files (
-            id            INTEGER PRIMARY KEY AUTOINCREMENT,
-            eo1_album     TEXT    NOT NULL,
-            file_name     TEXT    NOT NULL,
-            photo_id      INTEGER NOT NULL,
-            version_key   INTEGER NOT NULL,
-            crop          TEXT    NOT NULL,
-            inputs_hash   TEXT    NOT NULL,
-            link_id       INTEGER REFERENCES eo1__links(id) ON DELETE SET NULL,
-            written_at    INTEGER NOT NULL,
-            UNIQUE (eo1_album, file_name)
-        );
-        CREATE INDEX IF NOT EXISTS eo1__files_link ON eo1__files (link_id, photo_id);
+        {FILES_TABLE}
         CREATE TABLE IF NOT EXISTS eo1__crops (
             photo_id      INTEGER NOT NULL REFERENCES photos(id) ON DELETE CASCADE,
             version_key   INTEGER NOT NULL,
@@ -66,8 +89,8 @@ pub fn ensure_schema(conn: &Connection) -> rusqlite::Result<()> {
             height        INTEGER NOT NULL,
             PRIMARY KEY (photo_id, version_key)
         );
-        ",
-    )?;
+        "
+    ))?;
     // A table made before the crop's rotation was stored gains it, as 0: the frame those
     // crops were drawn on was the unturned one.
     let has_rotation = conn
@@ -205,6 +228,8 @@ pub fn delete_link(conn: &Connection, id: i64) -> rusqlite::Result<()> {
 #[derive(Debug, Clone, PartialEq)]
 pub struct FileRecord {
     pub id: i64,
+    /// The share it was written to (empty: before markers).
+    pub share: String,
     pub eo1_album: String,
     pub file_name: String,
     pub photo_id: i64,
@@ -215,33 +240,34 @@ pub struct FileRecord {
     pub link_id: Option<i64>,
 }
 
-const RECORD_COLUMNS: &str = "id, eo1_album, file_name, photo_id, version_key, crop, inputs_hash, link_id";
+const RECORD_COLUMNS: &str = "id, share, eo1_album, file_name, photo_id, version_key, crop, inputs_hash, link_id";
 
 fn record_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<FileRecord> {
     Ok(FileRecord {
         id: r.get(0)?,
-        eo1_album: r.get(1)?,
-        file_name: r.get(2)?,
-        photo_id: r.get(3)?,
-        version_key: r.get(4)?,
-        crop: serde_json::from_str(&r.get::<_, String>(5)?).ok(),
-        inputs_hash: r.get(6)?,
-        link_id: r.get(7)?,
+        share: r.get(1)?,
+        eo1_album: r.get(2)?,
+        file_name: r.get(3)?,
+        photo_id: r.get(4)?,
+        version_key: r.get(5)?,
+        crop: serde_json::from_str(&r.get::<_, String>(6)?).ok(),
+        inputs_hash: r.get(7)?,
+        link_id: r.get(8)?,
     })
 }
 
-/// The record of `file_name` in `eo1_album`, if the module wrote it.
-pub fn record(conn: &Connection, eo1_album: &str, file_name: &str) -> rusqlite::Result<Option<FileRecord>> {
+/// The record of `file_name` in `eo1_album` on `share`, if the module wrote it there.
+pub fn record(conn: &Connection, share: &str, eo1_album: &str, file_name: &str) -> rusqlite::Result<Option<FileRecord>> {
     ensure_schema(conn)?;
     conn.query_row(
-        &format!("SELECT {RECORD_COLUMNS} FROM eo1__files WHERE eo1_album = ?1 AND file_name = ?2"),
-        params![eo1_album, file_name],
+        &format!("SELECT {RECORD_COLUMNS} FROM eo1__files WHERE share = ?1 AND eo1_album = ?2 AND file_name = ?3"),
+        params![share, eo1_album, file_name],
         record_row,
     )
     .optional()
 }
 
-/// Every record a link wrote.
+/// Every record a link wrote, on every share.
 pub fn link_records(conn: &Connection, link_id: i64) -> rusqlite::Result<Vec<FileRecord>> {
     ensure_schema(conn)?;
     let mut stmt = conn.prepare(&format!("SELECT {RECORD_COLUMNS} FROM eo1__files WHERE link_id = ?1 ORDER BY id"))?;
@@ -255,39 +281,58 @@ pub fn record_count(conn: &Connection) -> rusqlite::Result<usize> {
     conn.query_row("SELECT COUNT(*) FROM eo1__files", [], |r| r.get::<_, i64>(0)).map(|n| n as usize)
 }
 
+/// One file write, as [`begin_write`] records it.
+#[derive(Debug, Clone, Copy)]
+pub struct NewWrite<'a> {
+    /// The share written to.
+    pub share: &'a str,
+    pub eo1_album: &'a str,
+    pub file_name: &'a str,
+    pub photo_id: i64,
+    pub version_key: i64,
+    pub crop: CropRect,
+    /// The link writing it; `None` = Send selection.
+    pub link_id: Option<i64>,
+}
+
 /// Before a file is renamed into place: its record, with an empty hash (a write in
 /// progress). An existing record of that name keeps its link unless `link_id` is `None`
 /// (Send selection takes a file over, so no sync deletes it).
-pub fn begin_write(
-    conn: &Connection,
-    eo1_album: &str,
-    file_name: &str,
-    photo_id: i64,
-    version_key: i64,
-    crop: CropRect,
-    link_id: Option<i64>,
-) -> rusqlite::Result<()> {
+pub fn begin_write(conn: &Connection, w: &NewWrite<'_>) -> rusqlite::Result<()> {
     ensure_schema(conn)?;
-    let crop = serde_json::to_string(&crop).unwrap_or_default();
+    let crop = serde_json::to_string(&w.crop).unwrap_or_default();
     conn.execute(
-        "INSERT INTO eo1__files (eo1_album, file_name, photo_id, version_key, crop, inputs_hash, link_id, written_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, '', ?6, ?7)
-         ON CONFLICT (eo1_album, file_name) DO UPDATE SET
+        "INSERT INTO eo1__files (share, eo1_album, file_name, photo_id, version_key, crop, inputs_hash, link_id, written_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, '', ?7, ?8)
+         ON CONFLICT (share, eo1_album, file_name) DO UPDATE SET
             photo_id = excluded.photo_id, version_key = excluded.version_key, crop = excluded.crop,
             inputs_hash = '', written_at = excluded.written_at,
             link_id = CASE WHEN excluded.link_id IS NULL THEN NULL ELSE eo1__files.link_id END",
-        params![eo1_album, file_name, photo_id, version_key, crop, link_id, now()],
+        params![w.share, w.eo1_album, w.file_name, w.photo_id, w.version_key, crop, w.link_id, now()],
     )?;
     Ok(())
 }
 
 /// After the rename: the file is whole under its name, written from `inputs_hash`.
-pub fn finish_write(conn: &Connection, eo1_album: &str, file_name: &str, inputs_hash: &str) -> rusqlite::Result<()> {
+pub fn finish_write(conn: &Connection, share: &str, eo1_album: &str, file_name: &str, inputs_hash: &str) -> rusqlite::Result<()> {
     conn.execute(
-        "UPDATE eo1__files SET inputs_hash = ?3 WHERE eo1_album = ?1 AND file_name = ?2",
-        params![eo1_album, file_name, inputs_hash],
+        "UPDATE eo1__files SET inputs_hash = ?4 WHERE share = ?1 AND eo1_album = ?2 AND file_name = ?3",
+        params![share, eo1_album, file_name, inputs_hash],
     )?;
     Ok(())
+}
+
+/// How many files the module recorded on `share` (`""` = before markers).
+pub fn count_on_share(conn: &Connection, share: &str) -> rusqlite::Result<usize> {
+    ensure_schema(conn)?;
+    conn.query_row("SELECT COUNT(*) FROM eo1__files WHERE share = ?1", params![share], |r| r.get::<_, i64>(0)).map(|n| n as usize)
+}
+
+/// Give the records from before markers (no share) to `share`: the catalog confirmed the
+/// folder they were written to. A record whose name `share` already has stays as it is.
+pub fn adopt_unshared(conn: &Connection, share: &str) -> rusqlite::Result<usize> {
+    ensure_schema(conn)?;
+    conn.execute("UPDATE OR IGNORE eo1__files SET share = ?1 WHERE share = ''", params![share])
 }
 
 /// The record `id`, as it is now.
@@ -301,9 +346,9 @@ pub fn record_by_id(conn: &Connection, id: i64) -> rusqlite::Result<Option<FileR
 pub fn delete_record_if(conn: &Connection, seen: &FileRecord) -> rusqlite::Result<bool> {
     ensure_schema(conn)?;
     let n = conn.execute(
-        "DELETE FROM eo1__files WHERE id = ?1 AND eo1_album = ?2 AND file_name = ?3 AND photo_id = ?4
-            AND link_id IS ?5 AND inputs_hash = ?6",
-        params![seen.id, seen.eo1_album, seen.file_name, seen.photo_id, seen.link_id, seen.inputs_hash],
+        "DELETE FROM eo1__files WHERE id = ?1 AND share = ?2 AND eo1_album = ?3 AND file_name = ?4 AND photo_id = ?5
+            AND link_id IS ?6 AND inputs_hash = ?7",
+        params![seen.id, seen.share, seen.eo1_album, seen.file_name, seen.photo_id, seen.link_id, seen.inputs_hash],
     )?;
     Ok(n == 1)
 }
@@ -426,19 +471,46 @@ mod tests {
         let c = conn();
         let link = create_link(&c, Source::Album(1), "Jul").unwrap().unwrap();
         let rect = CropRect { x: 0.0, y: 0.0, w: 1.0, h: 1.0 };
-        begin_write(&c, "Jul", "a.jpg", 1, 0, rect, Some(link)).unwrap();
-        finish_write(&c, "Jul", "a.jpg", "h1").unwrap();
-        begin_write(&c, "Jul", "b.jpg", 2, 0, rect, Some(link)).unwrap();
-        assert_eq!(record(&c, "Jul", "b.jpg").unwrap().unwrap().inputs_hash, "", "a write in progress");
+        let w = |name, photo_id, link_id| NewWrite { share: "s", eo1_album: "Jul", file_name: name, photo_id, version_key: 0, crop: rect, link_id };
+        begin_write(&c, &w("a.jpg", 1, Some(link))).unwrap();
+        finish_write(&c, "s", "Jul", "a.jpg", "h1").unwrap();
+        begin_write(&c, &w("b.jpg", 2, Some(link))).unwrap();
+        assert_eq!(record(&c, "s", "Jul", "b.jpg").unwrap().unwrap().inputs_hash, "", "a write in progress");
         assert_eq!(link_records(&c, link).unwrap().len(), 2);
-        begin_write(&c, "Jul", "a.jpg", 1, 0, rect, None).unwrap();
-        assert_eq!(record(&c, "Jul", "a.jpg").unwrap().unwrap().link_id, None, "sent: no sync deletes it");
+        begin_write(&c, &w("a.jpg", 1, None)).unwrap();
+        assert_eq!(record(&c, "s", "Jul", "a.jpg").unwrap().unwrap().link_id, None, "sent: no sync deletes it");
         // A sync rewriting a sent file keeps it sent.
-        begin_write(&c, "Jul", "a.jpg", 1, 0, rect, Some(link)).unwrap();
-        assert_eq!(record(&c, "Jul", "a.jpg").unwrap().unwrap().link_id, None);
+        begin_write(&c, &w("a.jpg", 1, Some(link))).unwrap();
+        assert_eq!(record(&c, "s", "Jul", "a.jpg").unwrap().unwrap().link_id, None);
         delete_link(&c, link).unwrap();
         assert!(links(&c).unwrap().is_empty());
-        assert_eq!(record(&c, "Jul", "b.jpg").unwrap().unwrap().link_id, None);
+        assert_eq!(record(&c, "s", "Jul", "b.jpg").unwrap().unwrap().link_id, None);
+        assert_eq!(record(&c, "other", "Jul", "b.jpg").unwrap(), None, "a record is its share's");
+    }
+
+    /// A table from before records named their share keeps its records, with no share,
+    /// until a confirmed share adopts them.
+    #[test]
+    fn records_from_before_shares_are_kept_and_adopted() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(
+            "CREATE TABLE photos (id INTEGER PRIMARY KEY);
+             CREATE TABLE eo1__links (id INTEGER PRIMARY KEY AUTOINCREMENT, source_kind TEXT NOT NULL, source_id INTEGER NOT NULL,
+                eo1_album TEXT NOT NULL, last_sync_at INTEGER, last_result TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL);
+             CREATE TABLE eo1__files (id INTEGER PRIMARY KEY AUTOINCREMENT, eo1_album TEXT NOT NULL, file_name TEXT NOT NULL,
+                photo_id INTEGER NOT NULL, version_key INTEGER NOT NULL, crop TEXT NOT NULL, inputs_hash TEXT NOT NULL,
+                link_id INTEGER REFERENCES eo1__links(id) ON DELETE SET NULL, written_at INTEGER NOT NULL, UNIQUE (eo1_album, file_name));
+             INSERT INTO eo1__files (eo1_album, file_name, photo_id, version_key, crop, inputs_hash, written_at)
+                VALUES ('Jul', 'a.jpg', 1, 0, '{}', 'h1', 0);",
+        )
+        .unwrap();
+        ensure_schema(&c).unwrap();
+        ensure_schema(&c).unwrap();
+        let old = record(&c, "", "Jul", "a.jpg").unwrap().unwrap();
+        assert_eq!((old.share.as_str(), old.inputs_hash.as_str()), ("", "h1"));
+        assert_eq!(adopt_unshared(&c, "s").unwrap(), 1);
+        assert_eq!(record(&c, "s", "Jul", "a.jpg").unwrap().unwrap().id, old.id);
+        assert_eq!(record_count(&c).unwrap(), 1);
     }
 
     #[test]

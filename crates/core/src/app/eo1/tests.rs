@@ -1068,10 +1068,21 @@ fn a_confirmed_crop_turns_with_the_photo_or_asks_again() {
             assert!(listed.iter().any(|l| l.photo_id == a && l.needs_look && !l.confirmed), "{degrees}°: listed: {listed:?}");
             let preview = crop_preview(&rig.state, rig.identity(), a, &show_off_frame()).unwrap();
             assert!(!preview.confirmed, "{degrees}°: the modal opens unconfirmed");
-            // Confirmed again, on the turned frame: sent, and a resync leaves it.
-            set_crop(&rig.state, rig.identity(), a, 0, preview.rotation, preview.rect).unwrap();
+            // Confirmed again on the turned frame, where the red fifth now runs along one
+            // edge: a small crop in that edge's corner, off both axes' centres. Stored with the
+            // turned frame's rotation, it is sent as drawn (red); filed under any other
+            // rotation, the sync would carry it to another corner (blue).
+            let red_edge_dy = if degrees == 90 { -1.0 } else { 1.0 }; // 90: top; 270: bottom
+            let small = crop::zoom(preview.rect, preview.aspect, 4.0);
+            let corner = crop::pan(small, preview.aspect, 1.0, red_edge_dy);
+            assert!(corner.x + corner.w > 0.999 && corner.h < 0.4, "{degrees}°: a small right-hand corner crop: {corner:?}");
+            set_crop(&rig.state, rig.identity(), a, 0, preview.rotation, corner).unwrap();
+            let stored = rig.with(|c| store::crop(c.conn(), a, 0).unwrap()).unwrap();
+            assert_eq!(stored.rotation, degrees, "{degrees}°: stored with the frame it was drawn on");
             let again = rig.sync();
             assert_eq!((counts(&again).written, counts(&again).need_crop), (1, 0), "{degrees}°: {again:?}");
+            let sent = rig.files("Jul");
+            assert!(is_red(centre(sent.values().next().unwrap())), "{degrees}°: the corner as drawn, got {:?}", centre(sent.values().next().unwrap()));
             assert_eq!(counts(&rig.sync()).unchanged, 1, "{degrees}°: then unchanged");
         }
     }

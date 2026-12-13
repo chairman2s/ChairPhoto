@@ -87,6 +87,7 @@ layer.
 | Publishing (shared flow, OAuth) | `modules/publishing/` | `publishing.rs` | `uploads.rs`, `oauth.rs`, `publications.rs` | `publishing.rs`, `oauth1.rs`, `upload_sweep.rs`, `catalog/publications.rs` | `publications.md` |
 | Flickr / SmugMug / Instagram | `modules/flickr/`, `modules/smugmug/`, `modules/instagram/` | — | `flickr.rs`, `smugmug.rs`, `instagram.rs` | `flickr/`, `smugmug/`, `instagram/` | `flickr.md`, `smugmug.md`, `instagram.md` |
 | LocalSend / Snapchat | `modules/localsend/` | `publishing.rs` | `localsend.rs` | `localsend/` | `localsend.md`, `adr/0001-*` |
+| EO1 frame (eo1bian-server) | `modules/eo1/` (`Eo1State`, `crop.rs` the Set EO1 crop modal) | `eo1.rs` | `eo1.rs` (`claim_sync`, `Eo1Job::run`) | `eo1/` (`crop.rs`, `render.rs`, `store.rs`) | `eo1.md` |
 | Performance harness | `crates/app/examples/*_bench.rs` | — | — | `catalog/performance_harness.rs`, `thumbnails/bench.rs`, `plugins/edit/bench.rs` | `performance-harness.md` |
 
 ## Tests

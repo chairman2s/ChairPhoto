@@ -213,13 +213,18 @@ pub fn unlink(state: &AppState, expected: CatalogIdentity, link_id: i64, delete_
 // ── Crops ─────────────────────────────────────────────────────────────────────
 
 /// Confirm `rect` as the EO1 crop of `photo_id`'s version `version_key` (0 = the original),
-/// in the catalog the caller read the photo from. The rectangle is stored as given; the run
-/// refits it to the frame ([`crop::fit`]). Blocking (catalog lock).
+/// in the catalog the caller read the photo from. The rectangle is stored as given, with the
+/// photo's user rotation now (the frame the modal drew it on); the run refits it to the frame
+/// ([`crop::fit`]), and carries it through a later turn ([`CropPlan::Turned`]). Blocking
+/// (catalog lock).
 pub fn set_crop(state: &AppState, expected: CatalogIdentity, photo_id: i64, version_key: i64, rect: CropRect) -> Result<(), String> {
     if !rect.is_valid() {
         return Err("That crop is empty.".into());
     }
-    super::with_catalog_as(state, expected, |c| Ok(store::set_crop(c.conn(), photo_id, version_key, rect)?))
+    super::with_catalog_as(state, expected, |c| {
+        let rotation = c.photo_rotation(photo_id)?;
+        Ok(store::set_crop(c.conn(), photo_id, version_key, rect, rotation)?)
+    })
 }
 
 // ── The Set EO1 crop modal ────────────────────────────────────────────────────
@@ -274,9 +279,17 @@ pub fn crop_candidates(state: &AppState, expected: CatalogIdentity, selection: &
         for (i, id) in ids.into_iter().enumerate() {
             let Ok(photo) = c.get_photo(id) else { continue };
             let chosen = chosen_version(c, id)?;
-            let confirmed = store::crop(c.conn(), id, chosen.version_key)?.is_some();
+            // No face centring: only whether a crop holds matters here.
+            let plan = crop_plan(c, id, chosen.version_key, chosen.edit_json.as_deref(), chosen.rotation, false)?;
             let frame = store::frame(c.conn(), id, chosen.version_key, &chosen.edit_hash)?;
-            let needs_look = !confirmed && frame.is_some_and(|(w, h)| h > 0 && crop::shape(w as f64 / h as f64) == Shape::NeedsLook);
+            let holds = frame.filter(|&(_, h)| h > 0).map(|(w, h)| plan.rect(w as f64 / h as f64).is_some());
+            let confirmed = match plan {
+                CropPlan::Confirmed(_) => true,
+                // A crop carried through a turn counts once the frame is known to take it.
+                CropPlan::Turned(_) => holds == Some(true),
+                CropPlan::Default { .. } => false,
+            };
+            let needs_look = holds == Some(false);
             if i >= selected && !needs_look {
                 continue;
             }
@@ -295,7 +308,7 @@ pub fn crop_preview(state: &AppState, expected: CatalogIdentity, photo_id: i64, 
         let photo = c.get_photo(photo_id)?;
         let chosen = chosen_version(c, photo_id)?;
         let item = crate::export::resolve_originals(c, &[photo_id], &[], chosen.version).items.into_iter().next();
-        let plan = crop_plan(c, photo_id, chosen.version_key, chosen.edit_json.as_deref(), faces_enabled(c))?;
+        let plan = crop_plan(c, photo_id, chosen.version_key, chosen.edit_json.as_deref(), chosen.rotation, faces_enabled(c))?;
         Ok((chosen, item, plan, crate::scanner::is_video(Path::new(&photo.path))))
     })?;
     if video {
@@ -309,9 +322,11 @@ pub fn crop_preview(state: &AppState, expected: CatalogIdentity, photo_id: i64, 
     }
     super::with_catalog_as(state, expected, |c| Ok(store::set_frame(c.conn(), photo_id, chosen.version_key, &chosen.edit_hash, (w, h))?))?;
     let aspect = w as f64 / h as f64;
-    let (rect, confirmed) = match plan {
-        CropPlan::Confirmed(r) => (crop::fit(r, aspect), true),
-        CropPlan::Default { faces } => (crop::default_crop(aspect, faces), false),
+    let (rect, confirmed) = match (plan, plan.rect(aspect)) {
+        (CropPlan::Default { faces }, _) => (crop::default_crop(aspect, faces), false),
+        (_, Some(rect)) => (rect, true),
+        // A crop the turn made the wrong shape: the modal starts over, centred.
+        (_, None) => (crop::default_crop(aspect, None), false),
     };
     let image = if w.max(h) > PREVIEW_EDGE { frame.thumbnail(PREVIEW_EDGE, PREVIEW_EDGE) } else { frame };
     Ok(CropPreview { photo_id, version_key: chosen.version_key, image, aspect, rect, confirmed })
@@ -332,10 +347,34 @@ pub enum Target {
 /// How a photo's crop is decided.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum CropPlan {
-    /// Someone confirmed this crop in the modal.
+    /// Someone confirmed this crop in the modal, on the frame turned as it is now.
     Confirmed(CropRect),
+    /// A crop confirmed on the frame turned otherwise (the user rotated the photo since),
+    /// carried through the turn ([`crop::turned_rect`]): the same part of the picture. It
+    /// holds only if the frame takes it as it is — at 180° it does; at 90° or 270° it is the
+    /// wrong shape for 9:16 — else the photo needs a crop again rather than silently showing
+    /// another part of the picture.
+    Turned(CropRect),
     /// The default: centred on these (frame) coordinates of the tagged faces, else centred.
     Default { faces: Option<(f64, f64)> },
+}
+
+impl CropPlan {
+    /// The rectangle this plan crops a frame of `aspect` to; `None`: it needs a crop.
+    fn rect(self, aspect: f64) -> Option<CropRect> {
+        match self {
+            CropPlan::Confirmed(r) => Some(crop::fit(r, aspect)),
+            CropPlan::Turned(r) => {
+                let fitted = crop::fit(r, aspect);
+                let same = [(fitted.x, r.x), (fitted.y, r.y), (fitted.w, r.w), (fitted.h, r.h)].iter().all(|(a, b)| (a - b).abs() < 1e-4);
+                same.then_some(fitted)
+            }
+            CropPlan::Default { faces } => match crop::shape(aspect) {
+                Shape::NeedsLook => None,
+                Shape::NineBySixteen | Shape::Portrait => Some(crop::default_crop(aspect, faces)),
+            },
+        }
+    }
 }
 
 /// One photo of a run, read under the claim's lock.
@@ -413,14 +452,10 @@ pub const SHARE_GONE: &str = "The EO1 folder went away during the sync (is the s
 /// The production one is [`show_off_frame`]; tests hand in one that needs no decoder.
 pub type FrameRenderer = Arc<dyn Fn(&ResolvedItem) -> Result<DynamicImage, String> + Send + Sync>;
 
-/// The production frame renderer: `export::decode_export_source`, the Show-off path.
+/// The production frame renderer: `export::render_export_image`, the pixels every JPEG
+/// export is made from — the version on the EXIF-oriented frame, turned by the user rotation.
 pub fn show_off_frame() -> FrameRenderer {
-    Arc::new(|item| {
-        let edit_json = item.edit_json.as_deref().unwrap_or("");
-        let t = edit_json.trim();
-        let has_edit = !t.is_empty() && t != "{}";
-        crate::export::decode_export_source(&item.original, item.catalog, item.photo_id, edit_json, has_edit)
-    })
+    Arc::new(crate::export::render_export_image)
 }
 
 /// Called with each `.part` file once its bytes are written, before it is renamed into place.
@@ -458,7 +493,14 @@ fn sha_hex(parts: &[&str]) -> String {
 }
 
 /// The render format: bumped when the render changes in a way that must rewrite every file.
-const RENDER_FORMAT: &str = "eo1-render-1";
+/// It is in the inputs hash (a bump rewrites every file once) and in the edit hash that keys
+/// the remembered frame sizes (a bump renders every frame again rather than trust a size an
+/// older render recorded).
+///
+/// 2: the render follows the user rotation, and an edited version of a non-RAW original
+/// renders on its EXIF-oriented frame (6bb3a472); before, such a version came out in its
+/// stored frame, sideways, and its remembered size was the stored one.
+const RENDER_FORMAT: &str = "eo1-render-2";
 
 /// Whether the Faces module is enabled in this catalog (its default-crop centring is
 /// optional: off, or compiled out, the crop is centred).
@@ -486,8 +528,14 @@ struct ChosenVersion {
     version: Option<i64>,
     version_key: i64,
     edit_json: Option<String>,
-    /// Over the version's edit: a changed edit renders a new frame.
+    /// Over the render format, the version's edit and the photo's user rotation
+    /// (`photos.user_rotation`): a changed edit, a turn or a new render format renders a new
+    /// frame. It keys the remembered frame size
+    /// (`store::frame`) and feeds the inputs hash, so a turn rewrites the file.
     edit_hash: String,
+    /// The photo's user rotation (degrees clockwise, normalized): the render turns the
+    /// frame by it, and the face centre with it.
+    rotation: i64,
 }
 
 fn chosen_version(catalog: &Catalog, photo_id: i64) -> crate::catalog::Result<ChosenVersion> {
@@ -496,17 +544,33 @@ fn chosen_version(catalog: &Catalog, photo_id: i64) -> crate::catalog::Result<Ch
         Some(v) => catalog.get_version(v)?.map(|v| v.edit_json),
         None => None,
     };
-    let edit_hash = sha_hex(&[edit_json.as_deref().unwrap_or("")]);
-    Ok(ChosenVersion { version, version_key: naming::version_key(version), edit_json, edit_hash })
+    // Read like the render's own (`export::resolve_originals`), under the same lock hold.
+    let rotation = catalog.photo_rotation(photo_id)?.rem_euclid(360);
+    let edit = edit_json.as_deref().unwrap_or("");
+    let edit_hash = sha_hex(&[RENDER_FORMAT, edit, "user_rotation", &rotation.to_string()]);
+    Ok(ChosenVersion { version, version_key: naming::version_key(version), edit_json, edit_hash, rotation })
 }
 
-/// The confirmed crop, else the default (centred on the tagged faces when `faces`).
-fn crop_plan(catalog: &Catalog, photo_id: i64, version_key: i64, edit_json: Option<&str>, faces: bool) -> crate::catalog::Result<CropPlan> {
+/// The confirmed crop, else the default (centred on the tagged faces when `faces`). The face
+/// boxes are on the EXIF-oriented frame; the centre is carried through the version's crop,
+/// then turned by the user `rotation`, as the render turns the frame.
+fn crop_plan(
+    catalog: &Catalog,
+    photo_id: i64,
+    version_key: i64,
+    edit_json: Option<&str>,
+    rotation: i64,
+    faces: bool,
+) -> crate::catalog::Result<CropPlan> {
     Ok(match store::crop(catalog.conn(), photo_id, version_key)? {
-        Some(rect) => CropPlan::Confirmed(rect),
+        Some(confirmed) => match (rotation - confirmed.rotation).rem_euclid(360) {
+            0 => CropPlan::Confirmed(confirmed.rect),
+            turn => CropPlan::Turned(crop::turned_rect(confirmed.rect, turn)),
+        },
         None => {
             let centre = if faces { crop::faces_centre(&tagged_faces(catalog, photo_id)) } else { None };
-            CropPlan::Default { faces: centre.and_then(|c| crop::through_version_crop(c, edit_json)) }
+            let centre = centre.and_then(|c| crop::through_version_crop(c, edit_json)).map(|c| crop::turned(c, rotation));
+            CropPlan::Default { faces: centre }
         }
     })
 }
@@ -520,16 +584,17 @@ fn plan_photo(
     faces: bool,
 ) -> crate::catalog::Result<PlannedPhoto> {
     let photo = catalog.get_photo(photo_id)?;
-    let ChosenVersion { version, version_key, edit_json, edit_hash } = chosen_version(catalog, photo_id)?;
+    let ChosenVersion { version, version_key, edit_json, edit_hash, rotation } = chosen_version(catalog, photo_id)?;
     let resolved = crate::export::resolve_originals(catalog, &[photo_id], &[], version);
     let item = resolved.items.into_iter().next();
     let iptc = catalog.get_iptc(photo_id).unwrap_or_default();
     let meta = Eo1Meta { capture_time: photo.capture_time.clone(), title: iptc.title.clone(), caption: iptc.description.clone() };
     let stem = Path::new(&photo.path).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     let file_name = naming::file_name(photo.capture_time.as_deref(), &iptc.title, &stem, &photo.uuid);
-    let crop_plan = crop_plan(catalog, photo_id, version_key, edit_json.as_deref(), faces)?;
+    let crop_plan = crop_plan(catalog, photo_id, version_key, edit_json.as_deref(), rotation, faces)?;
     let crop_text = match crop_plan {
         CropPlan::Confirmed(r) => format!("confirmed {:.5} {:.5} {:.5} {:.5}", r.x, r.y, r.w, r.h),
+        CropPlan::Turned(r) => format!("turned {:.5} {:.5} {:.5} {:.5}", r.x, r.y, r.w, r.h),
         CropPlan::Default { faces: Some((x, y)) } => format!("default {x:.4} {y:.4}"),
         CropPlan::Default { faces: None } => "default".into(),
     };
@@ -928,9 +993,10 @@ impl Run<'_> {
             None if exists => return Ok(Step::Skipped),
             None => {}
         }
-        // Known from an earlier run to be square or landscape, and no crop confirmed since.
-        if let (CropPlan::Default { .. }, Some((w, h))) = (photo.crop, photo.frame) {
-            if crop::shape(w as f64 / h as f64) == Shape::NeedsLook {
+        // Known from an earlier run to need a crop (square or landscape with none confirmed,
+        // or a confirmed crop a turn made the wrong shape), and none confirmed since.
+        if let Some((w, h)) = photo.frame.filter(|&(_, h)| h > 0) {
+            if photo.crop.rect(w as f64 / h as f64).is_none() {
                 return Ok(Step::NeedsCrop);
             }
         }
@@ -948,13 +1014,7 @@ impl Run<'_> {
         }
         self.record(|c| store::set_frame(c.conn(), photo.photo_id, photo.version_key, &photo.edit_hash, (fw, fh)))?;
         let aspect = fw as f64 / fh as f64;
-        let rect = match photo.crop {
-            CropPlan::Confirmed(r) => crop::fit(r, aspect),
-            CropPlan::Default { faces } => match crop::shape(aspect) {
-                Shape::NeedsLook => return Ok(Step::NeedsCrop),
-                Shape::NineBySixteen | Shape::Portrait => crop::default_crop(aspect, faces),
-            },
-        };
+        let Some(rect) = photo.crop.rect(aspect) else { return Ok(Step::NeedsCrop) };
         let out = Eo1Output { long_edge: self.settings.long_edge, quality: self.settings.quality };
         let jpeg = match render::encode(&frame, rect, out, &photo.meta) {
             Ok(j) => j,

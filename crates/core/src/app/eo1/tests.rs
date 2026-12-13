@@ -912,6 +912,171 @@ fn an_unlink_bound_to_the_old_catalog_leaves_the_new_catalogs_sync_running() {
     assert!(!running.abort_handle().load(Ordering::Relaxed), "the new catalog's sync was tripped");
 }
 
+// ── The user's rotation ───────────────────────────────────────────────────────
+
+/// The colour at the middle of the left, right, top and bottom eighths of a written file.
+fn sides(bytes: &[u8]) -> [[u8; 3]; 4] {
+    let img = image::load_from_memory(bytes).unwrap().to_rgb8();
+    let (w, h) = img.dimensions();
+    [img.get_pixel(w / 8, h / 2).0, img.get_pixel(w * 7 / 8, h / 2).0, img.get_pixel(w / 2, h / 8).0, img.get_pixel(w / 2, h * 7 / 8).0]
+}
+
+fn is_red(p: [u8; 3]) -> bool {
+    p[0] > 150 && p[2] < 100
+}
+
+fn is_blue(p: [u8; 3]) -> bool {
+    p[2] > 150 && p[0] < 100
+}
+
+/// Review M3 (probe P6): a photo stored landscape that the user turned to portrait
+/// (`photos.user_rotation`, clockwise, as the loupe draws it) is a portrait: written without
+/// waiting for a crop, the right way round — even after a sync remembered it as landscape.
+#[test]
+fn a_photo_the_user_turned_upright_is_written_upright() {
+    // (rotation, the stored top (red) lands on the right?) — clockwise: 90 puts it right.
+    for (degrees, red_right) in [(90, true), (270, false)] {
+        let rig = Rig::new("eo1-user-rotation");
+        let a = rig.photo("turned.jpg", &jpeg(1600, 900, 1, false));
+        rig.linked_album("Jul", &[a]);
+        assert_eq!(counts(&rig.sync()).need_crop, 1, "{degrees}°: landscape before the turn");
+        rig.with(|c| c.set_photo_rotation(a, degrees).unwrap());
+        let out = rig.sync();
+        let c = counts(&out);
+        assert_eq!((c.written, c.need_crop), (1, 0), "{degrees}°: {out:?}");
+        let files = rig.files("Jul");
+        let bytes = files.values().next().unwrap();
+        let seen = inspect(bytes);
+        assert!((seen.width as f64 * 16.0 / 9.0 - seen.height as f64).abs() <= 1.0, "{degrees}°: 9:16 {seen:?}");
+        assert_eq!(seen.orientation, Some(1), "{degrees}°");
+        let [left, right, ..] = sides(bytes);
+        let (red, blue) = if red_right { (right, left) } else { (left, right) };
+        assert!(is_red(red) && is_blue(blue), "{degrees}°: left {left:?}, right {right:?}");
+    }
+}
+
+/// The Set EO1 crop modal shows a turned photo the way the sync renders it: upright.
+#[test]
+fn the_crop_preview_of_a_turned_photo_is_upright() {
+    let rig = Rig::new("eo1-user-rotation-preview");
+    let a = rig.photo("turned.jpg", &jpeg(1600, 900, 1, false));
+    rig.with(|c| c.set_photo_rotation(a, 90).unwrap());
+    let preview = crop_preview(&rig.state, rig.identity(), a, &show_off_frame()).unwrap();
+    assert!((preview.aspect - 900.0 / 1600.0).abs() < 1e-6, "{}", preview.aspect);
+    let img = preview.image.to_rgb8();
+    let (w, h) = img.dimensions();
+    let (left, right) = (img.get_pixel(w / 8, h / 2).0, img.get_pixel(w * 7 / 8, h / 2).0);
+    assert!(is_red(right) && is_blue(left), "left {left:?}, right {right:?}");
+}
+
+/// A rotation change alone rewrites the photo's file once, under the same name; a resync
+/// after it writes nothing.
+#[test]
+fn a_rotation_change_rewrites_the_file_once_under_its_name() {
+    let rig = Rig::new("eo1-user-rotation-rewrite");
+    let a = rig.photo("tall.jpg", &jpeg(900, 1600, 1, false));
+    rig.linked_album("Jul", &[a]);
+    assert_eq!(counts(&rig.sync()).written, 1);
+    let before = rig.files("Jul");
+    let [.., top, bottom] = sides(before.values().next().unwrap());
+    assert!(is_red(top) && is_blue(bottom), "unturned: red on top, got {top:?} / {bottom:?}");
+
+    rig.with(|c| c.set_photo_rotation(a, 180).unwrap());
+    let turned = rig.sync();
+    let c = counts(&turned);
+    assert_eq!((c.written, c.removed), (1, 0), "{turned:?}");
+    let after = rig.files("Jul");
+    assert_eq!(after.keys().collect::<Vec<_>>(), before.keys().collect::<Vec<_>>(), "the same name");
+    let [.., top, bottom] = sides(after.values().next().unwrap());
+    assert!(is_blue(top) && is_red(bottom), "turned 180°: red at the bottom, got {top:?} / {bottom:?}");
+
+    let again = rig.sync();
+    let c = counts(&again);
+    assert_eq!((c.written, c.unchanged), (0, 1), "{again:?}");
+    assert_eq!(rig.files("Jul"), after, "nothing rewritten");
+}
+
+/// Review L2: before 6bb3a472 an edited version of a JPEG with an EXIF Orientation rendered
+/// in its stored frame, sideways, and that size was remembered (`eo1__frames`, under the
+/// edit's hash). The render format names the frame too, so a size remembered by an older
+/// render is not trusted: the photo is rendered again, found portrait, and written upright.
+#[test]
+fn a_frame_size_remembered_by_an_older_render_is_not_trusted() {
+    let rig = Rig::new("eo1-render-format");
+    let a = rig.photo("sideways.jpg", &jpeg(1600, 900, 6, false));
+    let edit = r#"{"tone":{"ev":0.0}}"#;
+    rig.with(|c| {
+        c.create_version_with(a, "Edit", edit, crate::catalog::NewVersion::Change).unwrap();
+        // What the render before 6bb3a472 recorded: the stored frame, under the edit's hash.
+        store::set_frame(c.conn(), a, chosen_version(c, a).unwrap().version_key, &sha_hex(&[edit]), (1600, 900)).unwrap();
+    });
+    rig.linked_album("Jul", &[a]);
+    let out = rig.sync();
+    let c = counts(&out);
+    assert_eq!((c.written, c.need_crop), (1, 0), "{out:?}");
+    let files = rig.files("Jul");
+    let [left, right, ..] = sides(files.values().next().unwrap());
+    assert!(is_red(right) && is_blue(left), "upright: red on the right, got {left:?} / {right:?}");
+}
+
+/// A 1600×900 JPEG whose stored left fifth is red and the rest blue.
+fn red_fifth_jpeg() -> Vec<u8> {
+    let img = image::RgbImage::from_fn(1600, 900, |x, _| if x < 320 { image::Rgb([220, 20, 20]) } else { image::Rgb([20, 20, 220]) });
+    let mut out = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgb8(img).write_to(&mut out, image::ImageFormat::Jpeg).unwrap();
+    out.into_inner()
+}
+
+/// The colour at the centre of a written file.
+fn centre(bytes: &[u8]) -> [u8; 3] {
+    let img = image::load_from_memory(bytes).unwrap().to_rgb8();
+    img.get_pixel(img.width() / 2, img.height() / 2).0
+}
+
+/// Review M1 (probe R1): a crop confirmed on the red fifth keeps showing the red after the
+/// user turns the photo 180° (the rectangle turns with the frame). At 90° or 270° the
+/// turned rectangle is landscape, which a 9:16 crop cannot show: the photo needs a crop
+/// again, and the file already on the share stays as it is — never silently another part
+/// of the picture. A crop confirmed on the turned frame is sent.
+#[test]
+fn a_confirmed_crop_turns_with_the_photo_or_asks_again() {
+    for degrees in [90, 180, 270] {
+        let rig = Rig::new("eo1-crop-turn");
+        let a = rig.photo("fifth.jpg", &red_fifth_jpeg());
+        let aspect = 1600.0 / 900.0;
+        let on_red = crop::fit(CropRect { x: 0.0, y: 0.0, w: 0.3, h: 1.0 }, aspect);
+        set_crop(&rig.state, rig.identity(), a, 0, on_red).unwrap();
+        rig.linked_album("Jul", &[a]);
+        assert_eq!(counts(&rig.sync()).written, 1);
+        let before = rig.files("Jul");
+        assert!(is_red(centre(before.values().next().unwrap())), "{degrees}°: the confirmed crop shows red");
+
+        rig.with(|c| c.set_photo_rotation(a, degrees).unwrap());
+        let out = rig.sync();
+        let c = counts(&out);
+        let after = rig.files("Jul");
+        assert_eq!(after.keys().collect::<Vec<_>>(), before.keys().collect::<Vec<_>>(), "{degrees}°: the same name");
+        let bytes = after.values().next().unwrap();
+        assert!(is_red(centre(bytes)), "{degrees}°: still the red the user chose, got {:?}", centre(bytes));
+        if degrees == 180 {
+            assert_eq!((c.written, c.need_crop), (1, 0), "{degrees}°: {out:?}");
+            assert_ne!(after, before, "{degrees}°: rewritten, turned");
+        } else {
+            assert_eq!((c.written, c.need_crop), (0, 1), "{degrees}°: {out:?}");
+            assert_eq!(after, before, "{degrees}°: the old file stays");
+            let listed = crop_candidates(&rig.state, rig.identity(), &[]).unwrap();
+            assert!(listed.iter().any(|l| l.photo_id == a && l.needs_look && !l.confirmed), "{degrees}°: listed: {listed:?}");
+            let preview = crop_preview(&rig.state, rig.identity(), a, &show_off_frame()).unwrap();
+            assert!(!preview.confirmed, "{degrees}°: the modal opens unconfirmed");
+            // Confirmed again, on the turned frame: sent, and a resync leaves it.
+            set_crop(&rig.state, rig.identity(), a, 0, preview.rect).unwrap();
+            let again = rig.sync();
+            assert_eq!((counts(&again).written, counts(&again).need_crop), (1, 0), "{degrees}°: {again:?}");
+            assert_eq!(counts(&rig.sync()).unchanged, 1, "{degrees}°: then unchanged");
+        }
+    }
+}
+
 // ── Faces ─────────────────────────────────────────────────────────────────────
 
 /// The default crop centres on tagged faces when the Faces module is on, and is centred when
@@ -937,6 +1102,13 @@ fn the_default_crop_centres_on_tagged_faces_only_with_the_faces_module_on() {
     rig.with(|c| c.set_setting("modules.enabled", "faces").unwrap());
     match plan(&rig) {
         CropPlan::Default { faces: Some((x, y)) } => assert!((x - 0.75).abs() < 1e-9 && (y - 0.25).abs() < 1e-9),
+        other => panic!("{other:?}"),
+    }
+    // Turned a quarter clockwise by the user, the frame turns and the faces with it: the
+    // stored box's centre (0.75, 0.25) lands at (1 − 0.25, 0.75).
+    rig.with(|c| c.set_photo_rotation(id, 90).unwrap());
+    match plan(&rig) {
+        CropPlan::Default { faces: Some((x, y)) } => assert!((x - 0.75).abs() < 1e-9 && (y - 0.75).abs() < 1e-9, "({x}, {y})"),
         other => panic!("{other:?}"),
     }
 }

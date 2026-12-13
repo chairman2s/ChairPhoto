@@ -11,7 +11,9 @@
 //!   empty is a write in progress: the file may or may not have reached its name, so the
 //!   next sync writes it again.
 //! - `eo1__crops` — the confirmed 9:16 crop per photo version (`version_key` 0 = the
-//!   original). A photo without a row gets the default crop when it is portrait, and waits
+//!   original), with the user rotation of the frame it was drawn on (`rotation`, degrees
+//!   clockwise; 0 for crops confirmed before it was stored, when the render ignored the
+//!   rotation). A photo without a row gets the default crop when it is portrait, and waits
 //!   ("needs a look") when it is square or landscape.
 //! - `eo1__frames` — the size each photo version renders at, keyed by a hash of its edit
 //!   record: what tells a later sync, without rendering again, that a landscape photo still
@@ -53,6 +55,7 @@ pub fn ensure_schema(conn: &Connection) -> rusqlite::Result<()> {
             version_key   INTEGER NOT NULL,
             x REAL NOT NULL, y REAL NOT NULL, w REAL NOT NULL, h REAL NOT NULL,
             updated_at    INTEGER NOT NULL,
+            rotation      INTEGER NOT NULL DEFAULT 0,
             PRIMARY KEY (photo_id, version_key)
         );
         CREATE TABLE IF NOT EXISTS eo1__frames (
@@ -64,7 +67,16 @@ pub fn ensure_schema(conn: &Connection) -> rusqlite::Result<()> {
             PRIMARY KEY (photo_id, version_key)
         );
         ",
-    )
+    )?;
+    // A table made before the crop's rotation was stored gains it, as 0: the frame those
+    // crops were drawn on was the unturned one.
+    let has_rotation = conn
+        .prepare("SELECT 1 FROM pragma_table_info('eo1__crops') WHERE name = 'rotation'")?
+        .exists([])?;
+    if !has_rotation {
+        conn.execute_batch("ALTER TABLE eo1__crops ADD COLUMN rotation INTEGER NOT NULL DEFAULT 0;")?;
+    }
+    Ok(())
 }
 
 fn now() -> i64 {
@@ -305,25 +317,34 @@ pub fn release_record(conn: &Connection, id: i64) -> rusqlite::Result<()> {
 
 // ── Crops ─────────────────────────────────────────────────────────────────────
 
+/// A confirmed crop: the rectangle, on the frame turned by `rotation` (the photo's user
+/// rotation when it was confirmed, degrees clockwise).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ConfirmedCrop {
+    pub rect: CropRect,
+    pub rotation: i64,
+}
+
 /// The confirmed crop of a photo version.
-pub fn crop(conn: &Connection, photo_id: i64, version_key: i64) -> rusqlite::Result<Option<CropRect>> {
+pub fn crop(conn: &Connection, photo_id: i64, version_key: i64) -> rusqlite::Result<Option<ConfirmedCrop>> {
     ensure_schema(conn)?;
     conn.query_row(
-        "SELECT x, y, w, h FROM eo1__crops WHERE photo_id = ?1 AND version_key = ?2",
+        "SELECT x, y, w, h, rotation FROM eo1__crops WHERE photo_id = ?1 AND version_key = ?2",
         params![photo_id, version_key],
-        |r| Ok(CropRect { x: r.get(0)?, y: r.get(1)?, w: r.get(2)?, h: r.get(3)? }),
+        |r| Ok(ConfirmedCrop { rect: CropRect { x: r.get(0)?, y: r.get(1)?, w: r.get(2)?, h: r.get(3)? }, rotation: r.get(4)? }),
     )
     .optional()
 }
 
-/// Confirm a crop for a photo version.
-pub fn set_crop(conn: &Connection, photo_id: i64, version_key: i64, rect: CropRect) -> rusqlite::Result<()> {
+/// Confirm a crop for a photo version, drawn on its frame turned by `rotation`.
+pub fn set_crop(conn: &Connection, photo_id: i64, version_key: i64, rect: CropRect, rotation: i64) -> rusqlite::Result<()> {
     ensure_schema(conn)?;
     conn.execute(
-        "INSERT INTO eo1__crops (photo_id, version_key, x, y, w, h, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+        "INSERT INTO eo1__crops (photo_id, version_key, x, y, w, h, updated_at, rotation) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
          ON CONFLICT (photo_id, version_key) DO UPDATE SET
-            x = excluded.x, y = excluded.y, w = excluded.w, h = excluded.h, updated_at = excluded.updated_at",
-        params![photo_id, version_key, rect.x, rect.y, rect.w, rect.h, now()],
+            x = excluded.x, y = excluded.y, w = excluded.w, h = excluded.h, updated_at = excluded.updated_at,
+            rotation = excluded.rotation",
+        params![photo_id, version_key, rect.x, rect.y, rect.w, rect.h, now(), rotation.rem_euclid(360)],
     )?;
     Ok(())
 }
@@ -366,6 +387,29 @@ mod tests {
         c
     }
 
+    /// A crops table made before the crop's rotation was stored gains the column, its rows
+    /// reading as confirmed on the unturned frame.
+    #[test]
+    fn an_old_crops_table_gains_the_rotation_as_0() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(
+            "CREATE TABLE photos (id INTEGER PRIMARY KEY);
+             INSERT INTO photos (id) VALUES (5);
+             CREATE TABLE eo1__crops (
+                 photo_id INTEGER NOT NULL REFERENCES photos(id) ON DELETE CASCADE,
+                 version_key INTEGER NOT NULL,
+                 x REAL NOT NULL, y REAL NOT NULL, w REAL NOT NULL, h REAL NOT NULL,
+                 updated_at INTEGER NOT NULL,
+                 PRIMARY KEY (photo_id, version_key));
+             INSERT INTO eo1__crops VALUES (5, 0, 0.1, 0.0, 0.375, 1.0, 0);",
+        )
+        .unwrap();
+        ensure_schema(&c).unwrap();
+        ensure_schema(&c).unwrap();
+        let rect = CropRect { x: 0.1, y: 0.0, w: 0.375, h: 1.0 };
+        assert_eq!(crop(&c, 5, 0).unwrap(), Some(ConfirmedCrop { rect, rotation: 0 }));
+    }
+
     #[test]
     fn one_link_per_source_and_per_eo1_album() {
         let c = conn();
@@ -403,8 +447,8 @@ mod tests {
         c.execute("INSERT INTO photos (id) VALUES (5)", []).unwrap();
         assert_eq!(crop(&c, 5, 0).unwrap(), None);
         let rect = CropRect { x: 0.1, y: 0.0, w: 0.375, h: 1.0 };
-        set_crop(&c, 5, 0, rect).unwrap();
-        assert_eq!(crop(&c, 5, 0).unwrap(), Some(rect));
+        set_crop(&c, 5, 0, rect, -90).unwrap();
+        assert_eq!(crop(&c, 5, 0).unwrap(), Some(ConfirmedCrop { rect, rotation: 270 }));
         assert_eq!(crop(&c, 5, 1).unwrap(), None, "per version");
         set_frame(&c, 5, 0, "e1", (6000, 4000)).unwrap();
         assert_eq!(frame(&c, 5, 0, "e1").unwrap(), Some((6000, 4000)));

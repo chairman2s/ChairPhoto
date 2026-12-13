@@ -174,6 +174,31 @@ pub fn faces_centre(boxes: &[(f64, f64, f64, f64)]) -> Option<(f64, f64)> {
     Some((((left + right) / 2.0).clamp(0.0, 1.0), ((top + bottom) / 2.0).clamp(0.0, 1.0)))
 }
 
+/// A normalized point on a frame, where it lands once the frame is turned `degrees`
+/// clockwise (the user rotation, as `thumbnails::rotate_image` turns pixels): at 90, `(x, y)`
+/// lands at `(1 − y, x)`. Anything but 90/180/270 (after normalising) is no turn.
+pub fn turned(point: (f64, f64), degrees: i64) -> (f64, f64) {
+    let (x, y) = point;
+    match degrees.rem_euclid(360) {
+        90 => (1.0 - y, x),
+        180 => (1.0 - x, 1.0 - y),
+        270 => (y, 1.0 - x),
+        _ => point,
+    }
+}
+
+/// A rectangle on a frame, where it lands once the frame is turned `degrees` clockwise: the
+/// same pixels, as [`turned`] carries each point. At 90 or 270 its width and height swap.
+pub fn turned_rect(r: CropRect, degrees: i64) -> CropRect {
+    let CropRect { x, y, w, h } = r;
+    match degrees.rem_euclid(360) {
+        90 => CropRect { x: 1.0 - y - h, y: x, w: h, h: w },
+        180 => CropRect { x: 1.0 - x - w, y: 1.0 - y - h, w, h },
+        270 => CropRect { x: y, y: 1.0 - x - w, w: h, h: w },
+        _ => r,
+    }
+}
+
 /// A point on the original's display frame (where face boxes live), carried onto the frame
 /// of a version whose record is `edit_json`. Only a plain crop is followed: a record that
 /// straightens or corrects perspective moves points in ways this does not model, so it
@@ -298,5 +323,53 @@ mod tests {
         assert_eq!(through_version_crop((0.25, 0.5), Some(crop)), None, "cut away");
         assert_eq!(through_version_crop((0.5, 0.5), Some(r#"{"straighten":2}"#)), None);
         assert_eq!(through_version_crop((0.5, 0.5), Some(r#"{"tone":{"ev":1}}"#)), Some((0.5, 0.5)));
+    }
+
+    // --- the user rotation --------------------------------------------------------------
+
+    fn close(a: (f64, f64), b: (f64, f64)) -> bool {
+        (a.0 - b.0).abs() < 1e-12 && (a.1 - b.1).abs() < 1e-12
+    }
+
+    /// A point near the top-left corner, off both diagonals, so a flip, a transpose or the
+    /// wrong direction lands it elsewhere. Clockwise, as `thumbnails::rotate_image` turns
+    /// pixels: the top-left corner goes to the top right, then bottom right, then bottom left.
+    #[test]
+    fn a_point_turns_clockwise_with_the_frame() {
+        let p = (0.2, 0.1);
+        for (degrees, want) in [(0, p), (90, (0.9, 0.2)), (180, (0.8, 0.9)), (270, (0.1, 0.8)), (360, p), (-90, (0.1, 0.8)), (45, p)] {
+            let got = turned(p, degrees);
+            assert!(close(got, want), "{degrees}°: {got:?}, want {want:?}");
+        }
+    }
+
+    /// A rectangle turns as its corners do: the same part of the picture.
+    #[test]
+    fn a_rectangle_turns_as_its_corners_do() {
+        let r = CropRect { x: 0.1, y: 0.2, w: 0.3, h: 0.5 };
+        for degrees in [0, 90, 180, 270] {
+            let t = turned_rect(r, degrees);
+            let corners = [(r.x, r.y), (r.x + r.w, r.y), (r.x, r.y + r.h), (r.x + r.w, r.y + r.h)].map(|p| turned(p, degrees));
+            let (min_x, min_y) = corners.iter().fold((f64::MAX, f64::MAX), |(a, b), p| (a.min(p.0), b.min(p.1)));
+            let (max_x, max_y) = corners.iter().fold((f64::MIN, f64::MIN), |(a, b), p| (a.max(p.0), b.max(p.1)));
+            assert!(close((t.x, t.y), (min_x, min_y)) && close((t.x + t.w, t.y + t.h), (max_x, max_y)), "{degrees}°: {t:?}");
+        }
+    }
+
+    /// The point turns exactly as the pixel under it does in `thumbnails::rotate_image`.
+    #[test]
+    fn a_point_turns_as_the_pixels_do() {
+        let (w, h) = (10u32, 6u32);
+        let (px, py) = (2u32, 1u32);
+        let img = image::DynamicImage::ImageLuma8(image::GrayImage::from_fn(w, h, |x, y| image::Luma([if (x, y) == (px, py) { 255 } else { 0 }])));
+        for degrees in [90, 180, 270] {
+            let out = crate::thumbnails::rotate_image(img.clone(), degrees).to_luma8();
+            let (ox, oy) = out.enumerate_pixels().find(|(_, _, p)| p.0[0] == 255).map(|(x, y, _)| (x, y)).unwrap();
+            // Pixel centres, normalized.
+            let centre = |x: u32, y: u32, w: u32, h: u32| ((x as f64 + 0.5) / w as f64, (y as f64 + 0.5) / h as f64);
+            let want = centre(ox, oy, out.width(), out.height());
+            let got = turned(centre(px, py, w, h), degrees);
+            assert!(close(got, want), "{degrees}°: {got:?}, want {want:?}");
+        }
     }
 }

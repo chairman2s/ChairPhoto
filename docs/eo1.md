@@ -82,9 +82,9 @@ leftovers only; the in-progress record makes the next sync write that file again
    there instead of writing onto the mount point or dropping the records of files still on
    the share. Writes into an album folder that already exists are not re-checked.
 2. A photo whose file is missing or whose render inputs changed is rewritten. The inputs
-   are the chosen version and its edit, the crop, long edge, quality, title, caption,
-   capture date and the file name. An edit, crop or cover-version change rewrites the file
-   under the same name. A title or capture-date change gives a new name: the new file is
+   are the chosen version and its edit, the user's rotation, the crop, long edge, quality,
+   title, caption, capture date and the file name. An edit, rotation, crop or cover-version
+   change rewrites the file under the same name. A title or capture-date change gives a new name: the new file is
    written, then the old one deleted.
    Until the new file is written (its original offline, a render failure, a crop still
    needed) the old one stays.
@@ -116,8 +116,10 @@ The server rejects anything that is not exactly 9:16, so every file is:
   `dc:title`) and the caption (EXIF `ImageDescription`, XMP `dc:description`), and nothing
   else: no GPS, no maker notes, no other metadata.
 
-The pixels come from the same render as Show-off export (`export::decode_export_source`):
-the version's edit applied, upright. They are taken as sRGB.
+The pixels come from the same render as Show-off export (`export::render_export_image`):
+the version's edit applied on the EXIF-oriented frame, then turned by the user's rotation
+(`photos.user_rotation`, as the loupe and grid draw it), so a photo stored landscape that
+the user turned upright is a portrait. They are taken as sRGB.
 
 ## The crop
 
@@ -129,12 +131,17 @@ the version's edit applied, upright. They are taken as sRGB.
 
 "Tagged faces" are face rows with a person and not ignored; the slice centres on their
 union box, mapped through the version's plain crop (a straightened or perspective-corrected
-version falls back to centred). With the Faces module disabled in this catalog, or `faces`
+version falls back to centred), then turned by the user's rotation. With the Faces module disabled in this catalog, or `faces`
 compiled out, the default is centred.
 
 A confirmed crop is stored per photo version (`eo1__crops`) as a rectangle normalised to
-the rendered frame, and refit if the frame's aspect changes. `eo1__frames` remembers each
-version's rendered size per edit, so a sync knows a photo needs a look without rendering
+the rendered frame, with the user's rotation it was drawn at, and refit if the frame's
+aspect changes. After the user turns the photo, the rectangle turns with the frame and
+still shows the same part of the picture: at 180° it does. At 90° or 270° the turned
+rectangle is landscape, which a 9:16 crop cannot show, so the photo needs a crop again
+(listed by the modal, which opens centred) and the file already written stays until one
+is confirmed. `eo1__frames` remembers each
+version's rendered size per edit, rotation and render format, so a sync knows a photo needs a look without rendering
 it again, and the modal can list it.
 
 **Set EO1 crop…** lists the selection, then every linked album's photos that need a look.

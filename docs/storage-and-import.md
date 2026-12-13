@@ -1293,8 +1293,9 @@ reconstruct which batch each photo belongs to from the sidecar alone.
 
 `export::export_photos` resolves each photo's best original via the resolver
 and writes to a destination folder by preset — **Hand-off** (RAW + its XMP sidecar) and
-**Show off** (JPEG, currently the embedded full-size preview; edited-JPEG rendering
-awaits the editor module). Unreachable originals are counted and reported ("N skipped —
+**Show off** (JPEG: the selected version rendered at full resolution, or the embedded
+full-size preview when unedited, turned by the user's rotation; docs/editing.md "Edited
+export"). Unreachable originals are counted and reported ("N skipped —
 connect the NAS"), never silently dropped. Destination collisions get a " (n)" suffix
 (the sidecar stays paired). File I/O runs off the UI thread. *Full bundle* (RAW +
 previews + catalog metadata) is the merge format; per-language /

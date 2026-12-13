@@ -1,10 +1,10 @@
 //! The EO1 render: a photo version as an upright, exactly 9:16 sRGB JPEG (docs/eo1.md
 //! "Export format").
 //!
-//! The pixels come from the Show-off export path (`export::decode_export_source`, what
+//! The pixels come from the Show-off export path (`export::render_export_image`, what
 //! `ExportPreset::ShowOff` renders): the chosen version from the full-resolution source with
-//! its edits, or the embedded full-size preview for the unedited original — already upright
-//! either way. This module only crops that frame to the EO1 crop, scales it down to the long
+//! its edits, or the embedded full-size preview for the unedited original, on the
+//! EXIF-oriented frame and turned by the user rotation — already upright either way. This module only crops that frame to the EO1 crop, scales it down to the long
 //! edge (never up), and encodes it:
 //!
 //! - 4:2:0 JPEG at the chosen quality, with the sRGB ICC profile embedded;

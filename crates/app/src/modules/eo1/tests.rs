@@ -5,8 +5,9 @@
 //! ids, with and without `catalog:switched` delivered.
 
 use super::state::{Eo1Backend, Eo1State};
+use super::crop::CropDialog;
 use super::views::SendDialog;
-use super::{EO1_ID, LINK_ACTION, SEND_ACTION, SYNC_ACTION};
+use super::{CROP_ACTION, EO1_ID, LINK_ACTION, SEND_ACTION, SYNC_ACTION};
 use crate::modules::ModuleRegistry;
 use crate::storage::Runner;
 use crate::tests::{colliding_catalog, core_switch, deliver_switch, start, App, TempDir};
@@ -15,6 +16,7 @@ use chairphoto_core::app::{CoreEvent, Eo1Progress, EventSink as _};
 use chairphoto_core::catalog::Catalog;
 use chairphoto_core::eo1::store::Source;
 use gpui_kit::component::input::InputState;
+use gpui_kit::component::WindowExt as _;
 use gpui_kit::{AppContext as _, Entity, TestAppContext};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -42,12 +44,12 @@ fn step(cx: &mut TestAppContext) -> usize {
     ran
 }
 
-/// A portrait 9:16 frame for every photo, without decoding the (fake) original, counting
-/// the renders.
-fn backend(renders: Arc<AtomicUsize>, rescans: Arc<AtomicUsize>) -> Eo1Backend {
+/// A `size` frame for every photo, without decoding the (fake) original, counting the
+/// renders.
+fn backend(size: (u32, u32), renders: Arc<AtomicUsize>, rescans: Arc<AtomicUsize>) -> Eo1Backend {
     let frames: FrameRenderer = Arc::new(move |_| {
         renders.fetch_add(1, Ordering::SeqCst);
-        Ok(image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(1080, 1920, image::Rgb([90, 120, 200]))))
+        Ok(image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(size.0, size.1, image::Rgb([90, 120, 200]))))
     });
     Eo1Backend {
         frames,
@@ -70,8 +72,14 @@ struct Rig {
 
 impl Rig {
     /// A catalog with `n` photos (files exist) in an album "Christmas", the EO1 folder set
-    /// to a temp share, every photo selected, and the module's state over it.
+    /// to a temp share, every photo selected, and the module's state over it; every photo
+    /// renders as a 9:16 portrait.
     fn new(tag: &str, n: usize, cx: &mut TestAppContext) -> Rig {
+        Rig::sized(tag, n, (1080, 1920), cx)
+    }
+
+    /// [`Rig::new`], every photo rendering `size`.
+    fn sized(tag: &str, n: usize, size: (u32, u32), cx: &mut TestAppContext) -> Rig {
         let dir = TempDir::new(tag);
         let app = start(cx);
         let db = dir.0.join("photos.chairphoto");
@@ -100,7 +108,7 @@ impl Rig {
         });
         let renders = Arc::new(AtomicUsize::new(0));
         let rescans = Arc::new(AtomicUsize::new(0));
-        let be = backend(renders.clone(), rescans);
+        let be = backend(size, renders.clone(), rescans);
         let (state_app, model, shell) = (app.state.clone(), app.wired.model.clone(), app.wired.shell.clone());
         let state = cx.new(|cx| Eo1State::new(state_app, be, model, shell, cx));
         work(cx);
@@ -136,7 +144,7 @@ impl Rig {
 
 // ── The module ────────────────────────────────────────────────────────────────
 
-/// More ⋯ → Modules → EO1 frame lists the three actions, and the module has a Preferences
+/// More ⋯ → Modules → EO1 frame lists the four actions, and the module has a Preferences
 /// tab; its settings share the backend's `eo1.*` keys.
 #[gpui_kit::test]
 fn the_module_contributes_its_actions_and_a_preferences_tab(cx: &mut TestAppContext) {
@@ -152,6 +160,7 @@ fn the_module_contributes_its_actions_and_a_preferences_tab(cx: &mut TestAppCont
             (LINK_ACTION.to_string(), "Link album to EO1…".to_string()),
             (SYNC_ACTION.to_string(), "Sync EO1 albums now".to_string()),
             (SEND_ACTION.to_string(), "Send selection to EO1…".to_string()),
+            (CROP_ACTION.to_string(), "Set EO1 crop…".to_string()),
         ]
     );
     let panels = app.wired.modules.read_with(cx, |r, _| r.settings_panels(EO1_ID));
@@ -262,6 +271,92 @@ fn send_selection_writes_the_selection_unlinked(cx: &mut TestAppContext) {
         .query_row("SELECT COUNT(*) FROM eo1__files WHERE link_id IS NULL", [], |r| r.get(0))
         .unwrap();
     assert_eq!(unlinked, 2);
+}
+
+// ── Set EO1 crop ──────────────────────────────────────────────────────────────
+
+/// Open "Set EO1 crop…" over the current selection.
+fn open_crop(rig: &Rig, cx: &mut TestAppContext) -> Entity<CropDialog> {
+    let view = cx
+        .update_window(rig.app.window(), |_, window, cx| {
+            let view = cx.new(|cx| CropDialog::new(rig.state.clone(), window, cx));
+            crate::modules::dialog::open("Set EO1 crop", 720., true, view.clone(), window, cx);
+            view
+        })
+        .unwrap();
+    work(cx);
+    view
+}
+
+fn has_dialog(rig: &Rig, cx: &mut TestAppContext) -> bool {
+    cx.update_window(rig.app.window(), |_, window, cx| window.has_active_dialog(cx)).unwrap()
+}
+
+/// Landscape photos wait for a crop; the modal lists the selection and the album's photos
+/// that need a look, shows the first on a 9:16 frame a drag moves, and Confirm makes the next
+/// sync send it.
+#[gpui_kit::test]
+fn the_crop_modal_lists_the_photos_that_need_a_look_and_confirm_sends_one(cx: &mut TestAppContext) {
+    let rig = Rig::sized("eo1-crop", 2, (1600, 900), cx);
+    rig.link(cx).unwrap();
+    assert!(rig.files("Christmas").is_empty());
+    assert_eq!(rig.status(cx), "EO1: Christmas — 2 need a crop");
+    rig.app.wired.shell.update(cx, |s, cx| {
+        s.library.select(rig.ids[1], Default::default());
+        cx.notify();
+    });
+    let view = open_crop(&rig, cx);
+    view.read_with(cx, |d, _| {
+        let listed: Vec<(i64, bool)> = d.candidates.as_ref().unwrap().iter().map(|c| (c.photo_id, c.needs_look)).collect();
+        assert_eq!(listed, [(rig.ids[1], true), (rig.ids[0], true)], "the selection first");
+        let p = d.preview.as_ref().expect("the first photo on the stage");
+        assert_eq!(p.photo_id, rig.ids[1]);
+        assert!((p.frame.aspect - 16.0 / 9.0).abs() < 1e-9);
+        assert!((p.frame.rect.w * p.frame.aspect / p.frame.rect.h - 0.5625).abs() < 1e-9, "a 9:16 frame");
+    });
+    let centred = view.read_with(cx, |d, _| d.preview.as_ref().unwrap().frame.rect);
+    view.update(cx, |d, cx| d.drag_by(10_000.0, 0.0, cx));
+    let moved = view.read_with(cx, |d, _| d.preview.as_ref().unwrap().frame.rect);
+    assert!(moved.x > centred.x && (moved.x + moved.w - 1.0).abs() < 1e-9, "dragged to the right edge: {moved:?}");
+    view.update(cx, |d, cx| d.confirm(cx));
+    work(cx);
+    assert_eq!(rig.status(cx), "EO1 crop saved: the next sync sends it");
+    view.read_with(cx, |d, _| assert!(d.candidates.as_ref().unwrap()[0].confirmed));
+    let stored = chairphoto_core::eo1::store::crop(rig.app.state.catalog.lock().unwrap().as_ref().unwrap().conn(), rig.ids[1], 0).unwrap();
+    assert_eq!(stored, Some(moved), "the frame as dragged is the crop");
+
+    rig.state.update(cx, |s, cx| s.sync_all(cx));
+    work(cx);
+    // A 9:16 slice of a 900 px tall frame is below 1080×1920: written, and called soft.
+    assert_eq!(rig.status(cx), "EO1: Christmas — 1 written, 1 needs a crop, 1 soft on the frame");
+    assert_eq!(rig.files("Christmas").len(), 1);
+}
+
+/// A switch to a catalog with colliding ids before `catalog:switched` arrives: Confirm fails
+/// closed (the other catalog's photo gets no crop); delivered, the dialog closes.
+#[gpui_kit::test]
+fn the_crop_modal_fails_closed_on_a_switch_and_closes_when_it_is_delivered(cx: &mut TestAppContext) {
+    let rig = Rig::sized("eo1-crop-switch", 1, (1600, 900), cx);
+    let view = open_crop(&rig, cx);
+    assert!(view.read_with(cx, |d, _| d.preview.is_some()));
+    let (other, other_ids) = colliding_catalog(&rig.dir, "other", 1);
+    assert_eq!(other_ids, rig.ids);
+    core_switch(&rig.app, other);
+    view.update(cx, |d, cx| d.confirm(cx));
+    work(cx);
+    view.read_with(cx, |d, _| assert_eq!(d.error.as_deref(), Some(chairphoto_core::app::CATALOG_CHANGED)));
+    let stored: i64 = rig.app.state.catalog.lock().unwrap().as_ref().unwrap().conn()
+        .query_row("SELECT COUNT(*) FROM sqlite_master WHERE name = 'eo1__crops'", [], |r| r.get(0))
+        .unwrap();
+    if stored > 0 {
+        let crops: i64 = rig.app.state.catalog.lock().unwrap().as_ref().unwrap().conn()
+            .query_row("SELECT COUNT(*) FROM eo1__crops", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(crops, 0);
+    }
+    assert!(has_dialog(&rig, cx));
+    deliver_switch(&rig.app, cx);
+    assert!(!has_dialog(&rig, cx));
 }
 
 // ── Preferences ───────────────────────────────────────────────────────────────

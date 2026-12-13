@@ -216,6 +216,101 @@ pub fn set_crop(state: &AppState, expected: CatalogIdentity, photo_id: i64, vers
     super::with_catalog_as(state, expected, |c| Ok(store::set_crop(c.conn(), photo_id, version_key, rect)?))
 }
 
+// ── The Set EO1 crop modal ────────────────────────────────────────────────────
+
+/// One photo the Set EO1 crop modal offers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CropCandidate {
+    pub photo_id: i64,
+    /// The chosen version the crop is for (0 = the original).
+    pub version_key: i64,
+    /// The original's file name, for the list.
+    pub name: String,
+    /// A linked album's photo a sync found square or landscape, with no crop confirmed: it
+    /// is not sent until one is.
+    pub needs_look: bool,
+    /// A crop is confirmed for this version.
+    pub confirmed: bool,
+}
+
+/// What the modal edits: the version's frame, downscaled, and the crop on it.
+pub struct CropPreview {
+    pub photo_id: i64,
+    pub version_key: i64,
+    /// The rendered frame (the sync's own render), at most [`PREVIEW_EDGE`] on its long edge.
+    pub image: DynamicImage,
+    /// The full frame's width / height.
+    pub aspect: f64,
+    /// The confirmed crop (refit to this frame), or the default the sync would use.
+    pub rect: CropRect,
+    pub confirmed: bool,
+}
+
+/// The modal's preview's long edge.
+pub const PREVIEW_EDGE: u32 = 1200;
+
+/// The modal's list: the `selection` first, then every linked album's photos that need a
+/// look, in the catalog the caller read them from. Blocking (catalog lock).
+pub fn crop_candidates(state: &AppState, expected: CatalogIdentity, selection: &[i64]) -> Result<Vec<CropCandidate>, String> {
+    super::with_catalog_as(state, expected, |c| {
+        let mut ids: Vec<i64> = selection.to_vec();
+        let mut linked = Vec::new();
+        for link in store::links(c.conn())? {
+            linked.extend(source_photos(c, link.source)?.unwrap_or_default());
+        }
+        let selected = ids.len();
+        for id in linked {
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+        let mut out = Vec::new();
+        for (i, id) in ids.into_iter().enumerate() {
+            let Ok(photo) = c.get_photo(id) else { continue };
+            let chosen = chosen_version(c, id)?;
+            let confirmed = store::crop(c.conn(), id, chosen.version_key)?.is_some();
+            let frame = store::frame(c.conn(), id, chosen.version_key, &chosen.edit_hash)?;
+            let needs_look = !confirmed && frame.is_some_and(|(w, h)| h > 0 && crop::shape(w as f64 / h as f64) == Shape::NeedsLook);
+            if i >= selected && !needs_look {
+                continue;
+            }
+            let name = Path::new(&photo.path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            out.push(CropCandidate { photo_id: id, version_key: chosen.version_key, name, needs_look, confirmed });
+        }
+        Ok(out)
+    })
+}
+
+/// Render `photo_id`'s chosen version for the modal (as the sync renders it) and remember its
+/// size, so the next sync knows its shape without rendering it again. Blocking (catalog lock,
+/// then the render outside it).
+pub fn crop_preview(state: &AppState, expected: CatalogIdentity, photo_id: i64, render: &FrameRenderer) -> Result<CropPreview, String> {
+    let (chosen, item, plan, video) = super::with_catalog_as(state, expected, |c| {
+        let photo = c.get_photo(photo_id)?;
+        let chosen = chosen_version(c, photo_id)?;
+        let item = crate::export::resolve_originals(c, &[photo_id], &[], chosen.version).items.into_iter().next();
+        let plan = crop_plan(c, photo_id, chosen.version_key, chosen.edit_json.as_deref(), faces_enabled(c))?;
+        Ok((chosen, item, plan, crate::scanner::is_video(Path::new(&photo.path))))
+    })?;
+    if video {
+        return Err("A video is not sent to the EO1 frame.".into());
+    }
+    let item = item.ok_or("The photo's file is offline.")?;
+    let frame = render(&item)?;
+    let (w, h) = frame.dimensions();
+    if w == 0 || h == 0 {
+        return Err("The photo rendered empty.".into());
+    }
+    super::with_catalog_as(state, expected, |c| Ok(store::set_frame(c.conn(), photo_id, chosen.version_key, &chosen.edit_hash, (w, h))?))?;
+    let aspect = w as f64 / h as f64;
+    let (rect, confirmed) = match plan {
+        CropPlan::Confirmed(r) => (crop::fit(r, aspect), true),
+        CropPlan::Default { faces } => (crop::default_crop(aspect, faces), false),
+    };
+    let image = if w.max(h) > PREVIEW_EDGE { frame.thumbnail(PREVIEW_EDGE, PREVIEW_EDGE) } else { frame };
+    Ok(CropPreview { photo_id, version_key: chosen.version_key, image, aspect, rect, confirmed })
+}
+
 // ── The sync job ──────────────────────────────────────────────────────────────
 
 /// What a run writes.
@@ -378,6 +473,36 @@ fn tagged_faces(_: &Catalog, _: i64) -> Vec<(f64, f64, f64, f64)> {
     Vec::new()
 }
 
+/// A photo's chosen version (its cover; none = the original) and what identifies its look.
+struct ChosenVersion {
+    version: Option<i64>,
+    version_key: i64,
+    edit_json: Option<String>,
+    /// Over the version's edit: a changed edit renders a new frame.
+    edit_hash: String,
+}
+
+fn chosen_version(catalog: &Catalog, photo_id: i64) -> crate::catalog::Result<ChosenVersion> {
+    let version = catalog.cover_of(photo_id)?.map(|(id, _, _)| id);
+    let edit_json = match version {
+        Some(v) => catalog.get_version(v)?.map(|v| v.edit_json),
+        None => None,
+    };
+    let edit_hash = sha_hex(&[edit_json.as_deref().unwrap_or("")]);
+    Ok(ChosenVersion { version, version_key: naming::version_key(version), edit_json, edit_hash })
+}
+
+/// The confirmed crop, else the default (centred on the tagged faces when `faces`).
+fn crop_plan(catalog: &Catalog, photo_id: i64, version_key: i64, edit_json: Option<&str>, faces: bool) -> crate::catalog::Result<CropPlan> {
+    Ok(match store::crop(catalog.conn(), photo_id, version_key)? {
+        Some(rect) => CropPlan::Confirmed(rect),
+        None => {
+            let centre = if faces { crop::faces_centre(&tagged_faces(catalog, photo_id)) } else { None };
+            CropPlan::Default { faces: centre.and_then(|c| crop::through_version_crop(c, edit_json)) }
+        }
+    })
+}
+
 /// Plan one photo for `eo1_album` (under the claim's lock).
 fn plan_photo(
     catalog: &Catalog,
@@ -387,26 +512,14 @@ fn plan_photo(
     faces: bool,
 ) -> crate::catalog::Result<PlannedPhoto> {
     let photo = catalog.get_photo(photo_id)?;
-    let version = catalog.cover_of(photo_id)?.map(|(id, _, _)| id);
-    let version_key = naming::version_key(version);
+    let ChosenVersion { version, version_key, edit_json, edit_hash } = chosen_version(catalog, photo_id)?;
     let resolved = crate::export::resolve_originals(catalog, &[photo_id], &[], version);
     let item = resolved.items.into_iter().next();
-    let edit_json = match version {
-        Some(v) => catalog.get_version(v)?.map(|v| v.edit_json),
-        None => None,
-    };
-    let edit_hash = sha_hex(&[edit_json.as_deref().unwrap_or("")]);
     let iptc = catalog.get_iptc(photo_id).unwrap_or_default();
     let meta = Eo1Meta { capture_time: photo.capture_time.clone(), title: iptc.title.clone(), caption: iptc.description.clone() };
     let stem = Path::new(&photo.path).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     let file_name = naming::file_name(photo.capture_time.as_deref(), &iptc.title, &stem, photo_id, version_key);
-    let crop_plan = match store::crop(catalog.conn(), photo_id, version_key)? {
-        Some(rect) => CropPlan::Confirmed(rect),
-        None => {
-            let centre = if faces { crop::faces_centre(&tagged_faces(catalog, photo_id)) } else { None };
-            CropPlan::Default { faces: centre.and_then(|c| crop::through_version_crop(c, edit_json.as_deref())) }
-        }
-    };
+    let crop_plan = crop_plan(catalog, photo_id, version_key, edit_json.as_deref(), faces)?;
     let crop_text = match crop_plan {
         CropPlan::Confirmed(r) => format!("confirmed {:.5} {:.5} {:.5} {:.5}", r.x, r.y, r.w, r.h),
         CropPlan::Default { faces: Some((x, y)) } => format!("default {x:.4} {y:.4}"),

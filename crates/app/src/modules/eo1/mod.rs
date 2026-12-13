@@ -6,13 +6,14 @@
 //! - A Preferences tab ([`views::Eo1Settings`]): the EO1 folder, the server address, long
 //!   edge, JPEG quality, and the linked albums with their last sync and Unlink.
 //! - Four actions under More ⋯ → Modules → EO1 frame: Link album to EO1…, Sync EO1 albums
-//!   now, Send selection to EO1….
+//!   now, Send selection to EO1…, and Set EO1 crop… ([`crop::CropDialog`]).
 //! - [`state::Eo1State`] runs the sync as core's cancellable job on the storage worker, with
 //!   progress and the summary on the status line.
 //!
 //! No automatic sync: every run is one of the actions. The only network call is the server's
 //! rescan, and only when a server address is set.
 
+pub mod crop;
 pub mod state;
 pub mod views;
 
@@ -28,6 +29,7 @@ pub const EO1_ID: &str = "eo1";
 pub const LINK_ACTION: &str = "eo1-link";
 pub const SYNC_ACTION: &str = "eo1-sync";
 pub const SEND_ACTION: &str = "eo1-send";
+pub const CROP_ACTION: &str = "eo1-crop";
 
 #[derive(Default)]
 pub struct Eo1Module {
@@ -71,7 +73,7 @@ impl ModuleInstance for Eo1Instance {
     fn contributions(&self) -> Contributions {
         let state = self.state.clone();
         let settings = view_factory(move |window, cx| views::Eo1Settings::new(state.clone(), window, cx));
-        let (link, sync, send) = (self.state.clone(), self.state.clone(), self.state.clone());
+        let (link, sync, send, crop) = (self.state.clone(), self.state.clone(), self.state.clone(), self.state.clone());
         Contributions {
             settings: vec![SettingsPanel { id: "eo1-settings".into(), view: settings }],
             actions: vec![
@@ -94,6 +96,14 @@ impl ModuleInstance for Eo1Instance {
                     kind: ActionKind::Run(Rc::new(move |window: &mut Window, cx: &mut App| {
                         let view = cx.new(|cx| views::SendDialog::new(send.clone(), window, cx));
                         open_dialog("Send selection to EO1", 520., view, window, cx);
+                    })),
+                },
+                ModuleAction {
+                    id: CROP_ACTION.into(),
+                    label: "Set EO1 crop…".into(),
+                    kind: ActionKind::Run(Rc::new(move |window: &mut Window, cx: &mut App| {
+                        let view = cx.new(|cx| crop::CropDialog::new(crop.clone(), window, cx));
+                        open_dialog("Set EO1 crop", 720., view, window, cx);
                     })),
                 },
             ],

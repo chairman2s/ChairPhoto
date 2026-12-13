@@ -357,6 +357,77 @@ fn a_cancel_halfway_stops_before_the_next_photo_and_the_next_sync_finishes_it() 
     assert!(rig.files("Jul").keys().all(|n| n.ends_with(".jpg")));
 }
 
+// ── The Set EO1 crop modal ────────────────────────────────────────────────────
+
+/// The modal lists the selection, then the linked albums' photos a sync found needing a
+/// look; a confirmed crop drops a photo from "needs a look" and the next sync sends it.
+#[test]
+fn the_crop_modal_lists_the_selection_and_the_photos_that_need_a_look() {
+    let rig = Rig::new("eo1-crop-list");
+    let tall = rig.photo("tall.jpg", &jpeg(900, 1600, 1, false));
+    let wide = rig.photo("wide.jpg", &jpeg(1200, 800, 1, false));
+    let loose = rig.photo("loose.jpg", &jpeg(1000, 1000, 1, false));
+    rig.linked_album("Jul", &[tall, wide]);
+    // Before any sync nothing is known to need a look.
+    let before = crop_candidates(&rig.state, rig.identity(), &[loose]).unwrap();
+    assert_eq!(before.iter().map(|c| (c.photo_id, c.needs_look)).collect::<Vec<_>>(), [(loose, false)]);
+    rig.sync();
+    let listed = crop_candidates(&rig.state, rig.identity(), &[loose, wide]).unwrap();
+    assert_eq!(
+        listed.iter().map(|c| (c.photo_id, c.name.as_str(), c.needs_look, c.confirmed)).collect::<Vec<_>>(),
+        [(loose, "loose.jpg", false, false), (wide, "wide.jpg", true, false)],
+        "the selection first, a photo listed once, and the tall one needs no look"
+    );
+    set_crop(&rig.state, rig.identity(), wide, 0, crop::default_crop(1.5, None)).unwrap();
+    let after = crop_candidates(&rig.state, rig.identity(), &[]).unwrap();
+    assert!(after.is_empty(), "{after:?}");
+    assert_eq!(counts(&rig.sync()).written, 1);
+}
+
+/// The preview is the sync's own render, downscaled; it opens on the default crop (or the
+/// confirmed one) and records the frame, so a sync knows the shape without rendering.
+#[test]
+fn the_crop_preview_renders_the_version_and_remembers_its_shape() {
+    let rig = Rig::new("eo1-crop-preview");
+    let wide = rig.photo("wide.jpg", &jpeg(2400, 1600, 1, false));
+    let preview = crop_preview(&rig.state, rig.identity(), wide, &show_off_frame()).unwrap();
+    assert_eq!((preview.photo_id, preview.version_key, preview.confirmed), (wide, 0, false));
+    assert!((preview.aspect - 1.5).abs() < 1e-6, "{}", preview.aspect);
+    assert!(preview.image.width() <= PREVIEW_EDGE && preview.image.height() <= PREVIEW_EDGE);
+    assert_eq!(preview.rect, crop::default_crop(1.5, None));
+    // The frame is known now: linked and synced, it needs a crop without being rendered.
+    rig.linked_album("Jul", &[wide]);
+    let job = claim_sync(&rig.state, None, None).unwrap();
+    let never: FrameRenderer = Arc::new(|_| panic!("rendered again"));
+    let outcome = job.run_with(&never, &no_part_hook(), &|_| Ok(())).unwrap();
+    assert_eq!(counts(&outcome).need_crop, 1);
+    // Confirmed, the preview opens on it.
+    let rect = CropRect { x: 0.1, y: 0.0, w: crop::default_crop(1.5, None).w, h: 1.0 };
+    set_crop(&rig.state, rig.identity(), wide, 0, rect).unwrap();
+    let again = crop_preview(&rig.state, rig.identity(), wide, &show_off_frame()).unwrap();
+    assert!(again.confirmed);
+    assert!((again.rect.x - 0.1).abs() < 1e-9, "{:?}", again.rect);
+}
+
+/// After a switch to a catalog with colliding ids, the modal's reads and its Confirm fail
+/// closed.
+#[test]
+fn the_crop_modal_fails_closed_after_a_switch() {
+    let rig = Rig::new("eo1-crop-switch");
+    let wide = rig.photo("wide.jpg", &jpeg(1200, 800, 1, false));
+    let old = rig.identity();
+    let other = Catalog::open(&rig.dir.join("other.chairphoto"), &rig.root).unwrap();
+    let other_id = other.upsert_photo(&rig.root.join("other.jpg"), None, 0, 1).unwrap().id;
+    assert_eq!(other_id, wide, "the ids collide");
+    super::super::detach_catalog_and_trip_jobs(&rig.state).unwrap();
+    super::super::publish_catalog_and_reset_jobs(&rig.state, other).unwrap();
+    assert_eq!(crop_candidates(&rig.state, old, &[wide]).unwrap_err(), CATALOG_CHANGED);
+    assert_eq!(crop_preview(&rig.state, old, wide, &show_off_frame()).err().as_deref(), Some(CATALOG_CHANGED));
+    assert_eq!(set_crop(&rig.state, old, wide, 0, crop::default_crop(1.5, None)).unwrap_err(), CATALOG_CHANGED);
+    let stored = rig.with(|c| store::crop(c.conn(), wide, 0).unwrap());
+    assert_eq!(stored, None, "nothing written to the new catalog");
+}
+
 // ── The share offline ─────────────────────────────────────────────────────────
 
 /// With the EO1 folder gone (an unmounted share), the run stops before writing anything and

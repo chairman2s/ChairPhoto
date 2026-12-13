@@ -66,7 +66,9 @@ leftovers only; the in-progress record makes the next sync write that file again
 
 1. Before anything is written, the EO1 folder must exist and be writable and, when the
    module has written there before, not be empty (an unmounted share's mount point).
-   Otherwise the sync stops with nothing written.
+   Otherwise the sync stops with nothing written. The same check runs again before an
+   album folder is created and before the deletes, so a share that drops mid-run stops
+   the sync there instead of leaving files on the share without records.
 2. A photo whose file is missing or whose render inputs changed is rewritten. The inputs
    are the version's edit, the crop, long edge, quality, title, caption, capture date and
    the file name. An edit or crop change rewrites the file under the same name. A title or
@@ -74,7 +76,9 @@ leftovers only; the in-progress record makes the next sync write that file again
 3. A link's files whose photo left the album (or was trashed) are deleted. Membership is
    read from the album itself, not from what the grid lists: a member flagged missing
    (its folder being rescanned, its volume unmounted) or stacked under another photo is
-   still a member, and keeps its file.
+   still a member, and keeps its file. A file already gone counts as deleted only when its
+   album folder is there and readable; otherwise the record stays (Unlink alike). An album
+   folder is never created just to delete from it.
 4. A file the module has no record of is never touched, even at a name it would use: that
    photo is skipped.
 5. When something was written or removed and a server address is set, the server is asked

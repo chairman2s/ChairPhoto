@@ -189,7 +189,7 @@ pub fn unlink(state: &AppState, expected: CatalogIdentity, link_id: i64, delete_
         for record in records.iter().filter(|r| r.eo1_album == link.eo1_album) {
             match std::fs::remove_file(dir.join(&record.file_name)) {
                 Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound && album_dir_readable(&dir) => {}
                 Err(e) => {
                     eprintln!("eo1: couldn't delete {}: {e}", record.file_name);
                     done.kept += 1;
@@ -402,6 +402,8 @@ pub const SYNC_CANCELLED: &str = "EO1 sync cancelled";
 pub const NO_FOLDER: &str = "Set the EO1 folder in Preferences first.";
 /// What a run answers when the EO1 folder is not there or not writable.
 pub const FOLDER_OFFLINE: &str = "The EO1 folder is offline or not writable; nothing was written.";
+/// The share went away during a run: it stops, and the next sync finishes the work.
+pub const SHARE_GONE: &str = "The EO1 folder went away during the sync (is the share mounted?); the rest is left for the next sync.";
 
 /// Renders a photo's frame: its chosen version, upright, as the Show-off export renders it.
 /// The production one is [`show_off_frame`]; tests hand in one that needs no decoder.
@@ -704,7 +706,7 @@ impl Eo1Job {
         let folder = settings.folder.clone().ok_or(NO_FOLDER)?;
         check_folder(&folder, had_records)?;
         let total: usize = albums.iter().map(|a| a.photos.len()).sum();
-        let mut run = Run { state: &state, read, settings: &settings, folder: &folder, abort: &abort, job, render, on_part, done: 0, total };
+        let mut run = Run { state: &state, read, settings: &settings, folder: &folder, had_records, abort: &abort, job, render, on_part, done: 0, total };
         let mut outcome = SyncOutcome::default();
         let (result, tally) = super::exports::collect_parity(|| {
             for album in &albums {
@@ -734,6 +736,8 @@ struct Run<'a> {
     read: CatalogIdentity,
     settings: &'a Eo1Settings,
     folder: &'a Path,
+    /// The module had written to the EO1 folder before this run (see [`check_folder`]).
+    had_records: bool,
     abort: &'a AtomicBool,
     job: u64,
     render: &'a FrameRenderer,
@@ -789,11 +793,8 @@ impl Run<'_> {
     }
 
     fn album_body(&mut self, album: &PlannedAlbum, dir: &Path, counts: &mut Counts) -> Option<String> {
-        if !dir.is_dir() {
-            if let Err(e) = std::fs::create_dir(dir) {
-                return Some(format!("couldn't create the EO1 album folder: {e}"));
-            }
-        }
+        // The album folder is created only when a file is written into it, never for a
+        // delete-only pass ([`Run::photo`]).
         for photo in &album.photos {
             if self.stopped() {
                 return Some(SYNC_CANCELLED.into());
@@ -814,13 +815,24 @@ impl Run<'_> {
             }
             self.progress(&album.eo1_album);
         }
+        // The share may have gone since the run started: check it again before reading "not
+        // found" as "deleted".
+        if !album.stale.is_empty() && check_folder(self.folder, true).is_err() {
+            return Some(SHARE_GONE.into());
+        }
         for record in &album.stale {
             if self.stopped() {
                 return Some(SYNC_CANCELLED.into());
             }
             match std::fs::remove_file(dir.join(&record.file_name)) {
                 Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                // Gone already, if the album folder it was in is there to say so. Without
+                // it (removed by hand, or the share half gone) the record stays.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound && album_dir_readable(dir) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    counts.skipped += 1;
+                    continue;
+                }
                 Err(e) => {
                     eprintln!("eo1: couldn't delete {}: {e}", record.file_name);
                     counts.failed += 1;
@@ -888,6 +900,12 @@ impl Run<'_> {
         if self.stopped() {
             return Err(SYNC_CANCELLED.into());
         }
+        if !dir.is_dir() {
+            // The share may have gone since the run started (an empty mount point left
+            // behind): never create the album folder there.
+            check_folder(self.folder, self.had_records).map_err(|_| SHARE_GONE.to_string())?;
+            std::fs::create_dir(dir).map_err(|e| format!("couldn't create the EO1 album folder: {e}"))?;
+        }
         let part = dir.join(naming::part_name(&photo.file_name));
         write_part(&part, &jpeg.bytes).map_err(|e| format!("couldn't write to the EO1 folder: {e}"))?;
         (self.on_part)(&part)?;
@@ -906,6 +924,12 @@ impl Run<'_> {
             eprintln!("eo1: couldn't record the sync of link {link}: {e}");
         }
     }
+}
+
+/// Whether an album folder is there and can be read: only then does a file missing from it
+/// count as deleted.
+fn album_dir_readable(dir: &Path) -> bool {
+    std::fs::read_dir(dir).is_ok()
 }
 
 /// Write `bytes` to `part` whole and flushed to the disk (truncating a leftover of our own).

@@ -502,6 +502,84 @@ fn an_offline_share_stops_the_sync_before_anything_is_written() {
     assert_eq!(std::fs::read_dir(&rig.folder).unwrap().count(), 0);
 }
 
+/// The share drops mid-run, leaving an empty, writable mount point: the run stops instead
+/// of reading "not found" as "deleted" or re-creating the album folder on the mount point,
+/// so no record of a file still on the share is dropped. Review M2 (probe P4). With
+/// `then_write`, a photo still to be written follows the drop; without, the deletes do.
+fn share_drops_mid_run(tag: &str, then_write: bool) {
+    let rig = Rig::new(tag);
+    let keep = rig.photo("keep.jpg", &jpeg(900, 1600, 1, false));
+    let leaving = rig.photo("leaving.jpg", &jpeg(900, 1600, 1, false));
+    let fresh = rig.photo("fresh.jpg", &jpeg(900, 1600, 1, false));
+    let late = rig.photo("late.jpg", &jpeg(900, 1600, 1, false));
+    let (album, _) = rig.linked_album("Jul", &[keep, leaving]);
+    assert_eq!(counts(&rig.sync()).written, 2);
+    rig.with(|c| {
+        c.remove_photos_from_album(album, &[leaving]).unwrap();
+        c.add_photos_to_album(album, &[fresh]).unwrap();
+        if then_write {
+            c.add_photos_to_album(album, &[late]).unwrap();
+        }
+    });
+    let folder = rig.folder.clone();
+    let away = rig.dir.join("share-unmounted");
+    let dropped = Mutex::new(false);
+    let drop_share: FrameRenderer = Arc::new(move |item| {
+        let mut d = dropped.lock().unwrap();
+        if !*d {
+            // The mount goes away: the share's content is elsewhere, the mount point empty.
+            *d = true;
+            std::fs::rename(&folder, &away).unwrap();
+            std::fs::create_dir_all(&folder).unwrap();
+            return Err("I/O error".into());
+        }
+        show_off_frame()(item)
+    });
+    let job = claim_sync(&rig.state, None, None).unwrap();
+    let out = job.run_with(&drop_share, &no_part_hook(), &|_| Ok(())).unwrap();
+    assert_eq!(out.stopped.as_deref(), Some(SHARE_GONE), "{out:?}");
+    assert_eq!(counts(&out).removed, 0, "{out:?}");
+    assert_eq!(rig.with(|c| store::record_count(c.conn()).unwrap()), 2, "a record was dropped while its file is on the share");
+    assert_eq!(std::fs::read_dir(&rig.folder).unwrap().count(), 0, "nothing was created on the empty mount point");
+    assert_eq!(std::fs::read_dir(rig.dir.join("share-unmounted").join("Jul")).unwrap().count(), 2);
+}
+
+#[test]
+fn a_share_dropping_before_the_deletes_stops_the_run_and_keeps_the_records() {
+    share_drops_mid_run("eo1-drop-delete", false);
+}
+
+#[test]
+fn a_share_dropping_before_a_write_stops_the_run_and_creates_nothing() {
+    share_drops_mid_run("eo1-drop-write", true);
+}
+
+/// A delete-only pass over an album folder that is not there (removed by hand) creates no
+/// folder and keeps the records: "not found" means deleted only inside a readable album
+/// folder. Unlink follows the same rule.
+#[test]
+fn a_missing_album_folder_keeps_its_records_and_is_not_created() {
+    let rig = Rig::new("eo1-no-album-dir");
+    let a = rig.photo("a.jpg", &jpeg(900, 1600, 1, false));
+    let b = rig.photo("b.jpg", &jpeg(900, 1600, 1, false));
+    let (album, _) = rig.linked_album("Jul", &[a]);
+    let (_, other) = rig.linked_album("Aug", &[b]);
+    assert_eq!(rig.sync().albums.iter().map(|a| a.counts.written).sum::<usize>(), 2);
+    std::fs::remove_dir_all(rig.folder.join("Jul")).unwrap();
+    rig.with(|c| c.remove_photos_from_album(album, &[a]).unwrap());
+    let out = rig.sync();
+    assert!(out.stopped.is_none(), "{out:?}");
+    assert_eq!(out.albums[0].counts.removed, 0, "{out:?}");
+    assert!(!rig.folder.join("Jul").exists(), "a delete-only pass created the album folder");
+    assert_eq!(rig.with(|c| store::record_count(c.conn()).unwrap()), 2);
+
+    std::fs::remove_dir_all(rig.folder.join("Aug")).unwrap();
+    std::fs::write(rig.folder.join("keeps-the-share-non-empty.txt"), b"x").unwrap();
+    let done = unlink(&rig.state, rig.identity(), other, true).unwrap();
+    assert_eq!((done.deleted, done.kept), (0, 1));
+    assert_eq!(rig.with(|c| store::record_count(c.conn()).unwrap()), 2, "Unlink kept the record of a file it could not see");
+}
+
 // ── The rescan call ───────────────────────────────────────────────────────────
 
 /// With a server address set, a run that wrote something asks that server to rescan, once;

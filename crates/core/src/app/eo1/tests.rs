@@ -1,0 +1,529 @@
+//! The EO1 sync against a temp folder: the spec's acceptance checks 1–5 (docs/eo1.md), the
+//! offline stop, the rescan call, and the catalog-identity rule.
+
+use super::*;
+use crate::catalog::Catalog;
+use crate::eo1::render::tests::inspect;
+use crate::test_support::TestTmpDir;
+use exif::experimental::Writer as ExifWriter;
+use exif::{Field, In, Tag, Value};
+use std::collections::BTreeMap;
+
+// ── Fixtures ──────────────────────────────────────────────────────────────────
+
+/// A JPEG `w`×`h` whose top half is red and bottom half blue (so orientation is visible),
+/// with an EXIF block carrying `orientation` and, with `gps`, a GPS position.
+fn jpeg(w: u32, h: u32, orientation: u16, gps: bool) -> Vec<u8> {
+    let img = image::RgbImage::from_fn(w, h, |_, y| if y < h / 2 { image::Rgb([220, 20, 20]) } else { image::Rgb([20, 20, 220]) });
+    let mut plain = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgb8(img).write_to(&mut plain, image::ImageFormat::Jpeg).unwrap();
+    let plain = plain.into_inner();
+    let mut fields = vec![Field { tag: Tag::Orientation, ifd_num: In::PRIMARY, value: Value::Short(vec![orientation]) }];
+    if gps {
+        fields.push(Field { tag: Tag::GPSLatitudeRef, ifd_num: In::PRIMARY, value: Value::Ascii(vec![b"N".to_vec()]) });
+        fields.push(Field {
+            tag: Tag::GPSLatitude,
+            ifd_num: In::PRIMARY,
+            value: Value::Rational(vec![(59, 1).into(), (54, 1).into(), (0, 1).into()]),
+        });
+    }
+    let mut writer = ExifWriter::new();
+    for f in &fields {
+        writer.push_field(f);
+    }
+    let mut tiff = std::io::Cursor::new(Vec::new());
+    writer.write(&mut tiff, false).unwrap();
+    let tiff = tiff.into_inner();
+    let mut out = plain[..2].to_vec();
+    out.extend_from_slice(&[0xFF, 0xE1]);
+    out.extend_from_slice(&((tiff.len() + 8) as u16).to_be_bytes());
+    out.extend_from_slice(b"Exif\0\0");
+    out.extend_from_slice(&tiff);
+    out.extend_from_slice(&plain[2..]);
+    out
+}
+
+struct Rig {
+    dir: TestTmpDir,
+    state: AppState,
+    root: PathBuf,
+    folder: PathBuf,
+    progress: Arc<Progress>,
+}
+
+#[derive(Default)]
+struct Progress(Mutex<Vec<(usize, usize, u64)>>);
+impl EventSink for Progress {
+    fn send(&self, event: CoreEvent) {
+        if let CoreEvent::Eo1Progress(p) = event {
+            self.0.lock().unwrap().push((p.done, p.total, p.job));
+        }
+    }
+}
+
+impl Rig {
+    fn new(tag: &str) -> Rig {
+        let dir = TestTmpDir::new(tag);
+        let root = dir.join("library");
+        let folder = dir.join("eo1-share");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&folder).unwrap();
+        let state = AppState::default();
+        let progress = Arc::new(Progress::default());
+        state.set_events(progress.clone());
+        let c = Catalog::open(&dir.join("c.chairphoto"), &root).unwrap();
+        c.set_setting(KEY_FOLDER, &folder.to_string_lossy()).unwrap();
+        *state.catalog.lock().unwrap() = Some(c);
+        Rig { dir, state, root, folder, progress }
+    }
+
+    fn with<T>(&self, f: impl FnOnce(&Catalog) -> T) -> T {
+        f(self.state.catalog.lock().unwrap().as_ref().unwrap())
+    }
+
+    fn identity(&self) -> CatalogIdentity {
+        super::super::catalog_identity(&self.state).unwrap()
+    }
+
+    /// A photo from `bytes`, captured on Christmas Eve.
+    fn photo(&self, name: &str, bytes: &[u8]) -> i64 {
+        let p = self.root.join(name);
+        std::fs::write(&p, bytes).unwrap();
+        self.with(|c| {
+            let id = c.upsert_photo(&p, None, 0, bytes.len() as i64).unwrap().id;
+            c.conn().execute("UPDATE photos SET capture_time = '2024-12-24 18:30:00' WHERE id = ?1", [id]).unwrap();
+            id
+        })
+    }
+
+    /// An album holding `ids`, linked to an EO1 album of its own name.
+    fn linked_album(&self, name: &str, ids: &[i64]) -> (i64, i64) {
+        let album = self.with(|c| {
+            let a = c.create_album(name).unwrap();
+            c.add_photos_to_album(a, ids).unwrap();
+            a
+        });
+        let (link, _) = link_album(&self.state, self.identity(), Source::Album(album), "").unwrap();
+        (album, link)
+    }
+
+    fn sync(&self) -> SyncOutcome {
+        self.sync_with(&no_part_hook())
+    }
+
+    fn sync_with(&self, on_part: &PartHook) -> SyncOutcome {
+        let job = claim_sync(&self.state, None, None).unwrap();
+        job.run_with(&show_off_frame(), on_part, &|_| panic!("no server address is set")).unwrap()
+    }
+
+    /// The album folder's files: name → bytes.
+    fn files(&self, album: &str) -> BTreeMap<String, Vec<u8>> {
+        let Ok(dir) = std::fs::read_dir(self.folder.join(album)) else { return BTreeMap::new() };
+        dir.map(|e| e.unwrap())
+            .map(|e| (e.file_name().to_string_lossy().into_owned(), std::fs::read(e.path()).unwrap()))
+            .collect()
+    }
+
+    fn modified(&self, album: &str, name: &str) -> std::time::SystemTime {
+        std::fs::metadata(self.folder.join(album).join(name)).unwrap().modified().unwrap()
+    }
+}
+
+fn counts(outcome: &SyncOutcome) -> &Counts {
+    assert_eq!(outcome.albums.len(), 1, "{outcome:?}");
+    &outcome.albums[0].counts
+}
+
+// ── Acceptance check 1 ────────────────────────────────────────────────────────
+
+/// Every file written is a JPEG whose height / width is 16 / 9 (±1 px), EXIF Orientation 1,
+/// sRGB, and carries no GPS — including one from an original stored sideways (Orientation 6)
+/// with a GPS position, which comes out upright.
+#[test]
+fn every_file_written_is_an_upright_9_16_srgb_jpeg_without_gps() {
+    let rig = Rig::new("eo1-format");
+    let ids = [
+        rig.photo("tall.jpg", &jpeg(900, 1600, 1, false)),
+        rig.photo("two-three.jpg", &jpeg(1000, 1500, 1, true)),
+        // Stored 1600×900 (red over blue), shown turned a quarter clockwise: a 900×1600
+        // portrait, red on the right.
+        rig.photo("sideways.jpg", &jpeg(1600, 900, 6, true)),
+    ];
+    rig.linked_album("Jul", &ids);
+    let outcome = rig.sync();
+    assert_eq!(counts(&outcome).written, 3, "{outcome:?}");
+    let files = rig.files("Jul");
+    assert_eq!(files.len(), 3, "{:?}", files.keys());
+    for (name, bytes) in &files {
+        assert!(name.ends_with(".jpg"), "{name}");
+        let seen = inspect(bytes);
+        assert!(seen.height > seen.width, "{name}: portrait {seen:?}");
+        assert!((seen.width as f64 * 16.0 / 9.0 - seen.height as f64).abs() <= 1.0, "{name}: 9:16 {seen:?}");
+        assert_eq!(seen.orientation, Some(1), "{name}");
+        assert!(seen.icc_is_srgb, "{name}: sRGB ICC");
+        assert!(!seen.has_gps, "{name}: GPS stripped");
+        assert_eq!(seen.date.as_deref(), Some("2024-12-24 18:30:00"), "{name}: capture date kept");
+    }
+    let sideways = files.iter().find(|(n, _)| n.contains("sideways")).unwrap().1;
+    let img = image::load_from_memory(sideways).unwrap().to_rgb8();
+    let (w, h) = img.dimensions();
+    let left = img.get_pixel(w / 8, h / 2).0;
+    let right = img.get_pixel(w * 7 / 8, h / 2).0;
+    // Orientation 6 turns the stored image a quarter clockwise: its top (red) ends up right.
+    assert!(right[0] > 150 && right[2] < 100, "upright: red on the right, got {right:?}");
+    assert!(left[2] > 150 && left[0] < 100, "upright: blue on the left, got {left:?}");
+}
+
+// ── Acceptance check 2 ────────────────────────────────────────────────────────
+
+/// A landscape photo is not written until its crop is confirmed; a square one likewise.
+#[test]
+fn landscape_and_square_photos_wait_for_a_confirmed_crop() {
+    let rig = Rig::new("eo1-needs-look");
+    let wide = rig.photo("wide.jpg", &jpeg(1200, 800, 1, false));
+    let square = rig.photo("square.jpg", &jpeg(1000, 1000, 1, false));
+    rig.linked_album("Jul", &[wide, square]);
+    let outcome = rig.sync();
+    let c = counts(&outcome);
+    assert_eq!((c.written, c.need_crop), (0, 2), "{outcome:?}");
+    assert!(rig.files("Jul").is_empty(), "nothing written");
+    assert!(outcome.albums[0].line().ends_with("2 need a crop"), "{}", outcome.albums[0].line());
+
+    // A second sync knows without rendering again.
+    let again = rig.sync();
+    assert_eq!(counts(&again).need_crop, 2);
+
+    let rect = crop::default_crop(1.5, None);
+    set_crop(&rig.state, rig.identity(), wide, 0, rect).unwrap();
+    let confirmed = rig.sync();
+    let c = counts(&confirmed);
+    assert_eq!((c.written, c.need_crop), (1, 1), "{confirmed:?}");
+    let files = rig.files("Jul");
+    assert_eq!(files.len(), 1);
+    let (name, bytes) = files.iter().next().unwrap();
+    assert!(name.contains("wide"), "{name}");
+    let seen = inspect(bytes);
+    assert_eq!((seen.width, seen.height), (450, 800), "a 9:16 slice of the height");
+}
+
+// ── Acceptance check 3 ────────────────────────────────────────────────────────
+
+/// Re-syncing an unchanged album writes nothing; changing an edit or a crop rewrites only
+/// that photo's file, under the same name.
+#[test]
+fn a_resync_writes_nothing_and_a_change_rewrites_only_that_file_under_its_name() {
+    let rig = Rig::new("eo1-resync");
+    let edited = rig.photo("edited.jpg", &jpeg(900, 1600, 1, false));
+    let cropped = rig.photo("cropped.jpg", &jpeg(1000, 1500, 1, false));
+    let still = rig.photo("still.jpg", &jpeg(900, 1600, 1, false));
+    let version = rig.with(|c| c.create_version_with(edited, "Edit", r#"{"tone":{"ev":0.0}}"#, crate::catalog::NewVersion::Change).unwrap());
+    rig.linked_album("Jul", &[edited, cropped, still]);
+    assert_eq!(counts(&rig.sync()).written, 3);
+    let before = rig.files("Jul");
+    let names: Vec<String> = before.keys().cloned().collect();
+    assert!(names.iter().any(|n| n.ends_with(&format!("[{edited}-{version}].jpg"))), "the version's id names it: {names:?}");
+    let stamps: Vec<_> = names.iter().map(|n| rig.modified("Jul", n)).collect();
+
+    let again = rig.sync();
+    let c = counts(&again);
+    assert_eq!((c.written, c.unchanged), (0, 3), "{again:?}");
+    assert_eq!(rig.files("Jul"), before, "nothing rewritten");
+    assert_eq!(names.iter().map(|n| rig.modified("Jul", n)).collect::<Vec<_>>(), stamps);
+
+    rig.with(|c| c.set_version_edit(version, r#"{"tone":{"ev":1.0}}"#).unwrap());
+    set_crop(&rig.state, rig.identity(), cropped, 0, crate::eo1::crop::CropRect { x: 0.0, y: 0.0, w: 0.5625 / (1000.0 / 1500.0) * 0.6, h: 0.6 })
+        .unwrap();
+    let changed = rig.sync();
+    assert_eq!(counts(&changed).written, 2, "{changed:?}");
+    let after = rig.files("Jul");
+    assert_eq!(after.keys().collect::<Vec<_>>(), before.keys().collect::<Vec<_>>(), "the same names");
+    for name in &names {
+        let rewritten = after[name] != before[name];
+        let expected = !name.contains("still");
+        assert_eq!(rewritten, expected, "{name}");
+    }
+}
+
+// ── Acceptance check 4 ────────────────────────────────────────────────────────
+
+/// Removing a photo from a linked album deletes its file; a file put in the folder by hand,
+/// or sent with Send selection, survives.
+#[test]
+fn removing_a_photo_deletes_its_file_but_hand_placed_and_sent_files_survive() {
+    let rig = Rig::new("eo1-remove");
+    let leaving = rig.photo("leaving.jpg", &jpeg(900, 1600, 1, false));
+    let staying = rig.photo("staying.jpg", &jpeg(900, 1600, 1, false));
+    let sent = rig.photo("sent.jpg", &jpeg(900, 1600, 1, false));
+    let (album, _) = rig.linked_album("Jul", &[leaving, staying]);
+    assert_eq!(counts(&rig.sync()).written, 2);
+    std::fs::write(rig.folder.join("Jul").join("hand.jpg"), b"put here by hand").unwrap();
+    let send = claim_sync(&rig.state, Some(rig.identity()), Some(vec![Target::Send { eo1_album: "Jul".into(), photo_ids: vec![sent] }])).unwrap();
+    let sent_out = send.run_with(&show_off_frame(), &no_part_hook(), &|_| Ok(())).unwrap();
+    assert_eq!(counts(&sent_out).written, 1);
+
+    rig.with(|c| c.remove_photos_from_album(album, &[leaving]).unwrap());
+    let outcome = rig.sync();
+    let c = counts(&outcome);
+    assert_eq!((c.removed, c.written), (1, 0), "{outcome:?}");
+    let names: Vec<String> = rig.files("Jul").into_keys().collect();
+    assert!(!names.iter().any(|n| n.contains("leaving")), "{names:?}");
+    assert!(names.iter().any(|n| n.contains("staying")), "{names:?}");
+    assert!(names.iter().any(|n| n.contains("sent")), "a sent file survives: {names:?}");
+    assert!(names.contains(&"hand.jpg".to_string()), "a hand-placed file survives: {names:?}");
+    assert_eq!(std::fs::read(rig.folder.join("Jul").join("hand.jpg")).unwrap(), b"put here by hand");
+}
+
+/// A file of the very name a photo would get, put there by hand, is left alone.
+#[test]
+fn a_hand_placed_file_under_a_photos_name_is_skipped_not_replaced() {
+    let rig = Rig::new("eo1-taken");
+    let id = rig.photo("taken.jpg", &jpeg(900, 1600, 1, false));
+    rig.linked_album("Jul", &[id]);
+    let name = format!("2024-12-24 taken [{id}-0].jpg");
+    std::fs::create_dir_all(rig.folder.join("Jul")).unwrap();
+    std::fs::write(rig.folder.join("Jul").join(&name), b"mine").unwrap();
+    let c = rig.sync();
+    assert_eq!((counts(&c).written, counts(&c).skipped), (0, 1), "{c:?}");
+    assert_eq!(std::fs::read(rig.folder.join("Jul").join(&name)).unwrap(), b"mine");
+}
+
+// ── Acceptance check 5 ────────────────────────────────────────────────────────
+
+/// A sync stopped half-way — the share failing while the third file is written — leaves
+/// only `.part` leftovers and whole JPEGs, and the next sync finishes it.
+#[test]
+fn a_sync_stopped_halfway_leaves_part_files_and_whole_jpegs_and_the_next_finishes_it() {
+    let rig = Rig::new("eo1-halfway");
+    let ids: Vec<i64> = (0..4).map(|i| rig.photo(&format!("p{i}.jpg"), &jpeg(900, 1600, 1, false))).collect();
+    rig.linked_album("Jul", &ids);
+    let parts = Arc::new(Mutex::new(0usize));
+    let seen = parts.clone();
+    let failing: PartHook = Arc::new(move |_| {
+        let mut n = seen.lock().unwrap();
+        *n += 1;
+        if *n == 3 {
+            Err("the share went away".into())
+        } else {
+            Ok(())
+        }
+    });
+    let stopped = rig.sync_with(&failing);
+    assert!(stopped.stopped.as_deref().is_some_and(|s| s.contains("the share went away")), "{stopped:?}");
+    assert_eq!(counts(&stopped).written, 2);
+    let files = rig.files("Jul");
+    let (part, whole): (Vec<_>, Vec<_>) = files.iter().partition(|(n, _)| n.ends_with(".part"));
+    assert_eq!(part.len(), 1, "{:?}", files.keys());
+    assert_eq!(whole.len(), 2, "{:?}", files.keys());
+    for (name, bytes) in whole {
+        assert!(name.ends_with(".jpg"));
+        inspect(bytes); // a whole JPEG
+    }
+
+    let finished = rig.sync();
+    let c = counts(&finished);
+    assert_eq!((c.written, c.unchanged), (2, 2), "{finished:?}");
+    let files = rig.files("Jul");
+    assert_eq!(files.len(), 4, "{:?}", files.keys());
+    assert!(files.keys().all(|n| n.ends_with(".jpg")), "no leftovers: {:?}", files.keys());
+}
+
+/// Cancel half-way, with the third file renamed into place but not yet recorded as
+/// finished: the run stops there, and the next one writes that file again.
+#[test]
+fn a_cancel_halfway_stops_before_the_next_photo_and_the_next_sync_finishes_it() {
+    let rig = Rig::new("eo1-cancel");
+    let ids: Vec<i64> = (0..4).map(|i| rig.photo(&format!("p{i}.jpg"), &jpeg(900, 1600, 1, false))).collect();
+    rig.linked_album("Jul", &ids);
+    let job = claim_sync(&rig.state, None, None).unwrap();
+    let abort = job.abort_handle();
+    let job_id = job.job;
+    let count = Arc::new(Mutex::new(0usize));
+    let seen = count.clone();
+    let cancel_at_second: PartHook = Arc::new(move |_| {
+        let mut n = seen.lock().unwrap();
+        *n += 1;
+        if *n == 2 {
+            abort.store(true, Ordering::Relaxed);
+        }
+        Ok(())
+    });
+    let outcome = job.run_with(&show_off_frame(), &cancel_at_second, &|_| panic!("no server")).unwrap();
+    assert_eq!(outcome.stopped.as_deref(), Some(SYNC_CANCELLED), "{outcome:?}");
+    assert!(rig.progress.0.lock().unwrap().iter().all(|(_, total, job)| *total == 4 && *job == job_id));
+    let files = rig.files("Jul");
+    assert!(files.len() <= 2 && files.keys().all(|n| n.ends_with(".jpg") || n.ends_with(".part")), "{:?}", files.keys());
+    let finished = rig.sync();
+    assert_eq!(rig.files("Jul").len(), 4, "{finished:?}");
+    assert!(rig.files("Jul").keys().all(|n| n.ends_with(".jpg")));
+}
+
+// ── The share offline ─────────────────────────────────────────────────────────
+
+/// With the EO1 folder gone (an unmounted share), the run stops before writing anything and
+/// the record is untouched; an empty folder where files were written before counts as gone.
+#[test]
+fn an_offline_share_stops_the_sync_before_anything_is_written() {
+    let rig = Rig::new("eo1-offline");
+    let a = rig.photo("a.jpg", &jpeg(900, 1600, 1, false));
+    let (album, _) = rig.linked_album("Jul", &[a]);
+    assert_eq!(counts(&rig.sync()).written, 1);
+    let records = rig.with(|c| store::record_count(c.conn()).unwrap());
+
+    std::fs::remove_dir_all(&rig.folder).unwrap();
+    rig.with(|c| c.remove_photos_from_album(album, &[a]).unwrap());
+    let job = claim_sync(&rig.state, None, None).unwrap();
+    let err = job.run_with(&show_off_frame(), &no_part_hook(), &|_| panic!("no server")).unwrap_err();
+    assert_eq!(err, FOLDER_OFFLINE);
+    assert!(!rig.folder.exists(), "nothing was created");
+    assert_eq!(rig.with(|c| store::record_count(c.conn()).unwrap()), records, "the record is untouched");
+
+    // The mount point is back but empty (the share is not mounted): still offline.
+    std::fs::create_dir_all(&rig.folder).unwrap();
+    let job = claim_sync(&rig.state, None, None).unwrap();
+    let err = job.run_with(&show_off_frame(), &no_part_hook(), &|_| panic!("no server")).unwrap_err();
+    assert!(err.starts_with(FOLDER_OFFLINE) && err.contains("mounted"), "{err}");
+    assert_eq!(std::fs::read_dir(&rig.folder).unwrap().count(), 0);
+}
+
+// ── The rescan call ───────────────────────────────────────────────────────────
+
+/// With a server address set, a run that wrote something asks that server to rescan, once;
+/// without one there is no network call at all (the other tests' rescan panics).
+#[test]
+fn a_server_address_gets_one_rescan_after_a_run_that_changed_something() {
+    let rig = Rig::new("eo1-rescan");
+    let a = rig.photo("a.jpg", &jpeg(900, 1600, 1, false));
+    rig.linked_album("Jul", &[a]);
+    rig.with(|c| c.set_setting(KEY_SERVER, "http://192.0.2.1:8090").unwrap());
+    let calls = Mutex::new(Vec::new());
+    let rescan = |server: &str| {
+        calls.lock().unwrap().push(server.to_string());
+        Ok(())
+    };
+    let job = claim_sync(&rig.state, None, None).unwrap();
+    let out = job.run_with(&show_off_frame(), &no_part_hook(), &rescan).unwrap();
+    assert_eq!(out.rescan, Some(Ok(())));
+    assert_eq!(*calls.lock().unwrap(), ["http://192.0.2.1:8090"]);
+    let job = claim_sync(&rig.state, None, None).unwrap();
+    let out = job.run_with(&show_off_frame(), &no_part_hook(), &rescan).unwrap();
+    assert_eq!(out.rescan, None, "nothing changed: no call");
+    assert_eq!(calls.lock().unwrap().len(), 1);
+}
+
+/// The real rescan request, against a loopback stub: a POST to `/api/ui/rescan` with no body.
+#[test]
+fn the_rescan_is_a_bodyless_post_to_the_servers_rescan_path() {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut buf = [0u8; 4096];
+        let n = stream.read(&mut buf).unwrap();
+        stream.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}").unwrap();
+        String::from_utf8_lossy(&buf[..n]).into_owned()
+    });
+    crate::eo1::rescan::request_rescan(&format!("http://127.0.0.1:{port}/")).unwrap();
+    let request = server.join().unwrap();
+    assert!(request.starts_with("POST /api/ui/rescan HTTP/1.1\r\n"), "{request}");
+    assert!(!request.to_ascii_lowercase().contains("content-length: ") || request.to_ascii_lowercase().contains("content-length: 0"), "{request}");
+}
+
+// ── Unlink ────────────────────────────────────────────────────────────────────
+
+/// Unlink with delete removes exactly the link's files; with keep, the files stay and no
+/// later sync of a new link to that album deletes them.
+#[test]
+fn unlink_deletes_only_the_links_files_or_keeps_them_unowned() {
+    let rig = Rig::new("eo1-unlink");
+    let a = rig.photo("a.jpg", &jpeg(900, 1600, 1, false));
+    let b = rig.photo("b.jpg", &jpeg(900, 1600, 1, false));
+    let (_, jul) = rig.linked_album("Jul", &[a]);
+    let (_, sommer) = rig.linked_album("Sommer", &[b]);
+    rig.sync();
+    std::fs::write(rig.folder.join("Jul").join("hand.jpg"), b"x").unwrap();
+
+    let gone = unlink(&rig.state, rig.identity(), jul, true).unwrap();
+    assert_eq!(gone, Unlinked { deleted: 1, kept: 0 });
+    assert_eq!(rig.files("Jul").into_keys().collect::<Vec<_>>(), ["hand.jpg"]);
+
+    let kept = unlink(&rig.state, rig.identity(), sommer, false).unwrap();
+    assert_eq!(kept, Unlinked { deleted: 0, kept: 1 });
+    assert_eq!(rig.files("Sommer").len(), 1);
+    // Linking another album to the same EO1 album and syncing it leaves the kept file.
+    let other = rig.with(|c| c.create_album("Sommer").unwrap());
+    link_album(&rig.state, rig.identity(), Source::Album(other), "Sommer").unwrap();
+    rig.sync();
+    assert_eq!(rig.files("Sommer").len(), 1, "the kept file belongs to no link");
+    assert_eq!(list_links(&rig.state, rig.identity()).unwrap().len(), 1);
+}
+
+// ── Catalog identity ──────────────────────────────────────────────────────────
+
+/// A catalog with the same ids opened in place of the one read: a claim bound to the old one
+/// fails closed, and a run claimed before the swap records nothing into the new one.
+#[test]
+fn a_catalog_switch_fails_the_claim_and_the_runs_record_writes_closed() {
+    let rig = Rig::new("eo1-switch");
+    let a = rig.photo("a.jpg", &jpeg(900, 1600, 1, false));
+    let b = rig.photo("b.jpg", &jpeg(900, 1600, 1, false));
+    rig.linked_album("Jul", &[a, b]);
+    let old = rig.identity();
+    let job = claim_sync(&rig.state, Some(old), None).unwrap();
+
+    // The replacement: the same photo ids and link id, another catalog.
+    let other_root = rig.dir.join("other");
+    std::fs::create_dir_all(&other_root).unwrap();
+    let other = Catalog::open(&rig.dir.join("other.chairphoto"), &other_root).unwrap();
+    for name in ["a.jpg", "b.jpg"] {
+        let p = other_root.join(name);
+        std::fs::write(&p, jpeg(900, 1600, 1, false)).unwrap();
+        other.upsert_photo(&p, None, 0, 1).unwrap();
+    }
+    let swap = Mutex::new(Some(other));
+    let state = rig.state.clone();
+    let swap_on_first: PartHook = Arc::new(move |_| {
+        if let Some(c) = swap.lock().unwrap().take() {
+            *state.catalog.lock().unwrap() = Some(c);
+        }
+        Ok(())
+    });
+    let outcome = job.run_with(&show_off_frame(), &swap_on_first, &|_| panic!("no server")).unwrap();
+    assert!(outcome.stopped.as_deref().is_some_and(|s| s.contains(CATALOG_CHANGED)), "{outcome:?}");
+    assert_eq!(rig.with(|c| store::record_count(c.conn()).unwrap()), 0, "nothing recorded in the new catalog");
+    assert_eq!(
+        claim_sync(&rig.state, Some(old), None).err().as_deref(),
+        Some(CATALOG_CHANGED),
+        "a claim bound to the old catalog fails closed"
+    );
+    assert_eq!(set_crop(&rig.state, old, a, 0, crop::default_crop(1.0, None)).unwrap_err(), CATALOG_CHANGED);
+}
+
+// ── Faces ─────────────────────────────────────────────────────────────────────
+
+/// The default crop centres on tagged faces when the Faces module is on, and is centred when
+/// it is off (spec decision 2).
+#[cfg(feature = "faces")]
+#[test]
+fn the_default_crop_centres_on_tagged_faces_only_with_the_faces_module_on() {
+    let rig = Rig::new("eo1-faces");
+    let id = rig.photo("group.jpg", &jpeg(1000, 1500, 1, false));
+    let plan = |rig: &Rig| rig.with(|c| plan_photo(c, id, "Jul", &read_settings(c).unwrap(), faces_enabled(c)).unwrap().crop);
+    rig.with(|c| {
+        crate::plugins::faces::store::ensure_schema(c.conn()).unwrap();
+        let tag = c.create_tag("Kari").unwrap();
+        c.conn()
+            .execute(
+                "INSERT INTO faces__faces (photo_id, bbox, landmarks, detect_confidence, person_tag_id, state, created_at)
+                 VALUES (?1, '[0.7,0.2,0.1,0.1]', '[]', 0.9, ?2, 'confirmed', 0)",
+                [id, tag],
+            )
+            .unwrap();
+    });
+    assert_eq!(plan(&rig), CropPlan::Default { faces: None }, "Faces disabled: centred");
+    rig.with(|c| c.set_setting("modules.enabled", "faces").unwrap());
+    match plan(&rig) {
+        CropPlan::Default { faces: Some((x, y)) } => assert!((x - 0.75).abs() < 1e-9 && (y - 0.25).abs() < 1e-9),
+        other => panic!("{other:?}"),
+    }
+}

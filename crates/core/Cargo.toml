@@ -18,7 +18,7 @@ name = "chairphoto_core"
 
 [features]
 # The same names as the GPUI app's features (`crates/app/Cargo.toml`), which forward to these.
-default = ["ai", "edit", "raw", "instagram", "collage", "slideshow", "localsend", "map", "faces", "smarttags"]
+default = ["ai", "edit", "raw", "instagram", "collage", "slideshow", "localsend", "map", "faces", "smarttags", "eo1"]
 ai = ["dep:reqwest"]
 # Send a photo to a device on the LAN over LocalSend's documented v2 HTTP protocol (UDP
 # multicast discovery + prepare-upload/upload). Send-only. Reuses `reqwest` (HTTP) and the
@@ -79,6 +79,13 @@ smarttags-cuda = ["smarttags", "ort/cuda"]
 # Rust deps — it shells out to the external `ffmpeg` binary (detected on PATH at runtime,
 # like exiftool/Chrome) — so this is purely a compile gate. See docs/slideshow.md.
 slideshow = []
+# The EO1 frame module's backend: keeps folders in an eo1bian-server library (a mounted share)
+# in step with linked albums, as exact 9:16 portrait JPEGs rendered through the Show-off path.
+# `jpeg-encoder` writes the 4:2:0 JPEG with its ICC profile and metadata segments (the `image`
+# crate's encoder writes 4:4:4 only); `moxcms`, already in the tree as `image`'s colour
+# dependency, supplies the sRGB ICC profile; `reqwest` (already optional) makes the one network
+# call, the server's rescan POST, and only when the user set a server address. See docs/eo1.md.
+eo1 = ["dep:reqwest", "dep:jpeg-encoder", "dep:moxcms"]
 # Full RAW decode via LibRaw (FFI): full-resolution edited export today, and the Develop
 # working image (docs/plans/raw-foundation). LibRaw is **vendored** — a pinned git submodule
 # at crates/core/vendor/LibRaw, compiled by build.rs with the `cc` crate and linked statically
@@ -203,6 +210,12 @@ socket2 = { version = "0.6", optional = true }
 # the Runtime Notes in AGENTS.md do not allow.
 rcgen = { version = "0.14.9", default-features = false, features = ["pem", "ring"], optional = true }
 kamadak-exif = "0.6.1"
+# Only compiled when the `eo1` feature is on (see [features]). Pure Rust, no dependencies of
+# its own: the EO1 render's JPEG encoder (4:2:0 chroma, ICC and APP1 segments).
+jpeg-encoder = { version = "0.7.1", optional = true }
+# Only compiled when the `eo1` feature is on. Already resolved in Cargo.lock at 0.8.1 as
+# `image`'s dependency, so no new download: the sRGB ICC profile the EO1 render embeds.
+moxcms = { version = "0.8", default-features = false, optional = true }
 
 # Only compiled when the `localsend` feature is on, on unix (Linux/macOS). `getifaddrs(3)` for
 # per-interface multicast join/announce (localsend/mod.rs) — std has no portable interface

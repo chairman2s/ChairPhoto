@@ -95,6 +95,8 @@ core_events! {
     LocalSendProgress(LocalSendProgress) = "localsend:progress",
     #[cfg(feature = "slideshow")]
     SlideshowProgress(SlideshowProgress) = "slideshow:progress",
+    #[cfg(feature = "eo1")]
+    Eo1Progress(Eo1Progress) = "eo1:progress",
     #[cfg(all(feature = "raw", feature = "edit"))]
     DevelopSource(crate::develop::session::DevelopSourceEvent) = "develop:source",
     /// An external editor round-trip's phase (`external_edit`).
@@ -137,6 +139,21 @@ pub struct LocalSendProgress {
     /// The send this belongs to (`app::localsend::claim_send`), so a front end drops a
     /// superseded send's stragglers.
     pub job: u64,
+}
+
+/// Progress event payload for an EO1 sync, emitted as `eo1:progress`: photos looked at out
+/// of all the run's albums.
+#[cfg(feature = "eo1")]
+#[derive(Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Eo1Progress {
+    pub done: usize,
+    pub total: usize,
+    /// The run this belongs to (`app::eo1::claim_sync`), so a front end drops a superseded
+    /// run's stragglers.
+    pub job: u64,
+    /// The EO1 album being written.
+    pub album: String,
 }
 
 /// Progress event payload for card import, emitted as `import:progress` during the copy.

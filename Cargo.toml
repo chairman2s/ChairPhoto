@@ -33,3 +33,6 @@ opt-level = 3
 opt-level = 3
 [profile.dev.package.zune-core]
 opt-level = 3
+# The EO1 render's JPEG encoder (crates/core, `eo1` feature): its tests encode full frames.
+[profile.dev.package.jpeg-encoder]
+opt-level = 3

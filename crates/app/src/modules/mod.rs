@@ -53,6 +53,8 @@ pub mod ai_tagging;
 pub mod dev_module;
 #[cfg(feature = "collage")]
 pub mod collage;
+#[cfg(feature = "eo1")]
+pub mod eo1;
 #[cfg(feature = "localsend")]
 pub mod localsend;
 #[cfg(feature = "faces")]
@@ -480,6 +482,8 @@ pub fn bundled() -> Vec<Rc<dyn Module>> {
     modules.push(Rc::new(localsend::LocalSendModule::default()));
     #[cfg(feature = "localsend")]
     modules.push(Rc::new(localsend::SnapchatModule::default()));
+    #[cfg(feature = "eo1")]
+    modules.push(Rc::new(eo1::Eo1Module::default()));
     modules.push(Rc::new(obsidian::ObsidianModule));
     #[cfg(feature = "map")]
     modules.push(Rc::new(map::MapModule));
@@ -511,6 +515,8 @@ pub fn compiled_features() -> Vec<SharedString> {
     features.push("collage".into());
     #[cfg(feature = "slideshow")]
     features.push("slideshow".into());
+    #[cfg(feature = "eo1")]
+    features.push("eo1".into());
     #[cfg(feature = "map")]
     features.push("map".into());
     #[cfg(feature = "faces")]

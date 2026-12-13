@@ -366,9 +366,10 @@ implemented — the crop fixes shape, resize would fix pixels.
   from a LibRaw decode tone-matched to the camera preview it was judged on, or from the
   original for JPEG-only photos. Per-version filenames (`<stem> - <version>.jpg`),
   collision-safe. Every JPEG export (Show-off, Instagram, LocalSend, slideshow frames,
-  platform uploads) goes out the way the grid and loupe draw the photo: the edit renders on
-  the EXIF-oriented frame, then the user's rotation (`photos.user_rotation`, clockwise) turns
-  the pixels (`export::render_export_jpeg`).
+  platform uploads, EO1) goes out the way the grid draws the photo (and the loupe its
+  unedited tiers): the edit renders on the EXIF-oriented frame, then the user's rotation
+  (`photos.user_rotation`, clockwise) turns the pixels (`export::render_export_image`). The
+  loupe's own edit renders do not apply the user rotation yet.
 - **Hand-off export (RAW + XMP) stays unedited** — you're giving the RAW to another editor;
   crop/exposure are not written into the sidecar (merge-safe invariant).
 

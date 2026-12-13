@@ -132,6 +132,11 @@ share which catalogs write there.
   Use this folder answers it once the user has checked.
 - So a new, empty share is not refused for good (confirming it makes it the share), and
   an unmounted share's mount point is never written to, even on the very first sync.
+- **Records belong to a share.** Each record names the share it was written to. A sync
+  reads and deletes only the confirmed share's records; another share's wait, untouched,
+  until the folder points at that share again (Unlink with Delete files counts them as
+  kept). Records written before markers name no share; Use this folder on the folder
+  they were written to makes them that share's, and another folder leaves them to none.
 - Two catalogs (a laptop's and a desktop's) confirming one folder share its marker. A
   catalog whose folder was set before the marker existed has no share until the user
   clicks Use this folder.
@@ -199,7 +204,7 @@ sends the photo.
 | Table | Holds |
 |---|---|
 | `eo1__links` | One row per link: the source (album or smart album, unique), the EO1 album (unique, case-insensitive), last sync time and result. |
-| `eo1__files` | One row per file written: EO1 album + file name (unique), photo, version, crop, the link that owns it (NULL = sent or kept), inputs hash (empty = write in progress). |
+| `eo1__files` | One row per file written: the share it went to + EO1 album + file name (unique), photo, version, crop, the link that owns it (NULL = sent or kept), inputs hash (empty = write in progress). |
 | `eo1__crops` | Confirmed crops, per photo version. |
 | `eo1__frames` | The size each photo version rendered at, per edit. |
 

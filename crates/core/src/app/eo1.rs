@@ -125,11 +125,23 @@ pub struct Confirmed {
 ///
 /// Blocking (the share, then the catalog lock; never both at once): call it from a worker.
 pub fn confirm_folder(state: &AppState, expected: CatalogIdentity, folder: &Path) -> Result<Confirmed, String> {
-    let catalog = super::with_catalog_as(state, expected, |c| c.catalog_uuid())?;
+    let (catalog, before) = super::with_catalog_as(state, expected, |c| Ok((c.catalog_uuid()?, read_settings(c)?)))?;
     check_writable(folder)?;
     let (marker, created) = crate::eo1::share::confirm(folder, &catalog)?;
     let folder_text = folder.to_string_lossy().into_owned();
-    super::with_catalog_as(state, expected, |c| c.set_settings(&[(KEY_FOLDER, folder_text.as_str()), (KEY_SHARE, marker.share.as_str())]))?;
+    // Records from before markers were written to the folder the catalog had then: the
+    // share it confirms there now is theirs. Another folder leaves them to no share.
+    let adopt = before.share.is_none() && before.folder.as_deref() == Some(folder);
+    super::with_catalog_as(state, expected, |c| {
+        let tx = c.conn().unchecked_transaction()?;
+        if adopt {
+            store::adopt_unshared(&tx, &marker.share)?;
+        }
+        c.set_setting(KEY_FOLDER, &folder_text)?;
+        c.set_setting(KEY_SHARE, &marker.share)?;
+        tx.commit()?;
+        Ok(())
+    })?;
     Ok(Confirmed { share: marker.share, created })
 }
 
@@ -299,7 +311,11 @@ pub fn unlink(state: &AppState, expected: CatalogIdentity, link_id: i64, delete_
         let share = settings.share.ok_or(NOT_CONFIRMED)?;
         check_share(&folder, &share).map_err(|r| r.message().to_string())?;
         let dir = folder.join(&link.eo1_album);
-        for record in records.iter().filter(|r| r.eo1_album == link.eo1_album) {
+        // Files on another share (the folder pointed elsewhere then) are out of reach: kept.
+        let (here, elsewhere): (Vec<&FileRecord>, Vec<&FileRecord>) =
+            records.iter().partition(|r| r.share == share && r.eo1_album == link.eo1_album);
+        done.kept += elsewhere.len();
+        for record in here {
             match std::fs::remove_file(dir.join(&record.file_name)) {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound && album_dir_readable(&dir) => {}
@@ -660,7 +676,7 @@ fn plan_photo(
         version_key,
         video: crate::scanner::is_video(Path::new(&photo.path)),
         frame: store::frame(catalog.conn(), photo_id, version_key, &edit_hash)?,
-        record: store::record(catalog.conn(), eo1_album, &file_name)?,
+        record: store::record(catalog.conn(), settings.share.as_deref().unwrap_or_default(), eo1_album, &file_name)?,
         item,
         edit_hash,
         crop: crop_plan,
@@ -734,9 +750,11 @@ fn plan_album(catalog: &Catalog, target: &Target, settings: &Eo1Settings, faces:
             let photos: Vec<PlannedPhoto> =
                 ids.iter().map(|&pid| plan_photo(catalog, pid, &link.eo1_album, settings, faces)).collect::<Result<_, _>>()?;
             let current: std::collections::HashMap<i64, &str> = photos.iter().map(|p| (p.photo_id, p.file_name.as_str())).collect();
+            // Only this share's records: another share's files are not here to delete.
+            let share = settings.share.as_deref().unwrap_or_default();
             let stale = store::link_records(catalog.conn(), link.id)?
                 .into_iter()
-                .filter(|r| r.eo1_album == link.eo1_album && current.get(&r.photo_id) != Some(&r.file_name.as_str()))
+                .filter(|r| r.share == share && r.eo1_album == link.eo1_album && current.get(&r.photo_id) != Some(&r.file_name.as_str()))
                 .collect();
             Ok(PlannedAlbum { link: Some(link.id), label, eo1_album: link.eo1_album, photos, stale, refused: None })
         }
@@ -1067,9 +1085,18 @@ impl Run<'_> {
         let part = dir.join(naming::part_name(&photo.file_name));
         write_part(&part, &jpeg.bytes).map_err(|e| format!("couldn't write to the EO1 folder: {e}"))?;
         (self.on_part)(&part)?;
-        self.record(|c| store::begin_write(c.conn(), &album.eo1_album, &photo.file_name, photo.photo_id, photo.version_key, rect, album.link))?;
+        let write = store::NewWrite {
+            share: self.share,
+            eo1_album: &album.eo1_album,
+            file_name: &photo.file_name,
+            photo_id: photo.photo_id,
+            version_key: photo.version_key,
+            crop: rect,
+            link_id: album.link,
+        };
+        self.record(|c| store::begin_write(c.conn(), &write))?;
         std::fs::rename(&part, &target).map_err(|e| format!("couldn't write to the EO1 folder: {e}"))?;
-        self.record(|c| store::finish_write(c.conn(), &album.eo1_album, &photo.file_name, &photo.inputs_hash))?;
+        self.record(|c| store::finish_write(c.conn(), self.share, &album.eo1_album, &photo.file_name, &photo.inputs_hash))?;
         Ok(Step::Written { soft: jpeg.soft })
     }
 

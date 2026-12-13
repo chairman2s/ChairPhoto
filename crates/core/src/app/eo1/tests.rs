@@ -826,6 +826,52 @@ fn a_new_empty_share_once_confirmed_is_synced() {
     assert_eq!(std::fs::read_dir(fresh.join("Jul")).unwrap().count(), 1);
 }
 
+/// Records belong to the share they were written to. The EO1 folder moves to a new share
+/// while a photo leaves the album: the sync there leaves the old share's record of it alone
+/// (no file of it on the new share to delete). Back on the old share, that record is still
+/// the catalog's, and its file is deleted there.
+#[test]
+fn a_shares_records_wait_for_it_while_the_folder_points_elsewhere() {
+    let rig = Rig::new("eo1-two-shares");
+    let leaving = rig.photo("leaving.jpg", &jpeg(900, 1600, 1, false));
+    let staying = rig.photo("staying.jpg", &jpeg(900, 1600, 1, false));
+    let (album, _) = rig.linked_album("Jul", &[leaving, staying]);
+    assert_eq!(counts(&rig.sync()).written, 2);
+    let fresh = rig.dir.join("new-share");
+    std::fs::create_dir_all(&fresh).unwrap();
+    confirm_folder(&rig.state, rig.identity(), &fresh).unwrap();
+    rig.with(|c| c.remove_photos_from_album(album, &[leaving]).unwrap());
+    let there = rig.sync();
+    assert_eq!((counts(&there).written, counts(&there).removed), (1, 0), "{there:?}");
+
+    assert!(!confirm_folder(&rig.state, rig.identity(), &rig.folder).unwrap().created, "back to the old share");
+    let back = rig.sync();
+    assert_eq!((counts(&back).removed, counts(&back).unchanged), (1, 1), "{back:?}");
+    let names: Vec<String> = rig.files("Jul").into_keys().collect();
+    assert!(names.len() == 1 && names[0].contains("staying"), "{names:?}");
+}
+
+/// A catalog that wrote files before markers existed: Use this folder on the folder it wrote
+/// to makes those records the share's, so its files are still updated and removed.
+#[test]
+fn records_from_before_the_marker_become_the_confirmed_shares() {
+    let rig = Rig::new("eo1-legacy");
+    let leaving = rig.photo("leaving.jpg", &jpeg(900, 1600, 1, false));
+    let staying = rig.photo("staying.jpg", &jpeg(900, 1600, 1, false));
+    let (album, _) = rig.linked_album("Jul", &[leaving, staying]);
+    assert_eq!(counts(&rig.sync()).written, 2);
+    // As before markers: no share confirmed, records naming none, no marker on the share.
+    rig.with(|c| {
+        c.set_setting(KEY_SHARE, "").unwrap();
+        c.conn().execute("UPDATE eo1__files SET share = ''", []).unwrap();
+    });
+    std::fs::remove_file(rig.folder.join(crate::eo1::share::MARKER)).unwrap();
+    assert!(confirm_folder(&rig.state, rig.identity(), &rig.folder).unwrap().created);
+    rig.with(|c| c.remove_photos_from_album(album, &[leaving]).unwrap());
+    let out = rig.sync();
+    assert_eq!((counts(&out).removed, counts(&out).unchanged), (1, 1), "{out:?}");
+}
+
 /// A folder set without being confirmed (a catalog from before the marker) is refused at
 /// the claim and named in the preferences; a marker naming another share stops the run.
 /// Confirming the folder answers both.

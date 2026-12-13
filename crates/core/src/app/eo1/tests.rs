@@ -996,6 +996,64 @@ fn a_rotation_change_rewrites_the_file_once_under_its_name() {
     assert_eq!(rig.files("Jul"), after, "nothing rewritten");
 }
 
+/// A 1600×900 JPEG whose stored left fifth is red and the rest blue.
+fn red_fifth_jpeg() -> Vec<u8> {
+    let img = image::RgbImage::from_fn(1600, 900, |x, _| if x < 320 { image::Rgb([220, 20, 20]) } else { image::Rgb([20, 20, 220]) });
+    let mut out = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgb8(img).write_to(&mut out, image::ImageFormat::Jpeg).unwrap();
+    out.into_inner()
+}
+
+/// The colour at the centre of a written file.
+fn centre(bytes: &[u8]) -> [u8; 3] {
+    let img = image::load_from_memory(bytes).unwrap().to_rgb8();
+    img.get_pixel(img.width() / 2, img.height() / 2).0
+}
+
+/// Review M1 (probe R1): a crop confirmed on the red fifth keeps showing the red after the
+/// user turns the photo 180° (the rectangle turns with the frame). At 90° or 270° the
+/// turned rectangle is landscape, which a 9:16 crop cannot show: the photo needs a crop
+/// again, and the file already on the share stays as it is — never silently another part
+/// of the picture. A crop confirmed on the turned frame is sent.
+#[test]
+fn a_confirmed_crop_turns_with_the_photo_or_asks_again() {
+    for degrees in [90, 180, 270] {
+        let rig = Rig::new("eo1-crop-turn");
+        let a = rig.photo("fifth.jpg", &red_fifth_jpeg());
+        let aspect = 1600.0 / 900.0;
+        let on_red = crop::fit(CropRect { x: 0.0, y: 0.0, w: 0.3, h: 1.0 }, aspect);
+        set_crop(&rig.state, rig.identity(), a, 0, on_red).unwrap();
+        rig.linked_album("Jul", &[a]);
+        assert_eq!(counts(&rig.sync()).written, 1);
+        let before = rig.files("Jul");
+        assert!(is_red(centre(before.values().next().unwrap())), "{degrees}°: the confirmed crop shows red");
+
+        rig.with(|c| c.set_photo_rotation(a, degrees).unwrap());
+        let out = rig.sync();
+        let c = counts(&out);
+        let after = rig.files("Jul");
+        assert_eq!(after.keys().collect::<Vec<_>>(), before.keys().collect::<Vec<_>>(), "{degrees}°: the same name");
+        let bytes = after.values().next().unwrap();
+        assert!(is_red(centre(bytes)), "{degrees}°: still the red the user chose, got {:?}", centre(bytes));
+        if degrees == 180 {
+            assert_eq!((c.written, c.need_crop), (1, 0), "{degrees}°: {out:?}");
+            assert_ne!(after, before, "{degrees}°: rewritten, turned");
+        } else {
+            assert_eq!((c.written, c.need_crop), (0, 1), "{degrees}°: {out:?}");
+            assert_eq!(after, before, "{degrees}°: the old file stays");
+            let listed = crop_candidates(&rig.state, rig.identity(), &[]).unwrap();
+            assert!(listed.iter().any(|l| l.photo_id == a && l.needs_look && !l.confirmed), "{degrees}°: listed: {listed:?}");
+            let preview = crop_preview(&rig.state, rig.identity(), a, &show_off_frame()).unwrap();
+            assert!(!preview.confirmed, "{degrees}°: the modal opens unconfirmed");
+            // Confirmed again, on the turned frame: sent, and a resync leaves it.
+            set_crop(&rig.state, rig.identity(), a, 0, preview.rect).unwrap();
+            let again = rig.sync();
+            assert_eq!((counts(&again).written, counts(&again).need_crop), (1, 0), "{degrees}°: {again:?}");
+            assert_eq!(counts(&rig.sync()).unchanged, 1, "{degrees}°: then unchanged");
+        }
+    }
+}
+
 // ── Faces ─────────────────────────────────────────────────────────────────────
 
 /// The default crop centres on tagged faces when the Faces module is on, and is centred when

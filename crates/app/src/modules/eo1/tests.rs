@@ -323,7 +323,7 @@ fn the_crop_modal_lists_the_photos_that_need_a_look_and_confirm_sends_one(cx: &m
     assert_eq!(rig.status(cx), "EO1 crop saved: the next sync sends it");
     view.read_with(cx, |d, _| assert!(d.candidates.as_ref().unwrap()[0].confirmed));
     let stored = chairphoto_core::eo1::store::crop(rig.app.state.catalog.lock().unwrap().as_ref().unwrap().conn(), rig.ids[1], 0).unwrap();
-    assert_eq!(stored, Some(moved), "the frame as dragged is the crop");
+    assert_eq!(stored.map(|s| s.rect), Some(moved), "the frame as dragged is the crop");
 
     rig.state.update(cx, |s, cx| s.sync_all(cx));
     work(cx);

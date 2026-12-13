@@ -187,6 +187,18 @@ pub fn turned(point: (f64, f64), degrees: i64) -> (f64, f64) {
     }
 }
 
+/// A rectangle on a frame, where it lands once the frame is turned `degrees` clockwise: the
+/// same pixels, as [`turned`] carries each point. At 90 or 270 its width and height swap.
+pub fn turned_rect(r: CropRect, degrees: i64) -> CropRect {
+    let CropRect { x, y, w, h } = r;
+    match degrees.rem_euclid(360) {
+        90 => CropRect { x: 1.0 - y - h, y: x, w: h, h: w },
+        180 => CropRect { x: 1.0 - x - w, y: 1.0 - y - h, w, h },
+        270 => CropRect { x: y, y: 1.0 - x - w, w: h, h: w },
+        _ => r,
+    }
+}
+
 /// A point on the original's display frame (where face boxes live), carried onto the frame
 /// of a version whose record is `edit_json`. Only a plain crop is followed: a record that
 /// straightens or corrects perspective moves points in ways this does not model, so it
@@ -328,6 +340,19 @@ mod tests {
         for (degrees, want) in [(0, p), (90, (0.9, 0.2)), (180, (0.8, 0.9)), (270, (0.1, 0.8)), (360, p), (-90, (0.1, 0.8)), (45, p)] {
             let got = turned(p, degrees);
             assert!(close(got, want), "{degrees}°: {got:?}, want {want:?}");
+        }
+    }
+
+    /// A rectangle turns as its corners do: the same part of the picture.
+    #[test]
+    fn a_rectangle_turns_as_its_corners_do() {
+        let r = CropRect { x: 0.1, y: 0.2, w: 0.3, h: 0.5 };
+        for degrees in [0, 90, 180, 270] {
+            let t = turned_rect(r, degrees);
+            let corners = [(r.x, r.y), (r.x + r.w, r.y), (r.x, r.y + r.h), (r.x + r.w, r.y + r.h)].map(|p| turned(p, degrees));
+            let (min_x, min_y) = corners.iter().fold((f64::MAX, f64::MAX), |(a, b), p| (a.min(p.0), b.min(p.1)));
+            let (max_x, max_y) = corners.iter().fold((f64::MIN, f64::MIN), |(a, b), p| (a.max(p.0), b.max(p.1)));
+            assert!(close((t.x, t.y), (min_x, min_y)) && close((t.x + t.w, t.y + t.h), (max_x, max_y)), "{degrees}°: {t:?}");
         }
     }
 

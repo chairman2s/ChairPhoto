@@ -295,7 +295,7 @@ pub fn crop_preview(state: &AppState, expected: CatalogIdentity, photo_id: i64, 
         let photo = c.get_photo(photo_id)?;
         let chosen = chosen_version(c, photo_id)?;
         let item = crate::export::resolve_originals(c, &[photo_id], &[], chosen.version).items.into_iter().next();
-        let plan = crop_plan(c, photo_id, chosen.version_key, chosen.edit_json.as_deref(), faces_enabled(c))?;
+        let plan = crop_plan(c, photo_id, chosen.version_key, chosen.edit_json.as_deref(), chosen.rotation, faces_enabled(c))?;
         Ok((chosen, item, plan, crate::scanner::is_video(Path::new(&photo.path))))
     })?;
     if video {
@@ -413,14 +413,10 @@ pub const SHARE_GONE: &str = "The EO1 folder went away during the sync (is the s
 /// The production one is [`show_off_frame`]; tests hand in one that needs no decoder.
 pub type FrameRenderer = Arc<dyn Fn(&ResolvedItem) -> Result<DynamicImage, String> + Send + Sync>;
 
-/// The production frame renderer: `export::decode_export_source`, the Show-off path.
+/// The production frame renderer: `export::render_export_image`, the pixels every JPEG
+/// export is made from — the version on the EXIF-oriented frame, turned by the user rotation.
 pub fn show_off_frame() -> FrameRenderer {
-    Arc::new(|item| {
-        let edit_json = item.edit_json.as_deref().unwrap_or("");
-        let t = edit_json.trim();
-        let has_edit = !t.is_empty() && t != "{}";
-        crate::export::decode_export_source(&item.original, item.catalog, item.photo_id, edit_json, has_edit)
-    })
+    Arc::new(crate::export::render_export_image)
 }
 
 /// Called with each `.part` file once its bytes are written, before it is renamed into place.
@@ -486,8 +482,13 @@ struct ChosenVersion {
     version: Option<i64>,
     version_key: i64,
     edit_json: Option<String>,
-    /// Over the version's edit: a changed edit renders a new frame.
+    /// Over the version's edit and the photo's user rotation (`photos.user_rotation`): a
+    /// changed edit or a turn renders a new frame. It keys the remembered frame size
+    /// (`store::frame`) and feeds the inputs hash, so a turn rewrites the file.
     edit_hash: String,
+    /// The photo's user rotation (degrees clockwise, normalized): the render turns the
+    /// frame by it, and the face centre with it.
+    rotation: i64,
 }
 
 fn chosen_version(catalog: &Catalog, photo_id: i64) -> crate::catalog::Result<ChosenVersion> {
@@ -496,17 +497,35 @@ fn chosen_version(catalog: &Catalog, photo_id: i64) -> crate::catalog::Result<Ch
         Some(v) => catalog.get_version(v)?.map(|v| v.edit_json),
         None => None,
     };
-    let edit_hash = sha_hex(&[edit_json.as_deref().unwrap_or("")]);
-    Ok(ChosenVersion { version, version_key: naming::version_key(version), edit_json, edit_hash })
+    // Read like the render's own (`export::resolve_originals`), under the same lock hold.
+    let rotation = catalog.photo_rotation(photo_id)?.rem_euclid(360);
+    let edit = edit_json.as_deref().unwrap_or("");
+    // An unturned photo keeps the hash it had before the rotation counted, so its frame
+    // size and file stay valid.
+    let edit_hash = match rotation {
+        0 => sha_hex(&[edit]),
+        r => sha_hex(&[edit, "user_rotation", &r.to_string()]),
+    };
+    Ok(ChosenVersion { version, version_key: naming::version_key(version), edit_json, edit_hash, rotation })
 }
 
-/// The confirmed crop, else the default (centred on the tagged faces when `faces`).
-fn crop_plan(catalog: &Catalog, photo_id: i64, version_key: i64, edit_json: Option<&str>, faces: bool) -> crate::catalog::Result<CropPlan> {
+/// The confirmed crop, else the default (centred on the tagged faces when `faces`). The face
+/// boxes are on the EXIF-oriented frame; the centre is carried through the version's crop,
+/// then turned by the user `rotation`, as the render turns the frame.
+fn crop_plan(
+    catalog: &Catalog,
+    photo_id: i64,
+    version_key: i64,
+    edit_json: Option<&str>,
+    rotation: i64,
+    faces: bool,
+) -> crate::catalog::Result<CropPlan> {
     Ok(match store::crop(catalog.conn(), photo_id, version_key)? {
         Some(rect) => CropPlan::Confirmed(rect),
         None => {
             let centre = if faces { crop::faces_centre(&tagged_faces(catalog, photo_id)) } else { None };
-            CropPlan::Default { faces: centre.and_then(|c| crop::through_version_crop(c, edit_json)) }
+            let centre = centre.and_then(|c| crop::through_version_crop(c, edit_json)).map(|c| crop::turned(c, rotation));
+            CropPlan::Default { faces: centre }
         }
     })
 }
@@ -520,14 +539,14 @@ fn plan_photo(
     faces: bool,
 ) -> crate::catalog::Result<PlannedPhoto> {
     let photo = catalog.get_photo(photo_id)?;
-    let ChosenVersion { version, version_key, edit_json, edit_hash } = chosen_version(catalog, photo_id)?;
+    let ChosenVersion { version, version_key, edit_json, edit_hash, rotation } = chosen_version(catalog, photo_id)?;
     let resolved = crate::export::resolve_originals(catalog, &[photo_id], &[], version);
     let item = resolved.items.into_iter().next();
     let iptc = catalog.get_iptc(photo_id).unwrap_or_default();
     let meta = Eo1Meta { capture_time: photo.capture_time.clone(), title: iptc.title.clone(), caption: iptc.description.clone() };
     let stem = Path::new(&photo.path).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     let file_name = naming::file_name(photo.capture_time.as_deref(), &iptc.title, &stem, &photo.uuid);
-    let crop_plan = crop_plan(catalog, photo_id, version_key, edit_json.as_deref(), faces)?;
+    let crop_plan = crop_plan(catalog, photo_id, version_key, edit_json.as_deref(), rotation, faces)?;
     let crop_text = match crop_plan {
         CropPlan::Confirmed(r) => format!("confirmed {:.5} {:.5} {:.5} {:.5}", r.x, r.y, r.w, r.h),
         CropPlan::Default { faces: Some((x, y)) } => format!("default {x:.4} {y:.4}"),

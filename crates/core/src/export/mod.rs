@@ -590,7 +590,7 @@ fn run_exiftool(mut cmd: Command) -> Result<(), String> {
 /// frame its crop was drawn on, and the user rotation turns the result
 /// (`media::decode_tier` turns a cover thumbnail the same way).
 fn render_export_jpeg(item: &ResolvedItem, fit: Fit) -> Result<Vec<u8>, String> {
-    let (edit_json, has_edit) = item.edit();
+    let (_, has_edit) = item.edit();
     let resized = !matches!(fit, Fit::Full | Fit::LongEdge(0));
     let upright = item.rotation.rem_euclid(360) == 0;
     // Fast path: ship the embedded full-size preview (already cached for the loupe), which
@@ -600,8 +600,7 @@ fn render_export_jpeg(item: &ResolvedItem, fit: Fit) -> Result<Vec<u8>, String> 
     }
 
     // Otherwise we need pixels in hand (to crop, turn and/or resize).
-    let img = decode_export_source(&item.original, item.catalog, item.photo_id, edit_json, has_edit)?;
-    let img = crate::thumbnails::rotate_image(img, item.rotation);
+    let img = render_export_image(item)?;
     let img = match fit {
         Fit::Full => img,
         Fit::Width(w) => downscale_to_width(img, w),
@@ -610,11 +609,21 @@ fn render_export_jpeg(item: &ResolvedItem, fit: Fit) -> Result<Vec<u8>, String> 
     encode_jpeg(&img, 92)
 }
 
+/// The pixels every JPEG export is made from, and the EO1 frame's
+/// (`app::eo1::show_off_frame`): `item`'s version rendered on the photo's EXIF-oriented
+/// frame ([`decode_export_source`]), then turned by the user rotation — the photo as the
+/// loupe and grid draw it, display-oriented, so a file made from it is tagged Orientation 1.
+pub(crate) fn render_export_image(item: &ResolvedItem) -> Result<image::DynamicImage, String> {
+    let (edit_json, has_edit) = item.edit();
+    let img = decode_export_source(&item.original, item.catalog, item.photo_id, edit_json, has_edit)?;
+    Ok(crate::thumbnails::rotate_image(img, item.rotation))
+}
+
 /// The image to export: the edited render of the full-res source when there's an edit,
 /// else the decoded embedded preview. Falls back to the embedded preview if the `edit`
 /// engine is compiled out. `photo_id` is `catalog`'s (#259: an engine-2 export reuses only
 /// that catalog's resident decode).
-pub(crate) fn decode_export_source(
+fn decode_export_source(
     original: &Path,
     catalog: CatalogIdentity,
     photo_id: i64,

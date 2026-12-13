@@ -174,6 +174,19 @@ pub fn faces_centre(boxes: &[(f64, f64, f64, f64)]) -> Option<(f64, f64)> {
     Some((((left + right) / 2.0).clamp(0.0, 1.0), ((top + bottom) / 2.0).clamp(0.0, 1.0)))
 }
 
+/// A normalized point on a frame, where it lands once the frame is turned `degrees`
+/// clockwise (the user rotation, as `thumbnails::rotate_image` turns pixels): at 90, `(x, y)`
+/// lands at `(1 − y, x)`. Anything but 90/180/270 (after normalising) is no turn.
+pub fn turned(point: (f64, f64), degrees: i64) -> (f64, f64) {
+    let (x, y) = point;
+    match degrees.rem_euclid(360) {
+        90 => (1.0 - y, x),
+        180 => (1.0 - x, 1.0 - y),
+        270 => (y, 1.0 - x),
+        _ => point,
+    }
+}
+
 /// A point on the original's display frame (where face boxes live), carried onto the frame
 /// of a version whose record is `edit_json`. Only a plain crop is followed: a record that
 /// straightens or corrects perspective moves points in ways this does not model, so it

@@ -173,6 +173,8 @@ pub struct Unlinked {
 /// Deleting needs the EO1 folder: when it is offline nothing is unlinked. Blocking (the
 /// share, the catalog lock): call it from a worker.
 pub fn unlink(state: &AppState, expected: CatalogIdentity, link_id: i64, delete_files: bool) -> Result<Unlinked, String> {
+    // Bound to a catalog that is no longer open: refuse before tripping that catalog's sync.
+    super::with_catalog_as(state, expected, |_| Ok(()))?;
     state.jobs.eo1.trip()?;
     let _writer = WRITER.lock().unwrap_or_else(|e| e.into_inner());
     let (settings, link, records) = super::with_catalog_as(state, expected, |c| {

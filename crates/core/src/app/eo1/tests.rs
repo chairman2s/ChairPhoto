@@ -570,6 +570,26 @@ fn a_catalog_switch_fails_the_claim_and_the_runs_record_writes_closed() {
     assert_eq!(set_crop(&rig.state, old, a, 0, crop::default_crop(1.0, None)).unwrap_err(), CATALOG_CHANGED);
 }
 
+/// An Unlink bound to the old catalog fails closed without tripping the new catalog's sync
+/// on its way.
+#[test]
+fn an_unlink_bound_to_the_old_catalog_leaves_the_new_catalogs_sync_running() {
+    let rig = Rig::new("eo1-unlink-switch");
+    let a = rig.photo("a.jpg", &jpeg(900, 1600, 1, false));
+    let (_, link) = rig.linked_album("Jul", &[a]);
+    let old = rig.identity();
+    let other = Catalog::open(&rig.dir.join("other.chairphoto"), &rig.root).unwrap();
+    other.set_setting(KEY_FOLDER, &rig.folder.to_string_lossy()).unwrap();
+    super::super::detach_catalog_and_trip_jobs(&rig.state).unwrap();
+    super::super::publish_catalog_and_reset_jobs(&rig.state, other).unwrap();
+    let a2 = rig.photo("a2.jpg", &jpeg(900, 1600, 1, false));
+    let (_, link2) = rig.linked_album("Jul", &[a2]);
+    assert_eq!(link2, link, "the link ids collide");
+    let running = claim_sync(&rig.state, Some(rig.identity()), None).unwrap();
+    assert_eq!(unlink(&rig.state, old, link, true).unwrap_err(), CATALOG_CHANGED);
+    assert!(!running.abort_handle().load(Ordering::Relaxed), "the new catalog's sync was tripped");
+}
+
 // ── Faces ─────────────────────────────────────────────────────────────────────
 
 /// The default crop centres on tagged faces when the Faces module is on, and is centred when

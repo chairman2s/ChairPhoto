@@ -1065,6 +1065,20 @@ fn forcing_the_mount_point_then_remounting_keeps_the_records_matching() {
     assert_eq!((counts(&out).written, counts(&out).skipped), (1, 0), "{out:?}");
 }
 
+/// A marker that cannot be read stops the run, and the answer says how to get past it.
+/// Review L-3.
+#[test]
+fn an_unreadable_marker_stops_the_run_and_says_how_to_recover() {
+    let rig = Rig::new("eo1-unreadable-marker");
+    let a = rig.photo("a.jpg", &jpeg(900, 1600, 1, false));
+    rig.linked_album("Jul", &[a]);
+    std::fs::write(rig.folder.join(crate::eo1::share::MARKER), b"").unwrap();
+    let job = claim_sync(&rig.state, None, None).unwrap();
+    let err = job.run_with(&show_off_frame(), &no_part_hook(), &|_| panic!("no server")).unwrap_err();
+    assert!(err.starts_with(MARKER_UNREADABLE) && err.contains("delete the hidden .chairphoto-eo1 file"), "{err}");
+    assert!(rig.files("Jul").is_empty());
+}
+
 // ── Two catalogs, one share: whose file is it ─────────────────────────────────
 
 /// The open catalog (another than the rig's first) joins the share the rig's folder holds

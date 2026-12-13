@@ -123,7 +123,10 @@ share which catalogs write there.
 - **Confirming a folder** is how a marker is made: the user saves a new EO1 folder in
   Preferences, or clicks Use this folder. ChairPhoto adopts the marker the folder holds
   (adding its catalog to it), or creates one, and stores the share's id in the catalog
-  (`eo1.share`). A marker that cannot be read is never replaced. A sync never creates a
+  (`eo1.share`). A marker is written whole beside its name and then linked into place,
+  so no one reads a half-written one and a stop part-way leaves none. A marker that cannot
+  be read is never replaced (it may be another ChairPhoto's, or not ours): the message says
+  to delete the hidden file and click Use this folder. A sync never creates a
   marker. If the catalog cannot store the share, a marker this confirmation created is
   removed again.
 - **A lost marker** (deleted by hand, or left behind by a NAS migration that skipped

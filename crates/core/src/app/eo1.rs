@@ -240,11 +240,19 @@ pub const NO_MARKER: &str = "The EO1 folder has no ChairPhoto marker (is the sha
 /// What a run answers for [`ShareRefused::OtherShare`].
 pub const OTHER_SHARE: &str = "The EO1 folder holds another share than the one this catalog syncs to; nothing was written. \
      If it is the right folder now, click Use this folder in Preferences → EO1 frame.";
-/// What a run answers for [`ShareRefused::Unreadable`].
+/// What a run answers for [`ShareRefused::Unreadable`] (followed by
+/// [`crate::eo1::share::UNREADABLE_RECOVERY`]).
 pub const MARKER_UNREADABLE: &str = "The EO1 folder's marker (.chairphoto-eo1) can't be read; nothing was written.";
 
 impl ShareRefused {
-    pub fn message(self) -> &'static str {
+    pub fn message(self) -> String {
+        match self {
+            ShareRefused::Unreadable => format!("{MARKER_UNREADABLE} {}", crate::eo1::share::UNREADABLE_RECOVERY),
+            other => other.text().to_string(),
+        }
+    }
+
+    fn text(self) -> &'static str {
         match self {
             ShareRefused::NotConfirmed => NOT_CONFIRMED,
             ShareRefused::Offline => FOLDER_OFFLINE,
@@ -378,7 +386,7 @@ pub fn unlink(state: &AppState, expected: CatalogIdentity, link_id: i64, delete_
     if delete_files && !records.is_empty() {
         let folder = settings.folder.ok_or(NO_FOLDER)?;
         let share = settings.share.ok_or(NOT_CONFIRMED)?;
-        check_share(&folder, &share).map_err(|r| r.message().to_string())?;
+        check_share(&folder, &share).map_err(|r| r.message())?;
         let dir = folder.join(&link.eo1_album);
         // Files on another share (the folder pointed elsewhere then) are out of reach: kept.
         let (here, elsewhere): (Vec<&FileRecord>, Vec<&FileRecord>) =
@@ -906,7 +914,7 @@ impl Eo1Job {
         }
         let folder = settings.folder.clone().ok_or(NO_FOLDER)?;
         let share = settings.share.clone().ok_or(NOT_CONFIRMED)?;
-        check_share(&folder, &share).map_err(|r| r.message().to_string())?;
+        check_share(&folder, &share).map_err(|r| r.message())?;
         let folder_id = folder_identity(&folder);
         let total: usize = albums.iter().map(|a| a.photos.len()).sum();
         let mut run = Run {

@@ -18,6 +18,11 @@ use std::path::Path;
 /// The marker's file name, at the EO1 folder's root.
 pub const MARKER: &str = ".chairphoto-eo1";
 
+/// How to get past a marker that cannot be read: it is never replaced automatically, since
+/// it may be another ChairPhoto's half-way through, or not ChairPhoto's at all.
+pub const UNREADABLE_RECOVERY: &str = "If no other ChairPhoto is setting this folder up right now, delete the hidden \
+     .chairphoto-eo1 file from the EO1 folder, then click Use this folder in Preferences → EO1 frame.";
+
 /// The marker's format version.
 const FORMAT: u32 = 1;
 
@@ -63,6 +68,12 @@ pub fn read(folder: &Path) -> Found {
 /// its records there stay its own), else a new one. Returns the marker and whether it was
 /// created. A marker that cannot be read is never replaced. Blocking (writes the share).
 pub fn confirm(folder: &Path, catalog: &str, reuse: Option<&str>) -> Result<(Marker, bool), String> {
+    confirm_with(folder, catalog, reuse, &|| Ok(()))
+}
+
+/// [`confirm`], calling `writing` while a new marker's bytes are being written (a test stops
+/// there, or reads the folder there).
+fn confirm_with(folder: &Path, catalog: &str, reuse: Option<&str>, writing: &dyn Fn() -> std::io::Result<()>) -> Result<(Marker, bool), String> {
     for _ in 0..2 {
         match read(folder) {
             Found::Marker(mut m) => {
@@ -72,11 +83,15 @@ pub fn confirm(folder: &Path, catalog: &str, reuse: Option<&str>) -> Result<(Mar
                 }
                 return Ok((m, false));
             }
-            Found::Unreadable(e) => return Err(format!("The EO1 folder's marker ({MARKER}) can't be read ({e}); nothing was changed.")),
+            Found::Unreadable(e) => {
+                return Err(format!(
+                    "The EO1 folder's marker ({MARKER}) can't be read ({e}); nothing was changed. {UNREADABLE_RECOVERY}"
+                ))
+            }
             Found::Missing => {
                 let share = reuse.map(str::to_string).unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
                 let m = Marker { chairphoto_eo1: FORMAT, share, catalogs: vec![catalog.to_string()] };
-                match create(folder, &m) {
+                match create(folder, &m, writing) {
                     Ok(()) => return Ok((m, true)),
                     // Another catalog created it meanwhile: adopt that one.
                     Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -103,10 +118,38 @@ fn body(m: &Marker) -> Vec<u8> {
 }
 
 /// Create the marker, failing if one is there (two catalogs creating at once: one wins).
-fn create(folder: &Path, m: &Marker) -> std::io::Result<()> {
-    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(folder.join(MARKER))?;
-    f.write_all(&body(m))?;
-    f.sync_all()
+/// Written whole aside first, then put in place, so no one ever reads a half-written
+/// marker, and a stop part-way leaves none (only a hidden `.part`, removed when it can be).
+fn create(folder: &Path, m: &Marker, writing: &dyn Fn() -> std::io::Result<()>) -> std::io::Result<()> {
+    let part = folder.join(format!("{MARKER}.{}.part", uuid::Uuid::new_v4().simple()));
+    let made = (|| {
+        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&part)?;
+        writing()?;
+        f.write_all(&body(m))?;
+        f.sync_all()?;
+        drop(f);
+        publish(&part, &folder.join(MARKER))
+    })();
+    let _ = std::fs::remove_file(&part);
+    made
+}
+
+/// Put the whole file `part` at `target` unless something is there already. A hard link
+/// does both at once (it refuses an existing name). Where the share has no hard links (some
+/// SMB mounts), a rename after checking that the name is free: a marker created by another
+/// catalog in between is the one gap, and the adopt loop in [`confirm_with`] reads whichever
+/// won.
+fn publish(part: &Path, target: &Path) -> std::io::Result<()> {
+    match std::fs::hard_link(part, target) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(e),
+        Err(_) => {
+            if target.symlink_metadata().is_ok() {
+                return Err(std::io::ErrorKind::AlreadyExists.into());
+            }
+            std::fs::rename(part, target)
+        }
+    }
 }
 
 /// Replace the marker whole (written aside, then renamed over it).
@@ -143,12 +186,37 @@ mod tests {
         assert_eq!(leftovers, [std::ffi::OsString::from(MARKER)]);
     }
 
+    /// While a new marker is being written, the folder shows no marker (never a half-written
+    /// one), and a confirmation that stops there leaves none: the next one succeeds.
+    /// Review L-3.
+    #[test]
+    fn a_marker_appears_whole_or_not_at_all() {
+        let dir = TestTmpDir::new("eo1-marker-atomic");
+        let seen = std::sync::Mutex::new(None);
+        let (m, created) = confirm_with(&dir, "cat-a", None, &|| {
+            *seen.lock().unwrap() = Some(read(&dir));
+            Ok(())
+        })
+        .unwrap();
+        assert!(created);
+        assert_eq!(seen.lock().unwrap().take(), Some(Found::Missing), "a half-written marker was visible");
+        assert_eq!(read(&dir), Found::Marker(m));
+
+        let stopped = TestTmpDir::new("eo1-marker-stopped");
+        let r = confirm_with(&stopped, "cat-a", None, &|| Err(std::io::Error::other("the share went away")));
+        assert!(r.is_err());
+        assert_eq!(read(&stopped), Found::Missing, "a stop while writing left a marker behind");
+        assert_eq!(std::fs::read_dir(&*stopped).unwrap().count(), 0, "a leftover .part");
+        assert!(confirm(&stopped, "cat-a", None).unwrap().1);
+    }
+
     #[test]
     fn an_unreadable_marker_is_never_replaced() {
         let dir = TestTmpDir::new("eo1-marker-bad");
         std::fs::write(dir.join(MARKER), b"not json").unwrap();
         assert!(matches!(read(&dir), Found::Unreadable(_)));
-        assert!(confirm(&dir, "cat-a", None).is_err());
+        let err = confirm(&dir, "cat-a", None).unwrap_err();
+        assert!(err.contains("delete the hidden .chairphoto-eo1 file"), "{err}");
         assert_eq!(std::fs::read(dir.join(MARKER)).unwrap(), b"not json");
     }
 }

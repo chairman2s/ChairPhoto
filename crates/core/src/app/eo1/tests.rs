@@ -1002,21 +1002,27 @@ fn a_rotation_change_rewrites_the_file_once_under_its_name() {
 /// render is not trusted: the photo is rendered again, found portrait, and written upright.
 #[test]
 fn a_frame_size_remembered_by_an_older_render_is_not_trusted() {
-    let rig = Rig::new("eo1-render-format");
-    let a = rig.photo("sideways.jpg", &jpeg(1600, 900, 6, false));
     let edit = r#"{"tone":{"ev":0.0}}"#;
-    rig.with(|c| {
-        c.create_version_with(a, "Edit", edit, crate::catalog::NewVersion::Change).unwrap();
-        // What the render before 6bb3a472 recorded: the stored frame, under the edit's hash.
-        store::set_frame(c.conn(), a, chosen_version(c, a).unwrap().version_key, &sha_hex(&[edit]), (1600, 900)).unwrap();
-    });
-    rig.linked_album("Jul", &[a]);
-    let out = rig.sync();
-    let c = counts(&out);
-    assert_eq!((c.written, c.need_crop), (1, 0), "{out:?}");
-    let files = rig.files("Jul");
-    let [left, right, ..] = sides(files.values().next().unwrap());
-    assert!(is_red(right) && is_blue(left), "upright: red on the right, got {left:?} / {right:?}");
+    // The keys an older render filed the stored frame's size under: what eo1-render-1 wrote
+    // (the edit's hash alone), and today's shape under eo1-render-1, which only the format
+    // in the key tells from the current one.
+    let older = [("eo1-render-1 as written", sha_hex(&[edit])), ("eo1-render-1, today's shape", edit_hash("eo1-render-1", edit, 0))];
+    assert_ne!(RENDER_FORMAT, "eo1-render-1");
+    for (label, key) in older {
+        let rig = Rig::new("eo1-render-format");
+        let a = rig.photo("sideways.jpg", &jpeg(1600, 900, 6, false));
+        rig.with(|c| {
+            c.create_version_with(a, "Edit", edit, crate::catalog::NewVersion::Change).unwrap();
+            store::set_frame(c.conn(), a, chosen_version(c, a).unwrap().version_key, &key, (1600, 900)).unwrap();
+        });
+        rig.linked_album("Jul", &[a]);
+        let out = rig.sync();
+        let c = counts(&out);
+        assert_eq!((c.written, c.need_crop), (1, 0), "{label}: {out:?}");
+        let files = rig.files("Jul");
+        let [left, right, ..] = sides(files.values().next().unwrap());
+        assert!(is_red(right) && is_blue(left), "{label}: upright, red on the right, got {left:?} / {right:?}");
+    }
 }
 
 /// A 1600×900 JPEG whose stored left fifth is red and the rest blue.

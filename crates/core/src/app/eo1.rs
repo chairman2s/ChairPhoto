@@ -551,6 +551,13 @@ struct ChosenVersion {
     rotation: i64,
 }
 
+/// What keys a version's remembered frame size: the render `format`, its edit record and the
+/// photo's user rotation. A new format names a new frame, so a size an older render recorded
+/// is never trusted ([`RENDER_FORMAT`]).
+fn edit_hash(format: &str, edit: &str, rotation: i64) -> String {
+    sha_hex(&[format, edit, "user_rotation", &rotation.to_string()])
+}
+
 fn chosen_version(catalog: &Catalog, photo_id: i64) -> crate::catalog::Result<ChosenVersion> {
     let version = catalog.cover_of(photo_id)?.map(|(id, _, _)| id);
     let edit_json = match version {
@@ -560,7 +567,7 @@ fn chosen_version(catalog: &Catalog, photo_id: i64) -> crate::catalog::Result<Ch
     // Read like the render's own (`export::resolve_originals`), under the same lock hold.
     let rotation = catalog.photo_rotation(photo_id)?.rem_euclid(360);
     let edit = edit_json.as_deref().unwrap_or("");
-    let edit_hash = sha_hex(&[RENDER_FORMAT, edit, "user_rotation", &rotation.to_string()]);
+    let edit_hash = edit_hash(RENDER_FORMAT, edit, rotation);
     Ok(ChosenVersion { version, version_key: naming::version_key(version), edit_json, edit_hash, rotation })
 }
 

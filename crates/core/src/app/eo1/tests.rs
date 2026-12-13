@@ -909,6 +909,79 @@ fn join_share(rig: &Rig) {
     assert!(!joined.created, "the share already had its marker");
 }
 
+/// Catalog A (the rig's) wrote the photo's file; the file vanished from the share (deleted
+/// on the server's page, or by hand); catalog B, holding the same photo (the same UUID, so
+/// the same name), wrote it again under its own record. Then A is open again. Returns the
+/// rig, A's photo, album and link. Review L1' (probes N2a–c).
+fn rewritten_by_another_catalog(tag: &str) -> (Rig, i64, i64, i64) {
+    let rig = Rig::new(tag);
+    let p = rig.photo("p.jpg", &jpeg(900, 1600, 1, false));
+    let (album_a, link_a) = rig.linked_album("Jul", &[p]);
+    assert_eq!(counts(&rig.sync()).written, 1);
+    let uuid: String = rig.with(|c| c.get_photo(p).unwrap().uuid);
+    for e in std::fs::read_dir(rig.folder.join("Jul")).unwrap() {
+        std::fs::remove_file(e.unwrap().path()).unwrap();
+    }
+    let a_path = rig.dir.join("c.chairphoto");
+    let b = Catalog::open(&rig.dir.join("desktop.chairphoto"), &rig.root).unwrap();
+    let filler = rig.root.join("filler.jpg");
+    std::fs::write(&filler, jpeg(900, 1600, 1, false)).unwrap();
+    b.upsert_photo(&filler, None, 0, 1).unwrap();
+    let q = b.upsert_photo(&rig.root.join("p.jpg"), None, 0, 1).unwrap().id;
+    b.conn().execute("UPDATE photos SET uuid = ?1, capture_time = '2024-12-24 18:30:00' WHERE id = ?2", rusqlite::params![uuid, q]).unwrap();
+    super::super::detach_catalog_and_trip_jobs(&rig.state).unwrap();
+    super::super::publish_catalog_and_reset_jobs(&rig.state, b).unwrap();
+    join_share(&rig);
+    rig.linked_album("Jul", &[q]);
+    assert_eq!(counts(&rig.sync()).written, 1, "B writes the file");
+    let a = Catalog::open(&a_path, &rig.root).unwrap();
+    super::super::detach_catalog_and_trip_jobs(&rig.state).unwrap();
+    super::super::publish_catalog_and_reset_jobs(&rig.state, a).unwrap();
+    (rig, p, album_a, link_a)
+}
+
+/// A's photo leaves A's album: A's record of the file is stale (the file is B's write), so
+/// A's sync leaves the file.
+#[test]
+fn a_stale_record_does_not_delete_the_file_another_catalog_wrote() {
+    let (rig, p, album, _) = rewritten_by_another_catalog("eo1-n2a");
+    let before = rig.files("Jul");
+    rig.with(|c| c.remove_photos_from_album(album, &[p]).unwrap());
+    let out = rig.sync();
+    assert_eq!(counts(&out).removed, 0, "{out:?}");
+    assert_eq!(rig.files("Jul"), before, "A deleted the file catalog B wrote");
+    assert_eq!(rig.with(|c| store::record_count(c.conn()).unwrap()), 0, "A's stale record is dropped");
+}
+
+/// A's Unlink with Delete files leaves the file B wrote.
+#[test]
+fn unlink_does_not_delete_the_file_another_catalog_wrote() {
+    let (rig, _, _, link) = rewritten_by_another_catalog("eo1-n2b");
+    let before = rig.files("Jul");
+    let done = unlink(&rig.state, rig.identity(), link, true).unwrap();
+    assert_eq!(done.deleted, 0, "{done:?}");
+    assert_eq!(rig.files("Jul"), before, "A's Unlink deleted the file catalog B wrote");
+}
+
+/// A's caption change does not overwrite the file B wrote.
+#[test]
+fn a_changed_photo_does_not_overwrite_the_file_another_catalog_wrote() {
+    let (rig, p, _, _) = rewritten_by_another_catalog("eo1-n2c");
+    let before = rig.files("Jul");
+    rig.with(|c| {
+        let mut f = c.get_iptc(p).unwrap_or_default();
+        f.description = "A's caption".into();
+        c.set_iptc(p, &f).unwrap();
+    });
+    let out = rig.sync();
+    assert_eq!(counts(&out).written, 0, "{out:?}");
+    assert_eq!(rig.files("Jul"), before, "A overwrote the file catalog B wrote");
+    // A's record is dropped: the name is B's file now, skipped like any unrecorded one.
+    let again = rig.sync();
+    assert_eq!((counts(&again).written, counts(&again).skipped), (0, 1), "{again:?}");
+    assert_eq!(rig.files("Jul"), before);
+}
+
 // ── The rescan call ───────────────────────────────────────────────────────────
 
 /// With a server address set, a run that wrote something asks that server to rescan, once;

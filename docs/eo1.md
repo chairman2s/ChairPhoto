@@ -101,7 +101,8 @@ leftovers only; the in-progress record makes the next sync write that file again
    album folder is there and readable; otherwise the record stays (Unlink alike). An album
    folder is never created just to delete from it.
 4. A file the module has no record of is never touched, even at a name it would use: that
-   photo is skipped.
+   photo is skipped. Nor is a recorded file another catalog wrote since (see "Whose file
+   it is").
 5. When something was written or removed and a server address is set, the server is asked
    to rescan: `POST <server>/api/ui/rescan`, no body, 5 s timeout. This is the module's
    only network call and carries no photo data. A failed rescan is reported, not fatal:
@@ -141,6 +142,27 @@ share which catalogs write there.
   catalog whose folder was set before the marker existed has no share until the user
   clicks Use this folder.
 
+## Whose file it is
+
+Two catalogs holding the same photo name its file alike on a shared EO1 folder. A record
+can go stale: catalog A wrote the file, it was deleted on the share (the server's page, or
+by hand), and catalog B wrote it again under its own record. A's record still names it.
+
+So every file carries its writer: a JPEG comment segment (COM, after the APP segments)
+reading `chairphoto-eo1 catalog=<catalog uuid>`, the writing catalog's
+`settings.catalog_uuid`. Before a sync rewrites a recorded file that is there, before it
+deletes one, and before Unlink deletes one, it reads that stamp (the file's head only). A
+file another catalog wrote is left as it is, and the stale record is dropped (counted as
+skipped; Unlink counts it as kept); from then on the name is an unrecorded file, skipped.
+
+- In the file, not beside it: it is renamed into place with the file, copied with it to a
+  new NAS, and no second file can drift from it.
+- The catalog, not the write: a sync that stopped between recording a write and renaming
+  it into place still knows its own file.
+- A file with no stamp (written before stamps, or replaced by hand) is decided by the
+  record, as before. A copy of a catalog file shares its `catalog_uuid`, so two copies of
+  one catalog cannot tell each other's files apart.
+
 ## The export format
 
 The server rejects anything that is not exactly 9:16, so every file is:
@@ -150,7 +172,8 @@ The server rejects anything that is not exactly 9:16, so every file is:
 - sRGB with an embedded ICC profile, EXIF Orientation 1 (pixels upright);
 - baseline JPEG, 4:2:0, at the set quality;
 - carrying the capture date (EXIF `DateTimeOriginal`, `DateTime`), the title (XMP
-  `dc:title`) and the caption (EXIF `ImageDescription`, XMP `dc:description`), and nothing
+  `dc:title`) and the caption (EXIF `ImageDescription`, XMP `dc:description`), and the
+  writer's stamp (a JPEG comment naming the catalog, see "Whose file it is"), and nothing
   else: no GPS, no maker notes, no other metadata.
 
 The pixels come from the same render as Show-off export (`export::decode_export_source`):
@@ -194,8 +217,9 @@ sends the photo.
   crop, and confirming the folder, fail closed after a switch, even before `catalog:switched` reaches the UI. The
   module reads its settings from the catalog the UI has read (`AppModel::catalog_identity`).
   Its dialogs close on a switch.
-- **Unlink** trips a running sync. Delete removes only that link's recorded files, and is
-  refused while the share is offline. Keep leaves the files recorded but owned by no link.
+- **Unlink** trips a running sync. Delete removes only that link's recorded files that this
+  catalog wrote, and is refused while the share is offline. Keep leaves the files recorded
+  but owned by no link.
 - A link whose ChairPhoto album was deleted is reported and skipped; none of its files are
   removed.
 
@@ -214,7 +238,7 @@ sends the photo.
 |---|---|
 | Crop geometry, naming, summary line | `core/eo1/crop.rs`, `naming.rs`, `summary.rs` (pure, ungated) |
 | Render, rescan call, tables | `core/eo1/render.rs`, `rescan.rs`, `store.rs` |
-| The share marker | `core/eo1/share.rs` |
+| The share marker, the writer's stamp | `core/eo1/share.rs`, `stamp.rs` |
 | Service: settings, confirming the folder, link, unlink, sync job, crop modal reads | `core/app/eo1.rs` (`confirm_folder`, `check_share`, `claim_sync`, `Eo1Job::run`, `crop_preview`) |
 | Form validation, status lines, crop frame | `model/eo1.rs` |
 | Module, preferences, dialogs, crop modal | `app/modules/eo1/` (`Eo1State`, `views.rs`, `crop.rs`) |

@@ -24,7 +24,9 @@
 //! 3. A link's records whose photo left the album (or now goes under another name) are
 //!    deleted, file first.
 //! 4. Files the module has no record of are never touched — a name already held by one is
-//!    skipped.
+//!    skipped. Nor is a recorded file another catalog wrote since ([`crate::eo1::stamp`]):
+//!    before replacing or deleting a file, a run reads the writer's stamp in it, and drops
+//!    its own stale record instead.
 //! 5. When anything changed and a server address is set, the server is asked to rescan
 //!    ([`crate::eo1::rescan`], the module's only network call).
 //!
@@ -301,9 +303,9 @@ pub fn unlink(state: &AppState, expected: CatalogIdentity, link_id: i64, delete_
     super::with_catalog_as(state, expected, |_| Ok(()))?;
     state.jobs.eo1.trip()?;
     let _writer = WRITER.lock().unwrap_or_else(|e| e.into_inner());
-    let (settings, link, records) = super::with_catalog_as(state, expected, |c| {
+    let (settings, link, records, me) = super::with_catalog_as(state, expected, |c| {
         let link = store::link(c.conn(), link_id)?.ok_or_else(|| CatalogError::NotFound("That link no longer exists.".into()))?;
-        Ok((read_settings(c)?, link, store::link_records(c.conn(), link_id)?))
+        Ok((read_settings(c)?, link, store::link_records(c.conn(), link_id)?, c.catalog_uuid()?))
     })?;
     let mut done = Unlinked { deleted: 0, kept: 0 };
     if delete_files && !records.is_empty() {
@@ -316,7 +318,18 @@ pub fn unlink(state: &AppState, expected: CatalogIdentity, link_id: i64, delete_
             records.iter().partition(|r| r.share == share && r.eo1_album == link.eo1_album);
         done.kept += elsewhere.len();
         for record in here {
-            match std::fs::remove_file(dir.join(&record.file_name)) {
+            let path = dir.join(&record.file_name);
+            let removed = match whose(&path, &me) {
+                Whose::Ours => std::fs::remove_file(&path),
+                // Another catalog wrote it since: its file, and this record is stale.
+                Whose::Theirs => {
+                    super::with_catalog_as(state, expected, |c| Ok(store::delete_record_if(c.conn(), record)?))?;
+                    done.kept += 1;
+                    continue;
+                }
+                Whose::Unknown(e) => Err(e),
+            };
+            match removed {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound && album_dir_readable(&dir) => {}
                 Err(e) => {
@@ -565,6 +578,8 @@ pub struct Eo1Job {
     read: CatalogIdentity,
     settings: Eo1Settings,
     albums: Vec<PlannedAlbum>,
+    /// This catalog's identity (`catalog_uuid`): the stamp in every file it writes.
+    me: String,
     abort: Arc<AtomicBool>,
     /// The run's job id: every `eo1:progress` it sends carries it.
     pub job: u64,
@@ -787,10 +802,11 @@ pub fn claim_sync(state: &AppState, expected: Option<CatalogIdentity>, targets: 
     }
     let faces = faces_enabled(catalog);
     let albums = targets.iter().map(|t| plan_album(catalog, t, &settings, faces)).collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
+    let me = catalog.catalog_uuid().map_err(|e| e.to_string())?;
     let (abort, job) = state.jobs.eo1.install_fresh_numbered()?;
     let read = super::identity_of(catalog);
     drop(guard);
-    Ok(Eo1Job { state: state.clone(), read, settings, albums, abort, job })
+    Ok(Eo1Job { state: state.clone(), read, settings, albums, me, abort, job })
 }
 
 impl Eo1Job {
@@ -817,7 +833,7 @@ impl Eo1Job {
         // A newer run tripped the older one when it was claimed; wait for that one to let go
         // of the share before touching it.
         let _writer = WRITER.lock().unwrap_or_else(|e| e.into_inner());
-        let Eo1Job { state, read, settings, albums, abort, job } = self;
+        let Eo1Job { state, read, settings, albums, me, abort, job } = self;
         if abort.load(Ordering::Relaxed) {
             return Err(SYNC_CANCELLED.into());
         }
@@ -832,6 +848,7 @@ impl Eo1Job {
             settings: &settings,
             folder: &folder,
             share: &share,
+            me: &me,
             folder_id,
             abort: &abort,
             job,
@@ -871,6 +888,8 @@ struct Run<'a> {
     folder: &'a Path,
     /// The share this run writes to: the EO1 folder's marker must name it.
     share: &'a str,
+    /// This catalog's identity, stamped in every file it writes ([`crate::eo1::stamp`]).
+    me: &'a str,
     /// The EO1 folder as this run found it ([`folder_identity`]).
     folder_id: Option<(u64, u64)>,
     abort: &'a AtomicBool,
@@ -991,7 +1010,20 @@ impl Run<'_> {
                 Ok(_) => continue,
                 Err(e) => return Some(e),
             }
-            match std::fs::remove_file(dir.join(&record.file_name)) {
+            let path = dir.join(&record.file_name);
+            let removed = match whose(&path, self.me) {
+                Whose::Ours => std::fs::remove_file(&path),
+                // Another catalog wrote it since: its file, and this record is stale.
+                Whose::Theirs => {
+                    if let Err(e) = self.record(|c| store::delete_record_if(c.conn(), record)) {
+                        return Some(e);
+                    }
+                    counts.skipped += 1;
+                    continue;
+                }
+                Whose::Unknown(e) => Err(e),
+            };
+            match removed {
                 Ok(()) => {}
                 // Gone already, if the album folder it was in is there to say so. Without
                 // it (removed by hand, or the share half gone) the record stays.
@@ -1032,6 +1064,19 @@ impl Run<'_> {
                 }
                 return Ok(Step::Unchanged);
             }
+            // Recorded, and there: replaced only if this catalog wrote it. Another catalog's
+            // write since makes the record stale (dropped; the file is that catalog's).
+            Some(r) if exists => match whose(&target, self.me) {
+                Whose::Ours => {}
+                Whose::Theirs => {
+                    self.record(|c| store::delete_record_if(c.conn(), r))?;
+                    return Ok(Step::Skipped);
+                }
+                Whose::Unknown(e) => {
+                    eprintln!("eo1: couldn't read {}: {e}", photo.file_name);
+                    return Ok(Step::Failed);
+                }
+            },
             Some(_) => {}
             // A file the module never wrote: not ours to replace.
             None if exists => return Ok(Step::Skipped),
@@ -1082,8 +1127,15 @@ impl Run<'_> {
             self.still_the_share()?;
             std::fs::create_dir(dir).map_err(|e| format!("couldn't create the EO1 album folder: {e}"))?;
         }
+        let bytes = match crate::eo1::stamp::stamp(&jpeg.bytes, self.me) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("eo1: couldn't stamp photo {}: {e}", photo.photo_id);
+                return Ok(Step::Failed);
+            }
+        };
         let part = dir.join(naming::part_name(&photo.file_name));
-        write_part(&part, &jpeg.bytes).map_err(|e| format!("couldn't write to the EO1 folder: {e}"))?;
+        write_part(&part, &bytes).map_err(|e| format!("couldn't write to the EO1 folder: {e}"))?;
         (self.on_part)(&part)?;
         let write = store::NewWrite {
             share: self.share,
@@ -1123,6 +1175,27 @@ fn folder_identity(folder: &Path) -> Option<(u64, u64)> {
     {
         let _ = folder;
         None
+    }
+}
+
+/// Whose a recorded file on the share is ([`crate::eo1::stamp`]).
+enum Whose {
+    /// This catalog wrote it, or it carries no stamp (written before stamps: the record
+    /// decides, as it did then).
+    Ours,
+    /// Another catalog wrote it.
+    Theirs,
+    /// It could not be read (`NotFound`: it is gone).
+    Unknown(std::io::Error),
+}
+
+/// Whose the file at `path` is, for the catalog `me`. Blocking (reads the file's head).
+fn whose(path: &Path, me: &str) -> Whose {
+    match crate::eo1::stamp::writer(path) {
+        Ok(None) => Whose::Ours,
+        Ok(Some(writer)) if writer == me => Whose::Ours,
+        Ok(Some(_)) => Whose::Theirs,
+        Err(e) => Whose::Unknown(e),
     }
 }
 

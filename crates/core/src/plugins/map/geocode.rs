@@ -265,7 +265,12 @@ pub const NOMINATIM_TIMEOUT: Duration = Duration::from_secs(20);
 
 async fn nominatim_reverse_within(endpoint: &str, lat: f64, lng: f64, timeout: Duration) -> Result<GeocodeResult, String> {
     throttle().await;
+    nominatim_request(endpoint, lat, lng, timeout).await
+}
 
+/// One `/reverse` request, without the throttle: [`nominatim_reverse_within`] waits its turn
+/// first. `timeout` bounds the request alone, connect to body; the turn can take longer.
+async fn nominatim_request(endpoint: &str, lat: f64, lng: f64, timeout: Duration) -> Result<GeocodeResult, String> {
     let url = format!(
         "{}/reverse?format=jsonv2&lat={}&lon={}&zoom=10&addressdetails=1",
         endpoint.trim_end_matches('/'),
@@ -1339,10 +1344,21 @@ mod tests {
             }
         });
         assert!(NOMINATIM_TIMEOUT <= Duration::from_secs(30), "{NOMINATIM_TIMEOUT:?}");
+        // The throttle is process-wide and held across its wait, so under a full parallel run
+        // this request can queue behind other geocode tests for several seconds. Hold it
+        // here for longer than the bound below: what is timed is the request, not the queue.
+        let (held_tx, held_rx) = tokio::sync::oneshot::channel();
+        let throttle_holder = tokio::spawn(async move {
+            let _guard = LAST_REQUEST.lock().await;
+            let _ = held_tx.send(());
+            tokio::time::sleep(Duration::from_secs(6)).await;
+        });
+        held_rx.await.unwrap();
         let started = Instant::now();
         let outcome =
-            tokio::time::timeout(Duration::from_secs(10), nominatim_reverse_within(&endpoint, 1.0, 2.0, Duration::from_millis(300)))
+            tokio::time::timeout(Duration::from_secs(10), nominatim_request(&endpoint, 1.0, 2.0, Duration::from_millis(300)))
                 .await;
+        throttle_holder.abort();
         let err = outcome.expect("the request never gave up").unwrap_err();
         assert!(err.contains("HTTP request failed"), "{err}");
         assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());

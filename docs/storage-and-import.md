@@ -1362,7 +1362,8 @@ front of the list (most-recent-first). The list is capped at 20 entries.
 A catalog's library root is **persisted in the `settings` table** on first open
 (`catalog_root` key). When the same file is opened again, it **adopts the stored root**
 regardless of the `root` argument supplied to `Catalog::open`. To change the root after
-the fact, call `set_library_root` (which runs an explicit `UPDATE`).
+the fact, re-root it (`catalogs::reroot_open_catalog_as` from the UI, or
+`reroot_library`; it runs an explicit `UPDATE`).
 
 This behavior is intentional: the catalog stays self-contained and portable — moving the
 catalog file to a different machine and opening it automatically recovers the original
@@ -1389,9 +1390,10 @@ root setting rather than silently using whatever the caller passed.
 A *fresh* abort generation is installed for each family after the new catalog is open, so
 subsequent jobs start un-aborted while the old workers keep the flag they were given (and
 stay aborted). Steps 1–2 and the publish in step 3 are the two phases of one ownership
-transition; both, and every job start, live in `commands/jobs.rs`, which also carries the
-backend-wide lock order (catalog → abort generations → status slots). `set_library_root`
-runs the same transition — it replaces the catalog handle exactly as a switch does.
+transition: both live in `crates/core/src/app/catalogs.rs`. Every job start lives in
+`crates/core/src/app/jobs.rs`, which also carries the backend-wide lock order (catalog →
+abort generations → status slots). The re-root (`catalogs::reroot_library`) runs the same
+transition — it replaces the catalog handle exactly as a switch does.
 
 ### Invariants
 

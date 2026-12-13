@@ -192,8 +192,8 @@ impl Catalog {
     }
 
     /// Keep the default (catalog-root) volume's base path in sync with the current
-    /// catalog root — so re-rooting the catalog (set_library_root) moves the local
-    /// volume too. Called on every open.
+    /// catalog root — so re-rooting the catalog (`app::catalogs::reroot_library`) moves the
+    /// local volume too. Called on every open.
     pub(crate) fn sync_default_volume_root(&self) -> Result<()> {
         let id = self.ensure_default_volume()?;
         self.conn.execute(

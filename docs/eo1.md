@@ -71,7 +71,10 @@ leftovers only; the in-progress record makes the next sync write that file again
    are the version's edit, the crop, long edge, quality, title, caption, capture date and
    the file name. An edit or crop change rewrites the file under the same name. A title or
    version change gives a new name: the new file is written, then the old one deleted.
-3. A link's files whose photo left the album are deleted.
+3. A link's files whose photo left the album (or was trashed) are deleted. Membership is
+   read from the album itself, not from what the grid lists: a member flagged missing
+   (its folder being rescanned, its volume unmounted) or stacked under another photo is
+   still a member, and keeps its file.
 4. A file the module has no record of is never touched, even at a name it would use: that
    photo is skipped.
 5. When something was written or removed and a server address is set, the server is asked

@@ -428,6 +428,52 @@ fn the_crop_modal_fails_closed_after_a_switch() {
     assert_eq!(stored, None, "nothing written to the new catalog");
 }
 
+// ── Membership ────────────────────────────────────────────────────────────────
+
+/// A photo still in the album is still a member while it is flagged missing (its folder
+/// being rescanned, its volume unmounted) or stacked under another photo: its file and
+/// record stay. Only leaving the album (or the trash) removes it. Review M1 (probe P1).
+#[test]
+fn a_missing_or_stacked_member_keeps_its_file_and_record() {
+    let rig = Rig::new("eo1-members");
+    let a = rig.photo("a.jpg", &jpeg(900, 1600, 1, false));
+    let b = rig.photo("b.jpg", &jpeg(900, 1600, 1, false));
+    let c = rig.photo("c.jpg", &jpeg(900, 1600, 1, false));
+    let (album, _) = rig.linked_album("Jul", &[a, b, c]);
+    assert_eq!(counts(&rig.sync()).written, 3);
+    let before = rig.files("Jul");
+    // As Catalog::mark_folder_scan_started does to every photo of a folder being rescanned,
+    // and as stacking a JPEG under its RAW does.
+    rig.with(|cat| {
+        cat.conn().execute("UPDATE photos SET missing = 1 WHERE id = ?1", [a]).unwrap();
+        cat.conn().execute("UPDATE photos SET stack_parent_id = ?1 WHERE id = ?2", [c, b]).unwrap();
+    });
+    let out = rig.sync();
+    assert_eq!((counts(&out).removed, counts(&out).written), (0, 0), "{out:?}");
+    assert_eq!(rig.files("Jul"), before);
+    assert_eq!(rig.with(|cat| store::record_count(cat.conn()).unwrap()), 3);
+
+    // Leaving the album still removes it.
+    rig.with(|cat| cat.remove_photos_from_album(album, &[b]).unwrap());
+    assert_eq!(counts(&rig.sync()).removed, 1);
+}
+
+/// The same for a smart album: a missing photo the rule still matches keeps its file.
+#[test]
+fn a_missing_smart_album_member_keeps_its_file() {
+    let rig = Rig::new("eo1-smart-members");
+    let a = rig.photo("a.jpg", &jpeg(900, 1600, 1, false));
+    let b = rig.photo("b.jpg", &jpeg(900, 1600, 1, false));
+    let smart = rig.with(|c| c.create_smart_album("Everything", r#"{"match":"all","conditions":[]}"#).unwrap());
+    link_album(&rig.state, rig.identity(), Source::SmartAlbum(smart), "All").unwrap();
+    assert_eq!(counts(&rig.sync()).written, 2);
+    rig.with(|c| c.conn().execute("UPDATE photos SET missing = 1 WHERE id = ?1", [a]).unwrap());
+    let out = rig.sync();
+    assert_eq!(counts(&out).removed, 0, "{out:?}");
+    assert_eq!(rig.files("All").len(), 2);
+    let _ = b;
+}
+
 // ── The share offline ─────────────────────────────────────────────────────────
 
 /// With the EO1 folder gone (an unmounted share), the run stops before writing anything and

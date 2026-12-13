@@ -33,7 +33,7 @@
 //! nothing takes the writer while holding the catalog.
 
 use super::{AppState, CatalogIdentity, CoreEvent, EventSink, CATALOG_CHANGED};
-use crate::catalog::{Catalog, CatalogError, PhotoQuery};
+use crate::catalog::{Catalog, CatalogError};
 use crate::eo1::crop::{self, CropRect, Shape};
 use crate::eo1::naming;
 use crate::eo1::render::{self, Eo1Meta, Eo1Output};
@@ -556,15 +556,42 @@ fn plan_photo(
 }
 
 /// The photo ids a link's source holds now (`None` = the source is gone).
+///
+/// Membership, not what the grid lists: a member flagged missing (its folder being
+/// rescanned, its volume unmounted) or stacked under another photo is still in the album,
+/// and a sync must not take its file off the frame. `list_photos` hides both, so the
+/// members are read here. Only a trashed photo counts as gone.
 fn source_photos(catalog: &Catalog, source: Source) -> crate::catalog::Result<Option<Vec<i64>>> {
     if source_name(catalog, source)?.is_none() {
         return Ok(None);
     }
-    let query = match source {
-        Source::Album(id) => PhotoQuery { album_id: Some(id), ..PhotoQuery::default() },
-        Source::SmartAlbum(id) => PhotoQuery { smart_album_id: Some(id), ..PhotoQuery::default() },
+    let (sql, binds): (String, Vec<Box<dyn rusqlite::ToSql>>) = match source {
+        Source::Album(id) => (
+            "SELECT ap.photo_id FROM album_photos ap JOIN photos p ON p.id = ap.photo_id
+              -- includes-hidden: an EO1 link keeps missing and stacked members on the frame
+              WHERE ap.album_id = ? AND p.trashed_at IS NULL ORDER BY ap.position, ap.photo_id"
+                .to_string(),
+            vec![Box::new(id)],
+        ),
+        Source::SmartAlbum(id) => {
+            let (wheres, binds) = crate::catalog::rule_to_sql(&catalog.smart_album_rule_json(id)?)?;
+            let mut sql = String::from(
+                "SELECT p.id FROM photos p
+                  -- includes-hidden: an EO1 link keeps missing and stacked matches on the frame
+                  WHERE p.trashed_at IS NULL",
+            );
+            for w in &wheres {
+                sql.push_str(" AND ");
+                sql.push_str(w);
+            }
+            sql.push_str(" ORDER BY p.capture_time, p.id");
+            (sql, binds)
+        }
     };
-    Ok(Some(catalog.list_photos(&query)?.into_iter().map(|p| p.id).collect()))
+    let params: Vec<&dyn rusqlite::ToSql> = binds.iter().map(|b| b.as_ref()).collect();
+    let mut stmt = catalog.conn().prepare(&sql)?;
+    let ids = stmt.query_map(params.as_slice(), |r| r.get::<_, i64>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(Some(ids))
 }
 
 fn plan_album(catalog: &Catalog, target: &Target, settings: &Eo1Settings, faces: bool) -> crate::catalog::Result<PlannedAlbum> {

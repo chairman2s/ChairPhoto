@@ -2,7 +2,9 @@
 //! EO1…" ([`LinkDialog`]) and "Send selection to EO1…" ([`SendDialog`]).
 //!
 //! - Preferences: EO1 folder (Browse…), server address, long edge (3840 / 1920), JPEG quality
-//!   (80–95), Save; then the linked albums — "album → EO1 album", the last sync's time and
+//!   (80–95), Save — saving a new folder confirms it as the share; under the folder, what
+//!   stands between it and a sync (no marker: is the share mounted?) with Use this folder
+//!   when confirming the folder as it is answers it; then the linked albums — "album → EO1 album", the last sync's time and
 //!   result — each with Unlink, which asks whether to delete the module's files from that EO1
 //!   album or keep them; Sync now / Cancel while a sync runs.
 //! - Link: the catalog's albums and smart albums (read when the dialog opens, with the
@@ -172,9 +174,9 @@ impl Eo1Settings {
 impl Render for Eo1Settings {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = Colors::get(cx);
-        let (stored, saves, ready, busy, last_run) = {
+        let (stored, saves, ready, busy, last_run, problem) = {
             let s = self.state.read(cx);
-            (s.settings.clone(), s.saves, s.settings_from.is_some(), s.busy(), s.last_run.clone())
+            (s.settings.clone(), s.saves, s.settings_from.is_some(), s.busy(), s.last_run.clone(), s.folder_problem)
         };
         if let Some(settings) = stored {
             let key = saves + 1;
@@ -215,6 +217,17 @@ impl Render for Eo1Settings {
                     .child(div().w(px(360.)).child(Input::new(&self.folder)))
                     .child(ui::clickable(ui::chip("eo1-browse", "Browse…", true, colors), true, cx.listener(|v, _, window, cx| v.browse(window, cx)))),
             )
+            .when_some(problem, |b, problem| {
+                let mut row = ui::row().child(div().id("eo1-folder-problem").child(ui::sub(problem.message(), colors)).test_support());
+                if problem.confirmable() {
+                    row = row.child(ui::clickable(
+                        ui::chip("eo1-use-folder", "Use this folder", !busy, colors),
+                        !busy,
+                        cx.listener(|v, _, _, cx| v.state.update(cx, |s, cx| s.confirm_folder(cx))),
+                    ));
+                }
+                b.child(row)
+            })
             .child(ui::label("Server address (optional: only used to ask the server to rescan)", colors))
             .child(div().w(px(360.)).child(Input::new(&self.server)))
             .child(edges)

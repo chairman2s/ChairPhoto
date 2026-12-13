@@ -4,8 +4,9 @@
 //!
 //! - [`crop`] and [`naming`] are pure and compiled in every build: the 9:16 crop geometry
 //!   (which Snapchat's pre-flight shares) and the names on the share.
-//! - [`store`] (the `eo1__*` tables), [`render`] (the JPEG) and [`rescan`] (the server's
-//!   rescan call) need the `eo1` feature. The sync job that drives them is
+//! - [`store`] (the `eo1__*` tables), [`render`] (the JPEG), [`rescan`] (the server's
+//!   rescan call) and [`share`] (the marker that says "this is the share") need the `eo1`
+//!   feature. The sync job that drives them is
 //!   `app::eo1`.
 
 pub mod crop;
@@ -16,5 +17,7 @@ pub mod summary;
 pub mod render;
 #[cfg(feature = "eo1")]
 pub mod rescan;
+#[cfg(feature = "eo1")]
+pub mod share;
 #[cfg(feature = "eo1")]
 pub mod store;

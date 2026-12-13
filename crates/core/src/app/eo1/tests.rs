@@ -72,8 +72,10 @@ impl Rig {
         let progress = Arc::new(Progress::default());
         state.set_events(progress.clone());
         let c = Catalog::open(&dir.join("c.chairphoto"), &root).unwrap();
-        c.set_setting(KEY_FOLDER, &folder.to_string_lossy()).unwrap();
         *state.catalog.lock().unwrap() = Some(c);
+        // The user chose the EO1 folder in Preferences: it is this catalog's share now.
+        let identity = super::super::catalog_identity(&state).unwrap();
+        assert!(confirm_folder(&state, identity, &folder).unwrap().created);
         Rig { dir, state, root, folder, progress }
     }
 
@@ -612,7 +614,6 @@ fn a_second_catalog_with_the_same_photo_writes_no_duplicate() {
     let uuid: String = rig.with(|c| c.get_photo(p).unwrap().uuid);
 
     let other = Catalog::open(&rig.dir.join("desktop.chairphoto"), &rig.root).unwrap();
-    other.set_setting(KEY_FOLDER, &rig.folder.to_string_lossy()).unwrap();
     // Another photo first, so the shared photo's row id differs from the laptop's.
     let filler = rig.root.join("filler.jpg");
     std::fs::write(&filler, jpeg(900, 1600, 1, false)).unwrap();
@@ -622,6 +623,7 @@ fn a_second_catalog_with_the_same_photo_writes_no_duplicate() {
     other.conn().execute("UPDATE photos SET uuid = ?1, capture_time = '2024-12-24 18:30:00' WHERE id = ?2", rusqlite::params![uuid, q]).unwrap();
     super::super::detach_catalog_and_trip_jobs(&rig.state).unwrap();
     super::super::publish_catalog_and_reset_jobs(&rig.state, other).unwrap();
+    join_share(&rig);
     rig.linked_album("Jul", &[q]);
     let out = rig.sync();
     let c = counts(&out);
@@ -649,11 +651,12 @@ fn an_offline_share_stops_the_sync_before_anything_is_written() {
     assert!(!rig.folder.exists(), "nothing was created");
     assert_eq!(rig.with(|c| store::record_count(c.conn()).unwrap()), records, "the record is untouched");
 
-    // The mount point is back but empty (the share is not mounted): still offline.
+    // The mount point is back but empty (the share is not mounted): it has no marker.
     std::fs::create_dir_all(&rig.folder).unwrap();
     let job = claim_sync(&rig.state, None, None).unwrap();
     let err = job.run_with(&show_off_frame(), &no_part_hook(), &|_| panic!("no server")).unwrap_err();
-    assert!(err.starts_with(FOLDER_OFFLINE) && err.contains("mounted"), "{err}");
+    assert_eq!(err, NO_MARKER);
+    assert!(err.contains("mounted"), "{err}");
     assert_eq!(std::fs::read_dir(&rig.folder).unwrap().count(), 0);
 }
 
@@ -776,6 +779,88 @@ fn a_missing_album_folder_keeps_its_records_and_is_not_created() {
     let done = unlink(&rig.state, rig.identity(), other, true).unwrap();
     assert_eq!((done.deleted, done.kept), (0, 1));
     assert_eq!(rig.with(|c| store::record_count(c.conn()).unwrap()), 2, "Unlink kept the record of a file it could not see");
+}
+
+// ── The share marker ──────────────────────────────────────────────────────────
+
+/// Unmount the share: its content moves elsewhere and an empty mount point is left at the
+/// EO1 folder's path. Returns where the share's content went.
+fn unmount(rig: &Rig) -> PathBuf {
+    let away = rig.dir.join("share-unmounted");
+    std::fs::rename(&rig.folder, &away).unwrap();
+    std::fs::create_dir_all(&rig.folder).unwrap();
+    away
+}
+
+/// The very first sync (no records anywhere) with the share already unmounted: the empty
+/// mount point is writable and holds nothing, yet nothing is written onto it, because it
+/// has no marker.
+#[test]
+fn a_first_sync_with_the_share_already_down_writes_nothing_onto_the_mount_point() {
+    let rig = Rig::new("eo1-first-down");
+    let a = rig.photo("a.jpg", &jpeg(900, 1600, 1, false));
+    rig.linked_album("Jul", &[a]);
+    unmount(&rig);
+    let job = claim_sync(&rig.state, None, None).unwrap();
+    let r = job.run_with(&show_off_frame(), &no_part_hook(), &|_| panic!("no server"));
+    assert!(r.is_err(), "the run went ahead on the empty mount point: {r:?}");
+    let on_mount: Vec<_> = std::fs::read_dir(&rig.folder).unwrap().map(|e| e.unwrap().file_name()).collect();
+    assert!(on_mount.is_empty(), "wrote onto the mount point: {on_mount:?}");
+    assert_eq!(rig.with(|c| store::record_count(c.conn()).unwrap()), 0);
+}
+
+/// With files written to one share, the EO1 folder pointed at a new, empty share and
+/// confirmed (what Preferences → Save of a new folder does): the next sync writes there.
+/// Review L2 (probe P3).
+#[test]
+fn a_new_empty_share_once_confirmed_is_synced() {
+    let rig = Rig::new("eo1-new-share");
+    let a = rig.photo("a.jpg", &jpeg(900, 1600, 1, false));
+    rig.linked_album("Jul", &[a]);
+    assert_eq!(counts(&rig.sync()).written, 1);
+    let fresh = rig.dir.join("new-share");
+    std::fs::create_dir_all(&fresh).unwrap();
+    assert!(confirm_folder(&rig.state, rig.identity(), &fresh).unwrap().created);
+    let out = rig.sync();
+    assert_eq!(counts(&out).written, 1, "{out:?}");
+    assert_eq!(std::fs::read_dir(fresh.join("Jul")).unwrap().count(), 1);
+}
+
+/// A folder set without being confirmed (a catalog from before the marker) is refused at
+/// the claim and named in the preferences; a marker naming another share stops the run.
+/// Confirming the folder answers both.
+#[test]
+fn an_unconfirmed_folder_or_another_share_is_refused_until_confirmed() {
+    let rig = Rig::new("eo1-unconfirmed");
+    let a = rig.photo("a.jpg", &jpeg(900, 1600, 1, false));
+    rig.linked_album("Jul", &[a]);
+    rig.with(|c| c.set_setting(KEY_SHARE, "").unwrap());
+    assert_eq!(claim_sync(&rig.state, None, None).err().as_deref(), Some(NOT_CONFIRMED));
+    let settings = rig.with(|c| read_settings(c).unwrap());
+    assert_eq!(share_problem(&settings), Some(ShareRefused::NotConfirmed));
+    assert!(ShareRefused::NotConfirmed.confirmable());
+
+    assert!(!confirm_folder(&rig.state, rig.identity(), &rig.folder).unwrap().created, "the marker was there: adopted");
+    // Another share's marker at the same path (a different share mounted there).
+    let other = rig.dir.join("other-share");
+    std::fs::create_dir_all(&other).unwrap();
+    crate::eo1::share::confirm(&other, "another-catalog").unwrap();
+    std::fs::rename(other.join(crate::eo1::share::MARKER), rig.folder.join(crate::eo1::share::MARKER)).unwrap();
+    let job = claim_sync(&rig.state, None, None).unwrap();
+    assert_eq!(job.run_with(&show_off_frame(), &no_part_hook(), &|_| panic!("no server")).unwrap_err(), OTHER_SHARE);
+    assert!(rig.files("Jul").is_empty());
+
+    confirm_folder(&rig.state, rig.identity(), &rig.folder).unwrap();
+    assert_eq!(counts(&rig.sync()).written, 1);
+}
+
+// ── Two catalogs, one share: whose file is it ─────────────────────────────────
+
+/// The open catalog (another than the rig's first) joins the share the rig's folder holds
+/// (Preferences → EO1 folder, Save).
+fn join_share(rig: &Rig) {
+    let joined = confirm_folder(&rig.state, rig.identity(), &rig.folder).unwrap();
+    assert!(!joined.created, "the share already had its marker");
 }
 
 // ── The rescan call ───────────────────────────────────────────────────────────
@@ -901,9 +986,9 @@ fn an_unlink_bound_to_the_old_catalog_leaves_the_new_catalogs_sync_running() {
     let (_, link) = rig.linked_album("Jul", &[a]);
     let old = rig.identity();
     let other = Catalog::open(&rig.dir.join("other.chairphoto"), &rig.root).unwrap();
-    other.set_setting(KEY_FOLDER, &rig.folder.to_string_lossy()).unwrap();
     super::super::detach_catalog_and_trip_jobs(&rig.state).unwrap();
     super::super::publish_catalog_and_reset_jobs(&rig.state, other).unwrap();
+    join_share(&rig);
     let a2 = rig.photo("a2.jpg", &jpeg(900, 1600, 1, false));
     let (_, link2) = rig.linked_album("Jul", &[a2]);
     assert_eq!(link2, link, "the link ids collide");

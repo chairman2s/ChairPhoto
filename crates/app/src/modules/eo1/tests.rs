@@ -11,7 +11,7 @@ use super::{CROP_ACTION, EO1_ID, LINK_ACTION, SEND_ACTION, SYNC_ACTION};
 use crate::modules::ModuleRegistry;
 use crate::storage::Runner;
 use crate::tests::{colliding_catalog, core_switch, deliver_switch, start, App, TempDir};
-use chairphoto_core::app::eo1::{FrameRenderer, KEY_FOLDER, SYNC_CANCELLED};
+use chairphoto_core::app::eo1::{FrameRenderer, ShareRefused, KEY_FOLDER, NO_MARKER, SYNC_CANCELLED};
 use chairphoto_core::app::{CoreEvent, Eo1Progress, EventSink as _};
 use chairphoto_core::catalog::Catalog;
 use chairphoto_core::eo1::store::Source;
@@ -97,11 +97,13 @@ impl Rig {
             .collect();
         let album = catalog.create_album("Christmas").unwrap();
         catalog.add_photos_to_album(album, &ids).unwrap();
-        catalog.set_setting(KEY_FOLDER, &folder.to_string_lossy()).unwrap();
         *app.state.catalog.lock().unwrap() = Some(catalog);
         app.state.send(CoreEvent::CatalogSwitched(db.to_string_lossy().to_string()));
         cx.run_until_parked();
         work(cx);
+        // The user chose the EO1 folder in Preferences: it is the catalog's share.
+        let identity = chairphoto_core::app::catalog_identity(&app.state).unwrap();
+        chairphoto_core::app::eo1::confirm_folder(&app.state, identity, &folder).unwrap();
         app.wired.shell.update(cx, |s, cx| {
             s.library.select_all();
             cx.notify();
@@ -377,6 +379,66 @@ fn save_validates_and_stores_the_settings(cx: &mut TestAppContext) {
         assert_eq!((st.server.as_deref(), st.long_edge, st.quality), (Some("http://192.168.1.13:8090"), 1920, 85));
     });
     assert_eq!(rig.status(cx), "EO1 settings saved");
+}
+
+// ── The share marker ──────────────────────────────────────────────────────────
+
+/// With files already written to one share, pointing the EO1 folder at a new, empty share
+/// (Preferences → EO1 folder, Save) is the user's confirmation of it: the next sync writes
+/// there. Review L2 (probe P3).
+#[gpui_kit::test]
+fn saving_a_new_empty_eo1_folder_lets_the_next_sync_write_there(cx: &mut TestAppContext) {
+    let rig = Rig::new("eo1-new-share", 2, cx);
+    rig.link(cx).unwrap();
+    assert_eq!(rig.files("Christmas").len(), 2);
+    let fresh = rig.dir.0.join("new-share");
+    std::fs::create_dir_all(&fresh).unwrap();
+    let path = fresh.to_string_lossy().into_owned();
+    rig.state.update(cx, |s, cx| s.save_settings(&path, "", 3840, "90", cx)).unwrap();
+    work(cx);
+    rig.state.update(cx, |s, cx| s.sync_all(cx));
+    work(cx);
+    let written = std::fs::read_dir(fresh.join("Christmas")).map(|d| d.count()).unwrap_or(0);
+    assert_eq!(written, 2, "the new share was refused: {}", rig.status(cx));
+}
+
+/// The share is unmounted before anything was ever synced (an empty, writable mount point
+/// at the EO1 folder's path). Saving the preferences (here only the quality changes) does
+/// not take that mount point for the share, and Link's sync writes nothing onto it.
+#[gpui_kit::test]
+fn with_the_share_down_save_and_the_first_sync_leave_the_mount_point_alone(cx: &mut TestAppContext) {
+    let rig = Rig::new("eo1-down-first", 2, cx);
+    std::fs::rename(&rig.folder, rig.dir.0.join("share-unmounted")).unwrap();
+    std::fs::create_dir_all(&rig.folder).unwrap();
+    let path = rig.folder.to_string_lossy().into_owned();
+    rig.state.update(cx, |s, cx| s.save_settings(&path, "", 3840, "85", cx)).unwrap();
+    work(cx);
+    rig.link(cx).unwrap();
+    let on_mount: Vec<_> = std::fs::read_dir(&rig.folder).unwrap().map(|e| e.unwrap().file_name()).collect();
+    assert!(on_mount.is_empty(), "wrote onto the mount point: {on_mount:?} ({})", rig.status(cx));
+}
+
+/// The EO1 folder lost its marker (here: another, empty share is mounted at the same path).
+/// The preferences tab says so, a sync writes nothing, and Use this folder makes the folder
+/// the share; the next sync writes there.
+#[gpui_kit::test]
+fn a_folder_without_its_marker_says_so_until_use_this_folder_confirms_it(cx: &mut TestAppContext) {
+    let rig = Rig::new("eo1-use-folder", 2, cx);
+    std::fs::remove_file(rig.folder.join(chairphoto_core::eo1::share::MARKER)).unwrap();
+    rig.state.update(cx, |s, cx| s.reload(cx));
+    work(cx);
+    assert_eq!(rig.state.read_with(cx, |s, _| s.folder_problem), Some(ShareRefused::NoMarker));
+    rig.link(cx).unwrap();
+    assert_eq!(rig.status(cx), format!("EO1: {NO_MARKER}"));
+    assert!(rig.files("Christmas").is_empty());
+
+    rig.state.update(cx, |s, cx| s.confirm_folder(cx));
+    work(cx);
+    assert!(rig.status(cx).contains("new share"), "{}", rig.status(cx));
+    assert_eq!(rig.state.read_with(cx, |s, _| s.folder_problem), None);
+    rig.state.update(cx, |s, cx| s.sync_all(cx));
+    work(cx);
+    assert_eq!(rig.files("Christmas").len(), 2, "{}", rig.status(cx));
 }
 
 /// Unlink asks delete-or-keep; Keep leaves the files on the share and the link gone.

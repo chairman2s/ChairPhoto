@@ -23,10 +23,15 @@ Behind the `eo1` Cargo feature (on by default), in core and app alike. Module id
 
 | Setting | Default | Notes |
 |---|---|---|
-| EO1 folder | none | The server's library, mounted on this machine (a NAS share). Nothing syncs until it is set. |
+| EO1 folder | none | The server's library, mounted on this machine (a NAS share). Nothing syncs until it is set. Saving a new folder confirms it as the share (see "The share marker"). |
 | Server address | none | Optional, e.g. `http://192.168.1.13:8090`. Only used to ask the server to rescan. |
 | Long edge | 3840 | 3840 or 1920. |
 | JPEG quality | 90 | 80–95. |
+
+Under the folder, when something stands between it and a sync, the tab says what: the
+folder has no marker (is the share mounted?), holds another share, is offline, or was set
+before the marker existed. When confirming the folder as it is answers it, **Use this
+folder** does that.
 
 Below the settings, the linked albums ("Christmas → Christmas"), each with its last sync
 time and result and an **Unlink…** that asks whether to delete the module's files from
@@ -72,15 +77,15 @@ leftovers only; the in-progress record makes the next sync write that file again
 
 **What a sync touches.** Only names it has recorded in `eo1__files`:
 
-1. Before anything is written, the EO1 folder must exist and be writable and, when the
-   module has written there before, not be empty (an unmounted share's mount point).
-   Otherwise the sync stops with nothing written. Before it creates an album folder and
-   before its deletes, a run checks again that the EO1 folder is still the directory it
-   started on (the same device and inode, on Unix), is writable, and is not empty once the
-   module has files there (from earlier runs or this one). A share that drops mid-run, even
-   on the first run, leaves an empty mount point that fails this check: the sync stops
-   there instead of writing onto the mount point or dropping the records of files still on
-   the share. Writes into an album folder that already exists are not re-checked.
+1. Before anything is written, the EO1 folder must exist, be writable, and hold the share
+   marker naming the share this catalog confirmed (next section). An unmounted share's
+   empty mount point has no marker, on the first sync as on any other. Otherwise the sync
+   stops with nothing written. Before it creates an album folder and before its deletes, a
+   run checks again: the folder is still the directory it started on (the same device and
+   inode, on Unix), writable, and holds that marker. A share that drops mid-run leaves an
+   empty mount point that fails this check: the sync stops there instead of writing onto
+   the mount point or dropping the records of files still on the share. Writes into an
+   album folder that already exists are not re-checked.
 2. A photo whose file is missing or whose render inputs changed is rewritten. The inputs
    are the chosen version and its edit, the crop, long edge, quality, title, caption,
    capture date and the file name. An edit, crop or cover-version change rewrites the file
@@ -103,6 +108,33 @@ leftovers only; the in-progress record makes the next sync write that file again
    the server rescans by itself.
 
 Videos are skipped. A photo whose original is offline is skipped.
+
+## The share marker
+
+A hidden file at the EO1 folder's root, `.chairphoto-eo1`, says "this is the share". It is
+JSON: the format version, the share's id (a UUID v4 minted with the marker, never
+changed), and the identities (`settings.catalog_uuid`) of the catalogs that confirmed it.
+No photo data, no path, no network call. eo1bian-server shows the folders under its
+library as albums and hides names that start with `.` (see "Files on the share"), so the
+frame never shows it. No decision reads the catalog list; it tells whoever looks at the
+share which catalogs write there.
+
+- **Confirming a folder** is how a marker is made: the user saves a new EO1 folder in
+  Preferences, or clicks Use this folder. ChairPhoto adopts the marker the folder holds
+  (adding its catalog to it), or creates one, and stores the share's id in the catalog
+  (`eo1.share`). A marker that cannot be read is never replaced. A sync never creates a
+  marker.
+- **Saving with the folder unchanged** confirms nothing. A share that is down while the
+  user changes the quality leaves an empty mount point, and that is not taken for it.
+- **A sync** (and Unlink with Delete files) goes ahead only when the folder's marker
+  names the share this catalog confirmed. No marker: "is the share mounted?" Another
+  share's marker: the folder holds another share now. Either way nothing is written, and
+  Use this folder answers it once the user has checked.
+- So a new, empty share is not refused for good (confirming it makes it the share), and
+  an unmounted share's mount point is never written to, even on the very first sync.
+- Two catalogs (a laptop's and a desktop's) confirming one folder share its marker. A
+  catalog whose folder was set before the marker existed has no share until the user
+  clicks Use this folder.
 
 ## The export format
 
@@ -150,10 +182,11 @@ sends the photo.
   lets go of the share. Cancel trips the job's own abort; the job stops before its next
   render, write or delete. A catalog switch trips it too.
 - **Lock order.** `claim_sync`: catalog → the EO1 abort. A run and Unlink: the EO1 writer →
-  catalog. Nothing takes the writer while holding the catalog.
+  catalog. Nothing takes the writer while holding the catalog. Confirming the folder takes
+  no writer, and does not hold the catalog while it reads or writes the share.
 - **Catalog identity.** Every write is bound to the catalog its ids were read from
   (`with_catalog_as`): the claim, the run's record writes, Save, Link, Unlink and Confirm
-  crop fail closed after a switch, even before `catalog:switched` reaches the UI. The
+  crop, and confirming the folder, fail closed after a switch, even before `catalog:switched` reaches the UI. The
   module reads its settings from the catalog the UI has read (`AppModel::catalog_identity`).
   Its dialogs close on a switch.
 - **Unlink** trips a running sync. Delete removes only that link's recorded files, and is
@@ -176,7 +209,8 @@ sends the photo.
 |---|---|
 | Crop geometry, naming, summary line | `core/eo1/crop.rs`, `naming.rs`, `summary.rs` (pure, ungated) |
 | Render, rescan call, tables | `core/eo1/render.rs`, `rescan.rs`, `store.rs` |
-| Service: settings, link, unlink, sync job, crop modal reads | `core/app/eo1.rs` (`claim_sync`, `Eo1Job::run`, `crop_preview`) |
+| The share marker | `core/eo1/share.rs` |
+| Service: settings, confirming the folder, link, unlink, sync job, crop modal reads | `core/app/eo1.rs` (`confirm_folder`, `check_share`, `claim_sync`, `Eo1Job::run`, `crop_preview`) |
 | Form validation, status lines, crop frame | `model/eo1.rs` |
 | Module, preferences, dialogs, crop modal | `app/modules/eo1/` (`Eo1State`, `views.rs`, `crop.rs`) |
 

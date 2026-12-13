@@ -622,9 +622,9 @@ impl JobRegistry {
     /// [`JobFamily::begin`], which takes one family's abort before that same family's slot.
     ///
     /// Locking and mutating are separate steps so the caller can get every guard before its
-    /// first mutation — phase one has a fallible caller-supplied step (`set_library_root`
-    /// persisting `catalog_root` through the outgoing handle) that must be able to back out
-    /// with nothing tripped.
+    /// first mutation — phase one has a fallible caller-supplied step (the re-root,
+    /// `catalogs::reroot_library`, persisting `catalog_root` through the outgoing handle) that
+    /// must be able to back out with nothing tripped.
     pub fn lock_for_detach(&self) -> Result<DetachGuards<'_>, String> {
         let aborts = self.lock_for_publish()?;
         // Destructured, not field-accessed, and deliberately without `..`: this is what makes

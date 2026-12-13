@@ -4,8 +4,8 @@
 //! [`open_default_catalog`] is what the GPUI app calls after [`boot_with`](super::boot_with).
 //! It is not a catalog *switch*: nothing can be open yet, so it publishes the handle directly and emits no `catalog:switched`; a front end
 //! reads the result. A switch is [`switch_catalog`], whose two ownership phases
-//! ([`detach_catalog_and_trip_jobs`], [`publish_catalog_and_reset_jobs`]) `set_library_root`
-//! runs too.
+//! ([`detach_catalog_and_trip_jobs`], [`publish_catalog_and_reset_jobs`]) the re-root
+//! ([`reroot_library`]) runs too.
 
 use super::{app_data_dir, begin_scan_generation, expand_home, identity_of, spawn_blocking, AppState, CatalogIdentity, CATALOG_CHANGED};
 use super::events::{CoreEvent, EventSink};
@@ -28,7 +28,7 @@ use std::sync::Arc;
 pub async fn open_default_catalog(state: &AppState) -> Result<PathBuf, String> {
     let catalog_path = default_catalog_path()?;
     // Default library root for a *fresh* catalog (an existing catalog keeps its stored
-    // root; change it via set_library_root). The catalog DB lives elsewhere.
+    // root; change it via `reroot_open_catalog_as`). The catalog DB lives elsewhere.
     //
     // `CHAIRPHOTO_LIBRARY_ROOT`, when set, overrides the `~/Pictures/Raw` default — but
     // only for a catalog that has never stored a root: `Catalog::open`'s
@@ -36,7 +36,7 @@ pub async fn open_default_catalog(state: &AppState) -> Result<PathBuf, String> {
     // ignored once a `catalog_root` row already exists, so it can never redirect an
     // existing catalog away from its real root. Meant for development/trial runs (see
     // README.md "Try it without touching your own library"); change the root of a real
-    // catalog through Preferences / `set_library_root` instead.
+    // catalog through Preferences / `reroot_open_catalog_as` instead.
     //
     // See `library_root_override` for `~` expansion and the absolute-path requirement.
     let default_root = library_root_override().unwrap_or_else(|| expand_home("~/Pictures/Raw"));
@@ -442,9 +442,9 @@ pub fn detach_catalog_and_trip_jobs(state: &AppState) -> Result<(), String> {
 /// As [`detach_catalog_and_trip_jobs`], but runs `before_drop` against the outgoing catalog
 /// while this phase still holds its lock, immediately before the handle is dropped.
 ///
-/// `set_library_root` needs exactly this: it has to persist `catalog_root` **through the
-/// still-open handle** — `Catalog::open` adopts the stored setting over the `root` argument —
-/// so persist, trip and drop stay one transition (issue #22).
+/// The re-root ([`reroot_library`]) needs exactly this: it has to persist `catalog_root`
+/// **through the still-open handle** — `Catalog::open` adopts the stored setting over the
+/// `root` argument — so persist, trip and drop stay one transition (issue #22).
 ///
 /// `before_drop` runs after every guard is acquired but before the first mutation, so a
 /// failing callback aborts the whole phase with nothing tripped and the catalog still open.
@@ -502,7 +502,7 @@ fn publish(state: &AppState, catalog: Catalog, only_if_vacant: bool) -> Result<A
     Ok(fresh_abort)
 }
 
-/// Re-root the catalog at `new_root` (the library folder; `set_library_root`): persist the
+/// Re-root the catalog at `new_root` (the library folder): persist the
 /// root through the outgoing handle, trip every job, reopen the catalog at `catalog_path`
 /// rooted there and publish it. Photos are stored relative to the root, so existing entries
 /// won't resolve until re-scanned. **Blocking** (a directory create, a SQLite open with

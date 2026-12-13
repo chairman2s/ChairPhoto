@@ -336,9 +336,9 @@ mod faces_job_ownership_tests {
         publish_catalog_and_reset_jobs(&state, cat_b).unwrap();
     }
 
-    // --- issue #22: set_library_root runs the same transition -------------------------
+    // --- issue #22: the re-root runs the same transition -------------------------------
 
-    /// The #22 regression. `set_library_root` replaces the catalog handle exactly as a switch
+    /// The #22 regression. The re-root replaces the catalog handle exactly as a switch
     /// does, but used to hold the lock across persist -> reopen -> swap and trip nothing, so a
     /// running job kept indexing a catalog the app had replaced.
     ///

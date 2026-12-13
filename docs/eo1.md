@@ -139,7 +139,7 @@ the rendered frame, with the user's rotation it was drawn at, and refit if the f
 aspect changes. After the user turns the photo, the rectangle turns with the frame and
 still shows the same part of the picture: at 180° it does. At 90° or 270° the turned
 rectangle is landscape, which a 9:16 crop cannot show, so the photo needs a crop again
-(listed by the modal, which opens centred) and the file already written stays until one
+(listed by the modal, which opens on the default crop) and the file already written stays until one
 is confirmed. `eo1__frames` remembers each
 version's rendered size per edit, rotation and render format, so a sync knows a photo needs a look without rendering
 it again, and the modal can list it.
@@ -147,8 +147,10 @@ it again, and the modal can list it.
 **Set EO1 crop…** lists the selection, then every linked album's photos that need a look.
 The chosen photo is rendered as the sync renders it, on the storage worker, and shown with
 a 9:16 frame over it: drag moves the frame, the wheel or Zoom in / out resizes it (its
-aspect is fixed), Reset returns to the default. **Confirm crop** stores it; the next sync
-sends the photo.
+aspect is fixed), Reset returns to the default. **Confirm crop** stores it, with the user
+rotation the preview was rendered at; the next sync sends the photo. A photo turned while
+the modal is open (the pop-out loupe's rotate buttons are outside the main window's dialog)
+is refused at Confirm, and nothing is stored: the crop was drawn on the old frame.
 
 ## Ownership and lifecycle
 

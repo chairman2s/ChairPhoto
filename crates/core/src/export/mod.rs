@@ -1593,10 +1593,9 @@ mod user_rotation_tests {
                 assert!(!seen.contains("[IFD1]"), "{tag}: an IFD1 thumbnail is left:\n{seen}");
                 let line = |name: &str| seen.lines().find(|l| l.split_whitespace().nth(1) == Some(name)).map(|l| l.rsplit(' ').next().unwrap().to_string());
                 assert_eq!(line("Orientation").as_deref(), Some("1"), "{tag}:\n{seen}");
+                // The export's size is readable here, so it is written, not only kept off.
                 for (name, want) in [("ExifImageWidth", w), ("ExifImageHeight", h)] {
-                    if let Some(v) = line(name) {
-                        assert_eq!(v, want.to_string(), "{tag}: {name} of the stored frame:\n{seen}");
-                    }
+                    assert_eq!(line(name), Some(want.to_string()), "{tag}: {name} is this file's own size:\n{seen}");
                 }
             }
         }

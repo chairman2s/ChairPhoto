@@ -74,6 +74,32 @@ pub struct ResolvedItem {
     pub label: String,
     /// Authored IPTC fields (title/caption/creator/…); only filled fields are embedded.
     pub iptc: IptcFields,
+    /// The photo's non-destructive user rotation (`photos.user_rotation`, degrees
+    /// clockwise). A JPEG export turns its pixels by it after the edit, as the loupe and grid
+    /// draw the photo (`media::decode_tier` → `thumbnails::rotate_image`), so it goes out the
+    /// way the user sees it.
+    pub rotation: i64,
+}
+
+impl ResolvedItem {
+    /// The selected version's record, and whether it edits anything: an empty or `{}`
+    /// record has no crop or tone, so it exports as the unedited original.
+    fn edit(&self) -> (&str, bool) {
+        let edit_json = self.edit_json.as_deref().unwrap_or("");
+        let t = edit_json.trim();
+        (edit_json, !t.is_empty() && t != "{}")
+    }
+}
+
+/// How a JPEG export is sized.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fit {
+    /// The render's own size.
+    Full,
+    /// Downscaled to this width (the Instagram preset), never upscaled.
+    Width(u32),
+    /// Downscaled so the long edge is at most this (Flickr/SmugMug); 0 is full size.
+    LongEdge(u32),
 }
 
 /// What `resolve_originals` produced: the reachable originals to write, plus counts of
@@ -123,6 +149,8 @@ pub fn resolve_originals(
                     .map(|p| (p.rating, p.label))
                     .unwrap_or((0, String::new()));
                 let iptc = catalog.get_iptc(id).unwrap_or_default();
+                // Read like the loupe's render reads it (`media::resolve`).
+                let rotation = catalog.photo_rotation(id).unwrap_or(0);
                 out.items.push(ResolvedItem {
                     photo_id: id,
                     catalog: crate::app::identity_of(catalog),
@@ -133,6 +161,7 @@ pub fn resolve_originals(
                     rating,
                     label,
                     iptc,
+                    rotation,
                 });
             }
             Ok(None) => out.skipped_offline += 1,
@@ -371,13 +400,8 @@ fn export_jpeg(
     before_write: &dyn Fn(&Path),
 ) -> Result<(), String> {
     let original = &item.original;
-    // A version whose record is empty / `{}` has no crop or tone — treat as unedited.
-    let edit_json = item.edit_json.as_deref().unwrap_or("");
-    let has_edit = {
-        let t = edit_json.trim();
-        !t.is_empty() && t != "{}"
-    };
-    let jpeg = render_export_jpeg(original, item.catalog, item.photo_id, edit_json, has_edit, max_width)?;
+    let (_, has_edit) = item.edit();
+    let jpeg = render_export_jpeg(item, max_width.map_or(Fit::Full, Fit::Width))?;
 
     let stem = original
         .file_stem()
@@ -419,12 +443,8 @@ pub fn write_item_jpeg(
     max_width: Option<u32>,
     out_path: &Path,
 ) -> Result<(), String> {
-    let edit_json = item.edit_json.as_deref().unwrap_or("");
-    let has_edit = {
-        let t = edit_json.trim();
-        !t.is_empty() && t != "{}"
-    };
-    let jpeg = render_export_jpeg(&item.original, item.catalog, item.photo_id, edit_json, has_edit, max_width)?;
+    let (_, has_edit) = item.edit();
+    let jpeg = render_export_jpeg(item, max_width.map_or(Fit::Full, Fit::Width))?;
     if let Some(parent) = out_path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
@@ -445,23 +465,8 @@ pub fn write_item_jpeg_with_long_edge(
     max_long_edge: Option<u32>,
     out_path: &Path,
 ) -> Result<(), String> {
-    let edit_json = item.edit_json.as_deref().unwrap_or("");
-    let has_edit = {
-        let t = edit_json.trim();
-        !t.is_empty() && t != "{}"
-    };
-    // Fast path: unedited *and* no resize → ship the embedded preview as-is (avoids a
-    // needless full RAW decode + re-encode, matching the `write_item_jpeg` / Instagram path).
-    let limit = max_long_edge.unwrap_or(0);
-    let jpeg = if !has_edit && limit == 0 {
-        crate::thumbnails::zoom_bytes(&item.original)?
-    } else {
-        let mut img = decode_export_source(&item.original, item.catalog, item.photo_id, edit_json, has_edit)?;
-        if limit > 0 {
-            img = downscale_to_long_edge(img, limit);
-        }
-        encode_jpeg(&img, 92)?
-    };
+    let (_, has_edit) = item.edit();
+    let jpeg = render_export_jpeg(item, Fit::LongEdge(max_long_edge.unwrap_or(0)))?;
 
     if let Some(parent) = out_path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -579,28 +584,32 @@ fn run_exiftool(mut cmd: Command) -> Result<(), String> {
     Ok(())
 }
 
-/// JPEG bytes for a JPEG export (Show-off / Instagram). Unedited and full-size → the
-/// cached embedded preview as-is (fast). Otherwise decode the full-resolution source,
-/// apply the crop + tone, optionally downscale to `max_width`, and encode.
-fn render_export_jpeg(
-    original: &Path,
-    catalog: CatalogIdentity,
-    photo_id: i64,
-    edit_json: &str,
-    has_edit: bool,
-    max_width: Option<u32>,
-) -> Result<Vec<u8>, String> {
-    // Fast path: unedited *and* no resize → ship the embedded full-size preview (already
-    // cached for the loupe). Avoids a needless RAW decode/re-encode.
-    if !has_edit && max_width.is_none() {
-        return crate::thumbnails::zoom_bytes(original);
+/// JPEG bytes for every JPEG export (Show-off, Instagram, and `write_item_jpeg*` for
+/// LocalSend, slideshow frames and the platform uploads). Unedited, unturned and full size →
+/// the cached embedded preview as-is (fast). Otherwise decode the full-resolution source,
+/// apply the crop + tone, turn it by the user rotation, size it to `fit`, and encode.
+///
+/// The order is the grid's: the edit renders on the photo's own (EXIF-oriented) frame, the
+/// frame its crop was drawn on, and the user rotation turns the result
+/// (`media::decode_tier` turns a cover thumbnail the same way).
+fn render_export_jpeg(item: &ResolvedItem, fit: Fit) -> Result<Vec<u8>, String> {
+    let (edit_json, has_edit) = item.edit();
+    let resized = !matches!(fit, Fit::Full | Fit::LongEdge(0));
+    let upright = item.rotation.rem_euclid(360) == 0;
+    // Fast path: ship the embedded full-size preview (already cached for the loupe), which
+    // is already in the photo's EXIF orientation. Avoids a needless decode/re-encode.
+    if !has_edit && !resized && upright {
+        return crate::thumbnails::zoom_bytes(&item.original);
     }
 
-    // Otherwise we need pixels in hand (to crop and/or resize).
-    let mut img = decode_export_source(original, catalog, photo_id, edit_json, has_edit)?;
-    if let Some(w) = max_width {
-        img = downscale_to_width(img, w);
-    }
+    // Otherwise we need pixels in hand (to crop, turn and/or resize).
+    let img = decode_export_source(&item.original, item.catalog, item.photo_id, edit_json, has_edit)?;
+    let img = crate::thumbnails::rotate_image(img, item.rotation);
+    let img = match fit {
+        Fit::Full => img,
+        Fit::Width(w) => downscale_to_width(img, w),
+        Fit::LongEdge(limit) => downscale_to_long_edge(img, limit),
+    };
     encode_jpeg(&img, 92)
 }
 
@@ -1028,6 +1037,23 @@ mod tone_match_tests {
         }
     }
 
+    /// The Show-off render of `path`'s version `edit_json`, unturned and full size.
+    fn export_of(path: &Path, edit_json: &str) -> Vec<u8> {
+        let item = super::ResolvedItem {
+            photo_id: 0,
+            catalog: crate::app::CatalogIdentity::unopened(1),
+            original: path.to_path_buf(),
+            keywords: Default::default(),
+            edit_json: Some(edit_json.into()),
+            version_name: None,
+            rating: 0,
+            label: String::new(),
+            iptc: Default::default(),
+            rotation: 0,
+        };
+        render_export_jpeg(&item, super::Fit::Full).unwrap()
+    }
+
     fn write_temp_jpeg(prefix: &str, jpeg: &[u8]) -> TempJpeg {
         let seq = TEST_IMAGE_COUNTER.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
@@ -1096,7 +1122,7 @@ mod tone_match_tests {
         // decodes the JPEG we just wrote, then the same `render_image` runs, so any tonal
         // divergence between the two callers would show up here.
         let source = write_temp_jpeg("tone-match", &jpeg);
-        let export = render_export_jpeg(source.path(), crate::app::CatalogIdentity::unopened(1), 0, edit_json, true, None).unwrap();
+        let export = export_of(source.path(), edit_json);
 
         let diff = mean_abs_diff(&preview, &export);
         assert!(
@@ -1156,7 +1182,7 @@ mod tone_match_tests {
         let edit = r#"{"crop":{"x":0.0,"y":0.0,"w":0.5,"h":0.6,"aspect":"1:1"}}"#;
         let preview = crate::plugins::edit::render_jpeg(&jpeg, edit, 0).unwrap();
         let source = write_temp_jpeg("geometry-match", &jpeg);
-        let export = render_export_jpeg(source.path(), crate::app::CatalogIdentity::unopened(1), 0, edit, true, None).unwrap();
+        let export = export_of(source.path(), edit);
         let dp = image::load_from_memory(&preview).unwrap().dimensions();
         let de = image::load_from_memory(&export).unwrap().dimensions();
         assert_eq!(dp, de, "preview {dp:?} and export {de:?} geometry must match");
@@ -1297,6 +1323,176 @@ mod engine2_export_tests {
     }
 }
 
+// --- the user's rotation in JPEG exports -------------------------------------------------
+
+/// A JPEG export comes out the way the loupe and grid show the photo: its EXIF orientation,
+/// then the user's non-destructive rotation (`photos.user_rotation`), baked into the pixels.
+/// "Shows" is read the way an orientation-honouring viewer reads the file: its own
+/// Orientation tag applied.
+#[cfg(test)]
+mod user_rotation_tests {
+    use super::*;
+    use crate::image_pool::{ImageKind, JobKey};
+    use crate::test_support::TestTmpDir;
+    use image::{DynamicImage, ImageDecoder, Rgb, RgbImage};
+
+    /// Where the red marker sits.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Corner {
+        TopLeft,
+        TopRight,
+        BottomRight,
+        BottomLeft,
+    }
+
+    /// A 160×90 landscape JPEG, grey, with a red block in its stored top-left corner.
+    fn marked_jpeg(dir: &Path, name: &str) -> PathBuf {
+        let img = RgbImage::from_fn(160, 90, |x, y| if x < 24 && y < 24 { Rgb([230, 20, 20]) } else { Rgb([128, 128, 128]) });
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        DynamicImage::ImageRgb8(img)
+            .write_with_encoder(image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, 95))
+            .unwrap();
+        let path = dir.join(name);
+        std::fs::write(&path, bytes.into_inner()).unwrap();
+        path
+    }
+
+    /// The one corner whose pixel is red.
+    fn red_corner(img: &RgbImage) -> Corner {
+        let (w, h) = img.dimensions();
+        let red = |x: u32, y: u32| {
+            let p = img.get_pixel(x, y);
+            p[0] > 180 && p[1] < 80 && p[2] < 80
+        };
+        let hits: Vec<Corner> = [
+            (Corner::TopLeft, 4, 4),
+            (Corner::TopRight, w - 5, 4),
+            (Corner::BottomRight, w - 5, h - 5),
+            (Corner::BottomLeft, 4, h - 5),
+        ]
+        .into_iter()
+        .filter(|&(_, x, y)| red(x, y))
+        .map(|(c, _, _)| c)
+        .collect();
+        assert_eq!(hits.len(), 1, "exactly one red corner, got {hits:?}");
+        hits[0]
+    }
+
+    /// The file as an orientation-honouring viewer shows it.
+    fn as_shown(path: &Path) -> RgbImage {
+        let mut decoder = image::ImageReader::open(path).unwrap().with_guessed_format().unwrap().into_decoder().unwrap();
+        let orientation = decoder.orientation().unwrap();
+        let mut img = DynamicImage::from_decoder(decoder).unwrap();
+        img.apply_orientation(orientation);
+        img.to_rgb8()
+    }
+
+    /// A catalog whose one photo is `name` (made by `make`), turned by `degrees`, open in an
+    /// `AppState` so the loupe's own render can be asked for it too.
+    struct Rig {
+        state: crate::app::AppState,
+        id: i64,
+        dir: TestTmpDir,
+        _cache: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl Rig {
+        fn new(tag: &str, make: impl FnOnce(&Path) -> PathBuf, degrees: i64) -> Self {
+            let cache = crate::thumbnails::tests::test_lock();
+            let dir = TestTmpDir::new(tag);
+            std::env::set_var("XDG_CACHE_HOME", dir.join("cache"));
+            let root = dir.join("photos");
+            std::fs::create_dir_all(&root).unwrap();
+            let path = make(&root);
+            let catalog = Catalog::open(&dir.join("t.chairphoto"), &root).unwrap();
+            let id = catalog.upsert_photo(&path, None, 1, std::fs::metadata(&path).unwrap().len() as i64).unwrap().id;
+            catalog.set_photo_rotation(id, degrees).unwrap();
+            let state = crate::app::AppState::default();
+            *state.catalog.lock().unwrap() = Some(catalog);
+            Rig { state, id, dir, _cache: cache }
+        }
+
+        fn resolve(&self) -> ResolvedExport {
+            crate::app::with_catalog(&self.state, |c| Ok(resolve_originals(c, &[self.id], &[], None))).unwrap()
+        }
+
+        /// The loupe's zoom tier of the photo, as the GPUI app draws it.
+        fn loupe(&self) -> RgbImage {
+            crate::media::render_image(&self.state, JobKey::Photo { id: self.id, kind: ImageKind::Zoom })
+                .unwrap()
+                .image
+                .to_rgb8()
+        }
+
+        /// The one JPEG a preset wrote into a fresh folder.
+        fn preset(&self, resolved: &ResolvedExport, preset: ExportPreset, tag: &str) -> PathBuf {
+            let dest = self.dir.join(tag);
+            assert_eq!(write_exports(resolved, preset, &dest, &[]).unwrap().exported, 1, "{tag}");
+            let jpgs: Vec<PathBuf> = std::fs::read_dir(&dest)
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .filter(|p| p.extension().is_some_and(|e| e == "jpg"))
+                .collect();
+            assert_eq!(jpgs.len(), 1, "{tag}: {jpgs:?}");
+            jpgs[0].clone()
+        }
+
+        /// Every JPEG render path's output for `resolved`'s one item: the Show-off and
+        /// Instagram presets, `write_item_jpeg` (LocalSend, slideshow frames, Instagram
+        /// posting) and `write_item_jpeg_with_long_edge` (Flickr/SmugMug), full size.
+        fn every_path(&self, resolved: &ResolvedExport, tag: &str) -> Vec<(&'static str, RgbImage)> {
+            let item = &resolved.items[0];
+            let item_jpeg = self.dir.join(format!("{tag}-item.jpg"));
+            write_item_jpeg(item, None, &item_jpeg).unwrap();
+            let long_edge = self.dir.join(format!("{tag}-long-edge.jpg"));
+            write_item_jpeg_with_long_edge(item, None, &long_edge).unwrap();
+            vec![
+                ("Show-off", as_shown(&self.preset(resolved, ExportPreset::ShowOff, &format!("{tag}-showoff")))),
+                ("Instagram", as_shown(&self.preset(resolved, ExportPreset::Instagram, &format!("{tag}-instagram")))),
+                ("write_item_jpeg", as_shown(&item_jpeg)),
+                ("write_item_jpeg_with_long_edge", as_shown(&long_edge)),
+            ]
+        }
+    }
+
+    /// The user rotation is clockwise, as the loupe draws it (`thumbnails::rotate_image`).
+    const TURNS: [(i64, (u32, u32), Corner); 4] = [
+        (0, (160, 90), Corner::TopLeft),
+        (90, (90, 160), Corner::TopRight),
+        (180, (160, 90), Corner::BottomRight),
+        (270, (90, 160), Corner::BottomLeft),
+    ];
+
+    /// An unedited landscape photo the user turned: every JPEG path exports it the way the
+    /// loupe shows it, from the embedded preview's fast path included.
+    #[test]
+    fn an_unedited_export_is_turned_by_the_user_rotation() {
+        for (degrees, size, corner) in TURNS {
+            let rig = Rig::new("export-user-rotation", |root| marked_jpeg(root, "turned.jpg"), degrees);
+            let loupe = rig.loupe();
+            assert_eq!((loupe.dimensions(), red_corner(&loupe)), (size, corner), "{degrees}°: the loupe");
+            for (path, shown) in rig.every_path(&rig.resolve(), "plain") {
+                assert_eq!((shown.dimensions(), red_corner(&shown)), (size, corner), "{degrees}°: {path}");
+            }
+        }
+    }
+
+    /// An edited version of a turned photo: the edit renders on the photo's own frame, then
+    /// the user rotation turns the result, as the grid's cover thumbnail does.
+    #[cfg(feature = "edit")]
+    #[test]
+    fn an_edited_export_is_turned_by_the_user_rotation() {
+        for (degrees, size, corner) in TURNS {
+            let rig = Rig::new("export-user-rotation-edit", |root| marked_jpeg(root, "turned.jpg"), degrees);
+            let mut resolved = rig.resolve();
+            resolved.items[0].edit_json = Some(r#"{"tone":{"ev":0.01}}"#.into());
+            for (path, shown) in rig.every_path(&resolved, "edited") {
+                assert_eq!((shown.dimensions(), red_corner(&shown)), (size, corner), "{degrees}°: {path}");
+            }
+        }
+    }
+}
+
 /// Overlapping photo exports into one folder (#115, Codex gate).
 #[cfg(test)]
 mod overlap_tests {
@@ -1316,6 +1512,7 @@ mod overlap_tests {
             rating: 0,
             label: String::new(),
             iptc: IptcFields::default(),
+            rotation: 0,
         }
     }
 

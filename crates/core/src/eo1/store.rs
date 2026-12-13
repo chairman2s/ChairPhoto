@@ -310,6 +310,12 @@ pub fn finish_write(conn: &Connection, share: &str, eo1_album: &str, file_name: 
     Ok(())
 }
 
+/// How many files the module recorded on `share` (`""` = before markers).
+pub fn count_on_share(conn: &Connection, share: &str) -> rusqlite::Result<usize> {
+    ensure_schema(conn)?;
+    conn.query_row("SELECT COUNT(*) FROM eo1__files WHERE share = ?1", params![share], |r| r.get::<_, i64>(0)).map(|n| n as usize)
+}
+
 /// Give the records from before markers (no share) to `share`: the catalog confirmed the
 /// folder they were written to. A record whose name `share` already has stays as it is.
 pub fn adopt_unshared(conn: &Connection, share: &str) -> rusqlite::Result<usize> {

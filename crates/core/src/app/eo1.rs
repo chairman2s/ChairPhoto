@@ -119,26 +119,74 @@ pub struct Confirmed {
     pub created: bool,
 }
 
+/// Why a folder was not confirmed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Unconfirmed {
+    /// The folder is empty and has no marker, yet this catalog recorded `files` files there:
+    /// most likely the share is not mounted and this is its mount point. Confirming with
+    /// `force` makes it the share anyway.
+    MayBeUnmounted { files: usize },
+    Failed(String),
+}
+
+impl Unconfirmed {
+    pub fn message(&self) -> String {
+        match self {
+            Unconfirmed::MayBeUnmounted { files } => format!(
+                "The EO1 folder is empty, but this catalog wrote {files} {} there: the share is probably not mounted. \
+                 Mount it and click Use this folder again, or click Use this folder anyway if this empty folder really is the share now.",
+                if *files == 1 { "file" } else { "files" }
+            ),
+            Unconfirmed::Failed(e) => e.clone(),
+        }
+    }
+}
+
+impl From<String> for Unconfirmed {
+    fn from(e: String) -> Self {
+        Unconfirmed::Failed(e)
+    }
+}
+
+impl From<Unconfirmed> for String {
+    fn from(u: Unconfirmed) -> Self {
+        u.message()
+    }
+}
+
 /// Confirm `folder` as the EO1 folder of the catalog the caller read (`expected`): the user
 /// chose it (Save with a new folder, or Use this folder). Adopts the share marker the folder
 /// holds, adding this catalog to it, or creates one; then stores the folder and the share's
 /// id. The only path that creates a marker: a run never does, so an unmounted share's empty
 /// mount point is never taken for the share unless the user says so.
 ///
+/// Re-confirming the folder the catalog already has, after its marker was lost, recreates
+/// the marker with the catalog's own share id, so its records there stay its own. And when
+/// that folder is empty while the catalog recorded files in it (its share is most likely
+/// down), nothing is confirmed unless `force`: [`Unconfirmed::MayBeUnmounted`].
+///
 /// Blocking (the share, then the catalog lock; never both at once): call it from a worker.
-pub fn confirm_folder(state: &AppState, expected: CatalogIdentity, folder: &Path) -> Result<Confirmed, String> {
-    let (catalog, before) = super::with_catalog_as(state, expected, |c| {
+pub fn confirm_folder(state: &AppState, expected: CatalogIdentity, folder: &Path, force: bool) -> Result<Confirmed, Unconfirmed> {
+    let same = |settings: &Eo1Settings| settings.folder.as_deref() == Some(folder);
+    let (catalog, before, recorded) = super::with_catalog_as(state, expected, |c| {
         // Brings an older `eo1__files` up to date now: its migration is a transaction of its
         // own, which cannot run inside the one below.
         store::ensure_schema(c.conn())?;
-        Ok((c.catalog_uuid()?, read_settings(c)?))
+        let before = read_settings(c)?;
+        // The files this catalog recorded in this folder: on its share, or before markers.
+        let recorded = if same(&before) { store::count_on_share(c.conn(), before.share.as_deref().unwrap_or_default())? } else { 0 };
+        Ok((c.catalog_uuid()?, before, recorded))
     })?;
     check_writable(folder)?;
-    let (marker, created) = crate::eo1::share::confirm(folder, &catalog)?;
+    if !force && recorded > 0 && crate::eo1::share::read(folder) == crate::eo1::share::Found::Missing && folder_is_empty(folder) {
+        return Err(Unconfirmed::MayBeUnmounted { files: recorded });
+    }
+    let reuse = if same(&before) { before.share.as_deref() } else { None };
+    let (marker, created) = crate::eo1::share::confirm(folder, &catalog, reuse)?;
     let folder_text = folder.to_string_lossy().into_owned();
     // Records from before markers were written to the folder the catalog had then: the
     // share it confirms there now is theirs. Another folder leaves them to no share.
-    let adopt = before.share.is_none() && before.folder.as_deref() == Some(folder);
+    let adopt = before.share.is_none() && same(&before);
     let stored = super::with_catalog_as(state, expected, |c| {
         let tx = c.conn().unchecked_transaction()?;
         if adopt {
@@ -155,9 +203,15 @@ pub fn confirm_folder(state: &AppState, expected: CatalogIdentity, folder: &Path
         if created {
             crate::eo1::share::take_back(folder, &marker);
         }
-        return Err(e);
+        return Err(e.into());
     }
     Ok(Confirmed { share: marker.share, created })
+}
+
+/// Whether `folder` has nothing in it (unreadable counts as not empty: no refusal on a
+/// guess).
+fn folder_is_empty(folder: &Path) -> bool {
+    std::fs::read_dir(folder).is_ok_and(|mut d| d.next().is_none())
 }
 
 /// Why a run (or Unlink) does not touch the EO1 folder.

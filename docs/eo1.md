@@ -124,7 +124,16 @@ share which catalogs write there.
   Preferences, or clicks Use this folder. ChairPhoto adopts the marker the folder holds
   (adding its catalog to it), or creates one, and stores the share's id in the catalog
   (`eo1.share`). A marker that cannot be read is never replaced. A sync never creates a
-  marker.
+  marker. If the catalog cannot store the share, a marker this confirmation created is
+  removed again.
+- **A lost marker** (deleted by hand, or left behind by a NAS migration that skipped
+  dotfiles): Use this folder on the folder the catalog already has recreates the marker
+  with the catalog's own share id, so its records there still match its files.
+- **An empty folder where this catalog wrote files** is most likely an unmounted share's
+  mount point. Use this folder there is refused, saying so, and the tab offers **Use this
+  folder anyway** for a folder that really is the share now. A refusal rather than a
+  warning before a confirmation: the safe answer is in core, so every caller gets it, and
+  the user's second click is the same either way.
 - **Saving with the folder unchanged** confirms nothing. A share that is down while the
   user changes the quality leaves an empty mount point, and that is not taken for it.
 - **A sync** (and Unlink with Delete files) goes ahead only when the folder's marker

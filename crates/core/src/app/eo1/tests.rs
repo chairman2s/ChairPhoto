@@ -75,7 +75,7 @@ impl Rig {
         *state.catalog.lock().unwrap() = Some(c);
         // The user chose the EO1 folder in Preferences: it is this catalog's share now.
         let identity = super::super::catalog_identity(&state).unwrap();
-        assert!(confirm_folder(&state, identity, &folder).unwrap().created);
+        assert!(confirm_folder(&state, identity, &folder, false).unwrap().created);
         Rig { dir, state, root, folder, progress }
     }
 
@@ -820,7 +820,7 @@ fn a_new_empty_share_once_confirmed_is_synced() {
     assert_eq!(counts(&rig.sync()).written, 1);
     let fresh = rig.dir.join("new-share");
     std::fs::create_dir_all(&fresh).unwrap();
-    assert!(confirm_folder(&rig.state, rig.identity(), &fresh).unwrap().created);
+    assert!(confirm_folder(&rig.state, rig.identity(), &fresh, false).unwrap().created);
     let out = rig.sync();
     assert_eq!(counts(&out).written, 1, "{out:?}");
     assert_eq!(std::fs::read_dir(fresh.join("Jul")).unwrap().count(), 1);
@@ -839,12 +839,12 @@ fn a_shares_records_wait_for_it_while_the_folder_points_elsewhere() {
     assert_eq!(counts(&rig.sync()).written, 2);
     let fresh = rig.dir.join("new-share");
     std::fs::create_dir_all(&fresh).unwrap();
-    confirm_folder(&rig.state, rig.identity(), &fresh).unwrap();
+    confirm_folder(&rig.state, rig.identity(), &fresh, false).unwrap();
     rig.with(|c| c.remove_photos_from_album(album, &[leaving]).unwrap());
     let there = rig.sync();
     assert_eq!((counts(&there).written, counts(&there).removed), (1, 0), "{there:?}");
 
-    assert!(!confirm_folder(&rig.state, rig.identity(), &rig.folder).unwrap().created, "back to the old share");
+    assert!(!confirm_folder(&rig.state, rig.identity(), &rig.folder, false).unwrap().created, "back to the old share");
     let back = rig.sync();
     assert_eq!((counts(&back).removed, counts(&back).unchanged), (1, 1), "{back:?}");
     let names: Vec<String> = rig.files("Jul").into_keys().collect();
@@ -866,7 +866,7 @@ fn records_from_before_the_marker_become_the_confirmed_shares() {
         c.conn().execute("UPDATE eo1__files SET share = ''", []).unwrap();
     });
     std::fs::remove_file(rig.folder.join(crate::eo1::share::MARKER)).unwrap();
-    assert!(confirm_folder(&rig.state, rig.identity(), &rig.folder).unwrap().created);
+    assert!(confirm_folder(&rig.state, rig.identity(), &rig.folder, false).unwrap().created);
     rig.with(|c| c.remove_photos_from_album(album, &[leaving]).unwrap());
     let out = rig.sync();
     assert_eq!((counts(&out).removed, counts(&out).unchanged), (1, 1), "{out:?}");
@@ -886,17 +886,17 @@ fn an_unconfirmed_folder_or_another_share_is_refused_until_confirmed() {
     assert_eq!(share_problem(&settings), Some(ShareRefused::NotConfirmed));
     assert!(ShareRefused::NotConfirmed.confirmable());
 
-    assert!(!confirm_folder(&rig.state, rig.identity(), &rig.folder).unwrap().created, "the marker was there: adopted");
+    assert!(!confirm_folder(&rig.state, rig.identity(), &rig.folder, false).unwrap().created, "the marker was there: adopted");
     // Another share's marker at the same path (a different share mounted there).
     let other = rig.dir.join("other-share");
     std::fs::create_dir_all(&other).unwrap();
-    crate::eo1::share::confirm(&other, "another-catalog").unwrap();
+    crate::eo1::share::confirm(&other, "another-catalog", None).unwrap();
     std::fs::rename(other.join(crate::eo1::share::MARKER), rig.folder.join(crate::eo1::share::MARKER)).unwrap();
     let job = claim_sync(&rig.state, None, None).unwrap();
     assert_eq!(job.run_with(&show_off_frame(), &no_part_hook(), &|_| panic!("no server")).unwrap_err(), OTHER_SHARE);
     assert!(rig.files("Jul").is_empty());
 
-    confirm_folder(&rig.state, rig.identity(), &rig.folder).unwrap();
+    confirm_folder(&rig.state, rig.identity(), &rig.folder, false).unwrap();
     assert_eq!(counts(&rig.sync()).written, 1);
 }
 
@@ -931,7 +931,7 @@ fn confirming_on_a_catalog_from_before_shares_migrates_and_adopts() {
     std::fs::write(folder.join("Jul").join("a.jpg"), b"x").unwrap();
     *state.catalog.lock().unwrap() = Some(c);
     let identity = super::super::catalog_identity(&state).unwrap();
-    let confirmed = confirm_folder(&state, identity, &folder).unwrap();
+    let confirmed = confirm_folder(&state, identity, &folder, false).unwrap();
     let shares: Vec<String> = super::super::with_catalog(&state, |c| {
         Ok(c.conn().prepare("SELECT share FROM eo1__files")?.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
     })
@@ -954,10 +954,115 @@ fn a_confirmation_the_catalog_refuses_leaves_no_marker() {
             )
             .unwrap()
     });
-    let r = confirm_folder(&rig.state, rig.identity(), &fresh);
+    let r = confirm_folder(&rig.state, rig.identity(), &fresh, false);
     assert!(r.is_err(), "{r:?}");
     assert!(!fresh.join(crate::eo1::share::MARKER).exists(), "a marker is left for a share the catalog never stored");
     assert_eq!(rig.with(|c| read_settings(c).unwrap()).folder.as_deref(), Some(rig.folder.as_path()), "the folder is unchanged");
+}
+
+/// The marker was lost (deleted by hand, or a NAS migration that skipped dotfiles) and the
+/// user clicks Use this folder: the marker comes back with the share id the catalog has,
+/// so its files there are still its own, updated and removed. Review M-1 (probe M3).
+#[test]
+fn a_lost_marker_comes_back_with_the_same_share_id() {
+    let rig = Rig::new("eo1-lost-marker");
+    let a = rig.photo("a.jpg", &jpeg(900, 1600, 1, false));
+    let b = rig.photo("b.jpg", &jpeg(900, 1600, 1, false));
+    let (album, _) = rig.linked_album("Jul", &[a, b]);
+    assert_eq!(counts(&rig.sync()).written, 2);
+    let share = rig.with(|c| read_settings(c).unwrap()).share.unwrap();
+    std::fs::remove_file(rig.folder.join(crate::eo1::share::MARKER)).unwrap();
+    let again = confirm_folder(&rig.state, rig.identity(), &rig.folder, false).unwrap();
+    assert_eq!(again.share, share, "a new share id strands the catalog's files");
+    rig.with(|c| {
+        let mut f = c.get_iptc(a).unwrap_or_default();
+        f.description = "new caption".into();
+        c.set_iptc(a, &f).unwrap();
+        c.remove_photos_from_album(album, &[b]).unwrap();
+    });
+    let out = rig.sync();
+    assert_eq!((counts(&out).written, counts(&out).removed), (1, 1), "{out:?}");
+}
+
+/// The share is down (an empty mount point) and the user clicks Use this folder for a
+/// catalog that has files there: refused, with nothing written onto the mount point, since
+/// an empty folder where this catalog wrote files is most likely an unmounted share.
+#[test]
+fn use_this_folder_on_an_empty_mount_point_with_records_is_refused() {
+    let rig = Rig::new("eo1-confirm-empty");
+    let a = rig.photo("a.jpg", &jpeg(900, 1600, 1, false));
+    rig.linked_album("Jul", &[a]);
+    assert_eq!(counts(&rig.sync()).written, 1);
+    unmount(&rig);
+    let r = confirm_folder(&rig.state, rig.identity(), &rig.folder, false);
+    assert!(r.is_err(), "{r:?}");
+    assert_eq!(std::fs::read_dir(&rig.folder).unwrap().count(), 0, "a marker on the mount point");
+}
+
+/// Upgrade with the share unmounted: a catalog from before markers, its share down. Use
+/// this folder on the empty mount point is refused; once the share is back, Use this folder
+/// adopts the old records onto it and the catalog's file there is updated. Review M-1
+/// (probe M4).
+#[test]
+fn an_upgrade_with_the_share_down_keeps_the_records_for_the_real_share() {
+    let rig = Rig::new("eo1-upgrade-down");
+    let a = rig.photo("a.jpg", &jpeg(900, 1600, 1, false));
+    rig.linked_album("Jul", &[a]);
+    assert_eq!(counts(&rig.sync()).written, 1);
+    rig.with(|c| {
+        c.set_setting(KEY_SHARE, "").unwrap();
+        c.conn().execute("UPDATE eo1__files SET share = ''", []).unwrap();
+    });
+    std::fs::remove_file(rig.folder.join(crate::eo1::share::MARKER)).unwrap();
+    let away = unmount(&rig);
+    let r = confirm_folder(&rig.state, rig.identity(), &rig.folder, false);
+    assert!(r.is_err(), "the empty mount point was taken for the share: {r:?}");
+    assert_eq!(std::fs::read_dir(&rig.folder).unwrap().count(), 0);
+
+    std::fs::remove_dir_all(&rig.folder).unwrap();
+    std::fs::rename(&away, &rig.folder).unwrap();
+    confirm_folder(&rig.state, rig.identity(), &rig.folder, false).unwrap();
+    rig.with(|c| {
+        let mut f = c.get_iptc(a).unwrap_or_default();
+        f.description = "new caption".into();
+        c.set_iptc(a, &f).unwrap();
+    });
+    let out = rig.sync();
+    assert_eq!((counts(&out).written, counts(&out).skipped), (1, 0), "{out:?}");
+}
+
+/// Probe M4 as the reviewer ran it, with the user forcing Use this folder anyway on the
+/// empty mount point (the records follow the share id minted there, and a sync writes
+/// there). After remount the real share has no marker; Use this folder recreates it with
+/// that same id, so the old records match the real share and its file is updated.
+#[test]
+fn forcing_the_mount_point_then_remounting_keeps_the_records_matching() {
+    let rig = Rig::new("eo1-upgrade-forced");
+    let a = rig.photo("a.jpg", &jpeg(900, 1600, 1, false));
+    rig.linked_album("Jul", &[a]);
+    assert_eq!(counts(&rig.sync()).written, 1);
+    rig.with(|c| {
+        c.set_setting(KEY_SHARE, "").unwrap();
+        c.conn().execute("UPDATE eo1__files SET share = ''", []).unwrap();
+    });
+    std::fs::remove_file(rig.folder.join(crate::eo1::share::MARKER)).unwrap();
+    let away = unmount(&rig);
+    let forced = confirm_folder(&rig.state, rig.identity(), &rig.folder, true).unwrap();
+    assert_eq!(counts(&rig.sync()).written, 1, "written onto the mount point, as the user forced");
+
+    std::fs::remove_dir_all(&rig.folder).unwrap();
+    std::fs::rename(&away, &rig.folder).unwrap();
+    let settings = rig.with(|c| read_settings(c).unwrap());
+    assert_eq!(share_problem(&settings), Some(ShareRefused::NoMarker));
+    let again = confirm_folder(&rig.state, rig.identity(), &rig.folder, false).unwrap();
+    assert_eq!(again.share, forced.share);
+    rig.with(|c| {
+        let mut f = c.get_iptc(a).unwrap_or_default();
+        f.description = "new caption".into();
+        c.set_iptc(a, &f).unwrap();
+    });
+    let out = rig.sync();
+    assert_eq!((counts(&out).written, counts(&out).skipped), (1, 0), "{out:?}");
 }
 
 // ── Two catalogs, one share: whose file is it ─────────────────────────────────
@@ -965,7 +1070,7 @@ fn a_confirmation_the_catalog_refuses_leaves_no_marker() {
 /// The open catalog (another than the rig's first) joins the share the rig's folder holds
 /// (Preferences → EO1 folder, Save).
 fn join_share(rig: &Rig) {
-    let joined = confirm_folder(&rig.state, rig.identity(), &rig.folder).unwrap();
+    let joined = confirm_folder(&rig.state, rig.identity(), &rig.folder, false).unwrap();
     assert!(!joined.created, "the share already had its marker");
 }
 

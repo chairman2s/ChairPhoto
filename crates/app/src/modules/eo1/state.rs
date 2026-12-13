@@ -83,6 +83,10 @@ pub struct Eo1State {
     /// What stands between the EO1 folder and a sync (no marker, another share, offline),
     /// as last read; `None` = ready, or no folder set.
     pub folder_problem: Option<ShareRefused>,
+    /// Use this folder was refused because the folder is empty where this catalog wrote
+    /// files (its share is probably not mounted): the warning, until the user mounts the
+    /// share or clicks Use this folder anyway.
+    pub confirm_warning: Option<String>,
     pub running: Option<Running>,
     attempt: u64,
     /// The newest status line a run produced (the summary), for the preferences tab.
@@ -111,6 +115,7 @@ impl Eo1State {
             settings_from: None,
             links: Vec::new(),
             folder_problem: None,
+            confirm_warning: None,
             running: None,
             attempt: 0,
             last_run: None,
@@ -182,6 +187,7 @@ impl Eo1State {
         self.settings_from = None;
         self.links.clear();
         self.folder_problem = None;
+        self.confirm_warning = None;
         // Core's switch tripped the run; its answer is about the old catalog's share writes
         // and still reaches the status line, but this catalog has no run going.
         self.running = None;
@@ -245,7 +251,7 @@ impl Eo1State {
                 let mut confirmed = None;
                 if chosen != stored.folder {
                     match &chosen {
-                        Some(path) => confirmed = Some(core_eo1::confirm_folder(app, from, path)?),
+                        Some(path) => confirmed = Some(core_eo1::confirm_folder(app, from, path, false).map_err(String::from)?),
                         None => with_catalog_as(app, from, |c| c.set_settings(&[(core_eo1::KEY_FOLDER, ""), (core_eo1::KEY_SHARE, "")]))?,
                     }
                 }
@@ -272,17 +278,24 @@ impl Eo1State {
 
     /// Use this folder: confirm the stored EO1 folder as it is, adopting the share marker it
     /// holds or making it a share (the user says the share is mounted and this is it).
-    pub fn confirm_folder(&mut self, cx: &mut Context<Self>) {
+    /// Core refuses an empty folder where this catalog wrote files unless `force` (Use this
+    /// folder anyway): the refusal becomes [`Self::confirm_warning`].
+    pub fn confirm_folder(&mut self, cx: &mut Context<Self>, force: bool) {
         let (Some(from), Some(folder)) = (self.settings_from, self.settings.as_ref().and_then(|s| s.folder.clone())) else {
             return;
         };
+        self.confirm_warning = None;
         self.run(
             cx,
-            move |app| core_eo1::confirm_folder(app, from, &folder),
+            move |app| core_eo1::confirm_folder(app, from, &folder, force),
             |s, result, cx| {
                 match result {
                     Ok(c) => s.status(m::saved_line(Some(c.created)), cx),
-                    Err(e) => s.status(format!("EO1: could not use that folder: {e}"), cx),
+                    Err(e @ core_eo1::Unconfirmed::MayBeUnmounted { .. }) => {
+                        s.status("EO1: the EO1 folder is empty; is the share mounted?", cx);
+                        s.confirm_warning = Some(e.message());
+                    }
+                    Err(e) => s.status(format!("EO1: could not use that folder: {}", e.message()), cx),
                 }
                 s.reload(cx);
             },

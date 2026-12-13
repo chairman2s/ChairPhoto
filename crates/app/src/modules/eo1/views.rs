@@ -178,6 +178,7 @@ impl Render for Eo1Settings {
             let s = self.state.read(cx);
             (s.settings.clone(), s.saves, s.settings_from.is_some(), s.busy(), s.last_run.clone(), s.folder_problem)
         };
+        let warning = self.state.read(cx).confirm_warning.clone();
         if let Some(settings) = stored {
             let key = saves + 1;
             if self.shown != Some(key) {
@@ -223,10 +224,19 @@ impl Render for Eo1Settings {
                     row = row.child(ui::clickable(
                         ui::chip("eo1-use-folder", "Use this folder", !busy, colors),
                         !busy,
-                        cx.listener(|v, _, _, cx| v.state.update(cx, |s, cx| s.confirm_folder(cx))),
+                        cx.listener(|v, _, _, cx| v.state.update(cx, |s, cx| s.confirm_folder(cx, false))),
                     ));
                 }
                 b.child(row)
+            })
+            .when_some(warning, |b, warning| {
+                b.child(
+                    ui::row().child(ui::error("eo1-confirm-warning", warning, colors)).child(ui::clickable(
+                        ui::danger_chip("eo1-use-folder-anyway", "Use this folder anyway", !busy, colors),
+                        !busy,
+                        cx.listener(|v, _, _, cx| v.state.update(cx, |s, cx| s.confirm_folder(cx, true))),
+                    )),
+                )
             })
             .child(ui::label("Server address (optional: only used to ask the server to rescan)", colors))
             .child(div().w(px(360.)).child(Input::new(&self.server)))

@@ -103,7 +103,7 @@ impl Rig {
         work(cx);
         // The user chose the EO1 folder in Preferences: it is the catalog's share.
         let identity = chairphoto_core::app::catalog_identity(&app.state).unwrap();
-        chairphoto_core::app::eo1::confirm_folder(&app.state, identity, &folder).unwrap();
+        chairphoto_core::app::eo1::confirm_folder(&app.state, identity, &folder, false).unwrap();
         app.wired.shell.update(cx, |s, cx| {
             s.library.select_all();
             cx.notify();
@@ -432,13 +432,37 @@ fn a_folder_without_its_marker_says_so_until_use_this_folder_confirms_it(cx: &mu
     assert_eq!(rig.status(cx), format!("EO1: {NO_MARKER}"));
     assert!(rig.files("Christmas").is_empty());
 
-    rig.state.update(cx, |s, cx| s.confirm_folder(cx));
+    rig.state.update(cx, |s, cx| s.confirm_folder(cx, false));
     work(cx);
-    assert!(rig.status(cx).contains("new share"), "{}", rig.status(cx));
+    assert!(rig.status(cx).contains("marked"), "{}", rig.status(cx));
     assert_eq!(rig.state.read_with(cx, |s, _| s.folder_problem), None);
     rig.state.update(cx, |s, cx| s.sync_all(cx));
     work(cx);
     assert_eq!(rig.files("Christmas").len(), 2, "{}", rig.status(cx));
+}
+
+/// The share is down after files were written: Use this folder on the empty mount point is
+/// refused with a warning that the share is probably not mounted, and writes nothing; Use
+/// this folder anyway confirms it. Review M-1.
+#[gpui_kit::test]
+fn use_this_folder_on_an_empty_mount_point_warns_until_anyway(cx: &mut TestAppContext) {
+    let rig = Rig::new("eo1-confirm-anyway", 2, cx);
+    rig.link(cx).unwrap();
+    std::fs::rename(&rig.folder, rig.dir.0.join("share-unmounted")).unwrap();
+    std::fs::create_dir_all(&rig.folder).unwrap();
+    rig.state.update(cx, |s, cx| s.reload(cx));
+    work(cx);
+    assert_eq!(rig.state.read_with(cx, |s, _| s.folder_problem), Some(ShareRefused::NoMarker));
+    rig.state.update(cx, |s, cx| s.confirm_folder(cx, false));
+    work(cx);
+    let warning = rig.state.read_with(cx, |s, _| s.confirm_warning.clone()).expect("a warning");
+    assert!(warning.contains("2 files") && warning.contains("not mounted"), "{warning}");
+    assert_eq!(std::fs::read_dir(&rig.folder).unwrap().count(), 0, "a marker on the mount point");
+
+    rig.state.update(cx, |s, cx| s.confirm_folder(cx, true));
+    work(cx);
+    assert_eq!(rig.state.read_with(cx, |s, _| (s.confirm_warning.clone(), s.folder_problem)), (None, None));
+    assert!(rig.folder.join(chairphoto_core::eo1::share::MARKER).exists());
 }
 
 /// Unlink asks delete-or-keep; Keep leaves the files on the share and the link gone.

@@ -34,11 +34,12 @@ pub fn server(text: &str) -> Result<String, String> {
 }
 
 /// The status line after Save (or Use this folder): `confirmed` = the EO1 folder was
-/// confirmed, `Some(true)` making it a new share, `Some(false)` joining the share it holds.
+/// confirmed, `Some(true)` marking it (a new share, or the catalog's own share whose marker
+/// was lost), `Some(false)` joining the share its marker names.
 pub fn saved_line(confirmed: Option<bool>) -> String {
     match confirmed {
         None => "EO1 settings saved".into(),
-        Some(true) => "EO1 settings saved; the EO1 folder is set up as a new share".into(),
+        Some(true) => "EO1 settings saved; the EO1 folder is marked for syncing".into(),
         Some(false) => "EO1 settings saved; syncing to the share this EO1 folder holds".into(),
     }
 }
@@ -128,7 +129,7 @@ mod tests {
         assert_eq!(last_sync_line(200_000, Some(0), "x"), "Last sync: 2 days ago — x");
         assert_eq!(progress_line("Jul", 3, 12), "EO1: Jul — 3/12…");
         assert_eq!(saved_line(None), "EO1 settings saved");
-        assert!(saved_line(Some(true)).contains("new share"));
+        assert!(saved_line(Some(true)).contains("marked"));
         assert!(saved_line(Some(false)).contains("holds"));
     }
 

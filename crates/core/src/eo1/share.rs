@@ -58,10 +58,11 @@ pub fn read(folder: &Path) -> Found {
 }
 
 /// Confirm `folder` as a share for catalog `catalog` (its `catalog_uuid`): adopt the marker
-/// already there, adding the catalog to it, or create one with a new share id. Returns the
-/// marker and whether it was created. A marker that cannot be read is never replaced.
-/// Blocking (writes the share).
-pub fn confirm(folder: &Path, catalog: &str) -> Result<(Marker, bool), String> {
+/// already there, adding the catalog to it, or create one. A created marker gets `reuse` as
+/// its share id when given (the catalog re-confirming the folder whose marker was lost, so
+/// its records there stay its own), else a new one. Returns the marker and whether it was
+/// created. A marker that cannot be read is never replaced. Blocking (writes the share).
+pub fn confirm(folder: &Path, catalog: &str, reuse: Option<&str>) -> Result<(Marker, bool), String> {
     for _ in 0..2 {
         match read(folder) {
             Found::Marker(mut m) => {
@@ -73,7 +74,8 @@ pub fn confirm(folder: &Path, catalog: &str) -> Result<(Marker, bool), String> {
             }
             Found::Unreadable(e) => return Err(format!("The EO1 folder's marker ({MARKER}) can't be read ({e}); nothing was changed.")),
             Found::Missing => {
-                let m = Marker { chairphoto_eo1: FORMAT, share: uuid::Uuid::new_v4().to_string(), catalogs: vec![catalog.to_string()] };
+                let share = reuse.map(str::to_string).unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+                let m = Marker { chairphoto_eo1: FORMAT, share, catalogs: vec![catalog.to_string()] };
                 match create(folder, &m) {
                     Ok(()) => return Ok((m, true)),
                     // Another catalog created it meanwhile: adopt that one.
@@ -127,12 +129,12 @@ mod tests {
     fn confirming_creates_a_marker_once_and_later_catalogs_join_it() {
         let dir = TestTmpDir::new("eo1-marker");
         assert_eq!(read(&dir), Found::Missing);
-        let (first, created) = confirm(&dir, "cat-a").unwrap();
+        let (first, created) = confirm(&dir, "cat-a", None).unwrap();
         assert!(created);
         assert!(uuid::Uuid::parse_str(&first.share).is_ok());
-        let (again, created) = confirm(&dir, "cat-a").unwrap();
+        let (again, created) = confirm(&dir, "cat-a", None).unwrap();
         assert_eq!((again.clone(), created), (first.clone(), false), "the same catalog again: unchanged");
-        let (joined, created) = confirm(&dir, "cat-b").unwrap();
+        let (joined, created) = confirm(&dir, "cat-b", Some("ignored: a marker is there")).unwrap();
         assert!(!created);
         assert_eq!(joined.share, first.share, "the share keeps its id");
         assert_eq!(joined.catalogs, ["cat-a", "cat-b"]);
@@ -146,7 +148,7 @@ mod tests {
         let dir = TestTmpDir::new("eo1-marker-bad");
         std::fs::write(dir.join(MARKER), b"not json").unwrap();
         assert!(matches!(read(&dir), Found::Unreadable(_)));
-        assert!(confirm(&dir, "cat-a").is_err());
+        assert!(confirm(&dir, "cat-a", None).is_err());
         assert_eq!(std::fs::read(dir.join(MARKER)).unwrap(), b"not json");
     }
 }

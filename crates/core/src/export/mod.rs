@@ -495,6 +495,20 @@ fn embed_export_metadata(jpeg: &Path, item: &ResolvedItem) -> Result<(), String>
     args.push("-GPS:all".into());
     // The pixels are already upright; don't let a copied Orientation re-rotate them.
     args.push("-Orientation#=1".into());
+    // Nor carry what describes the original's stored frame: its IFD1 thumbnail (stored
+    // orientation, so a thumbnail-reading viewer would show it sideways) and its pixel size.
+    // The size is this file's own, when it can be read.
+    args.push("--IFD1:all".into());
+    match image::image_dimensions(jpeg) {
+        Ok((w, h)) => {
+            args.push(format!("-ExifIFD:ExifImageWidth={w}"));
+            args.push(format!("-ExifIFD:ExifImageHeight={h}"));
+        }
+        Err(_) => {
+            args.push("--ExifIFD:ExifImageWidth".into());
+            args.push("--ExifIFD:ExifImageHeight".into());
+        }
+    }
 
     // Keywords: XMP dc:subject + legacy IPTC Keywords (broadest reader support), plus the
     // Lightroom-style hierarchical paths.
@@ -1531,6 +1545,59 @@ mod user_rotation_tests {
             assert_eq!((loupe.dimensions(), red_corner(&loupe)), (size, corner), "{degrees}°: the loupe");
             for (path, shown) in rig.every_path(&rig.resolve(), "plain") {
                 assert_eq!((shown.dimensions(), red_corner(&shown)), (size, corner), "{degrees}°: {path}");
+            }
+        }
+    }
+
+    /// Review L1 (probe R2): the original's EXIF is copied into the export, but not what
+    /// describes its stored frame. An Orientation-6 original carrying an IFD1 thumbnail (in
+    /// the stored frame) and its stored size: the export has no IFD1 thumbnail for a viewer
+    /// to show sideways, Orientation 1, and ExifImageWidth/Height of its own pixels.
+    #[test]
+    fn an_export_keeps_no_thumbnail_or_size_of_the_stored_frame() {
+        if Command::new("exiftool").arg("-ver").output().is_err() {
+            println!("SKIPPED: an_export_keeps_no_thumbnail_or_size_of_the_stored_frame — exiftool not installed");
+            return;
+        }
+        let with_thumbnail = |root: &Path| {
+            let path = exif_turned_jpeg(root, "tagged.jpg").unwrap();
+            let thumb = root.join("thumb.jpg");
+            DynamicImage::ImageRgb8(RgbImage::from_pixel(16, 9, Rgb([200, 0, 0]))).save(&thumb).unwrap();
+            let ok = Command::new("exiftool")
+                .args(["-q", "-overwrite_original", "-ExifImageWidth=160", "-ExifImageHeight=90"])
+                .arg(format!("-ThumbnailImage<={}", thumb.display()))
+                .arg(&path)
+                .status()
+                .unwrap();
+            assert!(ok.success());
+            std::fs::remove_file(&thumb).unwrap();
+            path
+        };
+        let tags = |path: &Path| -> String {
+            let out = Command::new("exiftool").args(["-G1", "-a", "-s", "-n"]).arg(path).output().unwrap();
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        for degrees in [0, 90] {
+            let rig = Rig::new("export-ifd1", with_thumbnail, degrees);
+            let source = tags(&rig.resolve().items[0].original);
+            assert!(source.contains("[IFD1]") && source.contains("ExifImageWidth"), "the fixture: {source}");
+            for edited in [false, true] {
+                let mut resolved = rig.resolve();
+                if edited {
+                    resolved.items[0].edit_json = Some(r#"{"tone":{"ev":0.01}}"#.into());
+                }
+                let tag = format!("{degrees}-{edited}");
+                let out = rig.preset(&resolved, ExportPreset::ShowOff, &tag);
+                let seen = tags(&out);
+                let (w, h) = image::image_dimensions(&out).unwrap();
+                assert!(!seen.contains("[IFD1]"), "{tag}: an IFD1 thumbnail is left:\n{seen}");
+                let line = |name: &str| seen.lines().find(|l| l.split_whitespace().nth(1) == Some(name)).map(|l| l.rsplit(' ').next().unwrap().to_string());
+                assert_eq!(line("Orientation").as_deref(), Some("1"), "{tag}:\n{seen}");
+                for (name, want) in [("ExifImageWidth", w), ("ExifImageHeight", h)] {
+                    if let Some(v) = line(name) {
+                        assert_eq!(v, want.to_string(), "{tag}: {name} of the stored frame:\n{seen}");
+                    }
+                }
             }
         }
     }

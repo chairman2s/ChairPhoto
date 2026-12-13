@@ -299,7 +299,7 @@ pub fn crop_candidates(state: &AppState, expected: CatalogIdentity, selection: &
             let confirmed = match plan {
                 CropPlan::Confirmed(_) => true,
                 // A crop carried through a turn counts once the frame is known to take it.
-                CropPlan::Turned(_) => holds == Some(true),
+                CropPlan::Turned { .. } => holds == Some(true),
                 CropPlan::Default { .. } => false,
             };
             let needs_look = holds == Some(false);
@@ -338,8 +338,10 @@ pub fn crop_preview(state: &AppState, expected: CatalogIdentity, photo_id: i64, 
     let (rect, confirmed) = match (plan, plan.rect(aspect)) {
         (CropPlan::Default { faces }, _) => (crop::default_crop(aspect, faces), false),
         (_, Some(rect)) => (rect, true),
-        // A crop the turn made the wrong shape: the modal starts over, centred.
-        (_, None) => (crop::default_crop(aspect, None), false),
+        // A crop the turn made the wrong shape: the modal starts over on the default an
+        // unconfirmed photo gets, centred on the tagged faces.
+        (CropPlan::Turned { faces, .. }, None) => (crop::default_crop(aspect, faces), false),
+        (CropPlan::Confirmed(_), None) => (crop::default_crop(aspect, None), false),
     };
     let image = if w.max(h) > PREVIEW_EDGE { frame.thumbnail(PREVIEW_EDGE, PREVIEW_EDGE) } else { frame };
     Ok(CropPreview { photo_id, version_key: chosen.version_key, image, aspect, rect, confirmed, rotation: chosen.rotation })
@@ -366,8 +368,9 @@ enum CropPlan {
     /// carried through the turn ([`crop::turned_rect`]): the same part of the picture. It
     /// holds only if the frame takes it as it is — at 180° it does; at 90° or 270° it is the
     /// wrong shape for 9:16 — else the photo needs a crop again rather than silently showing
-    /// another part of the picture.
-    Turned(CropRect),
+    /// another part of the picture. `faces` is the default's centre, as in
+    /// [`CropPlan::Default`]: where the modal reopens when the crop does not hold.
+    Turned { rect: CropRect, faces: Option<(f64, f64)> },
     /// The default: centred on these (frame) coordinates of the tagged faces, else centred.
     Default { faces: Option<(f64, f64)> },
 }
@@ -377,7 +380,7 @@ impl CropPlan {
     fn rect(self, aspect: f64) -> Option<CropRect> {
         match self {
             CropPlan::Confirmed(r) => Some(crop::fit(r, aspect)),
-            CropPlan::Turned(r) => {
+            CropPlan::Turned { rect: r, .. } => {
                 let fitted = crop::fit(r, aspect);
                 let same = [(fitted.x, r.x), (fitted.y, r.y), (fitted.w, r.w), (fitted.h, r.h)].iter().all(|(a, b)| (a - b).abs() < 1e-4);
                 same.then_some(fitted)
@@ -573,7 +576,9 @@ fn chosen_version(catalog: &Catalog, photo_id: i64) -> crate::catalog::Result<Ch
 
 /// The confirmed crop, else the default (centred on the tagged faces when `faces`). The face
 /// boxes are on the EXIF-oriented frame; the centre is carried through the version's crop,
-/// then turned by the user `rotation`, as the render turns the frame.
+/// then turned by the user `rotation`, as the render turns the frame. A crop confirmed at
+/// another rotation is carried through the turn, with the default's centre beside it for
+/// when it does not hold.
 fn crop_plan(
     catalog: &Catalog,
     photo_id: i64,
@@ -582,16 +587,16 @@ fn crop_plan(
     rotation: i64,
     faces: bool,
 ) -> crate::catalog::Result<CropPlan> {
+    let default_faces = || {
+        let centre = if faces { crop::faces_centre(&tagged_faces(catalog, photo_id)) } else { None };
+        centre.and_then(|c| crop::through_version_crop(c, edit_json)).map(|c| crop::turned(c, rotation))
+    };
     Ok(match store::crop(catalog.conn(), photo_id, version_key)? {
         Some(confirmed) => match (rotation - confirmed.rotation).rem_euclid(360) {
             0 => CropPlan::Confirmed(confirmed.rect),
-            turn => CropPlan::Turned(crop::turned_rect(confirmed.rect, turn)),
+            turn => CropPlan::Turned { rect: crop::turned_rect(confirmed.rect, turn), faces: default_faces() },
         },
-        None => {
-            let centre = if faces { crop::faces_centre(&tagged_faces(catalog, photo_id)) } else { None };
-            let centre = centre.and_then(|c| crop::through_version_crop(c, edit_json)).map(|c| crop::turned(c, rotation));
-            CropPlan::Default { faces: centre }
-        }
+        None => CropPlan::Default { faces: default_faces() },
     })
 }
 
@@ -614,7 +619,7 @@ fn plan_photo(
     let crop_plan = crop_plan(catalog, photo_id, version_key, edit_json.as_deref(), rotation, faces)?;
     let crop_text = match crop_plan {
         CropPlan::Confirmed(r) => format!("confirmed {:.5} {:.5} {:.5} {:.5}", r.x, r.y, r.w, r.h),
-        CropPlan::Turned(r) => format!("turned {:.5} {:.5} {:.5} {:.5}", r.x, r.y, r.w, r.h),
+        CropPlan::Turned { rect: r, .. } => format!("turned {:.5} {:.5} {:.5} {:.5}", r.x, r.y, r.w, r.h),
         CropPlan::Default { faces: Some((x, y)) } => format!("default {x:.4} {y:.4}"),
         CropPlan::Default { faces: None } => "default".into(),
     };

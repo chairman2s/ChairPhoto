@@ -139,7 +139,7 @@ the rendered frame, with the user's rotation it was drawn at, and refit if the f
 aspect changes. After the user turns the photo, the rectangle turns with the frame and
 still shows the same part of the picture: at 180° it does. At 90° or 270° the turned
 rectangle is landscape, which a 9:16 crop cannot show, so the photo needs a crop again
-(listed by the modal, which opens centred) and the file already written stays until one
+(listed by the modal, which opens on the default crop) and the file already written stays until one
 is confirmed. `eo1__frames` remembers each
 version's rendered size per edit, rotation and render format, so a sync knows a photo needs a look without rendering
 it again, and the modal can list it.

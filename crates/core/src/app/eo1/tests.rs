@@ -1152,3 +1152,35 @@ fn the_default_crop_centres_on_tagged_faces_only_with_the_faces_module_on() {
         other => panic!("{other:?}"),
     }
 }
+
+/// A confirmed crop the user's turn made the wrong shape reopens the modal on the default
+/// the sync would use for an unconfirmed photo: centred on the tagged faces (turned with the
+/// frame), not plainly centred.
+#[cfg(feature = "faces")]
+#[test]
+fn a_turned_crop_that_no_longer_holds_reopens_on_the_faces() {
+    let rig = Rig::new("eo1-faces-turned-crop");
+    // 4:3, so the turned frame (3:4) is wider than 9:16 and the default's place shows.
+    let id = rig.photo("group.jpg", &jpeg(1200, 900, 1, false));
+    rig.with(|c| {
+        crate::plugins::faces::store::ensure_schema(c.conn()).unwrap();
+        let tag = c.create_tag("Kari").unwrap();
+        c.conn()
+            .execute(
+                "INSERT INTO faces__faces (photo_id, bbox, landmarks, detect_confidence, person_tag_id, state, created_at)
+                 VALUES (?1, '[0.7,0.2,0.1,0.1]', '[]', 0.9, ?2, 'confirmed', 0)",
+                [id, tag],
+            )
+            .unwrap();
+        c.set_setting("modules.enabled", "faces").unwrap();
+    });
+    set_crop(&rig.state, rig.identity(), id, 0, 0, crop::default_crop(1200.0 / 900.0, None)).unwrap();
+    rig.with(|c| c.set_photo_rotation(id, 90).unwrap());
+    let preview = crop_preview(&rig.state, rig.identity(), id, &show_off_frame()).unwrap();
+    assert!((preview.aspect - 0.75).abs() < 1e-9, "{}", preview.aspect);
+    assert!(!preview.confirmed, "the turned crop does not hold");
+    // The face's centre (0.75, 0.25) turned a quarter clockwise: (0.75, 0.75).
+    let on_faces = crop::default_crop(0.75, Some((0.75, 0.75)));
+    assert_ne!(on_faces, crop::default_crop(0.75, None), "the fixture tells the two apart");
+    assert_eq!(preview.rect, on_faces);
+}

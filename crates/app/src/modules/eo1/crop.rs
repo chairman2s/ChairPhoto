@@ -41,6 +41,9 @@ pub struct Preview {
     pub image: Arc<RenderImage>,
     pub frame: CropFrame,
     pub confirmed: bool,
+    /// The photo's user rotation the preview was rendered at: the crop is drawn on that
+    /// frame, and Confirm binds it ([`set_crop`] refuses it once the photo is turned).
+    pub rotation: i64,
 }
 
 pub struct CropDialog {
@@ -138,22 +141,22 @@ impl CropDialog {
         let rx = Runner::get(cx).run(move || {
             crop_preview(&app, from, photo_id, &frames).map(|p| {
                 let frame = CropFrame { aspect: p.aspect, rect: p.rect };
-                (p.photo_id, p.version_key, crate::image_store::to_bgra(p.image), frame, p.confirmed)
+                (p.photo_id, p.version_key, crate::image_store::to_bgra(p.image), frame, p.confirmed, p.rotation)
             })
         });
         cx.spawn(async move |this, cx| {
             let result = rx.await.unwrap_or_else(|_| Err("the worker stopped".into()));
             this.update(cx, |d, cx| {
                 if d.preview_attempt != attempt {
-                    if let Ok((_, _, image, _, _)) = result {
+                    if let Ok((_, _, image, _, _, _)) = result {
                         cx.defer(move |cx| cx.drop_image(image, None));
                     }
                     return;
                 }
                 d.loading = None;
                 match result {
-                    Ok((photo_id, version_key, image, frame, confirmed)) => {
-                        if let Some(old) = d.preview.replace(Preview { photo_id, version_key, image, frame, confirmed }) {
+                    Ok((photo_id, version_key, image, frame, confirmed, rotation)) => {
+                        if let Some(old) = d.preview.replace(Preview { photo_id, version_key, image, frame, confirmed, rotation }) {
                             cx.defer(move |cx| cx.drop_image(old.image, None));
                         }
                     }
@@ -193,10 +196,10 @@ impl CropDialog {
     /// Store the frame as this photo version's EO1 crop.
     pub fn confirm(&mut self, cx: &mut Context<Self>) {
         let (Some(from), Some(p)) = (self.from, self.preview.as_ref()) else { return };
-        let (photo_id, version_key, rect) = (p.photo_id, p.version_key, p.frame.rect);
+        let (photo_id, version_key, rotation, rect) = (p.photo_id, p.version_key, p.rotation, p.frame.rect);
         let app = self.state.read(cx).app().clone();
         self.saving = true;
-        let rx = Runner::get(cx).run(move || set_crop(&app, from, photo_id, version_key, rect));
+        let rx = Runner::get(cx).run(move || set_crop(&app, from, photo_id, version_key, rotation, rect));
         let state = self.state.clone();
         cx.spawn(async move |this, cx| {
             let result = rx.await.unwrap_or_else(|_| Err("the worker stopped".into()));

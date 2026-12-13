@@ -194,7 +194,7 @@ fn landscape_and_square_photos_wait_for_a_confirmed_crop() {
     assert_eq!(counts(&again).need_crop, 2);
 
     let rect = crop::default_crop(1.5, None);
-    set_crop(&rig.state, rig.identity(), wide, 0, rect).unwrap();
+    set_crop(&rig.state, rig.identity(), wide, 0, 0, rect).unwrap();
     let confirmed = rig.sync();
     let c = counts(&confirmed);
     assert_eq!((c.written, c.need_crop), (1, 1), "{confirmed:?}");
@@ -232,7 +232,7 @@ fn a_resync_writes_nothing_and_a_change_rewrites_only_that_file_under_its_name()
     assert_eq!(names.iter().map(|n| rig.modified("Jul", n)).collect::<Vec<_>>(), stamps);
 
     rig.with(|c| c.set_version_edit(version, r#"{"tone":{"ev":1.0}}"#).unwrap());
-    set_crop(&rig.state, rig.identity(), cropped, 0, crate::eo1::crop::CropRect { x: 0.0, y: 0.0, w: 0.5625 / (1000.0 / 1500.0) * 0.6, h: 0.6 })
+    set_crop(&rig.state, rig.identity(), cropped, 0, 0, crate::eo1::crop::CropRect { x: 0.0, y: 0.0, w: 0.5625 / (1000.0 / 1500.0) * 0.6, h: 0.6 })
         .unwrap();
     let changed = rig.sync();
     assert_eq!(counts(&changed).written, 2, "{changed:?}");
@@ -449,7 +449,7 @@ fn the_crop_modal_lists_the_selection_and_the_photos_that_need_a_look() {
         [(loose, "loose.jpg", false, false), (wide, "wide.jpg", true, false)],
         "the selection first, a photo listed once, and the tall one needs no look"
     );
-    set_crop(&rig.state, rig.identity(), wide, 0, crop::default_crop(1.5, None)).unwrap();
+    set_crop(&rig.state, rig.identity(), wide, 0, 0, crop::default_crop(1.5, None)).unwrap();
     let after = crop_candidates(&rig.state, rig.identity(), &[]).unwrap();
     assert!(after.is_empty(), "{after:?}");
     assert_eq!(counts(&rig.sync()).written, 1);
@@ -474,7 +474,7 @@ fn the_crop_preview_renders_the_version_and_remembers_its_shape() {
     assert_eq!(counts(&outcome).need_crop, 1);
     // Confirmed, the preview opens on it.
     let rect = CropRect { x: 0.1, y: 0.0, w: crop::default_crop(1.5, None).w, h: 1.0 };
-    set_crop(&rig.state, rig.identity(), wide, 0, rect).unwrap();
+    set_crop(&rig.state, rig.identity(), wide, 0, 0, rect).unwrap();
     let again = crop_preview(&rig.state, rig.identity(), wide, &show_off_frame()).unwrap();
     assert!(again.confirmed);
     assert!((again.rect.x - 0.1).abs() < 1e-9, "{:?}", again.rect);
@@ -494,7 +494,7 @@ fn the_crop_modal_fails_closed_after_a_switch() {
     super::super::publish_catalog_and_reset_jobs(&rig.state, other).unwrap();
     assert_eq!(crop_candidates(&rig.state, old, &[wide]).unwrap_err(), CATALOG_CHANGED);
     assert_eq!(crop_preview(&rig.state, old, wide, &show_off_frame()).err().as_deref(), Some(CATALOG_CHANGED));
-    assert_eq!(set_crop(&rig.state, old, wide, 0, crop::default_crop(1.5, None)).unwrap_err(), CATALOG_CHANGED);
+    assert_eq!(set_crop(&rig.state, old, wide, 0, 0, crop::default_crop(1.5, None)).unwrap_err(), CATALOG_CHANGED);
     let stored = rig.with(|c| store::crop(c.conn(), wide, 0).unwrap());
     assert_eq!(stored, None, "nothing written to the new catalog");
 }
@@ -889,7 +889,7 @@ fn a_catalog_switch_fails_the_claim_and_the_runs_record_writes_closed() {
         Some(CATALOG_CHANGED),
         "a claim bound to the old catalog fails closed"
     );
-    assert_eq!(set_crop(&rig.state, old, a, 0, crop::default_crop(1.0, None)).unwrap_err(), CATALOG_CHANGED);
+    assert_eq!(set_crop(&rig.state, old, a, 0, 0, crop::default_crop(1.0, None)).unwrap_err(), CATALOG_CHANGED);
 }
 
 /// An Unlink bound to the old catalog fails closed without tripping the new catalog's sync
@@ -1045,7 +1045,7 @@ fn a_confirmed_crop_turns_with_the_photo_or_asks_again() {
         let a = rig.photo("fifth.jpg", &red_fifth_jpeg());
         let aspect = 1600.0 / 900.0;
         let on_red = crop::fit(CropRect { x: 0.0, y: 0.0, w: 0.3, h: 1.0 }, aspect);
-        set_crop(&rig.state, rig.identity(), a, 0, on_red).unwrap();
+        set_crop(&rig.state, rig.identity(), a, 0, 0, on_red).unwrap();
         rig.linked_album("Jul", &[a]);
         assert_eq!(counts(&rig.sync()).written, 1);
         let before = rig.files("Jul");
@@ -1069,12 +1069,35 @@ fn a_confirmed_crop_turns_with_the_photo_or_asks_again() {
             let preview = crop_preview(&rig.state, rig.identity(), a, &show_off_frame()).unwrap();
             assert!(!preview.confirmed, "{degrees}°: the modal opens unconfirmed");
             // Confirmed again, on the turned frame: sent, and a resync leaves it.
-            set_crop(&rig.state, rig.identity(), a, 0, preview.rect).unwrap();
+            set_crop(&rig.state, rig.identity(), a, 0, preview.rotation, preview.rect).unwrap();
             let again = rig.sync();
             assert_eq!((counts(&again).written, counts(&again).need_crop), (1, 0), "{degrees}°: {again:?}");
             assert_eq!(counts(&rig.sync()).unchanged, 1, "{degrees}°: then unchanged");
         }
     }
+}
+
+/// Re-review Low 1: a crop is drawn on the preview's frame, so it is bound to the rotation
+/// the preview was rendered at. Turned while the modal is open (the pop-out loupe's rotate
+/// chips are outside the main window's dialog), Confirm fails closed and stores nothing,
+/// rather than file the old frame's rectangle under the new rotation; a preview of the
+/// turned photo confirms.
+#[test]
+fn a_crop_drawn_before_a_turn_is_refused() {
+    let rig = Rig::new("eo1-crop-turned-while-open");
+    let a = rig.photo("fifth.jpg", &red_fifth_jpeg());
+    let preview = crop_preview(&rig.state, rig.identity(), a, &show_off_frame()).unwrap();
+    assert_eq!(preview.rotation, 0);
+    let on_red = crop::fit(CropRect { x: 0.0, y: 0.0, w: 0.3, h: 1.0 }, preview.aspect);
+    rig.with(|c| c.set_photo_rotation(a, 90).unwrap());
+    assert_eq!(set_crop(&rig.state, rig.identity(), a, 0, preview.rotation, on_red).unwrap_err(), CROP_TURNED);
+    assert_eq!(rig.with(|c| store::crop(c.conn(), a, 0).unwrap()), None, "nothing stored");
+
+    let turned = crop_preview(&rig.state, rig.identity(), a, &show_off_frame()).unwrap();
+    assert_eq!(turned.rotation, 90);
+    set_crop(&rig.state, rig.identity(), a, 0, turned.rotation, turned.rect).unwrap();
+    let stored = rig.with(|c| store::crop(c.conn(), a, 0).unwrap()).unwrap();
+    assert_eq!((stored.rect, stored.rotation), (turned.rect, 90));
 }
 
 // ── Faces ─────────────────────────────────────────────────────────────────────

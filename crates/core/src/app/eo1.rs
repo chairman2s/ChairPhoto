@@ -212,19 +212,29 @@ pub fn unlink(state: &AppState, expected: CatalogIdentity, link_id: i64, delete_
 
 // ── Crops ─────────────────────────────────────────────────────────────────────
 
+/// What Confirm answers when the photo was turned since its preview was rendered: the crop
+/// was drawn on the old frame.
+pub const CROP_TURNED: &str = "The photo was turned since this crop was drawn. Look at it again, then confirm.";
+
 /// Confirm `rect` as the EO1 crop of `photo_id`'s version `version_key` (0 = the original),
-/// in the catalog the caller read the photo from. The rectangle is stored as given, with the
-/// photo's user rotation now (the frame the modal drew it on); the run refits it to the frame
-/// ([`crop::fit`]), and carries it through a later turn ([`CropPlan::Turned`]). Blocking
-/// (catalog lock).
-pub fn set_crop(state: &AppState, expected: CatalogIdentity, photo_id: i64, version_key: i64, rect: CropRect) -> Result<(), String> {
+/// in the catalog the caller read the photo from, drawn on the frame turned by `rotation`
+/// (the preview's, [`CropPreview::rotation`]). A photo turned since then is refused with
+/// [`CROP_TURNED`] and nothing is stored: the rectangle belongs to the old frame. The check
+/// and the write share one catalog lock hold. The rectangle is stored as given, with its
+/// rotation; the run refits it to the frame ([`crop::fit`]), and carries it through a later
+/// turn ([`CropPlan::Turned`]). Blocking (catalog lock).
+pub fn set_crop(state: &AppState, expected: CatalogIdentity, photo_id: i64, version_key: i64, rotation: i64, rect: CropRect) -> Result<(), String> {
     if !rect.is_valid() {
         return Err("That crop is empty.".into());
     }
+    let rotation = rotation.rem_euclid(360);
     super::with_catalog_as(state, expected, |c| {
-        let rotation = c.photo_rotation(photo_id)?;
-        Ok(store::set_crop(c.conn(), photo_id, version_key, rect, rotation)?)
-    })
+        if c.photo_rotation(photo_id)?.rem_euclid(360) != rotation {
+            return Ok(Err(CROP_TURNED.to_string()));
+        }
+        store::set_crop(c.conn(), photo_id, version_key, rect, rotation)?;
+        Ok(Ok(()))
+    })?
 }
 
 // ── The Set EO1 crop modal ────────────────────────────────────────────────────
@@ -254,6 +264,9 @@ pub struct CropPreview {
     pub aspect: f64,
     /// The confirmed crop (refit to this frame), or the default the sync would use.
     pub rect: CropRect,
+    /// The photo's user rotation the frame was rendered at (degrees clockwise): the frame
+    /// the crop is drawn on. Confirm hands it back to [`set_crop`].
+    pub rotation: i64,
     pub confirmed: bool,
 }
 
@@ -329,7 +342,7 @@ pub fn crop_preview(state: &AppState, expected: CatalogIdentity, photo_id: i64, 
         (_, None) => (crop::default_crop(aspect, None), false),
     };
     let image = if w.max(h) > PREVIEW_EDGE { frame.thumbnail(PREVIEW_EDGE, PREVIEW_EDGE) } else { frame };
-    Ok(CropPreview { photo_id, version_key: chosen.version_key, image, aspect, rect, confirmed })
+    Ok(CropPreview { photo_id, version_key: chosen.version_key, image, aspect, rect, confirmed, rotation: chosen.rotation })
 }
 
 // ── The sync job ──────────────────────────────────────────────────────────────

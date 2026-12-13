@@ -196,8 +196,11 @@ pub fn unlink(state: &AppState, expected: CatalogIdentity, link_id: i64, delete_
                     continue;
                 }
             }
+            // A record that changed since it was read stays, and says so.
             if super::with_catalog_as(state, expected, |c| Ok(store::delete_record_if(c.conn(), record)?))? {
                 done.deleted += 1;
+            } else {
+                done.kept += 1;
             }
         }
     } else {

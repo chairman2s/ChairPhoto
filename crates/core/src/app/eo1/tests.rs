@@ -900,6 +900,66 @@ fn an_unconfirmed_folder_or_another_share_is_refused_until_confirmed() {
     assert_eq!(counts(&rig.sync()).written, 1);
 }
 
+// ── Confirming the folder ─────────────────────────────────────────────────────
+
+/// A catalog whose `eo1__files` predates shares, whose first EO1 call is Use this folder:
+/// the table is brought up to date before the confirmation's own transaction, so the
+/// records are adopted. Review L-1 (probe M1).
+#[test]
+fn confirming_on_a_catalog_from_before_shares_migrates_and_adopts() {
+    let dir = TestTmpDir::new("eo1-confirm-old-schema");
+    let root = dir.join("library");
+    let folder = dir.join("eo1-share");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&folder).unwrap();
+    let state = AppState::default();
+    let c = Catalog::open(&dir.join("c.chairphoto"), &root).unwrap();
+    c.conn()
+        .execute_batch(
+            "CREATE TABLE eo1__links (id INTEGER PRIMARY KEY AUTOINCREMENT, source_kind TEXT NOT NULL, source_id INTEGER NOT NULL,
+                eo1_album TEXT NOT NULL, last_sync_at INTEGER, last_result TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL,
+                UNIQUE (source_kind, source_id));
+             CREATE TABLE eo1__files (id INTEGER PRIMARY KEY AUTOINCREMENT, eo1_album TEXT NOT NULL, file_name TEXT NOT NULL,
+                photo_id INTEGER NOT NULL, version_key INTEGER NOT NULL, crop TEXT NOT NULL, inputs_hash TEXT NOT NULL,
+                link_id INTEGER REFERENCES eo1__links(id) ON DELETE SET NULL, written_at INTEGER NOT NULL, UNIQUE (eo1_album, file_name));
+             INSERT INTO eo1__files (eo1_album, file_name, photo_id, version_key, crop, inputs_hash, written_at)
+                VALUES ('Jul', 'a.jpg', 1, 0, '{}', 'h1', 11);",
+        )
+        .unwrap();
+    c.set_setting(KEY_FOLDER, &folder.to_string_lossy()).unwrap();
+    std::fs::create_dir_all(folder.join("Jul")).unwrap();
+    std::fs::write(folder.join("Jul").join("a.jpg"), b"x").unwrap();
+    *state.catalog.lock().unwrap() = Some(c);
+    let identity = super::super::catalog_identity(&state).unwrap();
+    let confirmed = confirm_folder(&state, identity, &folder).unwrap();
+    let shares: Vec<String> = super::super::with_catalog(&state, |c| {
+        Ok(c.conn().prepare("SELECT share FROM eo1__files")?.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
+    })
+    .unwrap();
+    assert_eq!(shares, [confirmed.share], "the old record is the confirmed share's");
+}
+
+/// When the catalog-side step of a confirmation fails, the marker it created on the share
+/// is taken back: nothing names a share the catalog never stored. Review L-1.
+#[test]
+fn a_confirmation_the_catalog_refuses_leaves_no_marker() {
+    let rig = Rig::new("eo1-confirm-refused");
+    let fresh = rig.dir.join("new-share");
+    std::fs::create_dir_all(&fresh).unwrap();
+    rig.with(|c| {
+        c.conn()
+            .execute_batch(
+                "CREATE TRIGGER refuse_share BEFORE INSERT ON settings WHEN NEW.key = 'eo1.share'
+                 BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+            )
+            .unwrap()
+    });
+    let r = confirm_folder(&rig.state, rig.identity(), &fresh);
+    assert!(r.is_err(), "{r:?}");
+    assert!(!fresh.join(crate::eo1::share::MARKER).exists(), "a marker is left for a share the catalog never stored");
+    assert_eq!(rig.with(|c| read_settings(c).unwrap()).folder.as_deref(), Some(rig.folder.as_path()), "the folder is unchanged");
+}
+
 // ── Two catalogs, one share: whose file is it ─────────────────────────────────
 
 /// The open catalog (another than the rig's first) joins the share the rig's folder holds

@@ -127,14 +127,19 @@ pub struct Confirmed {
 ///
 /// Blocking (the share, then the catalog lock; never both at once): call it from a worker.
 pub fn confirm_folder(state: &AppState, expected: CatalogIdentity, folder: &Path) -> Result<Confirmed, String> {
-    let (catalog, before) = super::with_catalog_as(state, expected, |c| Ok((c.catalog_uuid()?, read_settings(c)?)))?;
+    let (catalog, before) = super::with_catalog_as(state, expected, |c| {
+        // Brings an older `eo1__files` up to date now: its migration is a transaction of its
+        // own, which cannot run inside the one below.
+        store::ensure_schema(c.conn())?;
+        Ok((c.catalog_uuid()?, read_settings(c)?))
+    })?;
     check_writable(folder)?;
     let (marker, created) = crate::eo1::share::confirm(folder, &catalog)?;
     let folder_text = folder.to_string_lossy().into_owned();
     // Records from before markers were written to the folder the catalog had then: the
     // share it confirms there now is theirs. Another folder leaves them to no share.
     let adopt = before.share.is_none() && before.folder.as_deref() == Some(folder);
-    super::with_catalog_as(state, expected, |c| {
+    let stored = super::with_catalog_as(state, expected, |c| {
         let tx = c.conn().unchecked_transaction()?;
         if adopt {
             store::adopt_unshared(&tx, &marker.share)?;
@@ -143,7 +148,15 @@ pub fn confirm_folder(state: &AppState, expected: CatalogIdentity, folder: &Path
         c.set_setting(KEY_SHARE, &marker.share)?;
         tx.commit()?;
         Ok(())
-    })?;
+    });
+    if let Err(e) = stored {
+        // The catalog did not take the share: a marker this confirmation created names a
+        // share no catalog stored, so it goes again.
+        if created {
+            crate::eo1::share::take_back(folder, &marker);
+        }
+        return Err(e);
+    }
     Ok(Confirmed { share: marker.share, created })
 }
 

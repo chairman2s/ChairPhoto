@@ -86,6 +86,14 @@ pub fn confirm(folder: &Path, catalog: &str) -> Result<(Marker, bool), String> {
     Err(format!("The EO1 folder's marker ({MARKER}) changed while it was read; try again."))
 }
 
+/// Remove the marker `m` that a confirmation just created, when the catalog then refused to
+/// store its share: only if the folder's marker is still that one. Best effort.
+pub fn take_back(folder: &Path, m: &Marker) {
+    if read(folder) == Found::Marker(m.clone()) {
+        let _ = std::fs::remove_file(folder.join(MARKER));
+    }
+}
+
 fn body(m: &Marker) -> Vec<u8> {
     let mut bytes = serde_json::to_vec_pretty(m).unwrap_or_default();
     bytes.push(b'\n');

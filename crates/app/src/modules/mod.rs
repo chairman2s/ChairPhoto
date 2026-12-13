@@ -482,8 +482,6 @@ pub fn bundled() -> Vec<Rc<dyn Module>> {
     modules.push(Rc::new(localsend::LocalSendModule::default()));
     #[cfg(feature = "localsend")]
     modules.push(Rc::new(localsend::SnapchatModule::default()));
-    #[cfg(feature = "eo1")]
-    modules.push(Rc::new(eo1::Eo1Module::default()));
     modules.push(Rc::new(obsidian::ObsidianModule));
     #[cfg(feature = "map")]
     modules.push(Rc::new(map::MapModule));
@@ -491,6 +489,9 @@ pub fn bundled() -> Vec<Rc<dyn Module>> {
     modules.push(Rc::new(faces::FacesModule));
     #[cfg(feature = "smarttags")]
     modules.push(Rc::new(smart_tagging::SmartTaggingModule));
+    // Modules new since the port, after React's list, in the order they were added.
+    #[cfg(feature = "eo1")]
+    modules.push(Rc::new(eo1::Eo1Module::default()));
     modules
 }
 

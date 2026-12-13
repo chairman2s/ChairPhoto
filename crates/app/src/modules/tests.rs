@@ -171,6 +171,7 @@ fn scan_done() -> CoreEvent {
 /// `bundled()` registers in `BUNDLED_MODULES` order (`src/modules/bundled.ts`) — what the
 /// Modules panel and the module tabs list by. Basic Editor is dropped (#104); the dev module
 /// is test/dev-only and first. (#161: the Tag graph had been registered after Faces.)
+/// Modules new since the port (`AFTER_PORT`) follow React's list, in the order added.
 #[test]
 fn bundled_modules_register_in_reacts_order() {
     const REACT: [&str; 15] = [
@@ -190,10 +191,12 @@ fn bundled_modules_register_in_reacts_order() {
         "faces",
         "smarttags",
     ];
+    const AFTER_PORT: [&str; 1] = ["eo1"];
+    let order: Vec<&str> = REACT.iter().chain(AFTER_PORT.iter()).copied().collect();
     let ids: Vec<String> = bundled().iter().map(|m| m.meta().id.to_string()).filter(|id| id != "dev").collect();
     let at: Vec<usize> = ids
         .iter()
-        .map(|id| REACT.iter().position(|r| r == id).unwrap_or_else(|| panic!("{id} is not in BUNDLED_MODULES")))
+        .map(|id| order.iter().position(|r| r == id).unwrap_or_else(|| panic!("{id} is not in BUNDLED_MODULES or AFTER_PORT")))
         .collect();
     assert!(at.windows(2).all(|w| w[0] < w[1]), "out of React's order: {ids:?}");
     #[cfg(all(feature = "tag-graph", feature = "faces", feature = "ai"))]

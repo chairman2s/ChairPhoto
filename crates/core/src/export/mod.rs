@@ -614,7 +614,7 @@ fn render_export_jpeg(item: &ResolvedItem, fit: Fit) -> Result<Vec<u8>, String> 
 /// else the decoded embedded preview. Falls back to the embedded preview if the `edit`
 /// engine is compiled out. `photo_id` is `catalog`'s (#259: an engine-2 export reuses only
 /// that catalog's resident decode).
-fn decode_export_source(
+pub(crate) fn decode_export_source(
     original: &Path,
     catalog: CatalogIdentity,
     photo_id: i64,

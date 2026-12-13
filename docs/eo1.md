@@ -1,0 +1,191 @@
+---
+title: "EO1 frame"
+description: "Keep albums on an Electric Objects EO1 frame (eo1bian-server) in step, as 9:16 portrait JPEGs."
+tags:
+  - chairphoto/module
+  - chairphoto/render
+aliases:
+  - "eo1bian"
+---
+
+# EO1 frame
+
+The `eo1` module keeps folders in an eo1bian-server library in step with chosen ChairPhoto
+albums. The server shows each folder as an album on an Electric Objects EO1, a portrait
+1080×1920 frame. ChairPhoto writes the files; the server only reads them, and rejects any
+picture that is square or landscape after EXIF orientation.
+
+Behind the `eo1` Cargo feature (on by default), in core and app alike. Module id `eo1`.
+
+## What the user sees
+
+**Preferences → EO1 frame**
+
+| Setting | Default | Notes |
+|---|---|---|
+| EO1 folder | none | The server's library, mounted on this machine (a NAS share). Nothing syncs until it is set. |
+| Server address | none | Optional, e.g. `http://192.168.1.13:8090`. Only used to ask the server to rescan. |
+| Long edge | 3840 | 3840 or 1920. |
+| JPEG quality | 90 | 80–95. |
+
+Below the settings, the linked albums ("Christmas → Christmas"), each with its last sync
+time and result and an **Unlink…** that asks whether to delete the module's files from
+that EO1 album or keep them. **Sync now** / **Cancel**. Settings are per catalog (the
+`settings` table, `eo1.*` keys, shared by the module and its backend through
+`BACKEND_NAMESPACES`).
+
+**More ⋯ → Modules → EO1 frame**
+
+- **Link album to EO1…** Pick an album or smart album and name the EO1 album (by default
+  the album's name, made safe for the share). Links it and syncs it once.
+- **Sync EO1 albums now.** Every link, as one cancellable job. Progress, then a summary,
+  on the status line: `EO1: Christmas — 12 written, 3 removed, 2 need a crop`.
+- **Send selection to EO1…** Writes the selection once to an EO1 album the share already
+  has, or a new one. Sent files are recorded but belong to no link, so no sync removes
+  them. A file a link had written for a sent photo becomes the Send's, rewritten or not.
+  A sync re-reads each record just before deleting its file and leaves one that changed
+  since its claim (a Send took it over).
+- **Set EO1 crop…** The modal described below.
+
+There is no automatic sync: every run is one of these actions.
+
+## Files on the share
+
+`<EO1 folder>/<EO1 album>/<YYYY-MM-DD> <title or original name> [<photo uuid>].jpg`
+
+- The bracket holds the photo's UUID (`photos.uuid`, lowercase), its identity in every
+  catalog. Two catalogs holding the same photo (a laptop's and a desktop's) syncing to one
+  share give its file the same name, so the second finds the first's file unrecorded and
+  skips it rather than putting a duplicate on the frame. Row ids and version ids are per
+  catalog and are kept only in the records.
+
+- The EO1 album name is sanitised: `/ \ : * ? " < > |` become `-`, control characters are
+  dropped, whitespace is collapsed, leading `.` and `@` are stripped (the server and
+  Synology hide those), and the name is cut at 80 characters.
+- No capture date gives `undated`. No title gives the original's file stem, else `photo`.
+- The chosen version is the photo's cover (the version the library shows); records and
+  crops keep its version id, `0` for the original.
+
+**Writing a file.** Render, write `<name>.part`, fsync, record the write as in progress,
+rename into place, finish the record. A stop at any point leaves whole JPEGs and `.part`
+leftovers only; the in-progress record makes the next sync write that file again.
+
+**What a sync touches.** Only names it has recorded in `eo1__files`:
+
+1. Before anything is written, the EO1 folder must exist and be writable and, when the
+   module has written there before, not be empty (an unmounted share's mount point).
+   Otherwise the sync stops with nothing written. Before it creates an album folder and
+   before its deletes, a run checks again that the EO1 folder is still the directory it
+   started on (the same device and inode, on Unix), is writable, and is not empty once the
+   module has files there (from earlier runs or this one). A share that drops mid-run, even
+   on the first run, leaves an empty mount point that fails this check: the sync stops
+   there instead of writing onto the mount point or dropping the records of files still on
+   the share. Writes into an album folder that already exists are not re-checked.
+2. A photo whose file is missing or whose render inputs changed is rewritten. The inputs
+   are the chosen version and its edit, the crop, long edge, quality, title, caption,
+   capture date and the file name. An edit, crop or cover-version change rewrites the file
+   under the same name. A title or capture-date change gives a new name: the new file is
+   written, then the old one deleted.
+   Until the new file is written (its original offline, a render failure, a crop still
+   needed) the old one stays.
+3. A link's files whose photo left the album (or was trashed) are deleted. Membership is
+   read from the album itself, not from what the grid lists: a member flagged missing
+   (its folder being rescanned, its volume unmounted) is still a member, and keeps its
+   file; so does a stacked photo the user put in an explicit album. A smart album leaves
+   stacked children out, as the library does. A file already gone counts as deleted only when its
+   album folder is there and readable; otherwise the record stays (Unlink alike). An album
+   folder is never created just to delete from it.
+4. A file the module has no record of is never touched, even at a name it would use: that
+   photo is skipped.
+5. When something was written or removed and a server address is set, the server is asked
+   to rescan: `POST <server>/api/ui/rescan`, no body, 5 s timeout. This is the module's
+   only network call and carries no photo data. A failed rescan is reported, not fatal:
+   the server rescans by itself.
+
+Videos are skipped. A photo whose original is offline is skipped.
+
+## The export format
+
+The server rejects anything that is not exactly 9:16, so every file is:
+
+- exactly 9:16, at most 2160×3840 (or 1080×1920 with long edge 1920), never upscaled.
+  Below 1080×1920 the file is still written and counted as *soft on the frame*;
+- sRGB with an embedded ICC profile, EXIF Orientation 1 (pixels upright);
+- baseline JPEG, 4:2:0, at the set quality;
+- carrying the capture date (EXIF `DateTimeOriginal`, `DateTime`), the title (XMP
+  `dc:title`) and the caption (EXIF `ImageDescription`, XMP `dc:description`), and nothing
+  else: no GPS, no maker notes, no other metadata.
+
+The pixels come from the same render as Show-off export (`export::decode_export_source`):
+the version's edit applied, upright. They are taken as sRGB.
+
+## The crop
+
+| Frame shape | Default |
+|---|---|
+| Portrait within 1% of 9:16 | Sent whole (trimmed by a pixel or two to exactly 9:16). |
+| Other portrait | A full-height 9:16 slice, centred on the tagged faces, else centred. Sent without asking. |
+| Square (aspect ≥ 0.99) or landscape | *Needs a look*: not sent until a crop is confirmed. |
+
+"Tagged faces" are face rows with a person and not ignored; the slice centres on their
+union box, mapped through the version's plain crop (a straightened or perspective-corrected
+version falls back to centred). With the Faces module disabled in this catalog, or `faces`
+compiled out, the default is centred.
+
+A confirmed crop is stored per photo version (`eo1__crops`) as a rectangle normalised to
+the rendered frame, and refit if the frame's aspect changes. `eo1__frames` remembers each
+version's rendered size per edit, so a sync knows a photo needs a look without rendering
+it again, and the modal can list it.
+
+**Set EO1 crop…** lists the selection, then every linked album's photos that need a look.
+The chosen photo is rendered as the sync renders it, on the storage worker, and shown with
+a 9:16 frame over it: drag moves the frame, the wheel or Zoom in / out resizes it (its
+aspect is fixed), Reset returns to the default. **Confirm crop** stores it; the next sync
+sends the photo.
+
+## Ownership and lifecycle
+
+- **One sync at a time.** The sync is a job (`JobRegistry::eo1`). A newer sync trips the
+  older one, and a global writer lock (`eo1::WRITER`) makes it wait until the older one
+  lets go of the share. Cancel trips the job's own abort; the job stops before its next
+  render, write or delete. A catalog switch trips it too.
+- **Lock order.** `claim_sync`: catalog → the EO1 abort. A run and Unlink: the EO1 writer →
+  catalog. Nothing takes the writer while holding the catalog.
+- **Catalog identity.** Every write is bound to the catalog its ids were read from
+  (`with_catalog_as`): the claim, the run's record writes, Save, Link, Unlink and Confirm
+  crop fail closed after a switch, even before `catalog:switched` reaches the UI. The
+  module reads its settings from the catalog the UI has read (`AppModel::catalog_identity`).
+  Its dialogs close on a switch.
+- **Unlink** trips a running sync. Delete removes only that link's recorded files, and is
+  refused while the share is offline. Keep leaves the files recorded but owned by no link.
+- A link whose ChairPhoto album was deleted is reported and skipped; none of its files are
+  removed.
+
+## Tables
+
+| Table | Holds |
+|---|---|
+| `eo1__links` | One row per link: the source (album or smart album, unique), the EO1 album (unique, case-insensitive), last sync time and result. |
+| `eo1__files` | One row per file written: EO1 album + file name (unique), photo, version, crop, the link that owns it (NULL = sent or kept), inputs hash (empty = write in progress). |
+| `eo1__crops` | Confirmed crops, per photo version. |
+| `eo1__frames` | The size each photo version rendered at, per edit. |
+
+## Where the code is
+
+| Part | Where |
+|---|---|
+| Crop geometry, naming, summary line | `core/eo1/crop.rs`, `naming.rs`, `summary.rs` (pure, ungated) |
+| Render, rescan call, tables | `core/eo1/render.rs`, `rescan.rs`, `store.rs` |
+| Service: settings, link, unlink, sync job, crop modal reads | `core/app/eo1.rs` (`claim_sync`, `Eo1Job::run`, `crop_preview`) |
+| Form validation, status lines, crop frame | `model/eo1.rs` |
+| Module, preferences, dialogs, crop modal | `app/modules/eo1/` (`Eo1State`, `views.rs`, `crop.rs`) |
+
+## Not tested here
+
+Two checks need the real server and frame, and are the owner's: after a sync with a server
+address set, the album shows on the server page within a minute with no rejected files;
+and a synced photo looks right on the frame (upright, no blurred edges, sharp as a living
+photo).
+
+Out of scope: videos, switching EO1 albums on or off, display time (the server's own page),
+and any change to eo1bian-server.

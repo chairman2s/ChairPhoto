@@ -28,6 +28,7 @@ Read only the documents the task triggers, and in a long doc only the sections i
 | AI, Smart Tagging, faces, sharpness | `docs/ai-tagging.md`, `docs/face-tagging.md`, `docs/sharpness-culling.md` |
 | Map/geotagging | `docs/map-and-geotagging.md` |
 | Collage, slideshow, LocalSend | `docs/collage.md`, `docs/slideshow.md`, `docs/localsend.md` |
+| EO1 frame (eo1bian-server sync) | `docs/eo1.md` |
 | Appearance, smart albums, statistics, tag graph, Obsidian, perf harness | `docs/<feature>.md` of that name |
 | A plan in `docs/plans/` | `docs/plans/README.md` first: whether the plan is done, active or only discussed |
 | A domain term (home, master, satellite, at risk) | `CONTEXT.md` |

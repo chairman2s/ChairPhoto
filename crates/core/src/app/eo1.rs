@@ -523,7 +523,7 @@ fn plan_photo(
     let iptc = catalog.get_iptc(photo_id).unwrap_or_default();
     let meta = Eo1Meta { capture_time: photo.capture_time.clone(), title: iptc.title.clone(), caption: iptc.description.clone() };
     let stem = Path::new(&photo.path).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-    let file_name = naming::file_name(photo.capture_time.as_deref(), &iptc.title, &stem, photo_id, version_key);
+    let file_name = naming::file_name(photo.capture_time.as_deref(), &iptc.title, &stem, &photo.uuid);
     let crop_plan = crop_plan(catalog, photo_id, version_key, edit_json.as_deref(), faces)?;
     let crop_text = match crop_plan {
         CropPlan::Confirmed(r) => format!("confirmed {:.5} {:.5} {:.5} {:.5}", r.x, r.y, r.w, r.h),

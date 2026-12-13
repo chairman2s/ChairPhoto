@@ -51,14 +51,20 @@ There is no automatic sync: every run is one of these actions.
 
 ## Files on the share
 
-`<EO1 folder>/<EO1 album>/<YYYY-MM-DD> <title or original name> [<photo id>-<version id>].jpg`
+`<EO1 folder>/<EO1 album>/<YYYY-MM-DD> <title or original name> [<photo uuid>].jpg`
+
+- The bracket holds the photo's UUID (`photos.uuid`, lowercase), its identity in every
+  catalog. Two catalogs holding the same photo (a laptop's and a desktop's) syncing to one
+  share give its file the same name, so the second finds the first's file unrecorded and
+  skips it rather than putting a duplicate on the frame. Row ids and version ids are per
+  catalog and are kept only in the records.
 
 - The EO1 album name is sanitised: `/ \ : * ? " < > |` become `-`, control characters are
   dropped, whitespace is collapsed, leading `.` and `@` are stripped (the server and
   Synology hide those), and the name is cut at 80 characters.
 - No capture date gives `undated`. No title gives the original's file stem, else `photo`.
-- Version id `0` is the original. The chosen version is the photo's cover (the version the
-  library shows).
+- The chosen version is the photo's cover (the version the library shows); records and
+  crops keep its version id, `0` for the original.
 
 **Writing a file.** Render, write `<name>.part`, fsync, record the write as in progress,
 rename into place, finish the record. A stop at any point leaves whole JPEGs and `.part`
@@ -72,9 +78,10 @@ leftovers only; the in-progress record makes the next sync write that file again
    album folder is created and before the deletes, so a share that drops mid-run stops
    the sync there instead of leaving files on the share without records.
 2. A photo whose file is missing or whose render inputs changed is rewritten. The inputs
-   are the version's edit, the crop, long edge, quality, title, caption, capture date and
-   the file name. An edit or crop change rewrites the file under the same name. A title or
-   version change gives a new name: the new file is written, then the old one deleted.
+   are the chosen version and its edit, the crop, long edge, quality, title, caption,
+   capture date and the file name. An edit, crop or cover-version change rewrites the file
+   under the same name. A title or capture-date change gives a new name: the new file is
+   written, then the old one deleted.
    Until the new file is written (its original offline, a render failure, a crop still
    needed) the old one stays.
 3. A link's files whose photo left the album (or was trashed) are deleted. Membership is

@@ -208,8 +208,8 @@ fn landscape_and_square_photos_wait_for_a_confirmed_crop() {
 
 // ── Acceptance check 3 ────────────────────────────────────────────────────────
 
-/// Re-syncing an unchanged album writes nothing; changing an edit or a crop rewrites only
-/// that photo's file, under the same name.
+/// Re-syncing an unchanged album writes nothing; changing an edit, a crop or the cover
+/// version rewrites only that photo's file, under the same name.
 #[test]
 fn a_resync_writes_nothing_and_a_change_rewrites_only_that_file_under_its_name() {
     let rig = Rig::new("eo1-resync");
@@ -221,7 +221,8 @@ fn a_resync_writes_nothing_and_a_change_rewrites_only_that_file_under_its_name()
     assert_eq!(counts(&rig.sync()).written, 3);
     let before = rig.files("Jul");
     let names: Vec<String> = before.keys().cloned().collect();
-    assert!(names.iter().any(|n| n.ends_with(&format!("[{edited}-{version}].jpg"))), "the version's id names it: {names:?}");
+    let uuid = rig.with(|c| c.get_photo(edited).unwrap().uuid);
+    assert!(names.iter().any(|n| n.ends_with(&format!("[{uuid}].jpg"))), "the photo's UUID names it: {names:?}");
     let stamps: Vec<_> = names.iter().map(|n| rig.modified("Jul", n)).collect();
 
     let again = rig.sync();
@@ -242,6 +243,14 @@ fn a_resync_writes_nothing_and_a_change_rewrites_only_that_file_under_its_name()
         let expected = !name.contains("still");
         assert_eq!(rewritten, expected, "{name}");
     }
+
+    // Another version becomes the cover: rewritten, under the same name.
+    let v2 = rig.with(|c| c.create_version_with(edited, "Edit 2", r#"{"tone":{"ev":-1.0}}"#, crate::catalog::NewVersion::Change).unwrap());
+    assert_eq!(rig.with(|c| c.cover_of(edited).unwrap().map(|(v, _, _)| v)), Some(v2));
+    let covered = rig.sync();
+    assert_eq!((counts(&covered).written, counts(&covered).removed), (1, 0), "{covered:?}");
+    let last = rig.files("Jul");
+    assert_eq!(last.keys().collect::<Vec<_>>(), before.keys().collect::<Vec<_>>(), "the same names");
 }
 
 // ── Acceptance check 4 ────────────────────────────────────────────────────────
@@ -340,7 +349,8 @@ fn a_hand_placed_file_under_a_photos_name_is_skipped_not_replaced() {
     let rig = Rig::new("eo1-taken");
     let id = rig.photo("taken.jpg", &jpeg(900, 1600, 1, false));
     rig.linked_album("Jul", &[id]);
-    let name = format!("2024-12-24 taken [{id}-0].jpg");
+    let uuid = rig.with(|c| c.get_photo(id).unwrap().uuid);
+    let name = format!("2024-12-24 taken [{uuid}].jpg");
     std::fs::create_dir_all(rig.folder.join("Jul")).unwrap();
     std::fs::write(rig.folder.join("Jul").join(&name), b"mine").unwrap();
     let c = rig.sync();
@@ -563,6 +573,39 @@ fn a_missing_smart_album_member_keeps_its_file() {
     assert_eq!(counts(&out).removed, 0, "{out:?}");
     assert_eq!(rig.files("All").len(), 2);
     let _ = b;
+}
+
+// ── Two catalogs, one share ───────────────────────────────────────────────────
+
+/// The laptop's and the desktop's catalogs hold the same photo (the same UUID) under
+/// different row ids. Both link an album to the same EO1 album: the second sync names the
+/// photo's file as the first did, finds it unrecorded and skips it, so the frame shows the
+/// photo once and nothing is deleted.
+#[test]
+fn a_second_catalog_with_the_same_photo_writes_no_duplicate() {
+    let rig = Rig::new("eo1-two-catalogs");
+    let p = rig.photo("p.jpg", &jpeg(900, 1600, 1, false));
+    rig.linked_album("Jul", &[p]);
+    assert_eq!(counts(&rig.sync()).written, 1);
+    let first = rig.files("Jul");
+    let uuid: String = rig.with(|c| c.get_photo(p).unwrap().uuid);
+
+    let other = Catalog::open(&rig.dir.join("desktop.chairphoto"), &rig.root).unwrap();
+    other.set_setting(KEY_FOLDER, &rig.folder.to_string_lossy()).unwrap();
+    // Another photo first, so the shared photo's row id differs from the laptop's.
+    let filler = rig.root.join("filler.jpg");
+    std::fs::write(&filler, jpeg(900, 1600, 1, false)).unwrap();
+    other.upsert_photo(&filler, None, 0, 1).unwrap();
+    let q = other.upsert_photo(&rig.root.join("p.jpg"), None, 0, 1).unwrap().id;
+    assert_ne!(q, p);
+    other.conn().execute("UPDATE photos SET uuid = ?1, capture_time = '2024-12-24 18:30:00' WHERE id = ?2", rusqlite::params![uuid, q]).unwrap();
+    super::super::detach_catalog_and_trip_jobs(&rig.state).unwrap();
+    super::super::publish_catalog_and_reset_jobs(&rig.state, other).unwrap();
+    rig.linked_album("Jul", &[q]);
+    let out = rig.sync();
+    let c = counts(&out);
+    assert_eq!((c.written, c.removed, c.skipped), (0, 0, 1), "{out:?}");
+    assert_eq!(rig.files("Jul"), first, "no second file on the frame");
 }
 
 // ── The share offline ─────────────────────────────────────────────────────────

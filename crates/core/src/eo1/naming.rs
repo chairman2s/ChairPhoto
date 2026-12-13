@@ -35,7 +35,8 @@ pub fn default_album_name(album_name: &str) -> String {
     sanitize(album_name).unwrap_or_else(|| "ChairPhoto".to_string())
 }
 
-/// The version part of a file name: the version id, or 0 for the unedited original.
+/// The version a record and a crop are kept for: the version id, or 0 for the unedited
+/// original. Per catalog, so never part of a file name.
 pub fn version_key(version_id: Option<i64>) -> i64 {
     version_id.unwrap_or(0)
 }
@@ -54,11 +55,17 @@ pub fn date_part(capture_time: Option<&str>) -> String {
     }
 }
 
-/// `<capture date> <title or original name> [<photo id>-<version id>].jpg`. The bracketed
-/// ids keep the name unique and stable; the rest is what the server page shows.
-pub fn file_name(capture_time: Option<&str>, title: &str, original_stem: &str, photo_id: i64, version_key: i64) -> String {
+/// `<capture date> <title or original name> [<photo uuid>].jpg`. The bracketed UUID keeps
+/// the name unique and stable; the rest is what the server page shows.
+///
+/// The UUID is the photo's identity in every catalog (AGENTS.md "Photo identity"), so two
+/// catalogs holding the same photo (a laptop's and a desktop's) name its file alike, and the
+/// second finds the first's file instead of putting a duplicate on the frame. Row ids and
+/// version ids are per catalog and stay out of the name: a cover-version change rewrites
+/// the file under the same name; a title or date change renames it.
+pub fn file_name(capture_time: Option<&str>, title: &str, original_stem: &str, photo_uuid: &str) -> String {
     let label = sanitize(title).or_else(|| sanitize(original_stem)).unwrap_or_else(|| "photo".into());
-    format!("{} {label} [{photo_id}-{version_key}].jpg", date_part(capture_time))
+    format!("{} {label} [{}].jpg", date_part(capture_time), photo_uuid.to_lowercase())
 }
 
 /// The temporary name a file is written under before it is renamed into place: the server
@@ -85,11 +92,15 @@ mod tests {
     }
 
     #[test]
-    fn file_names_carry_date_title_and_ids() {
-        assert_eq!(file_name(Some("2024-12-24 18:30:00"), "Julaften", "DSC01234", 12, 3), "2024-12-24 Julaften [12-3].jpg");
-        assert_eq!(file_name(Some("2024:12:24 18:30:00"), "", "DSC01234", 12, 0), "2024-12-24 DSC01234 [12-0].jpg");
-        assert_eq!(file_name(None, "A/B", "x", 1, 0), "undated A-B [1-0].jpg");
-        assert_eq!(file_name(Some("garbage"), "", "", 7, 0), "undated photo [7-0].jpg");
+    fn file_names_carry_date_title_and_the_photo_uuid() {
+        const U: &str = "0f8fad5b-d9cb-469f-a165-70867728950e";
+        assert_eq!(
+            file_name(Some("2024-12-24 18:30:00"), "Julaften", "DSC01234", U),
+            "2024-12-24 Julaften [0f8fad5b-d9cb-469f-a165-70867728950e].jpg"
+        );
+        assert_eq!(file_name(Some("2024:12:24 18:30:00"), "", "DSC01234", U), format!("2024-12-24 DSC01234 [{U}].jpg"));
+        assert_eq!(file_name(None, "A/B", "x", U), format!("undated A-B [{U}].jpg"));
+        assert_eq!(file_name(Some("garbage"), "", "", &U.to_uppercase()), format!("undated photo [{U}].jpg"), "lowercase");
         assert_eq!(part_name("a.jpg"), "a.jpg.part");
     }
 }

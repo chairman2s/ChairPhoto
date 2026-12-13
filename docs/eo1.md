@@ -141,7 +141,7 @@ still shows the same part of the picture: at 180° it does. At 90° or 270° the
 rectangle is landscape, which a 9:16 crop cannot show, so the photo needs a crop again
 (listed by the modal, which opens centred) and the file already written stays until one
 is confirmed. `eo1__frames` remembers each
-version's rendered size per edit and rotation, so a sync knows a photo needs a look without rendering
+version's rendered size per edit, rotation and render format, so a sync knows a photo needs a look without rendering
 it again, and the modal can list it.
 
 **Set EO1 crop…** lists the selection, then every linked album's photos that need a look.

@@ -493,7 +493,14 @@ fn sha_hex(parts: &[&str]) -> String {
 }
 
 /// The render format: bumped when the render changes in a way that must rewrite every file.
-const RENDER_FORMAT: &str = "eo1-render-1";
+/// It is in the inputs hash (a bump rewrites every file once) and in the edit hash that keys
+/// the remembered frame sizes (a bump renders every frame again rather than trust a size an
+/// older render recorded).
+///
+/// 2: the render follows the user rotation, and an edited version of a non-RAW original
+/// renders on its EXIF-oriented frame (6bb3a472); before, such a version came out in its
+/// stored frame, sideways, and its remembered size was the stored one.
+const RENDER_FORMAT: &str = "eo1-render-2";
 
 /// Whether the Faces module is enabled in this catalog (its default-crop centring is
 /// optional: off, or compiled out, the crop is centred).
@@ -521,8 +528,9 @@ struct ChosenVersion {
     version: Option<i64>,
     version_key: i64,
     edit_json: Option<String>,
-    /// Over the version's edit and the photo's user rotation (`photos.user_rotation`): a
-    /// changed edit or a turn renders a new frame. It keys the remembered frame size
+    /// Over the render format, the version's edit and the photo's user rotation
+    /// (`photos.user_rotation`): a changed edit, a turn or a new render format renders a new
+    /// frame. It keys the remembered frame size
     /// (`store::frame`) and feeds the inputs hash, so a turn rewrites the file.
     edit_hash: String,
     /// The photo's user rotation (degrees clockwise, normalized): the render turns the
@@ -539,12 +547,7 @@ fn chosen_version(catalog: &Catalog, photo_id: i64) -> crate::catalog::Result<Ch
     // Read like the render's own (`export::resolve_originals`), under the same lock hold.
     let rotation = catalog.photo_rotation(photo_id)?.rem_euclid(360);
     let edit = edit_json.as_deref().unwrap_or("");
-    // An unturned photo keeps the hash it had before the rotation counted, so its frame
-    // size and file stay valid.
-    let edit_hash = match rotation {
-        0 => sha_hex(&[edit]),
-        r => sha_hex(&[edit, "user_rotation", &r.to_string()]),
-    };
+    let edit_hash = sha_hex(&[RENDER_FORMAT, edit, "user_rotation", &rotation.to_string()]);
     Ok(ChosenVersion { version, version_key: naming::version_key(version), edit_json, edit_hash, rotation })
 }
 

@@ -996,6 +996,29 @@ fn a_rotation_change_rewrites_the_file_once_under_its_name() {
     assert_eq!(rig.files("Jul"), after, "nothing rewritten");
 }
 
+/// Review L2: before 6bb3a472 an edited version of a JPEG with an EXIF Orientation rendered
+/// in its stored frame, sideways, and that size was remembered (`eo1__frames`, under the
+/// edit's hash). The render format names the frame too, so a size remembered by an older
+/// render is not trusted: the photo is rendered again, found portrait, and written upright.
+#[test]
+fn a_frame_size_remembered_by_an_older_render_is_not_trusted() {
+    let rig = Rig::new("eo1-render-format");
+    let a = rig.photo("sideways.jpg", &jpeg(1600, 900, 6, false));
+    let edit = r#"{"tone":{"ev":0.0}}"#;
+    rig.with(|c| {
+        c.create_version_with(a, "Edit", edit, crate::catalog::NewVersion::Change).unwrap();
+        // What the render before 6bb3a472 recorded: the stored frame, under the edit's hash.
+        store::set_frame(c.conn(), a, chosen_version(c, a).unwrap().version_key, &sha_hex(&[edit]), (1600, 900)).unwrap();
+    });
+    rig.linked_album("Jul", &[a]);
+    let out = rig.sync();
+    let c = counts(&out);
+    assert_eq!((c.written, c.need_crop), (1, 0), "{out:?}");
+    let files = rig.files("Jul");
+    let [left, right, ..] = sides(files.values().next().unwrap());
+    assert!(is_red(right) && is_blue(left), "upright: red on the right, got {left:?} / {right:?}");
+}
+
 /// A 1600×900 JPEG whose stored left fifth is red and the rest blue.
 fn red_fifth_jpeg() -> Vec<u8> {
     let img = image::RgbImage::from_fn(1600, 900, |x, _| if x < 320 { image::Rgb([220, 20, 20]) } else { image::Rgb([20, 20, 220]) });

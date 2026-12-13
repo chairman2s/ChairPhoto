@@ -72,7 +72,8 @@ leftovers only; the in-progress record makes the next sync write that file again
 2. A photo whose file is missing or whose render inputs changed is rewritten. The inputs
    are the version's edit, the crop, long edge, quality, title, caption, capture date and
    the file name. An edit or crop change rewrites the file under the same name. A title or
-   version change gives a new name: the new file is written, then the old one deleted.
+   version change gives a new name: the new file is written, then the old one deleted. Until the new file is written
+   (its original offline, a render failure, a crop still needed) the old one stays.
 3. A link's files whose photo left the album (or was trashed) are deleted. Membership is
    read from the album itself, not from what the grid lists: a member flagged missing
    (its folder being rescanned, its volume unmounted) or stacked under another photo is

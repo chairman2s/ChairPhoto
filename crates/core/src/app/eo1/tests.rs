@@ -458,6 +458,36 @@ fn a_missing_or_stacked_member_keeps_its_file_and_record() {
     assert_eq!(counts(&rig.sync()).removed, 1);
 }
 
+/// A member whose name changes (here its title) keeps its old file until the new one is
+/// written: while its original is unreachable, the frame keeps showing it under the old
+/// name. Once reachable, the new file is written and the old one removed. Review L1
+/// (probe P2).
+#[test]
+fn a_renamed_member_keeps_its_old_file_until_the_new_one_is_written() {
+    let rig = Rig::new("eo1-rename-offline");
+    let a = rig.photo("a.jpg", &jpeg(900, 1600, 1, false));
+    rig.linked_album("Jul", &[a]);
+    assert_eq!(counts(&rig.sync()).written, 1);
+    let before = rig.files("Jul");
+    rig.with(|c| {
+        let mut f = c.get_iptc(a).unwrap_or_default();
+        f.title = "Renamed".into();
+        c.set_iptc(a, &f).unwrap();
+    });
+    std::fs::rename(rig.root.join("a.jpg"), rig.root.join("a.jpg.away")).unwrap();
+    let out = rig.sync();
+    assert_eq!((counts(&out).removed, counts(&out).written), (0, 0), "{out:?}");
+    assert_eq!(rig.files("Jul"), before, "the photo left the frame while still in the album");
+    assert_eq!(rig.with(|c| store::record_count(c.conn()).unwrap()), 1);
+
+    std::fs::rename(rig.root.join("a.jpg.away"), rig.root.join("a.jpg")).unwrap();
+    let out = rig.sync();
+    assert_eq!((counts(&out).removed, counts(&out).written), (1, 1), "{out:?}");
+    let names: Vec<String> = rig.files("Jul").into_keys().collect();
+    assert_eq!(names.len(), 1);
+    assert!(names[0].contains("Renamed"), "{names:?}");
+}
+
 /// The same for a smart album: a missing photo the rule still matches keeps its file.
 #[test]
 fn a_missing_smart_album_member_keeps_its_file() {

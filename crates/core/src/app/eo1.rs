@@ -795,18 +795,25 @@ impl Run<'_> {
     fn album_body(&mut self, album: &PlannedAlbum, dir: &Path, counts: &mut Counts) -> Option<String> {
         // The album folder is created only when a file is written into it, never for a
         // delete-only pass ([`Run::photo`]).
+        // The members whose current file is in place after this run (written or unchanged):
+        // only theirs may an old-name file be deleted for.
+        let mut placed = std::collections::HashSet::new();
         for photo in &album.photos {
             if self.stopped() {
                 return Some(SYNC_CANCELLED.into());
             }
             match self.photo(album, dir, photo) {
                 Ok(Step::Written { soft }) => {
+                    placed.insert(photo.photo_id);
                     counts.written += 1;
                     if soft {
                         counts.soft += 1;
                     }
                 }
-                Ok(Step::Unchanged) => counts.unchanged += 1,
+                Ok(Step::Unchanged) => {
+                    placed.insert(photo.photo_id);
+                    counts.unchanged += 1;
+                }
                 Ok(Step::NeedsCrop) => counts.need_crop += 1,
                 Ok(Step::Skipped) => counts.skipped += 1,
                 Ok(Step::Failed) => counts.failed += 1,
@@ -823,6 +830,12 @@ impl Run<'_> {
         for record in &album.stale {
             if self.stopped() {
                 return Some(SYNC_CANCELLED.into());
+            }
+            // A member under a new name: its old file goes only once the new one is there,
+            // so a photo whose new file could not be written stays on the frame.
+            let member = album.photos.iter().any(|p| p.photo_id == record.photo_id);
+            if member && !placed.contains(&record.photo_id) {
+                continue;
             }
             match std::fs::remove_file(dir.join(&record.file_name)) {
                 Ok(()) => {}

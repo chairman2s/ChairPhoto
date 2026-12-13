@@ -74,9 +74,13 @@ leftovers only; the in-progress record makes the next sync write that file again
 
 1. Before anything is written, the EO1 folder must exist and be writable and, when the
    module has written there before, not be empty (an unmounted share's mount point).
-   Otherwise the sync stops with nothing written. The same check runs again before an
-   album folder is created and before the deletes, so a share that drops mid-run stops
-   the sync there instead of leaving files on the share without records.
+   Otherwise the sync stops with nothing written. Before it creates an album folder and
+   before its deletes, a run checks again that the EO1 folder is still the directory it
+   started on (the same device and inode, on Unix), is writable, and is not empty once the
+   module has files there (from earlier runs or this one). A share that drops mid-run, even
+   on the first run, leaves an empty mount point that fails this check: the sync stops
+   there instead of writing onto the mount point or dropping the records of files still on
+   the share. Writes into an album folder that already exists are not re-checked.
 2. A photo whose file is missing or whose render inputs changed is rewritten. The inputs
    are the chosen version and its edit, the crop, long edge, quality, title, caption,
    capture date and the file name. An edit, crop or cover-version change rewrites the file

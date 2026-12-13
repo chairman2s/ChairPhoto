@@ -708,8 +708,23 @@ impl Eo1Job {
         }
         let folder = settings.folder.clone().ok_or(NO_FOLDER)?;
         check_folder(&folder, had_records)?;
+        let folder_id = folder_identity(&folder);
         let total: usize = albums.iter().map(|a| a.photos.len()).sum();
-        let mut run = Run { state: &state, read, settings: &settings, folder: &folder, had_records, abort: &abort, job, render, on_part, done: 0, total };
+        let mut run = Run {
+            state: &state,
+            read,
+            settings: &settings,
+            folder: &folder,
+            folder_id,
+            had_records,
+            wrote: std::cell::Cell::new(false),
+            abort: &abort,
+            job,
+            render,
+            on_part,
+            done: 0,
+            total,
+        };
         let mut outcome = SyncOutcome::default();
         let (result, tally) = super::exports::collect_parity(|| {
             for album in &albums {
@@ -739,8 +754,12 @@ struct Run<'a> {
     read: CatalogIdentity,
     settings: &'a Eo1Settings,
     folder: &'a Path,
+    /// The EO1 folder as this run found it ([`folder_identity`]).
+    folder_id: Option<(u64, u64)>,
     /// The module had written to the EO1 folder before this run (see [`check_folder`]).
     had_records: bool,
+    /// This run has written a file into the EO1 folder.
+    wrote: std::cell::Cell<bool>,
     abort: &'a AtomicBool,
     job: u64,
     render: &'a FrameRenderer,
@@ -761,6 +780,18 @@ enum Step {
 impl Run<'_> {
     fn stopped(&self) -> bool {
         self.abort.load(Ordering::Relaxed)
+    }
+
+    /// The EO1 folder is still the one this run started on, and still holds what it held:
+    /// a share that went away mid-run leaves an empty mount point (another directory at the
+    /// same path) that must not be written to or read as "deleted". `had_content`: the
+    /// module's files are known to be there (records, or this run wrote some).
+    fn still_the_share(&self, had_content: bool) -> Result<(), String> {
+        check_folder(self.folder, had_content || self.had_records || self.wrote.get()).map_err(|_| SHARE_GONE.to_string())?;
+        if self.folder_id.is_some() && folder_identity(self.folder) != self.folder_id {
+            return Err(SHARE_GONE.into());
+        }
+        Ok(())
     }
 
     /// A record write in the catalog this run was claimed from (fails closed after a switch).
@@ -827,8 +858,10 @@ impl Run<'_> {
         }
         // The share may have gone since the run started: check it again before reading "not
         // found" as "deleted".
-        if !album.stale.is_empty() && check_folder(self.folder, true).is_err() {
-            return Some(SHARE_GONE.into());
+        if !album.stale.is_empty() {
+            if let Err(e) = self.still_the_share(true) {
+                return Some(e);
+            }
         }
         for record in &album.stale {
             if self.stopped() {
@@ -934,7 +967,7 @@ impl Run<'_> {
         if !dir.is_dir() {
             // The share may have gone since the run started (an empty mount point left
             // behind): never create the album folder there.
-            check_folder(self.folder, self.had_records).map_err(|_| SHARE_GONE.to_string())?;
+            self.still_the_share(false)?;
             std::fs::create_dir(dir).map_err(|e| format!("couldn't create the EO1 album folder: {e}"))?;
         }
         let part = dir.join(naming::part_name(&photo.file_name));
@@ -942,6 +975,7 @@ impl Run<'_> {
         (self.on_part)(&part)?;
         self.record(|c| store::begin_write(c.conn(), &album.eo1_album, &photo.file_name, photo.photo_id, photo.version_key, rect, album.link))?;
         std::fs::rename(&part, &target).map_err(|e| format!("couldn't write to the EO1 folder: {e}"))?;
+        self.wrote.set(true);
         self.record(|c| store::finish_write(c.conn(), &album.eo1_album, &photo.file_name, &photo.inputs_hash))?;
         Ok(Step::Written { soft: jpeg.soft })
     }
@@ -954,6 +988,21 @@ impl Run<'_> {
         if let Err(e) = self.record(|c| store::set_link_result(c.conn(), link, now, &line)) {
             eprintln!("eo1: couldn't record the sync of link {link}: {e}");
         }
+    }
+}
+
+/// Which directory `folder` is (device and inode), to tell a share from the empty mount
+/// point an unmount leaves at the same path. `None` where the platform does not say.
+fn folder_identity(folder: &Path) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(folder).ok().map(|m| (m.dev(), m.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = folder;
+        None
     }
 }
 

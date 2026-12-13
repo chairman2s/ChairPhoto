@@ -709,6 +709,49 @@ fn a_share_dropping_before_a_write_stops_the_run_and_creates_nothing() {
     share_drops_mid_run("eo1-drop-write", true);
 }
 
+/// The very first run (no records yet) loses its share before it has written anything: the
+/// empty mount point left behind is not the folder the run started on, so no album folder or
+/// file lands there. Review L2' (probe N4).
+#[test]
+fn a_first_run_losing_its_share_writes_nothing_onto_the_mount_point() {
+    let rig = Rig::new("eo1-first-drop");
+    let a = rig.photo("a.jpg", &jpeg(900, 1600, 1, false));
+    let b = rig.photo("b.jpg", &jpeg(900, 1600, 1, false));
+    rig.linked_album("Jul", &[a, b]);
+    let folder = rig.folder.clone();
+    let away = rig.dir.join("share-unmounted");
+    let dropped = Mutex::new(false);
+    let drop_share: FrameRenderer = Arc::new(move |item| {
+        let mut d = dropped.lock().unwrap();
+        if !*d {
+            *d = true;
+            std::fs::rename(&folder, &away).unwrap();
+            std::fs::create_dir_all(&folder).unwrap();
+            return Err("I/O error".into());
+        }
+        show_off_frame()(item)
+    });
+    let job = claim_sync(&rig.state, None, None).unwrap();
+    let out = job.run_with(&drop_share, &no_part_hook(), &|_| Ok(())).unwrap();
+    assert_eq!(out.stopped.as_deref(), Some(SHARE_GONE), "{out:?}");
+    assert_eq!(std::fs::read_dir(&rig.folder).unwrap().count(), 0, "wrote onto the empty mount point");
+    assert_eq!(rig.with(|c| store::record_count(c.conn()).unwrap()), 0);
+}
+
+/// A first run whose share stays put writes every album, each into a folder of its own
+/// (the re-check before creating the second album folder passes).
+#[test]
+fn a_first_run_creates_each_album_folder() {
+    let rig = Rig::new("eo1-first-run");
+    let a = rig.photo("a.jpg", &jpeg(900, 1600, 1, false));
+    let b = rig.photo("b.jpg", &jpeg(900, 1600, 1, false));
+    rig.linked_album("Jul", &[a]);
+    rig.linked_album("Aug", &[b]);
+    let out = rig.sync();
+    assert_eq!(out.albums.iter().map(|a| a.counts.written).sum::<usize>(), 2, "{out:?}");
+    assert_eq!((rig.files("Jul").len(), rig.files("Aug").len()), (1, 1));
+}
+
 /// A delete-only pass over an album folder that is not there (removed by hand) creates no
 /// folder and keeps the records: "not found" means deleted only inside a readable album
 /// folder. Unlink follows the same rule.

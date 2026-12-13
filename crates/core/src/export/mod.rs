@@ -400,7 +400,6 @@ fn export_jpeg(
     before_write: &dyn Fn(&Path),
 ) -> Result<(), String> {
     let original = &item.original;
-    let (_, has_edit) = item.edit();
     let jpeg = render_export_jpeg(item, max_width.map_or(Fit::Full, Fit::Width))?;
 
     let stem = original
@@ -429,7 +428,7 @@ fn export_jpeg(
     // Stamp the keywords + rating/label + IPTC into the JPEG and a paired sidecar.
     // Best-effort: the pixels are already written, so a metadata failure (e.g. exiftool
     // missing) must not fail the export — log and move on, like the hand-off keyword write.
-    if let Err(e) = embed_export_metadata(&target, item, has_edit) {
+    if let Err(e) = embed_export_metadata(&target, item) {
         eprintln!("export: metadata embed failed for {}: {e}", target.display());
     }
     Ok(())
@@ -443,13 +442,12 @@ pub fn write_item_jpeg(
     max_width: Option<u32>,
     out_path: &Path,
 ) -> Result<(), String> {
-    let (_, has_edit) = item.edit();
     let jpeg = render_export_jpeg(item, max_width.map_or(Fit::Full, Fit::Width))?;
     if let Some(parent) = out_path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     std::fs::write(out_path, jpeg).map_err(|e| e.to_string())?;
-    if let Err(e) = embed_export_metadata(out_path, item, has_edit) {
+    if let Err(e) = embed_export_metadata(out_path, item) {
         eprintln!("export: metadata embed failed for {}: {e}", out_path.display());
     }
     Ok(())
@@ -465,14 +463,13 @@ pub fn write_item_jpeg_with_long_edge(
     max_long_edge: Option<u32>,
     out_path: &Path,
 ) -> Result<(), String> {
-    let (_, has_edit) = item.edit();
     let jpeg = render_export_jpeg(item, Fit::LongEdge(max_long_edge.unwrap_or(0)))?;
 
     if let Some(parent) = out_path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     std::fs::write(out_path, &jpeg).map_err(|e| e.to_string())?;
-    if let Err(e) = embed_export_metadata(out_path, item, has_edit) {
+    if let Err(e) = embed_export_metadata(out_path, item) {
         eprintln!("export: metadata embed failed for {}: {e}", out_path.display());
     }
     Ok(())
@@ -483,10 +480,12 @@ pub fn write_item_jpeg_with_long_edge(
 /// mirror the authored metadata into a `<name>.jpg.xmp` sidecar.
 ///
 /// The re-encode (decode → resize → encode) strips all metadata, so without the EXIF copy
-/// the export loses make/model/lens/exposure/ISO/date/GPS. The `image` crate doesn't rotate
-/// pixels on decode, so the original Orientation stays valid for an unedited render; an
-/// *edited* render is already baked to display orientation, so we reset Orientation to 1.
-fn embed_export_metadata(jpeg: &Path, item: &ResolvedItem, has_edit: bool) -> Result<(), String> {
+/// the export loses make/model/lens/exposure/ISO/date/GPS. Every JPEG export's pixels are
+/// already in display orientation — the embedded-preview tier applies the original's EXIF
+/// Orientation (`thumbnails::extract_and_decode`), the edited sources are oriented, and the
+/// user rotation is baked in ([`render_export_jpeg`]) — so the copied Orientation is reset
+/// to 1, or a viewer would turn the picture a second time.
+fn embed_export_metadata(jpeg: &Path, item: &ResolvedItem) -> Result<(), String> {
     let mut args: Vec<String> = Vec::new();
 
     // Copy camera EXIF + GPS from the original (first, so our authored tags below win).
@@ -494,10 +493,8 @@ fn embed_export_metadata(jpeg: &Path, item: &ResolvedItem, has_edit: bool) -> Re
     args.push(item.original.to_string_lossy().into_owned());
     args.push("-EXIF:all".into());
     args.push("-GPS:all".into());
-    if has_edit {
-        // Edited pixels are already upright; don't let a copied Orientation re-rotate them.
-        args.push("-Orientation#=1".into());
-    }
+    // The pixels are already upright; don't let a copied Orientation re-rotate them.
+    args.push("-Orientation#=1".into());
 
     // Keywords: XMP dc:subject + legacy IPTC Keywords (broadest reader support), plus the
     // Lightroom-style hierarchical paths.
@@ -1469,6 +1466,46 @@ mod user_rotation_tests {
     fn an_unedited_export_is_turned_by_the_user_rotation() {
         for (degrees, size, corner) in TURNS {
             let rig = Rig::new("export-user-rotation", |root| marked_jpeg(root, "turned.jpg"), degrees);
+            let loupe = rig.loupe();
+            assert_eq!((loupe.dimensions(), red_corner(&loupe)), (size, corner), "{degrees}°: the loupe");
+            for (path, shown) in rig.every_path(&rig.resolve(), "plain") {
+                assert_eq!((shown.dimensions(), red_corner(&shown)), (size, corner), "{degrees}°: {path}");
+            }
+        }
+    }
+
+    /// `marked_jpeg` tagged EXIF Orientation 6 (stored landscape, shown portrait), or `None`
+    /// without exiftool to tag it.
+    fn exif_turned_jpeg(dir: &Path, name: &str) -> Option<PathBuf> {
+        let path = marked_jpeg(dir, name);
+        let ok = Command::new("exiftool")
+            .args(["-q", "-overwrite_original", "-Orientation#=6"])
+            .arg(&path)
+            .status()
+            .is_ok_and(|s| s.success());
+        ok.then_some(path)
+    }
+
+    /// The loupe for a photo stored landscape with EXIF Orientation 6: turned clockwise by
+    /// the tag, then by the user rotation.
+    const EXIF_TURNS: [(i64, (u32, u32), Corner); 4] = [
+        (0, (90, 160), Corner::TopRight),
+        (90, (160, 90), Corner::BottomRight),
+        (180, (90, 160), Corner::BottomLeft),
+        (270, (160, 90), Corner::TopLeft),
+    ];
+
+    /// An unedited photo whose original carries an EXIF Orientation: the exported pixels are
+    /// already oriented (the zoom tier applies the tag), so the export must not carry the
+    /// tag along for a viewer to apply a second time.
+    #[test]
+    fn an_exif_oriented_export_is_not_turned_twice() {
+        if Command::new("exiftool").arg("-ver").output().is_err() {
+            println!("SKIPPED: an_exif_oriented_export_is_not_turned_twice — exiftool not installed");
+            return;
+        }
+        for (degrees, size, corner) in EXIF_TURNS {
+            let rig = Rig::new("export-exif-orientation", |root| exif_turned_jpeg(root, "tagged.jpg").unwrap(), degrees);
             let loupe = rig.loupe();
             assert_eq!((loupe.dimensions(), red_corner(&loupe)), (size, corner), "{degrees}°: the loupe");
             for (path, shown) in rig.every_path(&rig.resolve(), "plain") {

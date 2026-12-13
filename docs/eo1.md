@@ -86,8 +86,9 @@ leftovers only; the in-progress record makes the next sync write that file again
    needed) the old one stays.
 3. A link's files whose photo left the album (or was trashed) are deleted. Membership is
    read from the album itself, not from what the grid lists: a member flagged missing
-   (its folder being rescanned, its volume unmounted) or stacked under another photo is
-   still a member, and keeps its file. A file already gone counts as deleted only when its
+   (its folder being rescanned, its volume unmounted) is still a member, and keeps its
+   file; so does a stacked photo the user put in an explicit album. A smart album leaves
+   stacked children out, as the library does. A file already gone counts as deleted only when its
    album folder is there and readable; otherwise the record stays (Unlink alike). An album
    folder is never created just to delete from it.
 4. A file the module has no record of is never touched, even at a name it would use: that

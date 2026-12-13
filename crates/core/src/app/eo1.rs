@@ -561,9 +561,11 @@ fn plan_photo(
 /// The photo ids a link's source holds now (`None` = the source is gone).
 ///
 /// Membership, not what the grid lists: a member flagged missing (its folder being
-/// rescanned, its volume unmounted) or stacked under another photo is still in the album,
-/// and a sync must not take its file off the frame. `list_photos` hides both, so the
-/// members are read here. Only a trashed photo counts as gone.
+/// rescanned, its volume unmounted) is still in the album or smart album, and a sync must
+/// not take its file off the frame. `list_photos` hides it, so the members are read here.
+/// An explicit album also keeps a stacked child the user added to it; a smart album leaves
+/// stacked children out, as the library does (a camera JPEG under its RAW is not sent
+/// twice). Only a trashed photo counts as gone.
 fn source_photos(catalog: &Catalog, source: Source) -> crate::catalog::Result<Option<Vec<i64>>> {
     if source_name(catalog, source)?.is_none() {
         return Ok(None);
@@ -580,8 +582,8 @@ fn source_photos(catalog: &Catalog, source: Source) -> crate::catalog::Result<Op
             let (wheres, binds) = crate::catalog::rule_to_sql(&catalog.smart_album_rule_json(id)?)?;
             let mut sql = String::from(
                 "SELECT p.id FROM photos p
-                  -- includes-hidden: an EO1 link keeps missing and stacked matches on the frame
-                  WHERE p.trashed_at IS NULL",
+                  -- includes-hidden: an EO1 link keeps missing matches on the frame
+                  WHERE p.trashed_at IS NULL AND p.stack_parent_id IS NULL",
             );
             for w in &wheres {
                 sql.push_str(" AND ");

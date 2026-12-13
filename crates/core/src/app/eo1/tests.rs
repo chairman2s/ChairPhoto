@@ -529,6 +529,27 @@ fn a_missing_or_stacked_member_keeps_its_file_and_record() {
     assert_eq!(counts(&rig.sync()).removed, 1);
 }
 
+/// A smart album is the rule as the library shows it: a stacked child (a camera JPEG under
+/// its RAW) is not listed apart from its master there, so it does not go to the frame twice.
+/// An explicit album keeps a stacked child the user added (above). Review M1' (probe N1).
+#[test]
+fn a_smart_album_leaves_out_stacked_children_as_the_library_does() {
+    let rig = Rig::new("eo1-smart-stacked");
+    let a = rig.photo("a.jpg", &jpeg(900, 1600, 1, false));
+    let b = rig.photo("b.jpg", &jpeg(900, 1600, 1, false));
+    rig.with(|c| c.conn().execute("UPDATE photos SET stack_parent_id = ?1 WHERE id = ?2", [a, b]).unwrap());
+    let smart = rig.with(|c| {
+        c.create_smart_album("Xmas", r#"{"match":"all","conditions":[{"field":"capture_time","op":"between","value":["2024-12-01","2024-12-31"]}]}"#)
+            .unwrap()
+    });
+    let listed = rig.with(|c| c.list_photos(&crate::catalog::PhotoQuery { smart_album_id: Some(smart), ..Default::default() }).unwrap().len());
+    assert_eq!(listed, 1);
+    link_album(&rig.state, rig.identity(), Source::SmartAlbum(smart), "Xmas").unwrap();
+    rig.sync();
+    let names: Vec<String> = rig.files("Xmas").into_keys().collect();
+    assert_eq!(names.len(), 1, "the frame holds a photo the smart album does not show: {names:?}");
+}
+
 /// A member whose name changes (here its title) keeps its old file until the new one is
 /// written: while its original is unreachable, the frame keeps showing it under the old
 /// name. Once reachable, the new file is written and the old one removed. Review L1

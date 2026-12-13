@@ -278,9 +278,28 @@ pub fn finish_write(conn: &Connection, eo1_album: &str, file_name: &str, inputs_
     Ok(())
 }
 
-/// Forget a record (its file was deleted, or was already gone).
-pub fn delete_record(conn: &Connection, id: i64) -> rusqlite::Result<()> {
-    conn.execute("DELETE FROM eo1__files WHERE id = ?1", params![id])?;
+/// The record `id`, as it is now.
+pub fn record_by_id(conn: &Connection, id: i64) -> rusqlite::Result<Option<FileRecord>> {
+    ensure_schema(conn)?;
+    conn.query_row(&format!("SELECT {RECORD_COLUMNS} FROM eo1__files WHERE id = ?1"), params![id], record_row).optional()
+}
+
+/// Delete `seen` only if the record is still as it was read: same file, owner and inputs.
+/// `false` = it changed meanwhile (a Send took it over, a run rewrote it) and stays.
+pub fn delete_record_if(conn: &Connection, seen: &FileRecord) -> rusqlite::Result<bool> {
+    ensure_schema(conn)?;
+    let n = conn.execute(
+        "DELETE FROM eo1__files WHERE id = ?1 AND eo1_album = ?2 AND file_name = ?3 AND photo_id = ?4
+            AND link_id IS ?5 AND inputs_hash = ?6",
+        params![seen.id, seen.eo1_album, seen.file_name, seen.photo_id, seen.link_id, seen.inputs_hash],
+    )?;
+    Ok(n == 1)
+}
+
+/// Make `id` owned by no link (a Send found the link's file already as it would write it).
+pub fn release_record(conn: &Connection, id: i64) -> rusqlite::Result<()> {
+    ensure_schema(conn)?;
+    conn.execute("UPDATE eo1__files SET link_id = NULL WHERE id = ?1", params![id])?;
     Ok(())
 }
 

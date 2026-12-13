@@ -42,7 +42,9 @@ that EO1 album or keep them. **Sync now** / **Cancel**. Settings are per catalog
   on the status line: `EO1: Christmas — 12 written, 3 removed, 2 need a crop`.
 - **Send selection to EO1…** Writes the selection once to an EO1 album the share already
   has, or a new one. Sent files are recorded but belong to no link, so no sync removes
-  them.
+  them. A file a link had written for a sent photo becomes the Send's, rewritten or not.
+  A sync re-reads each record just before deleting its file and leaves one that changed
+  since its claim (a Send took it over).
 - **Set EO1 crop…** The modal described below.
 
 There is no automatic sync: every run is one of these actions.
@@ -72,8 +74,9 @@ leftovers only; the in-progress record makes the next sync write that file again
 2. A photo whose file is missing or whose render inputs changed is rewritten. The inputs
    are the version's edit, the crop, long edge, quality, title, caption, capture date and
    the file name. An edit or crop change rewrites the file under the same name. A title or
-   version change gives a new name: the new file is written, then the old one deleted. Until the new file is written
-   (its original offline, a render failure, a crop still needed) the old one stays.
+   version change gives a new name: the new file is written, then the old one deleted.
+   Until the new file is written (its original offline, a render failure, a crop still
+   needed) the old one stays.
 3. A link's files whose photo left the album (or was trashed) are deleted. Membership is
    read from the album itself, not from what the grid lists: a member flagged missing
    (its folder being rescanned, its volume unmounted) or stacked under another photo is

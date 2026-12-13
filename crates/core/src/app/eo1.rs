@@ -196,8 +196,9 @@ pub fn unlink(state: &AppState, expected: CatalogIdentity, link_id: i64, delete_
                     continue;
                 }
             }
-            super::with_catalog_as(state, expected, |c| Ok(store::delete_record(c.conn(), record.id)?))?;
-            done.deleted += 1;
+            if super::with_catalog_as(state, expected, |c| Ok(store::delete_record_if(c.conn(), record)?))? {
+                done.deleted += 1;
+            }
         }
     } else {
         done.kept = records.len();
@@ -837,6 +838,12 @@ impl Run<'_> {
             if member && !placed.contains(&record.photo_id) {
                 continue;
             }
+            // The record was read at the claim; a Send may have taken the file over since.
+            match self.record(|c| store::record_by_id(c.conn(), record.id)) {
+                Ok(Some(now)) if now == *record => {}
+                Ok(_) => continue,
+                Err(e) => return Some(e),
+            }
             match std::fs::remove_file(dir.join(&record.file_name)) {
                 Ok(()) => {}
                 // Gone already, if the album folder it was in is there to say so. Without
@@ -852,10 +859,12 @@ impl Run<'_> {
                     continue;
                 }
             }
-            if let Err(e) = self.record(|c| store::delete_record(c.conn(), record.id)) {
-                return Some(e);
+            // Compare-and-delete: only the record as it was checked above.
+            match self.record(|c| store::delete_record_if(c.conn(), record)) {
+                Ok(true) => counts.removed += 1,
+                Ok(false) => {}
+                Err(e) => return Some(e),
             }
-            counts.removed += 1;
         }
         None
     }
@@ -868,7 +877,14 @@ impl Run<'_> {
         let target = dir.join(&photo.file_name);
         let exists = target.is_file();
         match &photo.record {
-            Some(r) if r.inputs_hash == photo.inputs_hash && exists => return Ok(Step::Unchanged),
+            Some(r) if r.inputs_hash == photo.inputs_hash && exists => {
+                // Sent where a link wrote the same file: the Send takes it over, as it does
+                // when it rewrites it (`store::begin_write`), so no sync removes it.
+                if album.link.is_none() && r.link_id.is_some() {
+                    self.record(|c| store::release_record(c.conn(), r.id))?;
+                }
+                return Ok(Step::Unchanged);
+            }
             Some(_) => {}
             // A file the module never wrote: not ours to replace.
             None if exists => return Ok(Step::Skipped),

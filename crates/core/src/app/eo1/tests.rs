@@ -273,6 +273,67 @@ fn removing_a_photo_deletes_its_file_but_hand_placed_and_sent_files_survive() {
     assert_eq!(std::fs::read(rig.folder.join("Jul").join("hand.jpg")).unwrap(), b"put here by hand");
 }
 
+/// A photo sent to the EO1 album its link writes to becomes the Send's: removing it from the
+/// album later leaves its file, whether the Send rewrote it or found it unchanged. Review
+/// L3 (the store test alone covered the takeover).
+#[test]
+fn a_sent_photo_that_was_in_a_link_survives_its_removal_from_the_album() {
+    let rig = Rig::new("eo1-send-takeover");
+    let changed = rig.photo("changed.jpg", &jpeg(900, 1600, 1, false));
+    let same = rig.photo("same.jpg", &jpeg(900, 1600, 1, false));
+    let (album, _) = rig.linked_album("Jul", &[changed, same]);
+    assert_eq!(counts(&rig.sync()).written, 2);
+    rig.with(|c| {
+        let mut f = c.get_iptc(changed).unwrap_or_default();
+        f.description = "new caption".into();
+        c.set_iptc(changed, &f).unwrap();
+    });
+    let send = claim_sync(&rig.state, Some(rig.identity()), Some(vec![Target::Send { eo1_album: "Jul".into(), photo_ids: vec![changed, same] }])).unwrap();
+    let sent = send.run_with(&show_off_frame(), &no_part_hook(), &|_| Ok(())).unwrap();
+    assert_eq!((counts(&sent).written, counts(&sent).unchanged), (1, 1), "{sent:?}");
+
+    rig.with(|c| c.remove_photos_from_album(album, &[changed, same]).unwrap());
+    let out = rig.sync();
+    assert_eq!(counts(&out).removed, 0, "{out:?}");
+    assert_eq!(rig.files("Jul").len(), 2, "the sent files survive");
+}
+
+/// A sync claimed while a Send is between its last abort check and its record write reads
+/// the link's record before the Send takes it over: its delete re-checks the record and
+/// leaves the file the Send now owns. Review L3 (probe P9).
+#[test]
+fn a_sync_claimed_during_a_send_leaves_the_file_the_send_took_over() {
+    let rig = Rig::new("eo1-send-race");
+    let p = rig.photo("p.jpg", &jpeg(900, 1600, 1, false));
+    let (album, _) = rig.linked_album("Jul", &[p]);
+    assert_eq!(counts(&rig.sync()).written, 1);
+    rig.with(|c| c.remove_photos_from_album(album, &[p]).unwrap());
+    // A changed caption, so the Send rewrites rather than finding the file unchanged.
+    rig.with(|c| {
+        let mut f = c.get_iptc(p).unwrap_or_default();
+        f.description = "new caption".into();
+        c.set_iptc(p, &f).unwrap();
+    });
+    let send = claim_sync(&rig.state, Some(rig.identity()), Some(vec![Target::Send { eo1_album: "Jul".into(), photo_ids: vec![p] }])).unwrap();
+    let slot: Arc<Mutex<Option<Eo1Job>>> = Arc::new(Mutex::new(None));
+    let (state, s2) = (rig.state.clone(), slot.clone());
+    // The sync is claimed at the Send's `.part` write: after its abort check, before its
+    // record write.
+    let hook: PartHook = Arc::new(move |_| {
+        let mut s = s2.lock().unwrap();
+        if s.is_none() {
+            *s = Some(claim_sync(&state, None, None).unwrap());
+        }
+        Ok(())
+    });
+    let sent = send.run_with(&show_off_frame(), &hook, &|_| Ok(())).unwrap();
+    assert_eq!(counts(&sent).written, 1, "{sent:?}");
+    let sync = slot.lock().unwrap().take().unwrap();
+    let out = sync.run_with(&show_off_frame(), &no_part_hook(), &|_| Ok(())).unwrap();
+    assert_eq!(counts(&out).removed, 0, "{out:?}");
+    assert_eq!(rig.files("Jul").len(), 1, "the sent file was deleted by the sync");
+}
+
 /// A file of the very name a photo would get, put there by hand, is left alone.
 #[test]
 fn a_hand_placed_file_under_a_photos_name_is_skipped_not_replaced() {

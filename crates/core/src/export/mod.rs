@@ -740,7 +740,19 @@ fn full_res_source(original: &Path) -> Result<image::DynamicImage, String> {
             return image::load_from_memory(&jpeg).map_err(|e| e.to_string());
         }
     }
-    image::open(original).map_err(|e| e.to_string())
+    // A raster in its EXIF orientation, as the preview tier the edit was drawn on applies it
+    // (`thumbnails::decode_oriented`): a bare `image::open` would leave the stored frame.
+    use image::ImageDecoder as _;
+    let mut decoder = image::ImageReader::open(original)
+        .map_err(|e| e.to_string())?
+        .with_guessed_format()
+        .map_err(|e| e.to_string())?
+        .into_decoder()
+        .map_err(|e| e.to_string())?;
+    let orientation = decoder.orientation().unwrap_or(image::metadata::Orientation::NoTransforms);
+    let mut img = image::DynamicImage::from_decoder(decoder).map_err(|e| e.to_string())?;
+    img.apply_orientation(orientation);
+    Ok(img)
 }
 
 /// Close the tone gap between a plain LibRaw decode and the camera's embedded preview —
@@ -1509,6 +1521,26 @@ mod user_rotation_tests {
             let loupe = rig.loupe();
             assert_eq!((loupe.dimensions(), red_corner(&loupe)), (size, corner), "{degrees}°: the loupe");
             for (path, shown) in rig.every_path(&rig.resolve(), "plain") {
+                assert_eq!((shown.dimensions(), red_corner(&shown)), (size, corner), "{degrees}°: {path}");
+            }
+        }
+    }
+
+    /// An edited version of a JPEG original with an EXIF Orientation: the edit renders on the
+    /// oriented frame, the one the Darkroom's proxy and the grid's cover render show
+    /// (`preview_bytes`), then the user rotation turns it.
+    #[cfg(feature = "edit")]
+    #[test]
+    fn an_edited_exif_oriented_export_renders_on_the_oriented_frame() {
+        if Command::new("exiftool").arg("-ver").output().is_err() {
+            println!("SKIPPED: an_edited_exif_oriented_export_renders_on_the_oriented_frame — exiftool not installed");
+            return;
+        }
+        for (degrees, size, corner) in EXIF_TURNS {
+            let rig = Rig::new("export-exif-orientation-edit", |root| exif_turned_jpeg(root, "tagged.jpg").unwrap(), degrees);
+            let mut resolved = rig.resolve();
+            resolved.items[0].edit_json = Some(r#"{"tone":{"ev":0.01}}"#.into());
+            for (path, shown) in rig.every_path(&resolved, "edited") {
                 assert_eq!((shown.dimensions(), red_corner(&shown)), (size, corner), "{degrees}°: {path}");
             }
         }

@@ -306,6 +306,10 @@ mod tests {
         assert_eq!(aspect_label(&VersionEdit::default()), "Original");
         assert_eq!(ratio_for("Free"), None);
         assert_eq!(ratio_for("16:9"), Some(16.0 / 9.0));
+        let wide = apply_aspect(&VersionEdit::default(), "16:10", Some((6000.0, 4000.0))).expect("16:10 is offered");
+        let c = crop_of(&wide).unwrap();
+        assert!(close(c.w * 6000.0 * 10.0, c.h * 4000.0 * 16.0), "16:10 in pixels: {c:?}");
+        assert_eq!(aspect_label(&wide), "16:10");
     }
 
     #[test]

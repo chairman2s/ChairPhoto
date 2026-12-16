@@ -822,7 +822,7 @@ pub struct AspectPreset {
 }
 
 /// Crop presets, social sizes flagged in the hint.
-pub const ASPECTS: [AspectPreset; 11] = [
+pub const ASPECTS: [AspectPreset; 12] = [
     AspectPreset { label: "Original", ratio: None, hint: None },
     AspectPreset { label: "Free", ratio: None, hint: Some("Crop with no fixed aspect") },
     AspectPreset { label: "1:1", ratio: Some(1.0), hint: Some("Instagram / Facebook square") },
@@ -830,6 +830,7 @@ pub const ASPECTS: [AspectPreset; 11] = [
     AspectPreset { label: "1.91:1", ratio: Some(1.91), hint: Some("Instagram / Facebook link") },
     AspectPreset { label: "9:16", ratio: Some(9.0 / 16.0), hint: Some("Reels · Stories · TikTok · Snapchat · Shorts") },
     AspectPreset { label: "16:9", ratio: Some(16.0 / 9.0), hint: Some("Facebook · video") },
+    AspectPreset { label: "16:10", ratio: Some(16.0 / 10.0), hint: Some("Laptop and monitor wallpaper") },
     AspectPreset { label: "3:2", ratio: Some(3.0 / 2.0), hint: None },
     AspectPreset { label: "2:3", ratio: Some(2.0 / 3.0), hint: None },
     AspectPreset { label: "4:3", ratio: Some(4.0 / 3.0), hint: None },

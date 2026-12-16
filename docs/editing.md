@@ -299,6 +299,7 @@ A `(label, ratio, platform hint)` list, easy to extend:
 | Landscape | 1.91:1 | Instagram / Facebook link |
 | Vertical | 9:16 | Reels, Stories, TikTok, Snapchat, Shorts, FB Stories |
 | Wide | 16:9 | Facebook, video |
+| Wide | 16:10 | Laptop and monitor wallpaper |
 | 3:2 / 2:3, 4:3 / 3:4 | — | general |
 
 Aspect ratio only. Optional **per-platform pixel resize** on export (e.g. 1080×1350) is not

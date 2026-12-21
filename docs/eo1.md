@@ -10,6 +10,8 @@ aliases:
 
 # EO1 frame
 
+> **Being replaced.** This module is to be replaced by ChairFrame publishing (`docs/plans/chairframe.md`). This page describes the code as it is until then.
+
 The `eo1` module keeps folders in an eo1bian-server library in step with chosen ChairPhoto
 albums. The server shows each folder as an album on an Electric Objects EO1, a portrait
 1080×1920 frame. ChairPhoto writes the files; the server only reads them, and rejects any

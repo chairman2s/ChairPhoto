@@ -1,0 +1,89 @@
+# ChairFrame: publish to the house's photo frames
+
+Status: **active**. Nothing is built yet. Agreed with the owner on 2026-12-21. It replaces the EO1 module (`docs/eo1.md`),
+which syncs ChairPhoto albums to an SMB share and was not what the owner wanted. The server side's changes are
+requested in ChairFrame-Server's `docs/chairphoto.md` (S1–S5 below).
+
+## What the user does
+
+1. Select one or more photos and open **Publish**. **ChairFrame** is a target next to Instagram, Flickr, SmugMug,
+   LocalSend and Snapchat (`PublishTarget`, `crates/app/src/modules/mod.rs`).
+2. Pick a version (the dialog's existing version picker) and an **album**: the server's albums, plus "New album…".
+3. Tick one or more **shapes**. There is one checkbox per frame shape, made from the server's device list each time
+   the dialog opens, for example "9:16 · EO1", "3:4 · einkframe", "16:10 · Exibel". There is also **Whole photo**. A
+   new frame or shape on the server shows up without a ChairPhoto update. A square shape is never offered, and Whole
+   photo is off for a square photo: the server refuses square pictures.
+4. Each ticked shape has its own crop box, which you drag and zoom on a large preview, with a strip to switch shapes.
+   The preview shows how each frame of that shape will show it, and "Plays on: …".
+   - Every shape is offered for every photo: a landscape photo can get a 9:16 crop.
+   - A crop too small for a frame that will play it gets "soft on <frame>".
+5. With several photos, Previous and Next step through them, each with its own shapes and crops. **Send** uploads them
+   all as one cancellable job, with progress on the status line.
+
+The dialog opens with the shapes the photo already has in that album. For a photo not sent there before, it opens
+with the shapes ticked last time.
+
+## Rules
+
+- **Crops** are kept per photo, version and shape, and shared by all albums. A module table, `chairframe__crops`.
+- **Files**: one sRGB JPEG per shape, rendered through `export::render_export_image` (the Show-off path, edits applied).
+  - Long edge 3840 or 1920 (a setting), never upscaled.
+  - Named `<title> (<W>x<H>).jpg`, unique in the album. Whole photo has no tag.
+  - The title is editable. It defaults to the IPTC title, else the original's file name without its extension. A
+    re-export keeps the name it was sent under.
+- **Metadata in the JPEG**: always the title and the date taken. The place and the people (face names) only behind
+  their own switches, which are off by default. GPS and keywords never. The fields are listed in the server spec's S5.
+- **Sending** uses the upload API: `PUT /api/albums/{album}/photos/{name}?shape=…&title=…` with the key.
+  - Re-sending replaces the file in place.
+  - Before a replace or a delete, ChairPhoto compares the server's `sha256` with the one it sent. A file that changed
+    or went is left alone, and the user is told.
+  - No rescan call: the server takes an upload at once.
+- **Records**: a `publications` row per photo, version, album and shape, with platform `chairframe`
+  (`docs/publications.md`). "Published to" groups them by album, for example "ChairFrame · Cabin · 9:16, 3:4 · 21 Dec",
+  and the filter facet is `published:chairframe`.
+  - "Remove from Cabin" deletes that album's files on the server and their records.
+  - A shape no frame has any more is marked "no frame of this shape now".
+- **One way.** ChairPhoto is the record. Changes on the server are never mirrored back. Later edits change nothing until
+  the user publishes again.
+- **Offline or not set up**: Send and Remove are refused with the reason. Nothing is queued.
+- **Privacy**: this is a network transfer of photos. Turning ChairFrame on with a server address is its feature-specific
+  opt-in (AGENTS.md "Privacy and originals"). It talks only to that address.
+
+## Settings (Preferences → ChairFrame)
+
+| Setting | Default | Note |
+|---|---|---|
+| Server address | none | For example `http://192.168.1.13:8090`. Required |
+| Key | none | The server's `NOTIFY_KEY`, kept in the catalog `settings` like the other platforms' secrets |
+| Long edge | 3840 | 3840 or 1920 |
+
+## What ChairPhoto needs from ChairFrame-Server
+
+ChairPhoto asks `GET /api/ui/info` (S4) and falls back on an older server:
+
+| | Request | Without it |
+|---|---|---|
+| S1 | Every device reports `width`, `height` and `display` | Use `screen`, else the device type's usual size |
+| S2 | `shape=WxH` on an upload; such a file plays only on frames of that shape (±2%) | A warning when two ticked shapes have the same orientation, since each frame would play both |
+| S3 | `title=` on an upload, shown instead of the file name | The file name, tag included, is the title |
+| S4 | `GET /api/ui/info` with the version and feature names | Treat a 404 as "none of S1–S3" |
+| S5 | Later: a caption from the JPEG's metadata | Nothing; the metadata waits in the file |
+
+## What happens to the EO1 module
+
+- **Removed**: album links and Sync, Send selection, the SMB share setting, the share marker, writer stamps, the rescan
+  call, and their menu actions. Their module tables are dropped. The owner's real catalog has none of them
+  (checked 2026-12-21), so nothing needs converting.
+- **Kept and reused**: the crop maths (`crates/core/src/eo1/crop.rs`: `default_crop`, `fit`, `zoom`, `pan`,
+  `pixel_rect`), generalised from 9:16 to any shape, plus the exact-size render and the crop dialog's drag and zoom.
+- `docs/eo1.md` becomes `docs/chairframe.md` when this is built, and AGENTS.md's routing row moves with it.
+
+## Order of work
+
+1. Core client for the server (devices, albums, upload, list, delete, info), tested against a mock server.
+2. Crops per shape, and the render with JPEG metadata.
+3. The Publish target with the preview, shapes and crops.
+4. Records, "Published to", Remove.
+5. Remove the EO1 module.
+
+Each step is a branch through the full suite and a separate review (AGENTS.md "Build and test").

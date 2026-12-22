@@ -3069,6 +3069,22 @@ image's bottom edge (#220). People's clusters, suggestions and Run matching were
 (one face; Run matching sits below the Preferences pane's visible area). The rail icon shows
 (#173).
 Re-check 2026-10-08 (partly checked): People view tabs People (0) / Unnamed clusters (0) / Review suggestions (0) and Refresh with their empty states, the suggestions tab's 80 % threshold slider and disabled "Confirm all ≥80% (0)" (shots 152627-people, 152634-clusters, 152636-sugg); Preferences > Faces shows models ready, inference idle, indexing speed, people root, threshold 0.45 and Save settings (shot 152749-faces-set); the inspector Faces block shows its empty state (shot 152651-filmstrip). Not seen: Index faces / Run matching (the Index section sits below the Preferences pane's visible area and there is no scroll command), the loupe overlay, naming and merge/split, since this catalog has no faces indexed.
+Re-check 2026-12-22 (partly checked, 51-photo agent catalog): Preferences > Faces scrolled
+to Index and Match; "Index faces" showed Indexing… with Cancel and "Starting…", Run matching
+disabled with "Face indexing is running", then "Indexing complete: 43 photos processed";
+"Run matching" ended with "Matching: 0 seeded, 0 suggested, 7 clustered (0 known people)"
+(shots 143036-faces, 143203-idx, 143325-idx2). People shows "Unnamed clusters (1)":
+one card "7 faces" with Pick and Faces… and a disabled "Name 0 together…"; its avatar
+draws square and off-centre over the grey disc instead of clipped to it (shot
+143444-clusters2). Faces… opens the face sheet "← Clusters · 7 faces — pick faces to name
+them apart (a split), or ignore them" with "Name selected (1)…" / "Ignore selected (1)"
+(shot 143510-split2), and Name selected opens "Name the selected faces" with the People/…
+field, Confirm and Cancel (shot 143537-name2). Not seen: text typed into that field did
+not appear, so naming, the People wall, suggestions, merge and the loupe overlay with real
+faces were not reached. The only detection is still the rope in the seven DSC07441 copies;
+the crowd in `_DSC7602.dng` gave none. With agent input (ydotool) the window repainted
+only on the next pointer move, and a click on a newly hovered control often needed the
+pointer to rest there first; whether that also happens with a real mouse is unchecked.
 
 ### `src/modules/plugins/map.tsx`
 

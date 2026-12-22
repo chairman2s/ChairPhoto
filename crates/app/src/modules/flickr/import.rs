@@ -486,7 +486,7 @@ impl Render for ImportPublishedPanel {
                                 .hover(|s| s.border_color(colors.accent))
                                 .child(self.thumb(c.catalog_id, THUMB, colors, cx))
                                 .child(div().text_size(TEXT_META).text_color(colors.dim).overflow_hidden().whitespace_nowrap().text_ellipsis().child(file_name(&c.catalog_path)))
-                                .child(div().text_size(TEXT_META).text_color(colors.mute).child(when))
+                                .child(div().text_size(TEXT_META).text_color(colors.mute).whitespace_nowrap().child(when))
                                 .on_click(cx.listener(move |p, _, _, cx| p.resolve(&flickr_id, catalog_id, cx)))
                                 .test_support(),
                         );

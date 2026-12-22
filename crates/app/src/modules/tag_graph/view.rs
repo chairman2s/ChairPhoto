@@ -718,7 +718,7 @@ impl TagGraphView {
                 .cursor_pointer()
                 .text_size(TEXT_BODY)
                 .hover(|d| d.bg(colors.panel))
-                .child(div().size(px(if square { 10. } else { 8. })).rounded(if square { px(2.) } else { px(99.) }).bg(dot)) // a legend key: a square must not read as a dot
+                .child(div().size(px(if square { 10. } else { 8. })).when(square, |d| d.rounded(px(2.))).when(!square, |d| d.rounded_full()).bg(dot)) // a legend key: a square must not read as a dot
                 .child(div().flex_1().min_w_0().truncate().child(label))
                 .child(div().text_size(TEXT_BODY).text_color(colors.mute).child(count))
         };

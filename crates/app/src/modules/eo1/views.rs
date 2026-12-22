@@ -16,7 +16,7 @@
 //! Both dialogs close on a catalog switch (`dialog::close_on_switch`); what they hold is the
 //! old catalog's.
 
-use crate::shell::style::{TEXT_BODY};
+use crate::shell::style::TEXT_BODY;
 use super::state::{AlbumChoice, Eo1State};
 use crate::modules::dialog::{self, SelectionSnapshot, NO_ROWS};
 use crate::shell::style::Colors;

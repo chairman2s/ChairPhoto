@@ -9,7 +9,7 @@
 //!   (placeholder "ChairPhoto"), Save — refused with a reason when a value is not valid;
 //!   a save says "Obsidian settings saved" on the status line (React's toast).
 
-use crate::shell::style::{TEXT_BODY};
+use crate::shell::style::TEXT_BODY;
 use super::state::{Kind, NoteView, ObsidianState};
 use crate::shell::style::Colors;
 use crate::storage::ui;

@@ -13,7 +13,7 @@
 //! **A typed address wins over a scan in flight** (6d1066e): a discovery pass that lands after
 //! the user typed a manual IP does not auto-select a discovered device.
 
-use crate::shell::style::{TEXT_BODY};
+use crate::shell::style::TEXT_BODY;
 use super::{LocalSendBackend, SendMode};
 use crate::model::AppModelEvent;
 use crate::modules::dialog::{self, DialogHost};

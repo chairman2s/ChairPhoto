@@ -15,7 +15,7 @@
 //! A preview answer for a photo no longer chosen is dropped (`preview_attempt`), and a
 //! replaced or released preview's texture leaves the atlas. The dialog closes on a switch.
 
-use crate::shell::style::{TEXT_BODY};
+use crate::shell::style::TEXT_BODY;
 use super::state::Eo1State;
 use crate::modules::dialog::{self, SelectionSnapshot};
 use crate::shell::style::Colors;

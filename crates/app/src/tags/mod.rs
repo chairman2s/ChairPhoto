@@ -32,7 +32,7 @@ pub mod state;
 
 pub use state::TagsState;
 
-use crate::shell::style::{TEXT_BODY};
+use crate::shell::style::TEXT_BODY;
 use crate::storage::CloseDialog;
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::prelude::*;

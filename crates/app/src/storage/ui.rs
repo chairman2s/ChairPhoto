@@ -137,16 +137,12 @@ pub fn empty(id: &'static str, text: impl Into<SharedString>, colors: Colors) ->
     div().id(id).py(px(12.)).text_size(TEXT_BODY).text_color(colors.mute).child(text.into()).test_support().into_any_element()
 }
 
-/// `.term-export`'s 12 px: the label size of React's checkbox rows (`<label><input
-/// type="checkbox">…`). Preferences' own rows inherit the 13 px body text instead.
-pub const CHECKBOX_TEXT: f32 = 12.5; // TEXT_BODY
-
 /// A labelled checkbox at body-text size. gpui-component's default (`Medium`) sets the label
 /// in `text_base`, 16 px, far above the 11.5–13 px text around it (#180); `small` keeps the
-/// box near a native one and the label is set to [`CHECKBOX_TEXT`] (a caller may override it
+/// box near a native one and the label is set to [`TEXT_BODY`] (a caller may override it
 /// with `text_size`).
 pub fn checkbox(id: impl Into<gpui_kit::ElementId>, label: impl Into<SharedString>) -> Checkbox {
-    Checkbox::new(id).small().label(label.into()).text_size(px(CHECKBOX_TEXT))
+    Checkbox::new(id).small().label(label.into()).text_size(TEXT_BODY)
 }
 
 /// A row of controls.

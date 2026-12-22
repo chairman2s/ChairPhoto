@@ -2,7 +2,7 @@
 //! Local / NAS tiering with "Index existing NAS photos" (`TieringSection`) and Maintenance
 //! (`MaintenanceSection`). Volumes is the storage ticket's [`crate::storage::volumes`].
 
-use crate::shell::style::{TEXT_HEADING};
+use crate::shell::style::TEXT_HEADING;
 use super::{heading, section, status, thousands, Ctx};
 use crate::storage::{ui, CloseDialog, Runner};
 use crate::shell::style::Colors;

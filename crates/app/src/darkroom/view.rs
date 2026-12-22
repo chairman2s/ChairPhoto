@@ -815,7 +815,7 @@ impl DarkroomView {
             .flex_row()
             .gap(px(2.))
             .px(px(12.))
-            .children(ZONE_LABELS.iter().map(|l| div().flex_1().text_size(TEXT_META).text_color(colors.mute).child(*l)));
+            .children(ZONE_LABELS.iter().map(|l| div().flex_1().min_w_0().text_size(TEXT_META).text_color(colors.mute).whitespace_nowrap().text_ellipsis().overflow_hidden().child(*l)));
         div().flex().flex_col().flex_none().child(strip).child(labels).into_any_element()
     }
 
@@ -986,9 +986,7 @@ impl DarkroomView {
     }
 
     fn group(title: &str, colors: Colors) -> gpui_kit::Div {
-        div().flex().flex_col().gap(px(2.)).pb(px(10.)).child(
-            div().text_size(TEXT_META).font_weight(FontWeight::SEMIBOLD).text_color(colors.dim).pb(px(4.)).child(title.to_string()),
-        )
+        div().flex().flex_col().gap(px(2.)).pb(px(10.)).child(crate::shell::style::heading(title.to_string(), colors).pb(px(4.)))
     }
 
     fn render_rail(&self, d: &Darkroom, colors: Colors, cx: &Context<Self>) -> AnyElement {

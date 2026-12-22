@@ -11,7 +11,7 @@
 //! its summary here (`tag_tree::merge_summary`, the Tag panel's wording) and clears the
 //! duplicate and unused lists, which it made stale ([`TagMaintenance::merged`]).
 
-use crate::shell::style::{TEXT_META};
+use crate::shell::style::TEXT_META;
 use super::{heading, section, status, thousands, Ctx};
 use crate::shell::style::Colors;
 use crate::storage::{ui, Runner};

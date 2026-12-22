@@ -25,7 +25,7 @@
 //! on the inspector's tags tab; their actions are More ⋯ → Modules, their publish targets the
 //! Publish dialog, their settings panels a Preferences tab each (`crate::preferences`).
 
-use crate::shell::style::{TEXT_BODY};
+use crate::shell::style::TEXT_BODY;
 use crate::keymap::{contexts, ReloadTheme};
 use crate::image_store::{ClaimId, ImageStore};
 use crate::inspector::PhotoInspector;

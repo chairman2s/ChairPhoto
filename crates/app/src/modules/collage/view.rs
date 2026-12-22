@@ -16,7 +16,7 @@
 //! catalog the selection was read from; a newer call of the same kind drops the older one's
 //! answer. `catalog:switched` closes the dialog.
 
-use crate::shell::style::{RADIUS_CONTROL};
+use crate::shell::style::RADIUS_CONTROL;
 use super::CollageBackend;
 use crate::image_store::ImageState;
 use crate::modules::dialog::{self, DialogHost, Picked, SelectionSnapshot, NO_ROWS};

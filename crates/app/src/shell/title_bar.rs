@@ -278,7 +278,7 @@ fn more_menu_tail(menu: PopupMenu, debt: &str, pending: &str, left_on: bool, rig
     menu.item(badge_item("Identity debt", debt.to_string(), Box::new(OpenIdentityDebt), colors))
         .item(badge_item("Back-up queue", pending.to_string(), Box::new(Reconcile), colors))
         .separator()
-        .label("VIEW")
+        .label("View")
         .menu_with_check("Tags & collections panel", left_on, Box::new(ToggleLeftPanel))
         .menu_with_check("Inspector", right_on, Box::new(ToggleRightPanel))
         .separator()

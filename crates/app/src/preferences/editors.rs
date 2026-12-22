@@ -15,7 +15,7 @@
 //!
 //! [`AppModel::editors_changed`]: crate::model::AppModel::editors_changed
 
-use crate::shell::style::{TEXT_BODY};
+use crate::shell::style::TEXT_BODY;
 use super::{section, status, Ctx, Scope};
 use crate::shell::style::Colors;
 use crate::storage::ui;

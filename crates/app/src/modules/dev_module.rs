@@ -6,7 +6,7 @@
 //! Each view is a line of text whose element id is `dev-<where>`, and every panel shows how
 //! many core events the module has seen, so a glance at any slot shows the event delivery.
 
-use crate::shell::style::{TEXT_META};
+use crate::shell::style::TEXT_META;
 use super::{
     view, ActionKind, Contributions, MainView, Module, ModuleAction, ModuleHost, ModuleInstance, ModuleMeta, Panel,
     PanelSlot, PublishTarget, SettingsPanel,

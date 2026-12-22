@@ -5,7 +5,7 @@
 //! (Load default / Reset to default) and "Save AI settings". Nothing is stored until Save; the
 //! engine chosen here is the per-provider opt-in [`AiState::may_send`] checks.
 
-use crate::shell::style::{TEXT_BODY};
+use crate::shell::style::TEXT_BODY;
 use super::logic::{self, api_key_key, curated_models, is_cloud, model_options, provider_fields, provider_short, DEFAULTS};
 use super::state::AiState;
 use crate::shell::style::Colors;

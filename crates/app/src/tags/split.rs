@@ -5,7 +5,7 @@
 //! (`tag_tree::split_summary`). Photos in the selection that never carried the tag are
 //! counted, not tagged.
 
-use crate::shell::style::{TEXT_BODY};
+use crate::shell::style::TEXT_BODY;
 use super::state::{bind_dialog, run_as, CatalogGuard, TagsState};
 use crate::shell::style::Colors;
 use crate::storage::{ui, CloseDialog};

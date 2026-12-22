@@ -10,7 +10,7 @@
 //! Both reverse-geocoding actions are user-initiated, as in React; that click is their
 //! network opt-in (#118 left Nominatim's prompt undecided).
 
-use crate::shell::style::{TEXT_BODY};
+use crate::shell::style::TEXT_BODY;
 use super::state::MapState;
 use crate::shell::style::Colors;
 use crate::shell::ShellState;

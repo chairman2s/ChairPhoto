@@ -237,7 +237,7 @@ impl RootView {
                         handle.update(cx, |s, cx| s.update_scope(cx, |l| f(l)))
                     }
                 };
-                let mut menu = menu.min_w(px(200.)).label("FACETS");
+                let mut menu = menu.min_w(px(200.)).label("Facets");
                 for facet in &lists.facets {
                     let key = facet.key.clone();
                     menu = menu.item(
@@ -258,7 +258,7 @@ impl RootView {
                         value_submenu(sub, "Any lens", &lenses, h2.clone(), |l, v| l.set_lens(v))
                     })
                     .separator()
-                    .label("STORAGE");
+                    .label("Storage");
                 for (tier, label) in STORAGE_MENU {
                     menu = menu.item(
                         PopupMenuItem::new(label)
@@ -266,7 +266,7 @@ impl RootView {
                             .on_click(set(Box::new(move |l| l.set_storage_tier(tier)))),
                     );
                 }
-                menu = menu.separator().label("SORT");
+                menu = menu.separator().label("Sort");
                 for (sort, label) in SORTS {
                     menu = menu.item(
                         PopupMenuItem::new(label)

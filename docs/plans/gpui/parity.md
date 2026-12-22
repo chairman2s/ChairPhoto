@@ -135,7 +135,7 @@ section.
 |---|---|---|---|---|
 | `src/App.tsx` | Shell | #105, #106, #109, #114, #158–#160 | `view.rs` | built |
 | `src/main.tsx` | Shell | #99, #110 | `assets.rs` | built |
-| `src/components/Splash.tsx` | Shell | #160 | `shell/splash.rs` | built |
+| `src/components/Splash.tsx` | Shell | #160 | `shell/splash.rs` | checked |
 | `src/components/shell/TitleBar.tsx` | Shell | #105, #114, #148 | `shell/title_bar.rs` | checked |
 | `src/components/shell/Menu.tsx` | Shell | #105 | `shell/title_bar.rs` | checked |
 | `src/components/shell/CommandPill.tsx` | Shell | #105 | `shell/command_pill.rs` | checked |
@@ -144,13 +144,13 @@ section.
 | `src/components/shell/IconRail.tsx` | Shell | #105, #111, #122 | `shell/sidebar.rs` | checked |
 | `src/components/shell/Inspector.tsx` | Shell | #105, #107 | `shell/inspector.rs` | checked |
 | `src/components/shell/index.ts` | Shell | — | — | dropped |
-| `src/components/shell/railOrder.ts` | Shell | #105 | `shell/sidebar.rs` | built |
+| `src/components/shell/railOrder.ts` | Shell | #105 | `shell/sidebar.rs` | checked |
 | `src/components/shell/useNarrow.ts` | Shell | #105 | `shell/state.rs` | built |
 | `src/modules/shellTarget.ts` | Shell | #109, #110 | `shell/state.rs` | built |
 | `src/modules/shellTiming.ts` | Shell | #102, #159 | `crates/model/src/shell_timing.rs` | built |
 | `src/modules/labels.ts` | Shell | #105 | `shell/style.rs` | checked |
-| `src/theme/tokens.ts` | Shell | #99, #102 | `crates/model/src/theme/tokens.rs` | built |
-| `src/theme/standard.ts` | Shell | #99, #102 | `crates/model/src/theme/standard.rs` | built |
+| `src/theme/tokens.ts` | Shell | #99, #102 | `crates/model/src/theme/tokens.rs` | checked |
+| `src/theme/standard.ts` | Shell | #99, #102 | `crates/model/src/theme/standard.rs` | checked |
 | `src/theme/omarchy.ts` | Shell | #99, #102 | `crates/model/src/theme/omarchy.rs` | built |
 | `src/theme/controller.ts` | Shell | #99, #113 | `theme/mod.rs` | built |
 | `src/theme/prefs.ts` | Shell | #113 | `machine_prefs.rs` | built |
@@ -172,16 +172,16 @@ section.
 | `src/components/PublishDialog.tsx` | Inspector and tags | #122, #123 | `modules/panel.rs` | checked |
 | `src/components/TagPanel.tsx` | Inspector and tags | #107 | `tags/panel.rs` | built |
 | `src/components/TagEditor.tsx` | Inspector and tags | #107 | `tags/editor.rs` | checked |
-| `src/components/TagCreateModal.tsx` | Inspector and tags | #107 | `tags/create.rs` | built |
+| `src/components/TagCreateModal.tsx` | Inspector and tags | #107 | `tags/create.rs` | checked |
 | `src/components/TagMergeModal.tsx` | Inspector and tags | #107, #161 | `tags/merge.rs` | checked |
 | `src/components/TagSplitModal.tsx` | Inspector and tags | #107 | `tags/split.rs` | checked |
 | `src/components/TagGroupsManager.tsx` | Inspector and tags | #107 | `tags/groups.rs` | checked |
-| `src/modules/tagPaste.ts` | Inspector and tags | #102 | `crates/model/src/tag_paste.rs` | built |
+| `src/modules/tagPaste.ts` | Inspector and tags | #102 | `crates/model/src/tag_paste.rs` | checked |
 | `src/components/ZoomableImage.tsx` | Loupe and cull | #109, #158 | `loupe/zoom.rs` | built |
 | `src/components/PreviewImage.tsx` | Loupe and cull | #109 | `loupe/cull.rs` | checked |
 | `src/components/CompareView.tsx` | Loupe and cull | #109 | `loupe/compare_view.rs` | checked |
 | `src/components/CullSession.tsx` | Loupe and cull | #109 | `loupe/cull.rs` | checked |
-| `src/modules/compareDuel.ts` | Loupe and cull | #102 | `crates/model/src/compare_duel.rs` | built |
+| `src/modules/compareDuel.ts` | Loupe and cull | #102 | `crates/model/src/compare_duel.rs` | checked |
 | `src/LoupeWindow.tsx` | Loupe and cull | #110 | `loupe/window.rs` | built |
 | `src/components/LoupeCardView.tsx` | Loupe and cull | #110 | `loupe/card.rs` | built |
 | `src/modules/loupe.ts` | Loupe and cull | #110 | `loupe/window.rs` | built |
@@ -203,7 +203,7 @@ section.
 | `src/components/darkroom/kelvin.ts` | Darkroom | #103 | `chairphoto_model::darkroom::kelvin` | built |
 | `src/components/darkroom/spreads.ts` | Darkroom | #103 | `chairphoto_model::darkroom::spreads` | built |
 | `src/components/darkroom/stageJson.ts` | Darkroom | #103 | `chairphoto_model::darkroom::stage_json::stage_json_for` | built |
-| `src/components/darkroom/renderTiming.ts` | Darkroom | #111 | `chairphoto_model::darkroom::render_timing` | built |
+| `src/components/darkroom/renderTiming.ts` | Darkroom | #111 | `chairphoto_model::darkroom::render_timing` | checked |
 | `src/modules/editing.ts` | Darkroom | #103, #111, #112 | `chairphoto_model::editing` | built |
 | `src/modules/presets.ts` | Darkroom | #103, #112 | `chairphoto_model::presets` | built |
 | `src/components/Preferences.tsx` | Preferences | #113, #161 | `preferences/` | checked |
@@ -227,9 +227,9 @@ section.
 | `src/modules/plugins/collageTemplates.ts` | Bundled modules | #125 | `chairphoto_model::collage` | built |
 | `src/modules/plugins/slideshow.tsx` | Bundled modules | #125 | `modules/slideshow/mod.rs` | checked |
 | `src/modules/plugins/SlideshowDialog.tsx` | Bundled modules | #125 | `modules/slideshow/view.rs` | checked |
-| `src/modules/plugins/localsend.tsx` | Bundled modules | #123 | `modules/localsend/mod.rs` | built |
+| `src/modules/plugins/localsend.tsx` | Bundled modules | #123 | `modules/localsend/mod.rs` | checked |
 | `src/modules/plugins/SendToDevicePanel.tsx` | Bundled modules | #123 | `modules/localsend/send.rs` | built |
-| `src/modules/plugins/snapchat.tsx` | Bundled modules | #123 | `modules/localsend/mod.rs` | built |
+| `src/modules/plugins/snapchat.tsx` | Bundled modules | #123 | `modules/localsend/mod.rs` | checked |
 | `src/modules/plugins/obsidian.tsx` | Bundled modules | #128 | `modules/obsidian/` | built |
 | `src/modules/plugins/publishing.tsx` | Bundled modules | #123, #124 | `modules/publishing/` | built |
 | `src/modules/plugins/flickr.tsx` | Bundled modules | #124 | `modules/flickr/` | built |
@@ -240,11 +240,11 @@ section.
 | `src/modules/plugins/smartTagging.tsx` | Bundled modules | #126 | `modules/smart_tagging/` | built |
 | `src/modules/plugins/statistics.tsx` | Bundled modules | #127 | `modules/statistics/` | checked |
 | `src/modules/plugins/tagGraph.tsx` | Bundled modules | #110, #121 | `modules/tag_graph/` | checked |
-| `src/modules/plugins/tagGraphBundle.ts` | Bundled modules | #121 | `chairphoto_model::tag_graph::bundle` | built |
+| `src/modules/plugins/tagGraphBundle.ts` | Bundled modules | #121 | `chairphoto_model::tag_graph::bundle` | checked |
 | `src/modules/api.ts` | Module infrastructure and core API | #99, #104 | — | dropped |
 | `src/modules/host.ts` | Module infrastructure and core API | #104, #122 | `modules/mod.rs` | built |
 | `src/modules/registry.ts` | Module infrastructure and core API | #104, #122 | `modules/mod.rs` | built |
-| `src/modules/ownedEvents.ts` | Module infrastructure and core API | #99 | `events.rs` | built |
+| `src/modules/ownedEvents.ts` | Module infrastructure and core API | #99 | `events.rs` | checked |
 | `src/modules/ModuleContent.tsx` | Module infrastructure and core API | #104 | — | dropped |
 | `src/modules/bundled.ts` | Module infrastructure and core API | #122 | `modules/mod.rs` | built |
 
@@ -429,7 +429,7 @@ Shows "Ready", then fades out over 450 ms.
 
 **Port ticket:** App crate (boot)
 
-**Status:** built, awaiting the visual check (#160: `crates/app/src/shell/splash.rs`, driven
+**Status:** built (#160: `crates/app/src/shell/splash.rs`, driven
 by `AppModel`'s boot): logo, name, stepped bar over the four stages (Opening catalog… →
 Updating auto-tags… → Starting modules… on the first catalog read → Loading photos… until
 the Library's first rows), "Ready", a 450 ms fade;
@@ -2781,7 +2781,7 @@ Publish target "Device (LocalSend)" = SendToDevicePanel, records no publication.
 **Port ticket:** Per-module ports (localsend + SendToDevice)
 
 **Status:** built (#123: `crates/app/src/modules/localsend/mod.rs`, publish target "Device
-(LocalSend)"), awaiting the visual check
+(LocalSend)")
 Visual check 2026-10-03 (#163): only the publish target chip "Device (LocalSend)" was seen;
 the form was not opened, since showing it starts LAN discovery.
 Re-check 2026-10-03 (`wf/visual-recheck`): same; the form was again not opened, because
@@ -2835,7 +2835,7 @@ record_publication
 **Port ticket:** Per-module ports (snapchat)
 
 **Status:** built (#123: `crates/app/src/modules/localsend/mod.rs` `SnapchatModule`, 9:16 ±3
-% preflight in `chairphoto_model::publishing`), awaiting the visual check.
+% preflight in `chairphoto_model::publishing`).
 Difference: records a publication only for photos that reached the device (React recorded
 every selected one).
 Visual check 2026-10-03 (#163): only the publish target chip and "Requires: LocalSend" were
@@ -3550,23 +3550,26 @@ No row has been checked in the running app yet. The resolution comments on #99, 
 #119, #121–#130 and #134 record the visual check as not run (or say nothing of one), so no
 row is `ported`.
 
-### Counts now (2026-10-30)
+### Counts now (2026-12-22)
 
-Tallied from the [inventory](#inventory) status column at `feature/gpui` `31d8650a`, not
-from the audit.
+Tallied from the [inventory](#inventory) status column at `feature/gpui` `647d7d9a`, not
+from the audit. Since 2026-10-30, twelve rows moved from built to checked: eight whose
+sections already recorded a complete check (railOrder, tokens, standard, Splash,
+TagCreateModal, tagGraphBundle, localsend, snapchat), and four with no UI of their own
+(tagPaste, compareDuel, renderTiming, ownedEvents).
 
 | Status | Rows |
 |---|---|
-| built, awaiting the visual check | 57 |
-| checked (ported) | 50 |
+| built, awaiting the visual check | 45 |
+| checked (ported) | 62 |
 | dropped | 7 |
 | partial | 0 |
 | to port | 0 |
 | **Total** | **114** |
 
-Per area (built / checked / dropped): Shell 12/8/3; Library 4/3/0; Inspector and tags 4/10/0;
-Loupe and cull 5/3/0; Darkroom 12/8/1; Preferences 0/3/0; Storage and import 2/5/0; Albums
-and export 0/4/0; Bundled modules 14/6/1; Module infrastructure and core API 4/0/2.
+Per area (built / checked / dropped): Shell 8/12/3; Library 4/3/0; Inspector and tags 2/12/0;
+Loupe and cull 4/4/0; Darkroom 11/9/1; Preferences 0/3/0; Storage and import 2/5/0; Albums
+and export 0/4/0; Bundled modules 11/9/1; Module infrastructure and core API 3/1/2.
 
 ### Counts at the audit (2026-10-03)
 

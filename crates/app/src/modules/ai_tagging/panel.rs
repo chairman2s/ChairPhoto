@@ -6,6 +6,7 @@
 //! directly), and the follow-up question (Enter asks). Every run and write is
 //! [`AiState`]'s.
 
+use crate::shell::style::{RADIUS_PANEL, TEXT_BODY, TEXT_META};
 use super::logic::{self, group_suggestions, is_tap, model_options, provider_short, region_between};
 use super::state::{AiState, PhotoView};
 use crate::image_store::{ClaimId, ImageState, ImageStore};
@@ -260,7 +261,7 @@ impl AiPanel {
                 .p(px(8.))
                 .border_1()
                 .border_color(colors.accent)
-                .rounded(px(6.))
+                .rounded(RADIUS_PANEL)
                 .child(div().font_weight(FontWeight::SEMIBOLD).text_color(colors.txt).child(format!(
                     "Send {} photos to cloud AI?",
                     c.representatives
@@ -325,8 +326,8 @@ impl AiPanel {
                 ui::row()
                     .gap(px(6.))
                     .child(div().text_color(colors.txt).child(s.path.clone()))
-                    .when(s.is_new, |d| d.child(div().text_size(px(10.)).text_color(colors.accent).child("new")))
-                    .child(div().text_size(px(11.)).text_color(colors.dim).child(conf)),
+                    .when(s.is_new, |d| d.child(div().text_size(TEXT_META).text_color(colors.accent).child("new")))
+                    .child(div().text_size(TEXT_META).text_color(colors.dim).child(conf)),
             )
             .when(!s.reason.is_empty(), |d| d.child(ui::sub(s.reason.clone(), colors)))
             .when(s.is_new && !s.description.is_empty(), |d| d.child(ui::sub(format!("\u{201c}{}\u{201d}", s.description), colors)))
@@ -390,7 +391,7 @@ impl Render for AiPanel {
             }));
         }
 
-        let mut body = div().id("ai-panel").flex().flex_col().gap(px(8.)).text_size(px(12.)).child(self.pickers(colors, cx)).child(actions);
+        let mut body = div().id("ai-panel").flex().flex_col().gap(px(8.)).text_size(TEXT_BODY).child(self.pickers(colors, cx)).child(actions);
         if region_mode {
             body = body.child(self.render_region(colors, cx));
         }

@@ -12,6 +12,7 @@
 //! and Remove all go through `with_catalog_as`, so one queued before a switch and run after
 //! it fails closed with `CATALOG_CHANGED` rather than landing in the catalog open by then.
 
+use crate::shell::style::{TEXT_BODY, TEXT_META};
 use super::ui;
 use super::{CloseDialog, Runner};
 use crate::preferences::Scope;
@@ -189,12 +190,12 @@ impl Render for VolumesPanel {
                         .min_w_0()
                         .child(
                             ui::row()
-                                .child(div().text_size(px(12.5)).text_color(colors.txt).child(v.name.clone()))
-                                .child(div().text_size(px(10.5)).text_color(colors.mute).child(kind))
+                                .child(div().text_size(TEXT_BODY).text_color(colors.txt).child(v.name.clone()))
+                                .child(div().text_size(TEXT_META).text_color(colors.mute).child(kind))
                                 .child(
                                     div()
                                         .id(SharedString::from(format!("volume-state-{i}")))
-                                        .text_size(px(10.5))
+                                        .text_size(TEXT_META)
                                         .text_color(if v.reachable { colors.ok } else { colors.mute })
                                         .child(if v.reachable { "reachable" } else { "offline" })
                                         .test_support(),

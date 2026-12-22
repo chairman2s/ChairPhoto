@@ -14,10 +14,10 @@
 //! modules' sidebar panels ([`crate::modules::PanelSlot::Sidebar`]); it is empty while no
 //! module contributes one.
 
+use crate::shell::style::{grouped, Colors, RADIUS_CONTROL, RADIUS_PANEL, TEXT_BODY, TEXT_META};
 use crate::shell::actions::*;
 use crate::shell::state::{Section, ShellState, Surface};
 use crate::modules::MainView;
-use crate::shell::style::{grouped, Colors};
 use crate::view::RootView;
 use gpui_kit::component::{Icon, IconName};
 use gpui_kit::prelude::*;
@@ -59,7 +59,7 @@ impl RootView {
                 .items_center()
                 .justify_center()
                 .size(px(34.))
-                .rounded(px(9.))
+                .rounded(RADIUS_PANEL)
                 .child(icon.size(px(17.)))
                 .when(on, |b| {
                     b.bg(colors.sel).text_color(colors.accent).child(
@@ -90,7 +90,7 @@ impl RootView {
                     .items_center()
                     .justify_center()
                     .size(px(34.))
-                    .rounded(px(9.))
+                    .rounded(RADIUS_PANEL)
                     .cursor_pointer()
                     .child(icon.size(px(17.)))
                     .when(on, |b| {
@@ -174,7 +174,7 @@ impl RootView {
                 .h(px(28.))
                 .px(px(14.))
                 .mt(px(4.))
-                .child(div().flex_none().text_size(px(10.)).text_color(colors.mute).child(label))
+                .child(crate::shell::style::heading(label, colors).flex_none())
                 .child(div().flex_1().h(px(1.)).bg(colors.line))
         };
 
@@ -187,14 +187,14 @@ impl RootView {
             .overflow_y_scroll()
             .track_scroll(&self.tag_panel.read(cx).scroll)
             .bg(colors.panel)
-            .text_size(px(12.5))
-            .child(header("library"))
+            .text_size(TEXT_BODY)
+            .child(header("Library"))
             .child(
                 row("browser-all")
                     .when(all_on, |r| {
                         r.text_color(colors.txt).child(
                             // `.brow-li.on::before`: the accent tick.
-                            div().w(px(2.)).h(px(13.)).ml(px(-10.)).mr(px(8.)).rounded(px(1.)).bg(colors.accent),
+                            div().w(px(2.)).h(px(13.)).ml(px(-10.)).mr(px(8.)).rounded(RADIUS_CONTROL).bg(colors.accent),
                         )
                     })
                     .child("All photos")
@@ -205,7 +205,7 @@ impl RootView {
                 row("browser-trash")
                     .child("Trash")
                     .when_some(shell.counts.trash, |r, n| {
-                        r.child(div().ml_auto().text_size(px(10.5)).text_color(colors.mute).child(grouped(n)))
+                        r.child(div().ml_auto().text_size(TEXT_META).text_color(colors.mute).child(grouped(n)))
                     })
                     .on_click(|_, window, cx| window.dispatch_action(Box::new(OpenTrash), cx))
                     .test_support(),
@@ -224,8 +224,8 @@ impl RootView {
                     .px(px(14.))
                     .mt(px(4.))
                     .cursor_pointer()
-                    .child(div().flex_none().w(px(9.)).text_size(px(9.)).text_color(colors.mute).child(if open { "▾" } else { "▸" }))
-                    .child(div().flex_none().text_size(px(10.)).text_color(colors.mute).child(section.label()))
+                    .child(div().flex_none().w(px(11.)).text_size(TEXT_META).text_color(colors.mute).child(if open { "▾" } else { "▸" }))
+                    .child(crate::shell::style::heading(section.title(), colors).flex_none())
                     .child(div().flex_1().h(px(1.)).bg(colors.line))
                     .on_click(cx.listener(move |this, _, _, cx| this.shell.update(cx, |s, cx| s.toggle_section(section, cx))))
                     .test_support(),

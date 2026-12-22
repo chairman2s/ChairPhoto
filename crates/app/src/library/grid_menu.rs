@@ -21,6 +21,7 @@
 //! The grid only gathers and sends: the commands run in the root view
 //! ([`crate::library::photo_actions`]), which the loupe's unavailable state shares.
 
+use crate::shell::style::{RADIUS_PANEL, TEXT_BODY, TEXT_META};
 use super::grid::LibraryView;
 use crate::shell::state::StageView;
 use crate::shell::style::Colors;
@@ -149,7 +150,7 @@ impl LibraryView {
                 .items_center()
                 .h(px(28.))
                 .px(px(12.))
-                .text_size(px(12.5))
+                .text_size(TEXT_BODY)
                 .text_color(if danger { colors.danger } else { colors.txt })
                 .child(label)
                 .when(enabled, |d| d.cursor_pointer().hover(|s| s.bg(colors.sel)))
@@ -172,7 +173,7 @@ impl LibraryView {
             .bg(colors.elev)
             .border_1()
             .border_color(colors.border)
-            .rounded(px(8.))
+            .rounded(RADIUS_PANEL)
             .shadow_lg()
             .on_mouse_down_out(cx.listener(|this, _, _, cx| this.close_menu(cx)))
             .child(
@@ -187,7 +188,7 @@ impl LibraryView {
                     .border_color(colors.border)
                     .child(
                         div()
-                            .text_size(px(12.))
+                            .text_size(TEXT_BODY)
                             .text_color(colors.txt)
                             .whitespace_nowrap()
                             .overflow_hidden()
@@ -198,7 +199,7 @@ impl LibraryView {
                         d.child(
                             div()
                                 .id("grid-menu-status")
-                                .text_size(px(11.))
+                                .text_size(TEXT_META)
                                 .text_color(colors.mute)
                                 .child(storage_label(status))
                                 .aria_label(storage_label(status))

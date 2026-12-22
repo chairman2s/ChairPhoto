@@ -10,6 +10,7 @@
 //! last run's result and its error — and, like React's shared job phase, neither job can be
 //! started while the other runs.
 
+use crate::shell::style::{RADIUS_CONTROL, RADIUS_PANEL, TEXT_BODY};
 use super::logic::{index_progress_line, match_progress_line, root_suggestions, step_highlight};
 use super::state::{FacesState, IndexPhase, MatchPhase, DEFAULT_THRESHOLD};
 use crate::shell::style::Colors;
@@ -270,9 +271,9 @@ impl FacesSettings {
                             div()
                                 .h(px(4.))
                                 .w_full()
-                                .rounded(px(2.))
+                                .rounded(RADIUS_CONTROL)
                                 .bg(colors.txt.opacity(0.12))
-                                .child(div().h_full().rounded(px(2.)).bg(colors.accent).w(relative(p as f32 / 100.))),
+                                .child(div().h_full().rounded(RADIUS_CONTROL).bg(colors.accent).w(relative(p as f32 / 100.))),
                         )
                     })
             })
@@ -330,9 +331,9 @@ impl FacesSettings {
                             div()
                                 .h(px(4.))
                                 .w_full()
-                                .rounded(px(2.))
+                                .rounded(RADIUS_CONTROL)
                                 .bg(colors.txt.opacity(0.12))
-                                .child(div().h_full().rounded(px(2.)).bg(colors.accent).w(relative(p as f32 / 100.))),
+                                .child(div().h_full().rounded(RADIUS_CONTROL).bg(colors.accent).w(relative(p as f32 / 100.))),
                         )
                     })
             })
@@ -367,7 +368,7 @@ impl Render for FacesSettings {
                 .flex_col()
                 .border_1()
                 .border_color(colors.border)
-                .rounded(px(6.))
+                .rounded(RADIUS_PANEL)
                 .bg(colors.panel);
             for (i, path) in suggestions.into_iter().enumerate() {
                 let p = path.clone();
@@ -396,7 +397,7 @@ impl Render for FacesSettings {
         let saved = self.edited_at.is_some_and(|at| saves >= at);
         ui::body()
             .id("faces-settings")
-            .text_size(px(12.))
+            .text_size(TEXT_BODY)
             .child(div().font_weight(FontWeight::SEMIBOLD).text_color(colors.txt).child("Faces"))
             .child(self.render_models(colors, cx))
             .child(self.render_inference(colors, cx))

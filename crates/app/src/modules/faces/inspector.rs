@@ -5,6 +5,7 @@
 //! – ignore and 🗑 delete (drawn boxes only). Every write is [`FacesState`]'s, bound to the
 //! catalog the faces were read from.
 
+use crate::shell::style::{TEXT_BODY, TEXT_META};
 use super::logic::state_color;
 use super::picker::{PersonPicker, PickerEvent};
 use super::state::{FacesState, PhotoView};
@@ -120,7 +121,7 @@ impl FacesInspector {
             }));
         }
         if state == "confirmed" {
-            actions = actions.child(div().text_size(px(11.)).text_color(colors.ok).child("confirmed"));
+            actions = actions.child(div().text_size(TEXT_META).text_color(colors.ok).child("confirmed"));
         }
         let name = face.person_name.clone().unwrap_or_else(|| "Unknown".into());
         let conf = suggested.then_some(face.match_confidence).flatten().map(|c| format!("{}%", (c * 100.).round() as i32));
@@ -129,7 +130,7 @@ impl FacesInspector {
             .flex()
             .gap(px(8.))
             .py(px(4.))
-            .child(div().w(px(22.)).text_size(px(11.)).text_color(colors.mute).child(format!("#{}", index + 1)))
+            .child(div().w(px(22.)).text_size(TEXT_META).text_color(colors.mute).child(format!("#{}", index + 1)))
             .child(
                 div()
                     .flex()
@@ -148,8 +149,8 @@ impl FacesInspector {
                                     .aria_label(name)
                                     .test_support(),
                             )
-                            .children(conf.map(|c| div().text_size(px(11.)).text_color(colors.dim).child(c)))
-                            .child(div().text_size(px(11.)).text_color(colors.mute).child(face.state.clone())),
+                            .children(conf.map(|c| div().text_size(TEXT_META).text_color(colors.dim).child(c)))
+                            .child(div().text_size(TEXT_META).text_color(colors.mute).child(face.state.clone())),
                     )
                     .child(actions)
                     .children(reassigning.map(|p| {
@@ -196,6 +197,6 @@ impl Render for FacesInspector {
         }
         let selected = state.selection_targets(cx).len();
         let rows: Vec<AnyElement> = faces.iter().enumerate().map(|(i, f)| self.row(i, f, selected, colors, cx)).collect();
-        div().id("faces-inspector").flex().flex_col().text_size(px(12.)).children(rows).test_support().into_any_element()
+        div().id("faces-inspector").flex().flex_col().text_size(TEXT_BODY).children(rows).test_support().into_any_element()
     }
 }

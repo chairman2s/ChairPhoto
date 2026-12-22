@@ -25,6 +25,7 @@
 //!
 //! Nothing here decodes: the image layer and the edit renders hand over ready textures.
 
+use crate::shell::style::{TEXT_BODY, TEXT_HEADING};
 use crate::image_store::{ClaimId, ImageState, ImageStore};
 use crate::shell::actions::{RelocatePhoto, RemoveFromCatalog, RetrieveFromNas};
 use crate::shell::style::Colors;
@@ -594,8 +595,8 @@ impl Render for ZoomImage {
                 .items_center()
                 .justify_center()
                 .gap(px(8.))
-                .child(div().text_size(px(15.)).text_color(colors.txt).child("This photo isn’t available right now"))
-                .child(div().text_size(px(12.)).text_color(colors.mute).child(
+                .child(div().text_size(TEXT_HEADING).text_color(colors.txt).child("This photo isn’t available right now"))
+                .child(div().text_size(TEXT_BODY).text_color(colors.mute).child(
                     "Its file couldn’t be loaded — it may be on the NAS (connect it), moved, or gone.",
                 ))
                 .when(self.unavailable_actions, |d| {
@@ -666,7 +667,7 @@ impl Render for ZoomImage {
                 .bg(colors.canvas.opacity(0.78))
                 .border_1()
                 .border_color(colors.border)
-                .text_size(px(11.5))
+                .text_size(TEXT_BODY)
                 .text_color(colors.txt)
                 .cursor_pointer()
                 .child(format!("Fit {}%", view.percent()))

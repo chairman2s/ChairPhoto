@@ -3,10 +3,10 @@
 //! markup and App.css's `.ins-*`, `.field*`, `.stars`, `.pick-seg`, `.label-swatches`,
 //! `.versions*` and `.published*` rules.
 
+use crate::shell::style::{dot_ring, COLOR_LABELS, Colors, RADIUS_CONTROL, RADIUS_PANEL, TEXT_BODY, TEXT_META, TEXT_TITLE};
 use super::*;
 use crate::image_store::ImageState;
 use crate::shell::actions::PublishSelection;
-use crate::shell::style::{dot_ring, Colors, COLOR_LABELS};
 use crate::storage::ui::{chip, clickable};
 use crate::loupe::zoom::fitted;
 use chairphoto_core::catalog::StorageStatus;
@@ -34,7 +34,7 @@ pub fn storage_meta(status: StorageStatus, colors: Colors) -> (&'static str, gpu
 
 /// `.ins-label`.
 fn label(text: &str, colors: Colors) -> Div {
-    div().text_size(px(10.)).font_weight(FontWeight::BOLD).text_color(colors.mute).child(text.to_uppercase())
+    crate::shell::style::heading(text.to_string(), colors)
 }
 
 /// `.ins-block`.
@@ -43,7 +43,7 @@ fn block() -> Div {
 }
 
 fn empty(text: impl Into<SharedString>, colors: Colors) -> Div {
-    div().text_size(px(11.)).text_color(colors.mute).child(text.into())
+    div().text_size(TEXT_META).text_color(colors.mute).child(text.into())
 }
 
 fn row() -> Div {
@@ -94,14 +94,14 @@ impl PhotoInspector {
             .gap(px(6.))
             .py(px(7.))
             .cursor_pointer()
-            .text_size(px(11.))
+            .text_size(TEXT_BODY)
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(colors.dim)
             .hover(|s| s.text_color(colors.txt))
-            .child(div().w(px(10.)).text_color(colors.mute).child(if open { "▾" } else { "▸" }))
+            .child(div().w(px(12.)).text_color(colors.mute).child(if open { "▾" } else { "▸" }))
             .child(div().flex_1().child(title.to_string()))
             .when(!open, |d| {
-                d.children(summary.map(|s| div().text_size(px(10.5)).font_weight(FontWeight::NORMAL).text_color(colors.mute).child(s)))
+                d.children(summary.map(|s| div().text_size(TEXT_META).font_weight(FontWeight::NORMAL).text_color(colors.mute).child(s)))
             })
             .on_click(move |e, w, cx| toggle(e, w, cx))
             .test_support();
@@ -126,7 +126,7 @@ impl PhotoInspector {
                 block().child(
                     div()
                         .id("inspector-exif")
-                        .text_size(px(11.))
+                        .text_size(TEXT_META)
                         .text_color(colors.dim)
                         .overflow_hidden()
                         .text_ellipsis()
@@ -145,7 +145,7 @@ impl PhotoInspector {
             stars = stars.child(
                 div()
                     .id(SharedString::from(format!("star-{n}")))
-                    .text_size(px(18.))
+                    .text_size(TEXT_TITLE)
                     .cursor_pointer()
                     .text_color(if on { colors.rating } else { colors.border })
                     .hover(|s| s.text_color(colors.rating))
@@ -172,7 +172,7 @@ impl PhotoInspector {
                     .py(px(4.))
                     .border_1()
                     .border_color(if on { tint } else { colors.border })
-                    .text_size(px(11.5))
+                    .text_size(TEXT_BODY)
                     .text_color(if on { tint } else { colors.dim })
                     .when(on, |d| d.bg(colors.elev))
                     .cursor_pointer()
@@ -272,7 +272,7 @@ impl PhotoInspector {
                         .items_center()
                         .gap(px(6.))
                         .p(px(3.))
-                        .rounded(px(6.))
+                        .rounded(RADIUS_PANEL)
                         .when(active, |d| d.bg(colors.sel))
                         .child(
                             div()
@@ -280,7 +280,7 @@ impl PhotoInspector {
                                 .size(px(32.))
                                 .flex_none()
                                 .overflow_hidden()
-                                .rounded(px(4.))
+                                .rounded(RADIUS_CONTROL)
                                 .child(thumb)
                                 .test_support(),
                         )
@@ -291,7 +291,7 @@ impl PhotoInspector {
                                 .overflow_hidden()
                                 .text_ellipsis()
                                 .whitespace_nowrap()
-                                .text_size(px(11.))
+                                .text_size(TEXT_META)
                                 .text_color(colors.dim)
                                 .child(name),
                         );
@@ -374,7 +374,7 @@ impl PhotoInspector {
                 }
                 if let Some(n) = note {
                     body = body.child(
-                        div().id("develop-note").text_size(px(10.5)).text_color(colors.mute).aria_label(n.clone()).child(n).test_support(),
+                        div().id("develop-note").text_size(TEXT_META).text_color(colors.mute).aria_label(n.clone()).child(n).test_support(),
                     );
                 }
                 body.into_any_element()
@@ -445,7 +445,7 @@ impl PhotoInspector {
                     _ => {}
                 }
                 let r = r.child(
-                    div().id("storage-msg").text_size(px(10.5)).text_color(colors.mute).aria_label(msg.clone()).child(msg).test_support(),
+                    div().id("storage-msg").text_size(TEXT_META).text_color(colors.mute).aria_label(msg.clone()).child(msg).test_support(),
                 );
                 match drift.as_ref().filter(|d| asking && d.needs_replace()) {
                     // The confirmation the replace needs (#257): which files, and that the copy
@@ -460,7 +460,7 @@ impl PhotoInspector {
                             .child(
                                 div()
                                     .id("storage-replace-question")
-                                    .text_size(px(10.5))
+                                    .text_size(TEXT_META)
                                     .aria_label(question.clone())
                                     .child(question)
                                     .test_support(),
@@ -485,7 +485,7 @@ impl PhotoInspector {
     }
 
     fn render_iptc(&self, colors: Colors, cx: &Context<Self>) -> AnyElement {
-        let field_label = |t: &str| div().text_size(px(10.5)).text_color(colors.mute).child(t.to_string());
+        let field_label = |t: &str| div().text_size(TEXT_META).text_color(colors.mute).child(t.to_string());
         let mut body = div()
             .flex()
             .flex_col()
@@ -502,7 +502,7 @@ impl PhotoInspector {
             row()
                 .mt(px(4.))
                 .child(self.chip("iptc-save", "Save IPTC", dirty, colors, cx, |t, _, cx| t.save_iptc(cx)))
-                .child(div().id("iptc-status").text_size(px(10.5)).text_color(colors.mute).aria_label(status.clone()).child(status).test_support()),
+                .child(div().id("iptc-status").text_size(TEXT_META).text_color(colors.mute).aria_label(status.clone()).child(status).test_support()),
         )
         .into_any_element()
     }
@@ -525,7 +525,7 @@ impl PhotoInspector {
                     .gap(px(6.))
                     .py(px(3.))
                     .cursor_pointer()
-                    .text_size(px(11.))
+                    .text_size(TEXT_META)
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(colors.dim)
                     .child(if open { "▾" } else { "▸" })
@@ -541,7 +541,7 @@ impl PhotoInspector {
                             .flex()
                             .gap(px(8.))
                             .pl(px(14.))
-                            .text_size(px(10.5))
+                            .text_size(TEXT_META)
                             .child(div().w(px(110.)).flex_none().overflow_hidden().text_ellipsis().text_color(colors.mute).child(e.key.clone()))
                             .child(div().flex_1().min_w_0().text_color(colors.dim).child(e.value.clone())),
                     );
@@ -565,14 +565,14 @@ impl PhotoInspector {
                 .gap(px(6.))
                 .px(px(8.))
                 .py(px(4.))
-                .rounded(px(6.))
+                .rounded(RADIUS_PANEL)
                 .when(on, |d| d.bg(colors.sel))
         };
         let original = Self::on(cx, |t, _, cx| t.select_version(None, cx));
         let mut list = div().flex().flex_col().gap(px(2.)).child(
             version_row("version-original".into(), active.is_none())
                 .cursor_pointer()
-                .text_size(px(12.))
+                .text_size(TEXT_BODY)
                 .text_color(colors.txt)
                 .child("Original")
                 .on_click(move |e, w, cx| original(e, w, cx))
@@ -605,7 +605,7 @@ impl PhotoInspector {
                             .flex_1()
                             .min_w_0()
                             .cursor_pointer()
-                            .text_size(px(12.))
+                            .text_size(TEXT_BODY)
                             .text_color(colors.txt)
                             .overflow_hidden()
                             .text_ellipsis()
@@ -673,9 +673,9 @@ impl PhotoInspector {
                     .gap(px(6.))
                     .px(px(8.))
                     .py(px(4.))
-                    .child(div().flex_1().text_size(px(12.)).text_color(colors.txt).child(line))
+                    .child(div().flex_1().text_size(TEXT_BODY).text_color(colors.txt).child(line))
                     .when(p.published_at != 0, |d| {
-                        d.child(div().text_size(px(10.5)).text_color(colors.mute).child(publication_date(p.published_at)))
+                        d.child(div().text_size(TEXT_META).text_color(colors.mute).child(publication_date(p.published_at)))
                     })
                     .child(self.chip(format!("publication-del-{id}"), "✕", true, colors, cx, move |t, _, cx| {
                         t.delete_publication(id, cx)
@@ -722,7 +722,7 @@ impl PhotoInspector {
         block()
             .child(label("Published to", colors))
             .child(list)
-            .child(div().mt(px(6.)).text_size(px(10.5)).text_color(colors.mute).child("Mark as published"))
+            .child(div().mt(px(6.)).text_size(TEXT_META).text_color(colors.mute).child("Mark as published"))
             .child(Input::new(&self.platform).small().id("publish-platform"))
             .child(suggestions)
             .child(

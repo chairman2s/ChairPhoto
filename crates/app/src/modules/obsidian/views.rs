@@ -9,6 +9,7 @@
 //!   (placeholder "ChairPhoto"), Save — refused with a reason when a value is not valid;
 //!   a save says "Obsidian settings saved" on the status line (React's toast).
 
+use crate::shell::style::TEXT_BODY;
 use super::state::{Kind, NoteView, ObsidianState};
 use crate::shell::style::Colors;
 use crate::storage::ui;
@@ -29,7 +30,7 @@ pub fn element_id(kind: Kind, what: &str) -> SharedString {
 fn note_block(state: &Entity<ObsidianState>, kind: Kind, colors: Colors, cx: &App) -> AnyElement {
     let s = state.read(cx);
     let slot = s.slot(kind);
-    let body = div().id(element_id(kind, "panel")).flex().flex_col().gap(px(6.)).text_size(px(12.));
+    let body = div().id(element_id(kind, "panel")).flex().flex_col().gap(px(6.)).text_size(TEXT_BODY);
     let linked = match &slot.view {
         NoteView::Ready(l) => l,
         NoteView::Failed(_, e) => {
@@ -191,7 +192,7 @@ impl Render for ObsidianSettings {
         }
         ui::body()
             .id("obsidian-settings")
-            .text_size(px(12.))
+            .text_size(TEXT_BODY)
             .child(div().font_weight(FontWeight::SEMIBOLD).text_color(colors.txt).child("Obsidian"))
             .child(ui::label("Vault name", colors))
             .child(Input::new(&self.vault))

@@ -23,6 +23,7 @@
 //!   root's tags; Enter saves, Esc cancels (taken before any binding while the field has
 //!   focus), a suggestion's click fills the field.
 
+use crate::shell::style::{RADIUS_PANEL, TEXT_BODY, TEXT_HEADING, TEXT_META};
 use super::logic::{avatar_placement, name_suggestions, reaches, rotate_box};
 use super::people::{NameTarget, People, Tab};
 use crate::image_store::{ClaimId, ImageState, ImageStore};
@@ -308,7 +309,7 @@ fn card(id: impl Into<SharedString>, label: impl Into<SharedString>, dashed: boo
         .pt(px(10.))
         .px(px(6.))
         .border_1()
-        .rounded(px(8.))
+        .rounded(RADIUS_PANEL)
         .border_color(if picked { colors.accent } else { colors.border })
         .when(dashed, |d| d.border_dashed())
         .when(picked, |d| d.bg(colors.sel))
@@ -318,7 +319,7 @@ fn card(id: impl Into<SharedString>, label: impl Into<SharedString>, dashed: boo
 }
 
 fn small(text: impl Into<SharedString>, colors: Colors) -> gpui_kit::Div {
-    div().text_size(px(11.)).text_color(colors.dim).text_center().child(text.into())
+    div().text_size(TEXT_META).text_color(colors.dim).text_center().child(text.into())
 }
 
 fn plural(n: impl Into<i64>, one: &str, many: &str) -> String {
@@ -345,7 +346,7 @@ impl PeopleView {
             .py(px(10.))
             .border_b_1()
             .border_color(colors.border)
-            .child(div().font_weight(FontWeight::SEMIBOLD).text_size(px(15.)).text_color(colors.txt).mr(px(8.)).child("People"))
+            .child(div().font_weight(FontWeight::SEMIBOLD).text_size(TEXT_HEADING).text_color(colors.txt).mr(px(8.)).child("People"))
             .child(tab("faces-tab-people", format!("People{}", n(counts.map(|c| c.0))), Tab::People))
             .child(tab("faces-tab-clusters", format!("Unnamed clusters{}", n(counts.map(|c| c.1))), Tab::Clusters))
             .child(tab("faces-tab-suggestions", format!("Review suggestions{}", n(counts.map(|c| c.2))), Tab::Suggestions))
@@ -459,7 +460,7 @@ impl PeopleView {
                     .py(px(8.))
                     .child(ui::label("Confidence threshold:", colors))
                     .child(div().w(px(140.)).child(Slider::new(&self.slider)))
-                    .child(div().id("faces-threshold").text_size(px(12.)).text_color(colors.dim).child(format!("{pct}%")).aria_label(format!("{pct}%")).test_support())
+                    .child(div().id("faces-threshold").text_size(TEXT_BODY).text_color(colors.dim).child(format!("{pct}%")).aria_label(format!("{pct}%")).test_support())
                     .child(ui::clickable(
                         ui::primary("faces-confirm-all", format!("Confirm all ≥{pct}% ({above})"), free && above > 0, colors),
                         free && above > 0,
@@ -517,7 +518,7 @@ impl PeopleView {
                 Some(
                     card(format!("faces-person-{tag}"), format!("Filter Library to {}", x.full_path), false, false, colors)
                         .child(avatar(x.avatar_photo_id, source, x.avatar_bbox, x.avatar_rotation, 72., colors))
-                        .child(div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(colors.txt).max_w(px(96.)).truncate().child(x.name.clone()))
+                        .child(div().text_size(TEXT_BODY).font_weight(FontWeight::SEMIBOLD).text_color(colors.txt).max_w(px(96.)).truncate().child(x.name.clone()))
                         .child(small(format!("{} · {}", plural(x.photo_count, "photo", "photos"), plural(x.face_count, "face", "faces")), colors))
                         .on_click(move |_, _, cx| people.update(cx, |p, cx| p.filter_by_person(tag, cx)))
                         .test_support()
@@ -534,7 +535,7 @@ impl PeopleView {
                     let people = people.clone();
                     div()
                         .id(SharedString::from(format!("faces-cluster-pick-{id}")))
-                        .text_size(px(10.5))
+                        .text_size(TEXT_META)
                         .text_color(if picked { colors.accent } else { colors.mute })
                         .child(if picked { "✓ Picked" } else { "Pick" })
                         .aria_label(if picked { "Picked" } else { "Pick" })
@@ -548,7 +549,7 @@ impl PeopleView {
                     let people = people.clone();
                     div()
                         .id(SharedString::from(format!("faces-cluster-faces-{id}")))
-                        .text_size(px(10.5))
+                        .text_size(TEXT_META)
                         .text_color(colors.mute)
                         .child("Faces…")
                         .on_click(move |_, _, cx| {
@@ -623,7 +624,7 @@ impl PeopleView {
                         .flex_col()
                         .flex_1()
                         .min_w_0()
-                        .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(colors.ok).truncate().child(e.person_full_path.clone()))
+                        .child(div().text_size(TEXT_BODY).font_weight(FontWeight::SEMIBOLD).text_color(colors.ok).truncate().child(e.person_full_path.clone()))
                         .child(small(format!("Confidence: {pct}%"), colors).text_left()),
                 )
                 .child(verdict(format!("faces-sugg-confirm-{face}"), "✓", colors.ok, Verdict::Confirm))
@@ -656,7 +657,7 @@ impl PeopleView {
             NameTarget::Clusters(_) => "Name this cluster".to_string(),
             NameTarget::Faces(_) => "Name the selected faces".to_string(),
         };
-        let mut list = div().flex().flex_col().border_1().border_color(colors.border).rounded(px(6.));
+        let mut list = div().flex().flex_col().border_1().border_color(colors.border).rounded(RADIUS_PANEL);
         for (i, path) in suggestions.iter().enumerate() {
             let path = path.clone();
             let fill = path.clone();
@@ -665,7 +666,7 @@ impl PeopleView {
                     .id(SharedString::from(format!("faces-name-suggestion-{i}")))
                     .px(px(10.))
                     .py(px(5.))
-                    .text_size(px(12.))
+                    .text_size(TEXT_BODY)
                     .text_color(colors.txt)
                     .cursor_pointer()
                     .hover(|s| s.bg(colors.sel))
@@ -688,9 +689,9 @@ impl PeopleView {
             .bg(colors.panel)
             .border_1()
             .border_color(colors.border)
-            .rounded(px(10.))
+            .rounded(RADIUS_PANEL)
             .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(div().font_weight(FontWeight::BOLD).text_size(px(15.)).text_color(colors.txt).child(title))
+            .child(div().font_weight(FontWeight::BOLD).text_size(TEXT_HEADING).text_color(colors.txt).child(title))
             .child(ui::sub(
                 format!(
                     "{} — type a person name to create or assign an existing tag{}.",

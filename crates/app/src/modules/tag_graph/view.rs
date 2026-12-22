@@ -30,6 +30,7 @@
 //! **Loads only while shown.** A catalog read marks the graph stale; the next render (which
 //! happens only while the view is on the stage) starts the reload.
 
+use crate::shell::style::{RADIUS_PANEL, TEXT_BODY, TEXT_HEADING, TEXT_META, TEXT_TITLE};
 use super::paint::{self, Frame, PaintCache, RasterShown};
 use super::raster::{region_for, rasterize, scale_for, strips_for, to_render_image, RasterJob, Region, SETTLE};
 use super::{Back, GraphSource};
@@ -661,12 +662,12 @@ impl TagGraphView {
             .border_color(colors.border)
             .bg(colors.canvas);
         if s.branch().is_some() {
-            let mut crumbs = div().flex().flex_row().flex_wrap().items_center().gap(px(2.)).text_size(px(12.)).child(
+            let mut crumbs = div().flex().flex_row().flex_wrap().items_center().gap(px(2.)).text_size(TEXT_BODY).child(
                 div()
                     .id("tg-crumb-all")
                     .px(px(6.))
                     .py(px(3.))
-                    .rounded(px(6.))
+                    .rounded(RADIUS_PANEL)
                     .cursor_pointer()
                     .text_color(colors.dim)
                     .hover(|d| d.bg(colors.panel))
@@ -686,7 +687,7 @@ impl TagGraphView {
                             .id(("tg-crumb", i))
                             .px(px(6.))
                             .py(px(3.))
-                            .rounded(px(6.))
+                            .rounded(RADIUS_PANEL)
                             .cursor_pointer()
                             .text_color(colors.dim)
                             .hover(|d| d.bg(colors.panel))
@@ -702,7 +703,7 @@ impl TagGraphView {
             col = col.child(crumbs);
         }
         let head = |t: SharedString| {
-            div().pt(px(8.)).text_size(px(10.)).font_weight(FontWeight::SEMIBOLD).text_color(colors.mute).child(t)
+            crate::shell::style::heading(t, colors).pt(px(8.))
         };
         let row = |id: SharedString, dot: gpui_kit::Hsla, square: bool, label: SharedString, count: String| {
             div()
@@ -713,17 +714,17 @@ impl TagGraphView {
                 .gap(px(8.))
                 .px(px(8.))
                 .py(px(6.))
-                .rounded(px(6.))
+                .rounded(RADIUS_PANEL)
                 .cursor_pointer()
-                .text_size(px(13.))
+                .text_size(TEXT_BODY)
                 .hover(|d| d.bg(colors.panel))
-                .child(div().size(px(if square { 10. } else { 8. })).rounded(px(if square { 2. } else { 99. })).bg(dot))
+                .child(div().size(px(if square { 10. } else { 8. })).when(square, |d| d.rounded(px(2.))).when(!square, |d| d.rounded_full()).bg(dot)) // a legend key: a square must not read as a dot
                 .child(div().flex_1().min_w_0().truncate().child(label))
-                .child(div().text_size(px(12.)).text_color(colors.mute).child(count))
+                .child(div().text_size(TEXT_BODY).text_color(colors.mute).child(count))
         };
         let (tags, cameras) = s.scoped().map(|sc| sc.kind_counts()).unwrap_or((0, 0));
         let vis = s.visible();
-        col = col.child(head("NODE TYPES".into())).child(
+        col = col.child(head("Node types".into())).child(
             row("tg-type-tags".into(), paint::rgb(PALETTE[0], 1.), false, "Tags".into(), tags.to_string())
                 .when(!vis.tags, |d| d.opacity(0.45))
                 .on_click(cx.listener(|this, _, _, cx| this.update_session(cx, |s| s.toggle_tags())))
@@ -736,7 +737,7 @@ impl TagGraphView {
                 .test_support(),
         );
         if let Some(sc) = s.scoped().filter(|sc| !sc.communities.is_empty()) {
-            col = col.child(head(s.communities_heading().to_uppercase().into()));
+            col = col.child(head(s.communities_heading().into()));
             for (i, (name, count)) in sc.communities.iter().enumerate() {
                 let on = s.active_community() == Some(name.as_str());
                 let name_click = name.clone();
@@ -757,7 +758,7 @@ impl TagGraphView {
                 );
             }
         }
-        col.child(head("LINK STRENGTH".into()))
+        col.child(head("Link strength".into()))
             .child(div().id("tg-threshold").px(px(4.)).child(Slider::new(&self.slider)).test_support())
             .child(
                 div()
@@ -765,7 +766,7 @@ impl TagGraphView {
                     .flex_row()
                     .justify_between()
                     .px(px(4.))
-                    .text_size(px(10.))
+                    .text_size(TEXT_META)
                     .text_color(colors.mute)
                     .child("Loose")
                     .child("Tight"),
@@ -790,9 +791,9 @@ impl TagGraphView {
             .id(id)
             .px(px(10.))
             .py(px(6.))
-            .rounded(px(6.))
+            .rounded(RADIUS_PANEL)
             .cursor_pointer()
-            .text_size(px(12.))
+            .text_size(TEXT_BODY)
             .text_center()
             .when(primary, |d| d.bg(colors.accent).text_color(colors.onaccent))
             .when(!primary, |d| d.border_1().border_color(colors.border).text_color(colors.txt).hover(|d| d.bg(colors.panel)))
@@ -814,7 +815,7 @@ impl TagGraphView {
             return col.into_any_element();
         };
         let chip = |t: String| {
-            div().px(px(8.)).py(px(3.)).rounded(px(99.)).bg(colors.panel).border_1().border_color(colors.border).text_size(px(11.)).child(t)
+            div().px(px(8.)).py(px(3.)).rounded_full().bg(colors.panel).border_1().border_color(colors.border).text_size(TEXT_META).child(t)
         };
         let stat = |n: i64, l: &'static str| {
             div()
@@ -823,10 +824,10 @@ impl TagGraphView {
                 .flex_col()
                 .items_center()
                 .py(px(10.))
-                .rounded(px(9.))
+                .rounded(RADIUS_PANEL)
                 .bg(colors.panel)
-                .child(div().text_size(px(20.)).font_weight(FontWeight::SEMIBOLD).child(n.to_string()))
-                .child(div().text_size(px(10.)).text_color(colors.mute).child(l))
+                .child(div().text_size(TEXT_TITLE).font_weight(FontWeight::SEMIBOLD).child(n.to_string()))
+                .child(div().text_size(TEXT_META).text_color(colors.mute).child(l))
         };
         let title = |color: gpui_kit::Hsla, t: String| {
             div()
@@ -834,8 +835,8 @@ impl TagGraphView {
                 .flex_row()
                 .items_center()
                 .gap(px(8.))
-                .child(div().size(px(8.)).rounded(px(99.)).bg(color))
-                .child(div().text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).child(t))
+                .child(div().size(px(8.)).rounded_full().bg(color))
+                .child(div().text_size(TEXT_HEADING).font_weight(FontWeight::SEMIBOLD).child(t))
         };
         let conn_chip = |i: usize, color: gpui_kit::Hsla, label: String, detail: String, target: NodeId, cx: &mut Context<Self>| {
             div()
@@ -846,14 +847,14 @@ impl TagGraphView {
                 .gap(px(6.))
                 .px(px(8.))
                 .py(px(4.))
-                .rounded(px(99.))
+                .rounded_full()
                 .bg(colors.panel)
                 .border_1()
                 .border_color(colors.border)
                 .hover(|d| d.border_color(colors.accent))
                 .cursor_pointer()
-                .text_size(px(12.))
-                .child(div().size(px(8.)).rounded(px(99.)).bg(color))
+                .text_size(TEXT_BODY)
+                .child(div().size(px(8.)).rounded_full().bg(color))
                 .child(label)
                 .child(div().text_color(colors.mute).child(detail))
                 .on_click(cx.listener(move |this, _, _, cx| this.update_session(cx, |s| s.select(Some(target)))))
@@ -886,7 +887,7 @@ impl TagGraphView {
                     let Some(m) = scoped.node(id) else { continue };
                     wrap = wrap.child(conn_chip(i, paint::rgb(scoped.node_color(id), 1.), m.label.clone(), w.to_string(), id, cx));
                 }
-                body = body.child(div().text_size(px(10.)).font_weight(FontWeight::SEMIBOLD).text_color(colors.mute).child("CONNECTED")).child(wrap);
+                body = body.child(crate::shell::style::heading("Connected", colors)).child(wrap);
             }
             if let (true, Some((_, ids)), Some(images)) = (is_tag, self.top_photos.clone(), self.images.clone()) {
                 if !ids.is_empty() {
@@ -901,7 +902,7 @@ impl TagGraphView {
                             .id(("tg-top-thumb", photo as u64))
                             .w(px(76.))
                             .h(px(76.))
-                            .rounded(px(6.))
+                            .rounded(RADIUS_PANEL)
                             .overflow_hidden()
                             .bg(colors.panel);
                         let cell = match state {
@@ -913,7 +914,7 @@ impl TagGraphView {
                         grid = grid.child(cell.test_support());
                     }
                     body = body
-                        .child(div().text_size(px(10.)).font_weight(FontWeight::SEMIBOLD).text_color(colors.mute).child("TOP PHOTOS"))
+                        .child(crate::shell::style::heading("Top photos", colors))
                         .child(grid.test_support());
                 }
             }
@@ -959,7 +960,7 @@ impl TagGraphView {
                 let Some(m) = scoped.node(*id) else { continue };
                 wrap = wrap.child(conn_chip(i, paint::rgb(scoped.node_color(*id), 1.), m.label.clone(), m.count.to_string(), *id, cx));
             }
-            body = body.child(div().text_size(px(10.)).font_weight(FontWeight::SEMIBOLD).text_color(colors.mute).child("TOP TAGS")).child(wrap);
+            body = body.child(crate::shell::style::heading("Top tags", colors)).child(wrap);
             if card.can_focus {
                 let path = card.path.clone();
                 actions = actions.child(
@@ -992,7 +993,7 @@ impl TagGraphView {
                         .items_center()
                         .justify_center()
                         .p(px(20.))
-                        .text_size(px(13.))
+                        .text_size(TEXT_BODY)
                         .text_color(colors.mute)
                         .text_center()
                         .child("Select a node, or a community on the left")
@@ -1034,14 +1035,14 @@ impl Render for TagGraphView {
                 .id(id)
                 .px(px(10.))
                 .py(px(4.))
-                .rounded(px(99.))
+                .rounded_full()
                 .cursor_pointer()
-                .text_size(px(13.))
+                .text_size(TEXT_BODY)
                 .hover(|d| d.bg(colors.txt.opacity(0.08)))
                 .child(label)
         };
         let legend_row = |c: u32, t: &'static str| {
-            div().flex().flex_row().items_center().gap(px(6.)).child(div().size(px(8.)).rounded(px(99.)).bg(paint::rgb(c, 1.))).child(t)
+            div().flex().flex_row().items_center().gap(px(6.)).child(div().size(px(8.)).rounded_full().bg(paint::rgb(c, 1.))).child(t)
         };
         let center = div()
             .id("tg-center")
@@ -1060,11 +1061,11 @@ impl Render for TagGraphView {
                     .left(px(12.))
                     .px(px(12.))
                     .py(px(8.))
-                    .rounded(px(6.))
+                    .rounded(RADIUS_PANEL)
                     .border_1()
                     .border_color(colors.danger)
                     .bg(colors.danger.opacity(0.15))
-                    .text_size(px(12.))
+                    .text_size(TEXT_BODY)
                     .child(e.to_string())
                     .test_support()
             }))
@@ -1077,7 +1078,7 @@ impl Render for TagGraphView {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .text_size(px(13.))
+                        .text_size(TEXT_BODY)
                         .text_color(colors.mute)
                         .child("Turn on a node type on the left to draw the graph")
                         .test_support(),
@@ -1093,11 +1094,11 @@ impl Render for TagGraphView {
                     .gap(px(3.))
                     .px(px(10.))
                     .py(px(8.))
-                    .rounded(px(6.))
+                    .rounded(RADIUS_PANEL)
                     .border_1()
                     .border_color(colors.border)
                     .bg(colors.panel.opacity(0.8))
-                    .text_size(px(11.))
+                    .text_size(TEXT_META)
                     .child(legend_row(PALETTE[0], "Tag"))
                     .child(legend_row(CAMERA_COLOR, "Camera")),
             )
@@ -1110,7 +1111,7 @@ impl Render for TagGraphView {
                         .gap(px(4.))
                         .px(px(8.))
                         .py(px(4.))
-                        .rounded(px(99.))
+                        .rounded_full()
                         .border_1()
                         .border_color(colors.border)
                         .bg(colors.panel.opacity(0.85))
@@ -1131,7 +1132,7 @@ impl Render for TagGraphView {
                     .px(px(12.))
                     .border_t_1()
                     .border_color(colors.border)
-                    .text_size(px(11.))
+                    .text_size(TEXT_META)
                     .text_color(colors.mute)
                     .child(s.status())
                     .test_support(),

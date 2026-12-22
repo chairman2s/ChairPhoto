@@ -5,13 +5,14 @@
 //! when it loses focus. Every write bumps the tag state's revision, so the quick-tag block
 //! re-reads (React refetched on close).
 
+use crate::shell::style::{RADIUS_PANEL, TEXT_BODY};
 use super::state::{bind_dialog, run_as, CatalogGuard, TagsState};
 use crate::shell::style::Colors;
 use crate::storage::{ui, CloseDialog};
 use chairphoto_core::catalog::{Tag, TagGroup};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::*;
-use gpui_kit::{div, px, Context, Entity, EventEmitter, FontWeight, Subscription, TestSupportExt as _, Window};
+use gpui_kit::{div, px, Context, Entity, EventEmitter, Subscription, TestSupportExt as _, Window};
 
 pub struct TagGroupsManager {
     tags: Entity<TagsState>,
@@ -185,7 +186,7 @@ impl Render for TagGroupsManager {
             let name = self.active.and_then(|a| self.groups.iter().find(|g| g.id == a)).map(|g| g.name.clone()).unwrap_or_default();
             self.rename.update(cx, |i, cx| i.set_value(name, window, cx));
         }
-        let heading = |t: String| div().text_size(px(10.)).font_weight(FontWeight::BOLD).text_color(colors.mute).child(t.to_uppercase());
+        let heading = |t: String| crate::shell::style::heading(t, colors);
         let mut chips = ui::row().id("tag-groups-list");
         for g in &self.groups {
             let id = g.id;
@@ -215,9 +216,9 @@ impl Render for TagGroupsManager {
                         .gap(px(3.))
                         .px(px(7.))
                         .py(px(2.))
-                        .rounded(px(6.))
+                        .rounded(RADIUS_PANEL)
                         .bg(colors.elev)
-                        .text_size(px(11.5))
+                        .text_size(TEXT_BODY)
                         .child(t.full_path.clone())
                         .child(ui::clickable(ui::chip(format!("tag-groups-remove-{id}"), "×", true, colors), true, cx.listener(move |s, _, _, cx| s.remove_member(id, cx)))),
                 );

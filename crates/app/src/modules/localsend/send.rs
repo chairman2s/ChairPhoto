@@ -13,6 +13,7 @@
 //! **A typed address wins over a scan in flight** (6d1066e): a discovery pass that lands after
 //! the user typed a manual IP does not auto-select a discovered device.
 
+use crate::shell::style::TEXT_BODY;
 use super::{LocalSendBackend, SendMode};
 use crate::model::AppModelEvent;
 use crate::modules::dialog::{self, DialogHost};
@@ -407,7 +408,7 @@ impl Render for SendToDevicePanel {
             .child(ui::label("PIN (optional)", colors))
             .child(div().id("send-pin").w(px(240.)).child(Input::new(&self.pin)).test_support());
         if let Some(w) = self.warning() {
-            body = body.child(div().id("send-warning").text_size(px(11.5)).text_color(colors.rating).child(w).test_support());
+            body = body.child(div().id("send-warning").text_size(TEXT_BODY).text_color(colors.rating).child(w).test_support());
         }
         if let Some((done, total)) = self.progress {
             body = body.child(div().id("send-progress").child(ui::sub(progress_line(done, total), colors)).test_support());

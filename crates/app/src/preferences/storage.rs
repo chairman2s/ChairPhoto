@@ -2,6 +2,7 @@
 //! Local / NAS tiering with "Index existing NAS photos" (`TieringSection`) and Maintenance
 //! (`MaintenanceSection`). Volumes is the storage ticket's [`crate::storage::volumes`].
 
+use crate::shell::style::TEXT_HEADING;
 use super::{heading, section, status, thousands, Ctx};
 use crate::storage::{ui, CloseDialog, Runner};
 use crate::shell::style::Colors;
@@ -145,7 +146,7 @@ impl SafetySection {
     ) -> impl IntoElement {
         let mut row = ui::row()
             .items_start()
-            .child(div().w(px(70.)).flex_none().text_size(px(16.)).text_color(tone).child(thousands(count)))
+            .child(div().w(px(70.)).flex_none().text_size(TEXT_HEADING).text_color(tone).child(thousands(count)))
             .child(
                 div()
                     .flex()

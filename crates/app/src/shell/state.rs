@@ -118,12 +118,23 @@ impl InspectorTab {
     pub const ALL: [InspectorTab; 4] =
         [InspectorTab::Details, InspectorTab::Tags, InspectorTab::Versions, InspectorTab::Publish];
 
+    /// The tab's key: the saved `panel.inspectorTab` value and its element id. Never shown.
     pub fn label(self) -> &'static str {
         match self {
             InspectorTab::Details => "details",
             InspectorTab::Tags => "tags",
             InspectorTab::Versions => "versions",
             InspectorTab::Publish => "publish",
+        }
+    }
+
+    /// What the tab shows.
+    pub fn title(self) -> &'static str {
+        match self {
+            InspectorTab::Details => "Details",
+            InspectorTab::Tags => "Tags",
+            InspectorTab::Versions => "Versions",
+            InspectorTab::Publish => "Publish",
         }
     }
 }
@@ -140,12 +151,23 @@ pub enum Section {
 impl Section {
     pub const ALL: [Section; 4] = [Section::Tags, Section::SmartAlbums, Section::Albums, Section::Batches];
 
+    /// The section's key, in its element id (`section-smart-albums`). Never shown.
     pub fn label(self) -> &'static str {
         match self {
             Section::Tags => "tags",
             Section::SmartAlbums => "smart albums",
             Section::Albums => "albums",
             Section::Batches => "import batches",
+        }
+    }
+
+    /// What the section's heading shows.
+    pub fn title(self) -> &'static str {
+        match self {
+            Section::Tags => "Tags",
+            Section::SmartAlbums => "Smart albums",
+            Section::Albums => "Albums",
+            Section::Batches => "Import batches",
         }
     }
 

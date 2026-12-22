@@ -5,8 +5,8 @@
 //! albums: ＋ opens the rule editor; each row's name toggles its filter, its live count, ⚙
 //! Edit rule, ✎ Rename, ✕ Delete; "No smart albums yet". The lists are the shell's.
 
+use crate::shell::style::{grouped, Colors, TEXT_META};
 use crate::shell::state::ShellState;
-use crate::shell::style::{grouped, Colors};
 use crate::view::RootView;
 use chairphoto_core::catalog::{Album, SmartAlbum};
 use gpui_kit::prelude::*;
@@ -19,7 +19,7 @@ fn icon(id: String, glyph: impl Into<SharedString>, tip: String, colors: Colors)
         .id(SharedString::from(id))
         .flex_none()
         .px(px(2.))
-        .text_size(px(11.))
+        .text_size(TEXT_META)
         .text_color(colors.mute)
         .cursor_pointer()
         .hover(|s| s.text_color(colors.txt))
@@ -47,7 +47,7 @@ fn new_row(id: &'static str, label: &'static str, colors: Colors) -> Stateful<Di
         .h(px(22.))
         .flex()
         .items_center()
-        .text_size(px(11.))
+        .text_size(TEXT_META)
         .text_color(colors.mute)
         .cursor_pointer()
         .hover(|s| s.text_color(colors.txt))
@@ -55,7 +55,7 @@ fn new_row(id: &'static str, label: &'static str, colors: Colors) -> Stateful<Di
 }
 
 fn empty(id: &'static str, text: &'static str, colors: Colors) -> AnyElement {
-    div().id(id).px(px(14.)).py(px(4.)).text_size(px(11.)).text_color(colors.mute).child(text).test_support().into_any_element()
+    div().id(id).px(px(14.)).py(px(4.)).text_size(TEXT_META).text_color(colors.mute).child(text).test_support().into_any_element()
 }
 
 impl RootView {
@@ -121,7 +121,7 @@ fn album_row(album: &Album, on: bool, selected: usize, colors: Colors, cx: &Cont
                     .test_support(),
             )
         })
-        .child(div().flex_none().text_size(px(10.5)).text_color(colors.mute).child(grouped(album.photo_count.max(0) as usize)))
+        .child(div().flex_none().text_size(TEXT_META).text_color(colors.mute).child(grouped(album.photo_count.max(0) as usize)))
         .child(
             icon(format!("album-rename-{id}"), "⚙", "Rename".into(), colors)
                 .on_click(cx.listener(move |this, _, window, cx| this.open_rename_album(&a2, window, cx)))
@@ -153,7 +153,7 @@ fn smart_row(album: &SmartAlbum, on: bool, colors: Colors, cx: &Context<RootView
                 }))
                 .test_support(),
         )
-        .child(div().flex_none().text_size(px(10.5)).text_color(colors.mute).child(grouped(album.photo_count.max(0) as usize)))
+        .child(div().flex_none().text_size(TEXT_META).text_color(colors.mute).child(grouped(album.photo_count.max(0) as usize)))
         .child(
             icon(format!("smart-album-edit-{id}"), "⚙", "Edit rule".into(), colors)
                 .on_click(cx.listener(move |this, _, window, cx| this.open_smart_editor(Some(a1.clone()), window, cx)))

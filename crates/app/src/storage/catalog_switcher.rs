@@ -7,6 +7,7 @@
 //! One difference: the folder field expands a leading `~` (React passed the text through,
 //! so its own placeholder `~/Pictures/My Catalog` created a literal `~` folder).
 
+use crate::shell::style::{RADIUS_PANEL, TEXT_BODY, TEXT_META};
 use super::ui;
 use super::{CloseDialog, RecentRegistry, Runner};
 use crate::shell::style::Colors;
@@ -205,7 +206,7 @@ impl Render for CatalogSwitcher {
                         .gap(px(10.))
                         .px(px(10.))
                         .py(px(6.))
-                        .rounded(px(6.))
+                        .rounded(RADIUS_PANEL)
                         .hover(|s| s.bg(colors.elev))
                         .child(
                             div()
@@ -213,10 +214,10 @@ impl Render for CatalogSwitcher {
                                 .flex_col()
                                 .flex_1()
                                 .min_w_0()
-                                .child(div().text_size(px(12.5)).text_color(colors.txt).child(rc.name.clone()))
-                                .child(div().text_size(px(10.5)).text_color(colors.mute).truncate().child(rc.catalog_path.clone())),
+                                .child(div().text_size(TEXT_BODY).text_color(colors.txt).child(rc.name.clone()))
+                                .child(div().text_size(TEXT_META).text_color(colors.mute).truncate().child(rc.catalog_path.clone())),
                         )
-                        .child(div().text_size(px(11.)).text_color(colors.dim).child(relative_day(rc.last_opened, now)))
+                        .child(div().text_size(TEXT_META).text_color(colors.dim).child(relative_day(rc.last_opened, now)))
                         .when(!busy, |r| r.cursor_pointer());
                     ui::clickable(row, !busy, cx.listener(move |s, _, _, cx| s.open_recent(i, cx)))
                 })));

@@ -6,6 +6,7 @@
 //! on the status line (`tag_tree::merge_summary`), and hands its report to whoever opened it
 //! ([`TagMerged`]: Preferences → Tags shows it in its own section).
 
+use crate::shell::style::{RADIUS_CONTROL, TEXT_BODY};
 use super::state::{bind_dialog, run_as, CatalogGuard, TagsState};
 use crate::shell::style::Colors;
 use crate::storage::{ui, CloseDialog};
@@ -115,7 +116,7 @@ impl Render for TagMerge {
         let n = self.source.photo_count.max(0) as usize;
         let mut body = ui::body()
             .id("tag-merge")
-            .child(div().text_size(px(13.)).text_color(colors.txt).child(format!("Merge “{}”", self.source.tag.name)))
+            .child(div().text_size(TEXT_BODY).text_color(colors.txt).child(format!("Merge “{}”", self.source.tag.name)))
             .child(ui::sub(
                 format!(
                     "{} — {} photo{}. The tag is removed; its photos, children, synonyms and album rules move to the tag you pick.",
@@ -136,10 +137,10 @@ impl Render for TagMerge {
                         .flex()
                         .px(px(8.))
                         .py(px(4.))
-                        .rounded(px(4.))
+                        .rounded(RADIUS_CONTROL)
                         .cursor_pointer()
                         .hover(|s| s.bg(colors.elev))
-                        .text_size(px(12.))
+                        .text_size(TEXT_BODY)
                         .child(div().flex_1().child(t.tag.full_path.clone()))
                         .child(div().text_color(colors.mute).child(grouped(t.photo_count.max(0) as usize))),
                     true,
@@ -166,7 +167,7 @@ impl Render for TagMerge {
                 p = p.child(ui::sub("Nothing to move — the tag is empty. Merging removes it.", colors));
             }
             for l in lines {
-                p = p.child(div().text_size(px(12.)).child(format!("• {l}")));
+                p = p.child(div().text_size(TEXT_BODY).child(format!("• {l}")));
             }
             if !r.terms_skipped.is_empty() {
                 p = p.child(ui::sub(
@@ -175,7 +176,7 @@ impl Render for TagMerge {
                 ));
             }
             for w in &r.warnings {
-                p = p.child(div().text_size(px(11.5)).text_color(colors.danger).child(w.clone()));
+                p = p.child(div().text_size(TEXT_BODY).text_color(colors.danger).child(w.clone()));
             }
             body = body.child(p.test_support());
         }

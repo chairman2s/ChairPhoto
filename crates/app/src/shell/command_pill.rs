@@ -7,8 +7,8 @@
 //! (#106) re-runs its query on `ScopeChanged`. Shown only on the Library surface, the only
 //! one with a grid or loupe to filter, and hidden in Compare, as React hid it.
 
+use crate::shell::style::{dot_ring, COLOR_LABELS, Colors, TEXT_BODY};
 use crate::shell::state::{snap_thumb, ShellState, THUMB_MAX, THUMB_MIN, THUMB_STEP};
-use crate::shell::style::{dot_ring, Colors, COLOR_LABELS};
 use crate::view::RootView;
 use chairphoto_core::catalog::{CullingFilter, PhotoSort, StorageTier};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -208,7 +208,7 @@ impl RootView {
             .border_color(colors.accent_border())
             .rounded_full()
             .text_color(colors.accent)
-            .text_size(px(11.5))
+            .text_size(TEXT_BODY)
             .whitespace_nowrap()
             .cursor_pointer()
             .hover(|s| s.bg(colors.accent.opacity(0.22)))
@@ -228,7 +228,7 @@ impl RootView {
             .rounded_full()
             .label("＋ Filter")
             .text_color(colors.dim)
-            .text_size(px(11.5))
+            .text_size(TEXT_BODY)
             .tooltip("Add a filter")
             .dropdown_menu(move |menu, window, cx| {
                 let set = |f: Box<dyn Fn(&mut chairphoto_model::library::session::LibrarySession)>| {
@@ -237,7 +237,7 @@ impl RootView {
                         handle.update(cx, |s, cx| s.update_scope(cx, |l| f(l)))
                     }
                 };
-                let mut menu = menu.min_w(px(200.)).label("FACETS");
+                let mut menu = menu.min_w(px(200.)).label("Facets");
                 for facet in &lists.facets {
                     let key = facet.key.clone();
                     menu = menu.item(
@@ -258,7 +258,7 @@ impl RootView {
                         value_submenu(sub, "Any lens", &lenses, h2.clone(), |l, v| l.set_lens(v))
                     })
                     .separator()
-                    .label("STORAGE");
+                    .label("Storage");
                 for (tier, label) in STORAGE_MENU {
                     menu = menu.item(
                         PopupMenuItem::new(label)
@@ -266,7 +266,7 @@ impl RootView {
                             .on_click(set(Box::new(move |l| l.set_storage_tier(tier)))),
                     );
                 }
-                menu = menu.separator().label("SORT");
+                menu = menu.separator().label("Sort");
                 for (sort, label) in SORTS {
                     menu = menu.item(
                         PopupMenuItem::new(label)
@@ -310,7 +310,7 @@ fn seg_button(id: SharedString, label: &'static str, on: bool, colors: Colors) -
         .h(px(26.))
         .px(px(12.))
         .rounded_full()
-        .text_size(px(11.5))
+        .text_size(TEXT_BODY)
         .whitespace_nowrap()
         .cursor_pointer()
         .child(label)

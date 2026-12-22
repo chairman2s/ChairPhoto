@@ -1,7 +1,7 @@
 //! The small pieces the storage dialogs share, after App.css's modal classes: `.chip`,
 //! `.chip-danger`, `.scan-btn`, `.modal-sub`, `.modal-error`, `.term-note`, `.panel-empty`.
 
-use crate::shell::style::{Colors, RADIUS};
+use crate::shell::style::{Colors, RADIUS_PANEL, TEXT_BODY, TEXT_META};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::prelude::*;
@@ -76,7 +76,7 @@ pub(crate) fn chip_with(id: impl Into<SharedString>, child: impl IntoElement, en
         .border_1()
         .border_color(colors.border)
         .rounded_full()
-        .text_size(px(11.5))
+        .text_size(TEXT_BODY)
         .text_color(colors.dim)
         .child(child)
         .when(enabled, |b| b.cursor_pointer().hover(|s| s.border_color(colors.dim).text_color(colors.txt)))
@@ -97,10 +97,10 @@ pub fn primary(id: impl Into<SharedString>, label: impl Into<SharedString>, enab
         .items_center()
         .h(px(28.))
         .px(px(14.))
-        .rounded(RADIUS)
+        .rounded(RADIUS_PANEL)
         .bg(colors.accent)
         .text_color(colors.onaccent)
-        .text_size(px(12.))
+        .text_size(TEXT_BODY)
         .font_weight(FontWeight::SEMIBOLD)
         .child(label.into())
         .when(enabled, |b| b.cursor_pointer())
@@ -119,34 +119,30 @@ pub fn clickable(
 
 /// `.modal-sub`.
 pub fn sub(text: impl Into<SharedString>, colors: Colors) -> Div {
-    div().text_size(px(11.5)).text_color(colors.dim).child(text.into())
+    div().text_size(TEXT_BODY).text_color(colors.dim).child(text.into())
 }
 
 /// `.modal-error`.
 pub fn error(id: &'static str, text: impl Into<SharedString>, colors: Colors) -> AnyElement {
-    div().id(id).text_size(px(11.5)).text_color(colors.danger).child(text.into()).test_support().into_any_element()
+    div().id(id).text_size(TEXT_BODY).text_color(colors.danger).child(text.into()).test_support().into_any_element()
 }
 
 /// `.field > label`.
 pub fn label(text: impl Into<SharedString>, colors: Colors) -> Div {
-    div().text_size(px(11.)).text_color(colors.mute).child(text.into())
+    div().text_size(TEXT_META).text_color(colors.mute).child(text.into())
 }
 
 /// `.panel-empty`.
 pub fn empty(id: &'static str, text: impl Into<SharedString>, colors: Colors) -> AnyElement {
-    div().id(id).py(px(12.)).text_size(px(12.)).text_color(colors.mute).child(text.into()).test_support().into_any_element()
+    div().id(id).py(px(12.)).text_size(TEXT_BODY).text_color(colors.mute).child(text.into()).test_support().into_any_element()
 }
-
-/// `.term-export`'s 12 px: the label size of React's checkbox rows (`<label><input
-/// type="checkbox">…`). Preferences' own rows inherit the 13 px body text instead.
-pub const CHECKBOX_TEXT: f32 = 12.;
 
 /// A labelled checkbox at body-text size. gpui-component's default (`Medium`) sets the label
 /// in `text_base`, 16 px, far above the 11.5–13 px text around it (#180); `small` keeps the
-/// box near a native one and the label is set to [`CHECKBOX_TEXT`] (a caller may override it
+/// box near a native one and the label is set to [`TEXT_BODY`] (a caller may override it
 /// with `text_size`).
 pub fn checkbox(id: impl Into<gpui_kit::ElementId>, label: impl Into<SharedString>) -> Checkbox {
-    Checkbox::new(id).small().label(label.into()).text_size(px(CHECKBOX_TEXT))
+    Checkbox::new(id).small().label(label.into()).text_size(TEXT_BODY)
 }
 
 /// A row of controls.

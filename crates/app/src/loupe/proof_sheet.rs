@@ -42,6 +42,7 @@
 //! (its window closed, the overlay replaced); a catalog switch clears it in `ShellState`
 //! itself, the same way it clears the Darkroom's print.
 
+use crate::shell::style::{RADIUS_PANEL, TEXT_BODY, TEXT_HEADING, TEXT_META};
 use crate::image_store::ImageStore;
 use crate::keymap::contexts;
 use crate::loupe::duel::{variant_image, VariantSource};
@@ -442,7 +443,7 @@ impl Render for ProofSheet {
                     .flex()
                     .flex_col()
                     .w(px(CELL_W))
-                    .rounded(px(6.))
+                    .rounded(RADIUS_PANEL)
                     .border_2()
                     .border_color(if focused {
                         colors.txt
@@ -464,7 +465,7 @@ impl Render for ProofSheet {
                             .gap(px(6.))
                             .px(px(8.))
                             .py(px(5.))
-                            .text_size(px(11.5))
+                            .text_size(TEXT_BODY)
                             .child(div().text_color(colors.txt).child(c.label.clone()))
                             .children(group_name(c.group).map(|g| div().text_color(colors.mute).child(g))),
                     )
@@ -513,7 +514,7 @@ impl Render for ProofSheet {
                     .gap(px(10.))
                     .p(px(16.))
                     .max_w(px(1100.))
-                    .rounded(px(10.))
+                    .rounded(RADIUS_PANEL)
                     .bg(colors.panel)
                     .text_color(colors.txt)
                     // Stops the backdrop's decline; the click still moved focus here (#250
@@ -529,11 +530,11 @@ impl Render for ProofSheet {
                             .items_center()
                             .min_w(px(0.))
                             .gap(px(10.))
-                            .child(div().text_size(px(15.)).child("Proof sheet"))
+                            .child(div().text_size(TEXT_HEADING).child("Proof sheet"))
                             .child(
                                 div()
                                     .min_w(px(0.))
-                                    .text_size(px(12.))
+                                    .text_size(TEXT_BODY)
                                     .text_color(colors.mute)
                                     .child(format!("your photo, developed {n} ways — real renders")),
                             )
@@ -559,7 +560,7 @@ impl Render for ProofSheet {
                         let measure = canvas(move |b, _, _| bounds.set(Some(b)), |_, _, _, _| {}).absolute().size_full();
                         div().relative().flex().flex_wrap().min_w(px(0.)).gap(px(CELL_GAP)).child(measure).children(cells)
                     })
-                    .child(div().min_w(px(0.)).text_size(px(11.)).text_color(colors.mute).child(SharedString::from(
+                    .child(div().min_w(px(0.)).text_size(TEXT_META).text_color(colors.mute).child(SharedString::from(
                         "Click a proof to adopt it · the current state is always dealt, so declining is a click · framing never changes on a proof",
                     ))),
             )

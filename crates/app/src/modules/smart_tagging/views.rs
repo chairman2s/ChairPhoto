@@ -8,6 +8,7 @@
 //! - Settings: the model line; Download; the model path (blank = default); the privacy note;
 //!   Save; Train classifiers with its result; Delete index (no confirm, as React).
 
+use crate::shell::style::{TEXT_BODY, TEXT_META};
 use super::logic::{download_label, index_label, provenance};
 use super::state::{IndexPhase, PhotoView, SmarttagsState};
 use crate::shell::style::Colors;
@@ -56,7 +57,7 @@ impl Render for SimilarTagsPanel {
                     .flex()
                     .flex_col()
                     .gap(px(6.))
-                    .text_size(px(12.))
+                    .text_size(TEXT_BODY)
                     .child(ui::sub("The Smart Tagging model (~350 MB) is not downloaded yet.", colors))
                     .child(download_button(&self.state, "smarttags-download", colors, cx))
                     .test_support()
@@ -86,7 +87,7 @@ impl Render for SimilarTagsPanel {
             .flex()
             .flex_col()
             .gap(px(6.))
-            .text_size(px(12.))
+            .text_size(TEXT_BODY)
             .child(
                 ui::row()
                     .gap(px(6.))
@@ -130,7 +131,7 @@ impl Render for SimilarTagsPanel {
                         ui::row()
                             .gap(px(6.))
                             .child(div().text_color(colors.txt).child(sug.path.clone()))
-                            .child(div().text_size(px(11.)).text_color(colors.dim).child(format!("{}%", (sug.confidence * 100.).round() as i32))),
+                            .child(div().text_size(TEXT_META).text_color(colors.dim).child(format!("{}%", (sug.confidence * 100.).round() as i32))),
                     )
                     .when(!sug.source_photo_ids.is_empty(), |d| d.child(ui::sub(provenance(sug.source_photo_ids.len()), colors)))
                     .child(
@@ -206,7 +207,7 @@ impl Render for SmarttagsSettings {
         let (t, d) = (self.state.clone(), self.state.clone());
         ui::body()
             .id("smarttags-settings")
-            .text_size(px(12.))
+            .text_size(TEXT_BODY)
             .child(div().font_weight(FontWeight::SEMIBOLD).text_color(colors.txt).child("Smart Tagging"))
             .child(ui::label("Model", colors))
             .child(div().id("smarttags-model").text_color(colors.dim).child(model_line.clone()).aria_label(model_line).test_support())

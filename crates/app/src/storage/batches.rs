@@ -4,8 +4,8 @@
 //! export, `crate::export::bundle`); "No imports yet". The list is the shell's (`Lists::batches`), re-read
 //! whenever the catalog is (after an import or a scan, too).
 
+use crate::shell::style::{grouped, Colors, TEXT_META};
 use crate::shell::state::ShellState;
-use crate::shell::style::{grouped, Colors};
 use crate::shell::title_bar::batch_label;
 use crate::view::RootView;
 use gpui_kit::prelude::*;
@@ -19,7 +19,7 @@ impl RootView {
                 .id("batches-empty")
                 .px(px(14.))
                 .py(px(4.))
-                .text_size(px(11.))
+                .text_size(TEXT_META)
                 .text_color(colors.mute)
                 .child("No imports yet")
                 .test_support()
@@ -45,11 +45,11 @@ impl RootView {
                     .when(on, |r| r.bg(colors.sel))
                     .hover(|s| s.text_color(colors.txt).bg(colors.elev))
                     .child(div().flex_1().min_w_0().truncate().child(batch_label(b)))
-                    .child(div().text_size(px(10.5)).text_color(colors.mute).child(grouped(b.photo_count.max(0) as usize)))
+                    .child(div().text_size(TEXT_META).text_color(colors.mute).child(grouped(b.photo_count.max(0) as usize)))
                     .child(
                         div()
                             .id(SharedString::from(format!("batch-export-{}", b.id)))
-                            .text_size(px(11.))
+                            .text_size(TEXT_META)
                             .text_color(colors.mute)
                             .hover(|s| s.text_color(colors.txt))
                             .child("⬇")

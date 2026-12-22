@@ -13,6 +13,7 @@
 //! and mirrors them on the bench. The last source is kept in the
 //! catalog setting `import.lastSource`, as React did.
 
+use crate::shell::style::{RADIUS_PANEL, TEXT_META};
 use super::ui;
 use super::{CloseDialog, Runner, StorageState};
 use crate::shell::style::Colors;
@@ -482,7 +483,7 @@ impl Render for ImportPanel {
                                 .relative()
                                 .w(px(112.))
                                 .h(px(92.))
-                                .rounded(px(6.))
+                                .rounded(RADIUS_PANEL)
                                 .overflow_hidden()
                                 .bg(colors.well)
                                 .border_2()
@@ -498,7 +499,7 @@ impl Render for ImportPanel {
                                 })
                                 .when(c.is_duplicate, |d| {
                                     d.child(
-                                        div().absolute().top(px(3.)).right(px(5.)).text_size(px(10.)).text_color(colors.mute).child(if c.offloaded { "offloaded" } else { "dup" }),
+                                        div().absolute().top(px(3.)).right(px(5.)).text_size(TEXT_META).text_color(colors.mute).child(if c.offloaded { "offloaded" } else { "dup" }),
                                     )
                                 })
                                 .child(
@@ -509,7 +510,7 @@ impl Render for ImportPanel {
                                         .right_0()
                                         .px(px(4.))
                                         .bg(colors.scrim)
-                                        .text_size(px(10.))
+                                        .text_size(TEXT_META)
                                         .text_color(colors.txt)
                                         .truncate()
                                         .child(c.name.clone()),

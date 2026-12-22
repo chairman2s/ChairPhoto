@@ -18,11 +18,11 @@
 //! gpui-component runs the item's action before closing, and a check item closes the menu
 //! (React kept `MenuCheckItem` open).
 
+use crate::shell::style::{grouped, Colors, RADIUS_PANEL, TEXT_BODY, TEXT_META};
 use crate::model::AppModel;
 use crate::modules::ModuleRegistry;
 use crate::shell::actions::*;
 use crate::shell::state::{ShellState, Side};
-use crate::shell::style::{grouped, Colors, RADIUS};
 use crate::view::RootView;
 use chairphoto_core::catalog::ImportBatch;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -57,7 +57,7 @@ fn badge_item(label: &'static str, badge: String, action: Box<dyn Action>, color
             .w_full()
             .gap_2()
             .child(div().flex_1().child(label))
-            .child(div().text_size(px(10.5)).text_color(colors.mute).child(badge.clone()))
+            .child(div().text_size(TEXT_META).text_color(colors.mute).child(badge.clone()))
     })
     .action(action)
 }
@@ -90,7 +90,7 @@ impl RootView {
                 .border_1()
                 .border_color(colors.border)
                 .rounded_full()
-                .text_size(px(12.))
+                .text_size(TEXT_BODY)
                 .cursor_pointer()
                 .hover(|s| s.border_color(colors.dim))
                 .child(
@@ -239,7 +239,7 @@ fn more_menu_head(menu: PopupMenu, root: FocusHandle, ready: bool, loupe_enabled
         .menu("Open loupe in a new window", Box::new(PopOutLoupe))
         .menu_with_check_and_disabled("Loupe", loupe_on, Box::new(ToggleLoupe), !loupe_enabled)
         .separator()
-        .label("WHOLE VIEW")
+        .label("Whole view")
         .menu_with_disabled("Analyse burst sharpness", Box::new(AnalyseBurst), !ready)
         .menu_with_disabled("Propose stacks…", Box::new(ProposeStacks), !ready)
         .menu_with_disabled("Start cull session", Box::new(StartCullSession), !ready)
@@ -278,7 +278,7 @@ fn more_menu_tail(menu: PopupMenu, debt: &str, pending: &str, left_on: bool, rig
     menu.item(badge_item("Identity debt", debt.to_string(), Box::new(OpenIdentityDebt), colors))
         .item(badge_item("Back-up queue", pending.to_string(), Box::new(Reconcile), colors))
         .separator()
-        .label("VIEW")
+        .label("View")
         .menu_with_check("Tags & collections panel", left_on, Box::new(ToggleLeftPanel))
         .menu_with_check("Inspector", right_on, Box::new(ToggleRightPanel))
         .separator()
@@ -299,7 +299,7 @@ pub(crate) fn menu_trigger(id: &'static str, label: &'static str, colors: Colors
         .small()
         .label(label)
         .text_color(colors.dim)
-        .text_size(px(12.))
+        .text_size(TEXT_BODY)
 }
 
 /// `.btn-ghost`: transparent, 1 px border, 8 px radius, dim 12 px medium text.
@@ -317,8 +317,8 @@ pub(crate) fn ghost_button(
         .py(px(5.))
         .border_1()
         .border_color(colors.border)
-        .rounded(RADIUS)
-        .text_size(px(12.))
+        .rounded(RADIUS_PANEL)
+        .text_size(TEXT_BODY)
         .font_weight(FontWeight::MEDIUM)
         .text_color(colors.dim)
         .child(label.into())
@@ -345,7 +345,7 @@ fn attention(
         .border_color(colors.accent_border())
         .rounded_full()
         .text_color(colors.accent)
-        .text_size(px(12.))
+        .text_size(TEXT_BODY)
         .font_weight(FontWeight::SEMIBOLD)
         .cursor_pointer()
         .child(text)

@@ -4,6 +4,7 @@
 //! the core's (`photo_signals::explain_photo_signals`). A stale stored flag and a truncated
 //! burst are always said, never smoothed over.
 
+use crate::shell::style::{TEXT_BODY, TEXT_META};
 use super::Load;
 use crate::shell::style::Colors;
 use chairphoto_core::photo_signals::{ClusterFrame, PhotoSignals};
@@ -172,7 +173,7 @@ fn frame_line(f: &ClusterFrame) -> Line {
 
 /// The panel for one photo's signals.
 pub fn render(load: &Load<PhotoSignals>, colors: Colors) -> AnyElement {
-    let body = div().id("signals").flex().flex_col().gap(px(4.)).text_size(px(11.5));
+    let body = div().id("signals").flex().flex_col().gap(px(4.)).text_size(TEXT_BODY);
     let empty = |text: String| div().text_color(colors.mute).child(text);
     let signals = match load {
         Load::Idle | Load::Loading => return body.child(empty("Reading signals…".into())).test_support().into_any_element(),
@@ -198,17 +199,17 @@ pub fn render(load: &Load<PhotoSignals>, colors: Colors) -> AnyElement {
                     .flex()
                     .gap(px(8.))
                     .mt(px(4.))
-                    .text_size(px(10.))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(colors.mute)
-                    .child(title.to_uppercase())
+                    .text_size(TEXT_BODY)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(colors.dim)
+                    .child(title)
                     .children(verdict.map(|v| {
                         div().font_weight(FontWeight::NORMAL).text_color(if soft { colors.danger } else { colors.dim }).child(v)
                     })),
             ),
             Line::Text(t) => out.child(div().text_color(colors.dim).child(t)),
-            Line::Note(t) => out.child(div().text_size(px(10.5)).text_color(colors.mute).child(t)),
-            Line::Warn(t) => out.child(div().text_size(px(10.5)).text_color(colors.rating).child(t)),
+            Line::Note(t) => out.child(div().text_size(TEXT_META).text_color(colors.mute).child(t)),
+            Line::Warn(t) => out.child(div().text_size(TEXT_META).text_color(colors.rating).child(t)),
             Line::Frame { subject, name, sharp, delta, mark } => {
                 let table = frames.take().unwrap_or_else(|| {
                     div().flex().flex_col().child(frame_row(
@@ -234,7 +235,7 @@ fn frame_row(name: SharedString, sharp: SharedString, delta: SharedString, mark:
     div()
         .flex()
         .gap(px(6.))
-        .text_size(px(10.5))
+        .text_size(TEXT_META)
         .text_color(color)
         .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().child(name))
         .child(div().w(px(44.)).text_right().child(sharp))

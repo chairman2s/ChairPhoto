@@ -39,6 +39,7 @@
 //! the pop-out, #110) and observes it. That reads the loupe's public accessors and changes
 //! nothing in it.
 
+use crate::shell::style::{RADIUS_CONTROL, RADIUS_PANEL, TEXT_BODY, TEXT_META};
 use super::logic::{bbox_to_screen, chip_name, drag_to_bbox, picker_opens_above, rotate_box, state_color, unrotate_box};
 use super::picker::{PersonPicker, PickerEvent};
 use super::state::FacesState;
@@ -314,7 +315,7 @@ impl FaceOverlay {
         div()
             .id(SharedString::from(id))
             .px(px(3.))
-            .rounded(px(3.))
+            .rounded(RADIUS_CONTROL)
             .text_color(if danger { colors.danger } else { colors.txt })
             .cursor_pointer()
             .hover(|s| s.bg(colors.sel))
@@ -352,9 +353,9 @@ impl Render for FaceOverlay {
                     .left(px(8.))
                     .px(px(8.))
                     .py(px(3.))
-                    .rounded(px(6.))
+                    .rounded(RADIUS_PANEL)
                     .bg(colors.panel.opacity(0.85))
-                    .text_size(px(11.))
+                    .text_size(TEXT_META)
                     .text_color(colors.dim)
                     .child("Faces are shown on the original, not on an edited version")
                     .test_support()
@@ -378,11 +379,11 @@ impl Render for FaceOverlay {
                 .id(id)
                 .px(px(8.))
                 .py(px(3.))
-                .rounded(px(6.))
+                .rounded(RADIUS_PANEL)
                 .border_1()
                 .border_color(colors.border)
                 .bg(if on { colors.accent.opacity(0.9) } else { colors.panel.opacity(0.85) })
-                .text_size(px(11.5))
+                .text_size(TEXT_BODY)
                 .text_color(if on { colors.onaccent } else { colors.txt })
                 .cursor_pointer()
                 .child(label)
@@ -427,7 +428,7 @@ impl Render for FaceOverlay {
                 .border_dashed()
                 .border_color(colors.accent)
                 .bg(colors.sel)
-                .rounded(px(4.))
+                .rounded(RADIUS_CONTROL)
                 .test_support()
         });
 
@@ -453,7 +454,7 @@ impl Render for FaceOverlay {
                         .h(px(r.height))
                         .border_2()
                         .border_color(color)
-                        .rounded(px(4.))
+                        .rounded(RADIUS_CONTROL)
                         .when(ignored, |d| d.opacity(0.4))
                         .test_support()
                         .into_any_element(),
@@ -468,11 +469,11 @@ impl Render for FaceOverlay {
                     .items_center()
                     .gap(px(3.))
                     .px(px(5.))
-                    .rounded(px(4.))
+                    .rounded(RADIUS_CONTROL)
                     .border_1()
                     .border_color(color)
                     .bg(colors.panel.opacity(0.88))
-                    .text_size(px(11.))
+                    .text_size(TEXT_META)
                     .text_color(colors.txt)
                     .whitespace_nowrap()
                     .when(ignored, |d| d.opacity(0.6))
@@ -490,7 +491,7 @@ impl Render for FaceOverlay {
                             .test_support()
                     })
                     .when_some(suggested.then_some(face.match_confidence).flatten(), |d, c| {
-                        d.child(div().text_size(px(10.)).opacity(0.75).child(format!("{}%", (c * 100.).round() as i32)))
+                        d.child(div().text_size(TEXT_META).opacity(0.75).child(format!("{}%", (c * 100.).round() as i32)))
                     });
                 if !ignored && !rejected {
                     if let Some(tag) = shown {
@@ -535,7 +536,7 @@ impl Render for FaceOverlay {
                             .when(above, |d| d.bottom(px(frame.container.1 - r.top + 2.)))
                             .when(!above, |d| d.top(px(r.top + r.height + 2.)))
                             .p(px(6.))
-                            .rounded(px(6.))
+                            .rounded(RADIUS_PANEL)
                             .border_1()
                             .border_color(colors.border)
                             .bg(colors.panel.opacity(0.97))
@@ -545,7 +546,7 @@ impl Render for FaceOverlay {
                                 this.picker = None;
                                 cx.notify();
                             }))
-                            .child(div().text_size(px(10.)).text_color(colors.mute).pb(px(4.)).child("REASSIGN TO…"))
+                            .child(div().text_size(TEXT_META).text_color(colors.mute).pb(px(4.)).child("Reassign to…"))
                             .child(picker.clone())
                             .test_support()
                             .into_any_element(),

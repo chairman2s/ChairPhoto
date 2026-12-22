@@ -8,11 +8,11 @@
 //! write through the one culling path the grid's keys use (`ShellState::apply_mark`,
 //! Bench.tsx's "one code path" invariant), without the keys' auto-advance.
 
+use crate::shell::style::{grouped, COLOR_LABELS, Colors, RADIUS_CONTROL, TEXT_BODY, TEXT_META, TEXT_TITLE};
 use crate::image_store::ImageState;
 use crate::model::AppModel;
 use crate::shell::actions::*;
 use crate::shell::state::{Mark, ShellState, Surface};
-use crate::shell::style::{grouped, Colors, COLOR_LABELS};
 use crate::view::RootView;
 use crate::loupe::zoom::fitted;
 use chairphoto_core::catalog::{Photo, PickState};
@@ -103,7 +103,7 @@ impl RootView {
                     .id("bench-progress")
                     .child(
                         div()
-                            .text_size(px(10.5))
+                            .text_size(TEXT_META)
                             .text_color(colors.mute)
                             .whitespace_nowrap()
                             .overflow_hidden()
@@ -124,7 +124,7 @@ impl RootView {
                             div()
                                 .id("bench-cancel-import")
                                 .mt(px(4.))
-                                .text_size(px(10.5))
+                                .text_size(TEXT_META)
                                 .text_color(colors.dim)
                                 .cursor_pointer()
                                 .hover(|s| s.text_color(colors.txt))
@@ -141,7 +141,7 @@ impl RootView {
                             div()
                                 .id("bench-cancel-export")
                                 .mt(px(4.))
-                                .text_size(px(10.5))
+                                .text_size(TEXT_META)
                                 .text_color(colors.dim)
                                 .cursor_pointer()
                                 .hover(|s| s.text_color(colors.txt))
@@ -159,7 +159,7 @@ impl RootView {
                 .child(
                     div()
                         .id("bench-count")
-                        .text_size(px(11.))
+                        .text_size(TEXT_META)
                         .text_color(colors.dim)
                         .child(count_line(total, selected))
                         .test_support(),
@@ -169,7 +169,7 @@ impl RootView {
                         div()
                             .id("bench-status")
                             .mt(px(3.))
-                            .text_size(px(10.5))
+                            .text_size(TEXT_META)
                             .text_color(colors.mute)
                             .whitespace_nowrap()
                             .overflow_hidden()
@@ -210,7 +210,7 @@ impl RootView {
                 stars = stars.child(
                     div()
                         .id(SharedString::from(format!("bench-star-{n}")))
-                        .text_size(px(18.))
+                        .text_size(TEXT_TITLE)
                         .line_height(relative(1.))
                         .cursor_pointer()
                         .text_color(if on { colors.rating } else { colors.mute })
@@ -229,7 +229,7 @@ impl RootView {
                     .px(px(11.))
                     .rounded_full()
                     .border_1()
-                    .text_size(px(11.5))
+                    .text_size(TEXT_BODY)
                     .cursor_pointer()
                     .child(label)
                     .when(on, |b| b.bg(colors.sel).border_color(colors.ok).text_color(colors.ok))
@@ -270,9 +270,9 @@ impl RootView {
                             .flex()
                             .gap(px(4.))
                             .mb(px(7.))
-                            .text_size(px(9.5))
+                            .text_size(TEXT_META)
                             .text_color(colors.mute)
-                            .child("MARKING")
+                            .child("Marking")
                             .child(
                                 div()
                                     .id("bench-mark-name")
@@ -319,7 +319,7 @@ impl RootView {
                     .rounded_full()
                     .border_1()
                     .border_color(colors.border)
-                    .text_size(px(11.5))
+                    .text_size(TEXT_BODY)
                     .text_color(colors.dim)
                     .whitespace_nowrap()
                     .child(label)
@@ -341,7 +341,7 @@ impl RootView {
                     .min_w_0()
                     .child(
                         div()
-                            .text_size(px(11.))
+                            .text_size(TEXT_META)
                             .text_color(colors.mute)
                             .whitespace_nowrap()
                             .child(format!("{} on the table", grouped(selected))),
@@ -394,7 +394,7 @@ impl RootView {
                     .flex_none()
                     .w(px(52.))
                     .h(px(35.))
-                    .rounded(px(3.))
+                    .rounded(RADIUS_CONTROL)
                     .overflow_hidden()
                     .when(hl, |d| d.border_2().border_color(colors.accent))
                     .child(image)

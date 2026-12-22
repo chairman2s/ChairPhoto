@@ -2,6 +2,7 @@
 //! none in its own subtree, not its current parent (`tag_tree::move_candidates`) — plus
 //! "↑ Top level" (disabled when it already is). A pick moves it and closes.
 
+use crate::shell::style::{RADIUS_CONTROL, TEXT_BODY};
 use super::state::{bind_dialog, CatalogGuard, TagsState};
 use crate::shell::style::Colors;
 use crate::storage::{ui, CloseDialog};
@@ -55,8 +56,8 @@ impl Render for TagMove {
                 .id(id)
                 .px(px(8.))
                 .py(px(4.))
-                .rounded(px(4.))
-                .text_size(px(12.))
+                .rounded(RADIUS_CONTROL)
+                .text_size(TEXT_BODY)
                 .text_color(colors.txt)
                 .child(label)
                 .hover(|s| s.bg(colors.elev))
@@ -80,7 +81,7 @@ impl Render for TagMove {
         }
         ui::body()
             .id("tag-move")
-            .child(div().text_size(px(13.)).text_color(colors.txt).child(format!("Move “{}”", self.moving.tag.name)))
+            .child(div().text_size(TEXT_BODY).text_color(colors.txt).child(format!("Move “{}”", self.moving.tag.name)))
             .child(ui::sub(format!("Currently: {}", self.moving.tag.full_path), colors))
             .child(Input::new(&self.filter).id("tag-move-filter"))
             .child(list.test_support())

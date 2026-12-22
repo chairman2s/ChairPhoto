@@ -32,6 +32,7 @@ pub mod state;
 
 pub use state::TagsState;
 
+use crate::shell::style::TEXT_BODY;
 use crate::storage::CloseDialog;
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::prelude::*;
@@ -70,7 +71,7 @@ pub fn toggle(
         .items_center()
         .gap(px(5.))
         .cursor_pointer()
-        .text_size(px(11.5))
+        .text_size(TEXT_BODY)
         .text_color(colors.dim)
         .child(if on { "☑" } else { "☐" })
         .child(label.into())

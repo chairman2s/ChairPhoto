@@ -12,6 +12,7 @@
 //! outrank the Darkroom's own while it has focus, as React's capture-phase listener did) and
 //! gives focus back when it emits [`DuelEvent::Close`].
 
+use crate::shell::style::{TEXT_BODY, TEXT_HEADING, TEXT_META};
 use crate::image_store::ImageStore;
 use crate::keymap::contexts;
 use crate::loupe::edit_renders::{EditRenders, RenderState};
@@ -94,7 +95,7 @@ pub fn variant_image(
             .flex()
             .items_center()
             .justify_center()
-            .text_size(px(12.))
+            .text_size(TEXT_BODY)
             .text_color(colors.mute)
             .child(text.unwrap_or_default())
             .into_any_element(),
@@ -264,7 +265,7 @@ impl Render for DuelView {
                     .flex()
                     .items_center()
                     .rounded_full()
-                    .text_size(px(11.))
+                    .text_size(TEXT_META)
                     .text_color(fg)
                     .bg(bg)
                     .child(d.label())
@@ -281,13 +282,13 @@ impl Render for DuelView {
             .px(px(14.))
             .border_b_1()
             .border_color(colors.border)
-            .child(div().id("duel-title").text_size(px(14.)).child(title.clone()).aria_label(title).test_support())
+            .child(div().id("duel-title").text_size(TEXT_HEADING).child(title.clone()).aria_label(title).test_support())
             .child(rounds)
             .children(self.note.clone().map(|n| {
-                div().id("duel-note").text_size(px(12.)).text_color(colors.ok).child(n.clone()).aria_label(n).test_support()
+                div().id("duel-note").text_size(TEXT_BODY).text_color(colors.ok).child(n.clone()).aria_label(n).test_support()
             }))
             .child(div().flex_1())
-            .child(div().text_size(px(11.)).text_color(colors.mute).child("↓ same · Esc done"));
+            .child(div().text_size(TEXT_META).text_color(colors.mute).child("↓ same · Esc done"));
         let renders = self.renders.read(cx);
         let states: Vec<RenderState> = pair.iter().map(|r| renders.get(&self.source.job(r, DUEL_EDGE))).collect();
         // `darkroom.css` `.dk-duel-panes` / `.dk-duel-pane`: each pane a column, the variant

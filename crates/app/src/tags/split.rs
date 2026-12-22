@@ -5,6 +5,7 @@
 //! (`tag_tree::split_summary`). Photos in the selection that never carried the tag are
 //! counted, not tagged.
 
+use crate::shell::style::TEXT_BODY;
 use super::state::{bind_dialog, run_as, CatalogGuard, TagsState};
 use crate::shell::style::Colors;
 use crate::storage::{ui, CloseDialog};
@@ -110,7 +111,7 @@ impl Render for TagSplit {
         let can_split = !self.busy && self.preview.is_some();
         ui::body()
             .id("tag-split")
-            .child(div().text_size(px(13.)).text_color(colors.txt).child(format!("Split “{}”", self.source.tag.name)))
+            .child(div().text_size(TEXT_BODY).text_color(colors.txt).child(format!("Split “{}”", self.source.tag.name)))
             .child(ui::sub(format!("{} selected photo{} move to a new tag.{tail}", grouped(n), if n == 1 { "" } else { "s" }), colors))
             .child(Input::new(&self.path).id("tag-split-path"))
             .child(super::toggle(
@@ -127,7 +128,7 @@ impl Render for TagSplit {
                     .flex()
                     .flex_col()
                     .gap(px(3.))
-                    .children(split_preview_lines(r).into_iter().map(|l| div().text_size(px(12.)).child(format!("• {l}"))))
+                    .children(split_preview_lines(r).into_iter().map(|l| div().text_size(TEXT_BODY).child(format!("• {l}"))))
                     .test_support()
             }))
             .child(

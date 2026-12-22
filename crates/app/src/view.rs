@@ -25,6 +25,7 @@
 //! on the inspector's tags tab; their actions are More ⋯ → Modules, their publish targets the
 //! Publish dialog, their settings panels a Preferences tab each (`crate::preferences`).
 
+use crate::shell::style::TEXT_BODY;
 use crate::keymap::{contexts, ReloadTheme};
 use crate::image_store::{ClaimId, ImageStore};
 use crate::inspector::PhotoInspector;
@@ -495,7 +496,7 @@ impl RootView {
                 stage
                     .items_center()
                     .justify_center()
-                    .child(div().text_size(px(12.)).text_color(colors.dim).child(text))
+                    .child(div().text_size(TEXT_BODY).text_color(colors.dim).child(text))
                     .into_any_element()
             }
         }

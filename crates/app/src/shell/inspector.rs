@@ -8,8 +8,8 @@
 //! ([`crate::modules::PanelSlot::Inspector`]), as `PhotoInspector.tsx` did, while a photo is
 //! active.
 
+use crate::shell::style::{COLOR_LABELS, Colors, RADIUS_PANEL, TEXT_META, TEXT_TITLE};
 use crate::shell::state::{InspectorTab, ShellState, Side};
-use crate::shell::style::{Colors, COLOR_LABELS};
 use crate::view::RootView;
 use gpui_kit::component::{Icon, IconName};
 use gpui_kit::prelude::*;
@@ -39,9 +39,9 @@ impl RootView {
                 div()
                     .id(SharedString::from(format!("inspector-tab-{}", tab.label())))
                     .pb(px(3.))
-                    .text_size(px(11.))
+                    .text_size(TEXT_META)
                     .cursor_pointer()
-                    .child(tab.label())
+                    .child(tab.title())
                     .when(on, |t| t.text_color(colors.txt).border_b_2().border_color(colors.accent))
                     .when(!on, |t| t.text_color(colors.mute).hover(|s| s.text_color(colors.dim)))
                     .on_click(cx.listener(move |this, _, _, cx| this.shell.update(cx, |s, cx| s.set_inspector_tab(tab, cx))))
@@ -71,7 +71,7 @@ impl RootView {
                             .overflow_hidden()
                             .text_ellipsis()
                             .whitespace_nowrap()
-                            .text_size(px(17.))
+                            .text_size(TEXT_TITLE)
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(colors.txt)
                             .id("inspector-filename")
@@ -87,7 +87,7 @@ impl RootView {
                             .items_center()
                             .justify_center()
                             .size(px(24.))
-                            .rounded(px(6.))
+                            .rounded(RADIUS_PANEL)
                             .cursor_pointer()
                             .text_color(colors.mute)
                             .hover(|s| s.text_color(colors.txt).bg(colors.elev))

@@ -9,6 +9,7 @@
 //! React's grow-in animations are not ported (`prefers-reduced-motion` aside, they were
 //! cosmetic).
 
+use crate::shell::style::{RADIUS_CONTROL, RADIUS_PANEL, TEXT_BODY, TEXT_DISPLAY, TEXT_HEADING, TEXT_META, TEXT_TITLE};
 use super::Statistics;
 use crate::shell::style::Colors;
 use chairphoto_model::statistics::{
@@ -76,11 +77,11 @@ impl Render for StatisticsView {
                 div()
                     .id("stats-error")
                     .p(px(12.))
-                    .rounded(px(8.))
+                    .rounded(RADIUS_PANEL)
                     .border_1()
                     .border_color(colors.danger)
                     .text_color(colors.danger)
-                    .text_size(px(12.))
+                    .text_size(TEXT_BODY)
                     .child(e)
                     .test_support(),
             ),
@@ -117,7 +118,7 @@ impl StatisticsView {
                 .flex_col()
                 .gap(px(4.))
                 .p(px(14.))
-                .rounded(px(10.))
+                .rounded(RADIUS_PANEL)
                 .bg(colors.panel)
                 .border_1()
                 .border_color(colors.border)
@@ -125,12 +126,12 @@ impl StatisticsView {
                 .border_color(hex(accent))
                 .child(
                     div()
-                        .text_size(px(if small { 15. } else { 24. }))
+                        .text_size(if small { TEXT_HEADING } else { TEXT_DISPLAY })
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(colors.txt)
                         .child(num.to_string()),
                 )
-                .child(div().text_size(px(11.)).text_color(colors.dim).child(label))
+                .child(div().text_size(TEXT_META).text_color(colors.dim).child(label))
                 .test_support()
         };
         let header = div()
@@ -151,10 +152,10 @@ impl StatisticsView {
                 .gap(px(2.))
                 .px(px(12.))
                 .py(px(10.))
-                .rounded(px(8.))
+                .rounded(RADIUS_PANEL)
                 .bg(colors.panel)
-                .child(div().text_size(px(10.5)).text_color(colors.mute).child(f.label.clone()))
-                .child(div().text_size(px(13.)).text_color(colors.txt).child(f.value.clone()))
+                .child(div().text_size(TEXT_META).text_color(colors.mute).child(f.label.clone()))
+                .child(div().text_size(TEXT_BODY).text_color(colors.txt).child(f.value.clone()))
         }));
 
         let timeline = card(d.timeline.heading(), colors)
@@ -198,8 +199,8 @@ impl StatisticsView {
                 .id(id)
                 .px(px(10.))
                 .py(px(4.))
-                .rounded(px(6.))
-                .text_size(px(11.5))
+                .rounded(RADIUS_PANEL)
+                .text_size(TEXT_BODY)
                 .cursor_pointer()
                 .when(on, |b| b.bg(colors.sel).text_color(colors.accent))
                 .when(!on, |b| b.text_color(colors.dim).hover(|s| s.text_color(colors.txt)))
@@ -214,7 +215,7 @@ impl StatisticsView {
             .pt(px(6.))
             .child(
                 div()
-                    .text_size(px(14.))
+                    .text_size(TEXT_HEADING)
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(colors.txt)
                     .child("Keeper analysis"),
@@ -224,7 +225,7 @@ impl StatisticsView {
                     .flex()
                     .gap(px(2.))
                     .p(px(2.))
-                    .rounded(px(8.))
+                    .rounded(RADIUS_PANEL)
                     .bg(colors.well)
                     .child(seg("stats-metric-keep", "Keep rate", RateMetric::Keep, cx))
                     .child(seg("stats-metric-hit", "≥4★ hit rate", RateMetric::Hit, cx)),
@@ -262,8 +263,8 @@ impl StatisticsView {
                 .gap(px(8.))
                 .px(px(6.))
                 .py(px(3.))
-                .rounded(px(6.))
-                .text_size(px(12.))
+                .rounded(RADIUS_PANEL)
+                .text_size(TEXT_BODY)
                 .child(div().w(px(18.)).text_color(if i < 3 { color } else { colors.mute }).child((i + 1).to_string()))
                 .child(div().w(px(150.)).truncate().text_color(colors.txt).child(row.label.clone()))
                 .child(bar_track(list.fill(row), color, colors))
@@ -283,7 +284,7 @@ impl StatisticsView {
             col = col.child(el.test_support());
         }
         if let Some(more) = list.more() {
-            col = col.child(div().pl(px(32.)).pt(px(4.)).text_size(px(11.)).text_color(colors.mute).child(more));
+            col = col.child(div().pl(px(32.)).pt(px(4.)).text_size(TEXT_META).text_color(colors.mute).child(more));
         }
         col.into_any_element()
     }
@@ -301,28 +302,28 @@ fn card(title: &'static str, colors: Colors) -> gpui_kit::Div {
         .flex_col()
         .gap(px(10.))
         .p(px(14.))
-        .rounded(px(10.))
+        .rounded(RADIUS_PANEL)
         .bg(colors.panel)
         .border_1()
         .border_color(colors.border)
-        .child(div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(colors.dim).child(title))
+        .child(div().text_size(TEXT_BODY).font_weight(FontWeight::SEMIBOLD).text_color(colors.dim).child(title))
 }
 
 fn footnote(text: String, colors: Colors) -> impl IntoElement {
-    div().text_size(px(11.)).text_color(colors.mute).child(text)
+    div().text_size(TEXT_META).text_color(colors.mute).child(text)
 }
 
 fn no_data(colors: Colors) -> AnyElement {
-    div().py(px(18.)).text_size(px(12.)).text_color(colors.mute).child("No data").into_any_element()
+    div().py(px(18.)).text_size(TEXT_BODY).text_color(colors.mute).child("No data").into_any_element()
 }
 
 fn bar_track(fill: f64, color: Hsla, colors: Colors) -> impl IntoElement {
     div()
         .flex_1()
         .h(px(6.))
-        .rounded(px(3.))
+        .rounded(RADIUS_CONTROL)
         .bg(colors.well)
-        .child(div().h_full().rounded(px(3.)).bg(color).w(gpui_kit::relative(fill.clamp(0., 1.) as f32)))
+        .child(div().h_full().rounded(RADIUS_CONTROL).bg(color).w(gpui_kit::relative(fill.clamp(0., 1.) as f32)))
 }
 
 fn scope_chip(label: String, colors: Colors) -> impl IntoElement {
@@ -333,17 +334,17 @@ fn scope_chip(label: String, colors: Colors) -> impl IntoElement {
         .gap(px(10.))
         .px(px(12.))
         .py(px(6.))
-        .rounded(px(999.))
+        .rounded_full()
         .border_1()
         .border_color(colors.accent_border())
-        .child(div().text_size(px(12.)).text_color(colors.accent).child(label))
-        .child(div().text_size(px(11.)).text_color(colors.mute).child(SCOPE_HINT))
+        .child(div().text_size(TEXT_BODY).text_color(colors.accent).child(label))
+        .child(div().text_size(TEXT_META).text_color(colors.mute).child(SCOPE_HINT))
         .test_support()
 }
 
 /// The dashboard's shape with placeholders: only on a cold load (`StatsSkeleton`).
 fn skeleton(colors: Colors) -> impl IntoElement {
-    let block = |h: f32| div().h(px(h)).w_full().rounded(px(8.)).bg(colors.well);
+    let block = |h: f32| div().h(px(h)).w_full().rounded(RADIUS_PANEL).bg(colors.well);
     div()
         .id("stats-skeleton")
         .flex()
@@ -356,16 +357,16 @@ fn skeleton(colors: Colors) -> impl IntoElement {
                 .flex_col()
                 .gap(px(6.))
                 .p(px(14.))
-                .rounded(px(10.))
+                .rounded(RADIUS_PANEL)
                 .bg(colors.panel)
                 .child(block(26.).w(gpui_kit::relative(0.55)))
                 .child(block(11.).w(gpui_kit::relative(0.38)))
         })))
-        .child(div().p(px(14.)).rounded(px(10.)).bg(colors.panel).child(block(200.)))
+        .child(div().p(px(14.)).rounded(RADIUS_PANEL).bg(colors.panel).child(block(200.)))
         .child(
             grid()
-                .child(div().flex_1().p(px(14.)).rounded(px(10.)).bg(colors.panel).child(block(170.)))
-                .child(div().flex_1().p(px(14.)).rounded(px(10.)).bg(colors.panel).child(block(170.))),
+                .child(div().flex_1().p(px(14.)).rounded(RADIUS_PANEL).bg(colors.panel).child(block(170.)))
+                .child(div().flex_1().p(px(14.)).rounded(RADIUS_PANEL).bg(colors.panel).child(block(170.))),
         )
         .test_support()
 }
@@ -394,7 +395,7 @@ fn timeline_chart(t: &Timeline, colors: Colors) -> AnyElement {
         .flex_col()
         .gap(px(6.))
         .child(div().h(px(200.)).w_full().child(chart))
-        .child(div().text_size(px(11.)).text_color(colors.dim).child(t.peak_readout()))
+        .child(div().text_size(TEXT_META).text_color(colors.dim).child(t.peak_readout()))
         .into_any_element()
 }
 
@@ -421,7 +422,7 @@ fn clock_chart(clock: &Clock, colors: Colors) -> AnyElement {
             .top(px(y - 7.))
             .w(px(20.))
             .text_center()
-            .text_size(px(10.))
+            .text_size(TEXT_META)
             .text_color(colors.mute)
             .child(text)
     };
@@ -447,12 +448,12 @@ fn clock_chart(clock: &Clock, colors: Colors) -> AnyElement {
                         .justify_center()
                         .child(
                             div()
-                                .text_size(px(18.))
+                                .text_size(TEXT_TITLE)
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(colors.txt)
                                 .child(clock.peak.clone()),
                         )
-                        .child(div().text_size(px(10.)).text_color(colors.mute).child("favorite hour")),
+                        .child(div().text_size(TEXT_META).text_color(colors.mute).child("favorite hour")),
                 ),
         )
         .into_any_element()
@@ -475,7 +476,7 @@ fn donut_chart(donut: &Donut, colors: Colors) -> AnyElement {
             .flex()
             .items_center()
             .gap(px(6.))
-            .text_size(px(11.5))
+            .text_size(TEXT_BODY)
             .child(div().size(px(8.)).rounded_full().bg(hex(s.color)))
             .child(div().max_w(px(160.)).truncate().text_color(colors.txt).child(s.name.clone()))
             .child(div().text_color(colors.mute).child(format!("{}%", s.pct)))
@@ -500,12 +501,12 @@ fn donut_chart(donut: &Donut, colors: Colors) -> AnyElement {
                         .justify_center()
                         .child(
                             div()
-                                .text_size(px(18.))
+                                .text_size(TEXT_TITLE)
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(colors.txt)
                                 .child(donut.top_share.clone()),
                         )
-                        .child(div().text_size(px(10.)).text_color(colors.mute).child("top camera")),
+                        .child(div().text_size(TEXT_META).text_color(colors.mute).child("top camera")),
                 ),
         )
         .child(legend)
@@ -564,13 +565,13 @@ fn summary(id: &'static str, s: &Summary, colors: Colors) -> impl IntoElement {
         .flex_col()
         .gap(px(4.))
         .p(px(14.))
-        .rounded(px(10.))
+        .rounded(RADIUS_PANEL)
         .bg(colors.panel)
         .border_1()
         .border_color(colors.border)
-        .child(div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(colors.dim).child(s.title))
-        .child(div().text_size(px(24.)).font_weight(FontWeight::SEMIBOLD).text_color(colors.txt).child(s.value.clone()))
-        .child(div().text_size(px(11.)).text_color(colors.dim).child(s.detail.clone()))
+        .child(div().text_size(TEXT_BODY).font_weight(FontWeight::SEMIBOLD).text_color(colors.dim).child(s.title))
+        .child(div().text_size(TEXT_DISPLAY).font_weight(FontWeight::SEMIBOLD).text_color(colors.txt).child(s.value.clone()))
+        .child(div().text_size(TEXT_META).text_color(colors.dim).child(s.detail.clone()))
         .when_some(s.footnote.clone(), |c, note| c.child(footnote(note, colors)))
         .test_support()
 }
@@ -593,7 +594,7 @@ fn rate_card(c: &RateCard, colors: Colors) -> impl IntoElement {
                     .gap(px(8.))
                     .px(px(6.))
                     .py(px(3.))
-                    .text_size(px(12.))
+                    .text_size(TEXT_BODY)
                     .when(r.low_n(), |row| row.opacity(0.5))
                     .child(div().w(px(150.)).truncate().text_color(colors.txt).child(r.label.clone()))
                     .child(bar_track(r.fill(), color, colors))

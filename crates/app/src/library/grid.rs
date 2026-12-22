@@ -21,6 +21,7 @@
 //!   shell: selection verbs, and culling marks through `ShellState::apply_mark`. A
 //!   right-click opens the context menu ([`crate::library::grid_menu`]).
 
+use crate::shell::style::{COLOR_LABELS, Colors, RADIUS_CONTROL, TEXT_BODY, TEXT_META, TEXT_TITLE};
 use crate::image_store::{ImageState, ImageStore};
 use crate::keymap::contexts;
 use crate::library::grid_menu::GridMenu;
@@ -31,7 +32,6 @@ use crate::library::*;
 use crate::shell::actions::{OpenCompare, ToggleLoupe};
 use crate::shell::sidebar::RAIL_W;
 use crate::shell::state::{Mark, ShellState};
-use crate::shell::style::{Colors, COLOR_LABELS};
 use chairphoto_core::catalog::{Photo, PickState, StorageStatus};
 use chairphoto_core::image_pool::ImageKind;
 use chairphoto_model::darkroom::filmstrip::{cover_look, CoverLook};
@@ -362,9 +362,9 @@ impl LibraryView {
                     .items_center()
                     .justify_center()
                     .gap(px(4.))
-                    .text_size(px(11.))
+                    .text_size(TEXT_META)
                     .text_color(colors.mute)
-                    .child(div().text_size(px(18.)).child(icon))
+                    .child(div().text_size(TEXT_TITLE).child(icon))
                     .child(label)
                     .into_any_element()
             }
@@ -429,7 +429,7 @@ impl LibraryView {
         }
 
         let (local, remote) = layout::storage_icons(t.status);
-        let mut storage = div().absolute().bottom(px(4.)).right(px(5.)).flex().gap(px(3.)).text_size(px(11.));
+        let mut storage = div().absolute().bottom(px(4.)).right(px(5.)).flex().gap(px(3.)).text_size(TEXT_META);
         if local {
             storage = storage.child(
                 div().id(("store-local", id as u64)).text_color(colors.dim).child("▣").tooltip(tip("On local disk".into())),
@@ -460,7 +460,7 @@ impl LibraryView {
             .flex_1()
             .min_w_0()
             .h_full()
-            .rounded(px(4.))
+            .rounded(RADIUS_CONTROL)
             .border_2()
             .border_color(border)
             .when(t.selected, |d| d.bg(colors.sel))
@@ -474,7 +474,7 @@ impl LibraryView {
                     .min_h_0()
                     .w_full()
                     .overflow_hidden()
-                    .rounded(px(3.))
+                    .rounded(RADIUS_CONTROL)
                     .bg(colors.well)
                     .child(thumb)
                     .child(badges)
@@ -485,7 +485,7 @@ impl LibraryView {
                                 .absolute()
                                 .top(px(5.))
                                 .right(px(6.))
-                                .text_size(px(12.))
+                                .text_size(TEXT_BODY)
                                 .text_color(colors.txt)
                                 .child("▶")
                                 .tooltip(tip(video_tip())),
@@ -501,7 +501,7 @@ impl LibraryView {
                     .px(px(4.))
                     .flex()
                     .items_center()
-                    .text_size(px(10.5))
+                    .text_size(TEXT_META)
                     .text_color(if t.active { colors.txt } else { colors.dim })
                     .whitespace_nowrap()
                     .overflow_hidden()
@@ -598,9 +598,9 @@ fn badge(text: impl Into<SharedString>, fg: Hsla, colors: Colors) -> gpui_kit::D
         .h(px(16.))
         .flex()
         .items_center()
-        .rounded(px(3.))
+        .rounded(RADIUS_CONTROL)
         .bg(colors.canvas.opacity(0.78))
-        .text_size(px(10.))
+        .text_size(TEXT_META)
         .text_color(fg)
         .child(text.into())
 }
@@ -702,7 +702,7 @@ impl Render for LibraryView {
                         div()
                             .id("grid-empty")
                             .max_w(px(520.))
-                            .text_size(px(12.5))
+                            .text_size(TEXT_BODY)
                             .text_color(colors.mute)
                             .text_center()
                             .child(message)

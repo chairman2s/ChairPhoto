@@ -16,6 +16,7 @@
 //! error. Only a launch that opens the default catalog shows it (`WireOptions::
 //! open_default_catalog`); the headless tests' launches start without one.
 
+use crate::shell::style::{RADIUS_CONTROL, TEXT_BODY, TEXT_DISPLAY};
 use crate::shell::style::Colors;
 use crate::view::RootView;
 use gpui_kit::prelude::*;
@@ -214,21 +215,21 @@ impl RootView {
             .gap(px(14.))
             .bg(colors.canvas)
             .child(logo)
-            .child(div().text_size(px(22.)).font_weight(FontWeight::EXTRA_BOLD).text_color(colors.txt).child("ChairPhoto"))
+            .child(div().text_size(TEXT_DISPLAY).font_weight(FontWeight::EXTRA_BOLD).text_color(colors.txt).child("ChairPhoto"))
             .child(
                 div()
                     .w(px(220.))
                     .h(px(3.))
-                    .rounded(px(2.))
+                    .rounded(RADIUS_CONTROL)
                     .bg(colors.panel)
                     .overflow_hidden()
-                    .child(div().h_full().rounded(px(2.)).bg(colors.accent).w(relative(splash.progress() / 100.))),
+                    .child(div().h_full().rounded(RADIUS_CONTROL).bg(colors.accent).w(relative(splash.progress() / 100.))),
             )
             .child(
                 div()
                     .id("splash-stage")
                     .min_h(px(16.))
-                    .text_size(px(12.))
+                    .text_size(TEXT_BODY)
                     .text_color(colors.mute)
                     .child(splash.label())
                     .aria_label(splash.label())

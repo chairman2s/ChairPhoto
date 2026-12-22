@@ -9,6 +9,7 @@
 //! #104): the external-modules section, the install hint, versions, and the permission and
 //! network-access review.
 
+use crate::shell::style::TEXT_BODY;
 use super::registry::ModuleRegistry;
 use super::{PanelSlot, PublishTarget};
 use std::collections::HashMap;
@@ -47,7 +48,7 @@ impl Render for ModulesPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = Colors::get(cx);
         let rows = self.registry.read(cx).list();
-        let mut list = div().id("modules-panel").flex().flex_col().gap(px(10.)).text_size(px(12.));
+        let mut list = div().id("modules-panel").flex().flex_col().gap(px(10.)).text_size(TEXT_BODY);
         if rows.is_empty() {
             return list.child(div().text_color(colors.mute).child("No modules in this build.")).into_any_element();
         }
@@ -144,7 +145,7 @@ impl PublishDialog {
 impl Render for PublishDialog {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = Colors::get(cx);
-        let body = div().id("publish-dialog").flex().flex_col().gap(px(10.)).text_size(px(12.));
+        let body = div().id("publish-dialog").flex().flex_col().gap(px(10.)).text_size(TEXT_BODY);
         if self.targets.is_empty() {
             return body
                 .child(
@@ -205,13 +206,7 @@ pub fn render_panel_blocks(
             .gap(px(6.))
             .px(px(14.))
             .py(px(8.))
-            .child(
-                div()
-                    .text_size(px(10.))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(colors.mute)
-                    .child(v.label.to_uppercase()),
-            )
+            .child(crate::shell::style::heading(v.label.clone(), colors))
             .child(v.view)
             .test_support()
     });

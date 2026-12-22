@@ -18,6 +18,7 @@
 //! **Closing the dialog does not stop a render** (React's didn't either); its answer then goes
 //! to the status line. A catalog switch closes the dialog, and core's switch kills the render.
 
+use crate::shell::style::{RADIUS_CONTROL, TEXT_META};
 use super::SlideshowBackend;
 use crate::image_store::ImageState;
 use crate::model::AppModelEvent;
@@ -74,7 +75,7 @@ struct DragBadge(SharedString);
 impl Render for DragBadge {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = Colors::get(cx);
-        div().px(px(8.)).py(px(4.)).rounded(px(4.)).bg(colors.elev).text_size(px(11.)).text_color(colors.txt).child(self.0.clone())
+        div().px(px(8.)).py(px(4.)).rounded(RADIUS_CONTROL).bg(colors.elev).text_size(TEXT_META).text_color(colors.txt).child(self.0.clone())
     }
 }
 
@@ -331,7 +332,7 @@ impl SlideshowDialog {
                 .flex_none()
                 .w(px(72.))
                 .h(px(54.))
-                .rounded(px(4.))
+                .rounded(RADIUS_CONTROL)
                 .overflow_hidden()
                 .bg(colors.panel)
                 .border_1()
@@ -351,9 +352,9 @@ impl SlideshowDialog {
                     .left(px(3.))
                     .top(px(3.))
                     .px(px(4.))
-                    .rounded(px(3.))
+                    .rounded(RADIUS_CONTROL)
                     .bg(colors.scrim)
-                    .text_size(px(10.))
+                    .text_size(TEXT_META)
                     .text_color(colors.txt)
                     .child(format!("{}", i + 1)),
             )
@@ -439,9 +440,9 @@ impl Render for SlideshowDialog {
                     div()
                         .h(px(4.))
                         .w(px(260.))
-                        .rounded(px(2.))
+                        .rounded(RADIUS_CONTROL)
                         .bg(colors.well)
-                        .child(div().h_full().rounded(px(2.)).bg(colors.accent).w(px(260. * pct as f32 / 100.))),
+                        .child(div().h_full().rounded(RADIUS_CONTROL).bg(colors.accent).w(px(260. * pct as f32 / 100.))),
                 )
                 .child(div().id("slideshow-progress").child(ui::sub(progress_label(true, self.progress), colors)).test_support());
         }

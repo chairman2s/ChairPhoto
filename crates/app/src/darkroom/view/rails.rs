@@ -6,6 +6,7 @@
 //! actions, `HistoryPanel.tsx`, `PresetBrowser.tsx`, `LensRail.tsx`, and `EditStage` /
 //! `GeometryRail` / `CropGuides` in `EditControls.tsx`.
 
+use crate::shell::style::{RADIUS_CONTROL, RADIUS_PANEL, TEXT_META};
 use super::*;
 use crate::darkroom::session::{DarkroomEvent, OpenPhoto};
 use chairphoto_core::catalog::CoverPin;
@@ -403,10 +404,10 @@ impl DarkroomView {
                         .bottom(px(4.))
                         .right(px(4.))
                         .px(px(5.))
-                        .rounded(px(3.))
+                        .rounded(RADIUS_CONTROL)
                         .bg(black(0.55))
                         .text_color(white(1.))
-                        .text_size(px(10.))
+                        .text_size(TEXT_META)
                         .child(format!("{pw} × {ph} px"))
                         .test_support()
                 }));
@@ -563,7 +564,7 @@ impl DarkroomView {
             out.push(
                 div()
                     .id("dk-face-auto")
-                    .text_size(px(11.))
+                    .text_size(TEXT_META)
                     .text_color(colors.dim)
                     .child("Face: latest edit")
                     .tooltip(crate::shell::title_bar::tooltip(
@@ -640,7 +641,7 @@ impl DarkroomView {
             ));
         }
         if let Some(n) = &d.notice {
-            out.push(div().id("dk-notice").text_size(px(11.)).text_color(colors.ok).child(n.clone()).test_support().into_any_element());
+            out.push(div().id("dk-notice").text_size(TEXT_META).text_color(colors.ok).child(n.clone()).test_support().into_any_element());
         }
         out
     }
@@ -742,12 +743,12 @@ impl DarkroomView {
     /// `HistoryPanel`: the steps newest first; a click makes one current.
     pub(super) fn render_history(&self, open: &OpenPhoto, colors: Colors, cx: &Context<Self>) -> AnyElement {
         let mut panel = Self::group("History", colors)
-            .child(div().text_size(px(10.)).text_color(colors.mute).child("Ctrl+Z · Ctrl+Shift+Z"));
+            .child(div().text_size(TEXT_META).text_color(colors.mute).child("Ctrl+Z · Ctrl+Shift+Z"));
         let steps = open.history.as_ref().map(|h| h.steps.as_slice()).unwrap_or_default();
         let head = open.history.as_ref().and_then(|h| h.head);
         if steps.is_empty() {
             return panel
-                .child(div().text_size(px(11.)).text_color(colors.mute).child("Changes are saved as you go and listed here."))
+                .child(div().text_size(TEXT_META).text_color(colors.mute).child("Changes are saved as you go and listed here."))
                 .into_any_element();
         }
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_millis() as f64);
@@ -770,9 +771,9 @@ impl DarkroomView {
                     .justify_between()
                     .px(px(6.))
                     .py(px(2.))
-                    .rounded(px(4.))
+                    .rounded(RADIUS_CONTROL)
                     .bg(bg)
-                    .text_size(px(11.))
+                    .text_size(TEXT_META)
                     .cursor_pointer()
                     .child(div().text_color(fg).when(state == StepState::Undone, |d| d.italic()).child(st.label.clone()))
                     .child(div().text_color(colors.mute).child(when))
@@ -821,7 +822,7 @@ impl DarkroomView {
                     _ => crate::loupe::edit_renders::RenderState::Rendering,
                 };
                 let preset = p.clone();
-                let mut label = div().flex().justify_between().items_center().px(px(4.)).py(px(2.)).text_size(px(10.5)).child(p.name.clone());
+                let mut label = div().flex().justify_between().items_center().px(px(4.)).py(px(2.)).text_size(TEXT_META).child(p.name.clone());
                 if p.builtin != Some(true) {
                     let (id1, id2, name) = (p.id.clone(), p.id.clone(), p.name.clone());
                     label = label.child(
@@ -864,7 +865,7 @@ impl DarkroomView {
                         .flex()
                         .flex_col()
                         .w(px(PRESET_CARD))
-                        .rounded(px(5.))
+                        .rounded(RADIUS_CONTROL)
                         .overflow_hidden()
                         .border_2()
                         .border_color(if active { colors.accent } else { colors.border })
@@ -885,7 +886,7 @@ impl DarkroomView {
                         .test_support(),
                 );
             }
-            section = section.child(div().text_size(px(10.)).text_color(colors.mute).child(name)).child(grid);
+            section = section.child(div().text_size(TEXT_META).text_color(colors.mute).child(name)).child(grid);
         }
         if self.rails.renaming.is_some() {
             let can = !self.rails.rename.read(cx).value().trim().is_empty();
@@ -896,7 +897,7 @@ impl DarkroomView {
                     .flex_col()
                     .gap(px(4.))
                     .p(px(6.))
-                    .rounded(px(6.))
+                    .rounded(RADIUS_PANEL)
                     .bg(colors.panel)
                     .on_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| {
                         if e.keystroke.key == "escape" {
@@ -904,7 +905,7 @@ impl DarkroomView {
                             cx.stop_propagation();
                         }
                     }))
-                    .child(div().text_size(px(11.)).child("Rename preset"))
+                    .child(div().text_size(TEXT_META).child("Rename preset"))
                     .child(Input::new(&self.rails.rename).id("dk-preset-rename-name").small())
                     .child(
                         div()
@@ -956,7 +957,7 @@ impl DarkroomView {
         Some(
             Self::group("Lens", colors)
                 .child(clickable(el, true, cx.listener(move |this, _, _, cx| this.edit(cx, move |w, _| geo::set_lens(w, !on)))))
-                .child(div().text_size(px(10.5)).text_color(colors.mute).child(lens_hint(info)))
+                .child(div().text_size(TEXT_META).text_color(colors.mute).child(lens_hint(info)))
                 .into_any_element(),
         )
     }
@@ -967,8 +968,8 @@ impl DarkroomView {
         let Some(open) = d.open.as_ref() else { return g.into_any_element() };
         let w = &open.working;
         let on = |el: gpui_kit::Stateful<gpui_kit::Div>, on: bool| el.when(on, |c| c.border_color(colors.accent).text_color(colors.accent));
-        let hint = |t: &str| div().text_size(px(10.5)).text_color(colors.mute).child(t.to_string());
-        let sub = |t: &str| div().pt(px(8.)).text_size(px(11.)).text_color(colors.dim).child(t.to_string());
+        let hint = |t: &str| div().text_size(TEXT_META).text_color(colors.mute).child(t.to_string());
+        let sub = |t: &str| div().pt(px(8.)).text_size(TEXT_META).text_color(colors.dim).child(t.to_string());
         let aspect = geo::aspect_label(w);
         let mut aspects = div().flex().flex_wrap().gap(px(4.));
         for a in ASPECTS {
@@ -991,7 +992,7 @@ impl DarkroomView {
         }
         g = g.child(overlays);
         if let Some((pw, ph)) = geo::crop_px(w, self.dims(cx).0) {
-            g = g.child(div().id("dk-output").text_size(px(10.5)).text_color(colors.dim).child(format!("Output: {pw} × {ph} px")).test_support());
+            g = g.child(div().id("dk-output").text_size(TEXT_META).text_color(colors.dim).child(format!("Output: {pw} × {ph} px")).test_support());
         }
         if geo::crop_of(w).is_some() {
             g = g.child(hint("Drag the box to move · drag a corner to resize."));
@@ -1066,7 +1067,7 @@ impl DarkroomView {
                         div()
                             .flex()
                             .justify_between()
-                            .text_size(px(11.))
+                            .text_size(TEXT_META)
                             .child(div().text_color(colors.dim).child("Angle"))
                             .child(div().text_color(colors.txt).child(format!("{}°", chairphoto_model::js_compat::to_fixed(s, 1)))),
                     )

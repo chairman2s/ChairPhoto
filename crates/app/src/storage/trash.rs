@@ -16,6 +16,7 @@
 //! `catalog:switched` has not reached this dialog yet. When the event does arrive the dialog
 //! drops the old list, selection and confirmation and reads the new catalog's trash.
 
+use crate::shell::style::{RADIUS_PANEL, TEXT_META};
 use super::ui;
 use super::state::StorageEvent;
 use super::{CloseDialog, Runner, StorageState};
@@ -356,7 +357,7 @@ impl Render for TrashDialog {
                             .relative()
                             .w(px(112.))
                             .h(px(92.))
-                            .rounded(px(6.))
+                            .rounded(RADIUS_PANEL)
                             .overflow_hidden()
                             .bg(colors.well)
                             .border_2()
@@ -374,7 +375,7 @@ impl Render for TrashDialog {
                                     .right_0()
                                     .px(px(4.))
                                     .bg(colors.scrim)
-                                    .text_size(px(10.))
+                                    .text_size(TEXT_META)
                                     .truncate()
                                     .child(name),
                             );

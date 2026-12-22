@@ -5,6 +5,7 @@
 //! (Load default / Reset to default) and "Save AI settings". Nothing is stored until Save; the
 //! engine chosen here is the per-provider opt-in [`AiState::may_send`] checks.
 
+use crate::shell::style::{TEXT_BODY};
 use super::logic::{self, api_key_key, curated_models, is_cloud, model_options, provider_fields, provider_short, DEFAULTS};
 use super::state::AiState;
 use crate::shell::style::Colors;
@@ -189,7 +190,7 @@ impl Render for AiSettings {
             });
         let mut body = ui::body()
             .id("ai-settings")
-            .text_size(px(12.))
+            .text_size(TEXT_BODY)
             .child(div().font_weight(FontWeight::SEMIBOLD).text_color(colors.txt).child("AI Tagging"))
             .child(ui::label("Engine", colors))
             .child(ui::row().child(engine));

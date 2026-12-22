@@ -18,6 +18,7 @@
 //! Every read and write goes through [`run`] (off the UI thread, fenced against a catalog
 //! switch); a write re-reads the catalog-derived state as React's `onChanged` did.
 
+use crate::shell::style::{RADIUS_PANEL, TEXT_BODY, TEXT_META};
 use super::state::{bind_dialog, run_as, CatalogGuard, TagsState};
 use crate::modules::{panel as module_panel, ModuleRegistry, PanelSlot};
 use crate::shell::style::Colors;
@@ -27,7 +28,7 @@ use chairphoto_core::catalog::{TagTerm, TagWithCount};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::Sizable as _;
 use gpui_kit::prelude::*;
-use gpui_kit::{div, px, Context, Entity, EventEmitter, FontWeight, SharedString, Subscription, TestSupportExt as _, Window};
+use gpui_kit::{div, px, Context, Entity, EventEmitter, SharedString, Subscription, TestSupportExt as _, Window};
 
 pub struct TagEditor {
     tags: Entity<TagsState>,
@@ -317,7 +318,7 @@ impl TagEditor {
 
     fn section(title: &'static str, colors: Colors) -> gpui_kit::Div {
         div().flex().flex_col().gap(px(6.)).child(
-            div().text_size(px(10.)).font_weight(FontWeight::BOLD).text_color(colors.mute).child(title.to_uppercase()),
+            crate::shell::style::heading(title, colors),
         )
     }
 
@@ -327,7 +328,7 @@ impl TagEditor {
         let lang = t.language.clone().filter(|l| !l.is_empty()).unwrap_or_else(|| "—".into());
         ui::row()
             .id(SharedString::from(format!("tag-term-{term}")))
-            .child(div().w(px(42.)).text_size(px(10.5)).text_color(colors.mute).child(lang))
+            .child(div().w(px(42.)).text_size(TEXT_META).text_color(colors.mute).child(lang))
             .child(div().flex_1().text_color(colors.txt).child(t.text.clone()))
             .when(synonym, |r| {
                 r.child(super::toggle(
@@ -384,9 +385,9 @@ impl Render for TagEditor {
 
         let mut translations_section = Self::section("Translations", colors).child(
             ui::row()
-                .child(div().w(px(42.)).text_size(px(10.5)).text_color(colors.mute).child("default"))
+                .child(div().w(px(42.)).text_size(TEXT_META).text_color(colors.mute).child("default"))
                 .child(div().flex_1().text_color(colors.txt).child(self.committed_name.clone()))
-                .child(div().text_size(px(10.5)).text_color(colors.mute).child("canonical name")),
+                .child(div().text_size(TEXT_META).text_color(colors.mute).child("canonical name")),
         );
         for t in &translations {
             translations_section = translations_section.child(self.term_row(t, false, colors, cx));
@@ -442,7 +443,7 @@ impl Render for TagEditor {
             .gap(px(5.))
             .when(self.preview.is_empty(), |p| p.child(ui::sub("nothing to export", colors)))
             .children(self.preview.iter().map(|label| {
-                div().px(px(7.)).py(px(2.)).rounded(px(6.)).bg(colors.elev).text_size(px(11.5)).child(label.clone())
+                div().px(px(7.)).py(px(2.)).rounded(RADIUS_PANEL).bg(colors.elev).text_size(TEXT_BODY).child(label.clone())
             }))
             .test_support();
 

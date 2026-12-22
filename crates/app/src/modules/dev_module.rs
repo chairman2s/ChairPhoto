@@ -6,6 +6,7 @@
 //! Each view is a line of text whose element id is `dev-<where>`, and every panel shows how
 //! many core events the module has seen, so a glance at any slot shows the event delivery.
 
+use crate::shell::style::{TEXT_META};
 use super::{
     view, ActionKind, Contributions, MainView, Module, ModuleAction, ModuleHost, ModuleInstance, ModuleMeta, Panel,
     PanelSlot, PublishTarget, SettingsPanel,
@@ -13,7 +14,7 @@ use super::{
 use crate::shell::style::Colors;
 use chairphoto_core::app::CoreEvent;
 use gpui_kit::prelude::*;
-use gpui_kit::{div, px, App, Context, Entity, SharedString, Subscription, TestSupportExt as _, Window};
+use gpui_kit::{div, App, Context, Entity, SharedString, Subscription, TestSupportExt as _, Window};
 use std::rc::Rc;
 
 pub const DEV_MODULE_ID: &str = "dev";
@@ -50,7 +51,7 @@ impl Render for DevView {
         };
         div()
             .id(self.id.clone())
-            .text_size(px(11.))
+            .text_size(TEXT_META)
             .text_color(colors.dim)
             .child(format!("{} · {seen}", self.text))
             .test_support()

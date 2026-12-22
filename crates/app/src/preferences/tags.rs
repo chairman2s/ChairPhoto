@@ -11,6 +11,7 @@
 //! its summary here (`tag_tree::merge_summary`, the Tag panel's wording) and clears the
 //! duplicate and unused lists, which it made stale ([`TagMaintenance::merged`]).
 
+use crate::shell::style::{TEXT_META};
 use super::{heading, section, status, thousands, Ctx};
 use crate::shell::style::Colors;
 use crate::storage::{ui, Runner};
@@ -229,7 +230,7 @@ impl TagMaintenance {
 impl EventEmitter<OpenTagMerge> for TagMaintenance {}
 
 fn badge(text: &'static str, colors: Colors) -> gpui_kit::Div {
-    div().px(px(6.)).rounded_full().border_1().border_color(colors.border).text_size(px(10.)).text_color(colors.mute).child(text)
+    div().px(px(6.)).rounded_full().border_1().border_color(colors.border).text_size(TEXT_META).text_color(colors.mute).child(text)
 }
 
 impl Render for TagMaintenance {

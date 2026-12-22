@@ -21,6 +21,7 @@
 //! stacked or skipped) is released, as is everything when the dialog closes — so it cannot
 //! flood the image layer and evict the grid's thumbnails.
 
+use crate::shell::style::{RADIUS_CONTROL, RADIUS_PANEL, TEXT_BODY, TEXT_META};
 use crate::image_store::{ImageState, ImageStore};
 use crate::keymap::contexts;
 use crate::library::CloseDialog;
@@ -284,7 +285,7 @@ impl StackDialog {
             .flex()
             .flex_wrap()
             .gap(px(6.))
-            .text_size(px(12.))
+            .text_size(TEXT_BODY)
             .child(div().font_weight(FontWeight::SEMIBOLD).child(format!("{} frames", p.members.len())))
             .child(format!("over {}", span(p.span_secs)));
         if let Some(d) = p.max_distance {
@@ -310,7 +311,7 @@ impl StackDialog {
             } else {
                 format!("{} — click to keep this frame instead", m.file_name).into()
             };
-            let mut meta = div().flex().gap(px(3.)).text_size(px(10.)).text_color(colors.dim);
+            let mut meta = div().flex().gap(px(3.)).text_size(TEXT_META).text_color(colors.dim);
             if is_keeper {
                 meta = meta.child(div().text_color(colors.rating).child("♛"));
             }
@@ -326,7 +327,7 @@ impl StackDialog {
                     .flex_col()
                     .gap(px(3.))
                     .p(px(3.))
-                    .rounded(px(4.))
+                    .rounded(RADIUS_CONTROL)
                     .border_2()
                     .border_color(if is_keeper { colors.accent } else { colors.border })
                     .cursor_pointer()
@@ -345,7 +346,7 @@ impl StackDialog {
                                         .absolute()
                                         .bottom(px(2.))
                                         .right(px(3.))
-                                        .text_size(px(10.))
+                                        .text_size(TEXT_META)
                                         .text_color(colors.txt)
                                         .child(format!("▤ {}", m.child_count)),
                                 )
@@ -359,7 +360,7 @@ impl StackDialog {
             );
         }
 
-        let mut caveats = div().flex().flex_col().gap(px(2.)).mt(px(6.)).text_size(px(11.)).text_color(colors.mute);
+        let mut caveats = div().flex().flex_col().gap(px(2.)).mt(px(6.)).text_size(TEXT_META).text_color(colors.mute);
         if p.unscored > 0 {
             caveats = caveats.child(format!(
                 "{} no sharpness score yet, so {} not weighed in picking the keeper.",
@@ -383,7 +384,7 @@ impl StackDialog {
                 .items_center()
                 .rounded_full()
                 .border_1()
-                .text_size(px(11.5))
+                .text_size(TEXT_BODY)
                 .child(label)
                 .when(primary, |b| b.bg(colors.accent).border_color(colors.accent).text_color(colors.onaccent))
                 .when(!primary, |b| b.border_color(colors.border).text_color(colors.dim))
@@ -395,7 +396,7 @@ impl StackDialog {
             .flex()
             .flex_col()
             .p(px(10.))
-            .rounded(px(6.))
+            .rounded(RADIUS_PANEL)
             .border_1()
             .border_color(colors.line)
             .child(head)
@@ -457,11 +458,11 @@ impl Render for StackDialog {
             .min_h_0()
             .test_support();
         if let Some(e) = &self.error {
-            body = body.child(div().id("stack-error").text_size(px(12.)).text_color(colors.danger).child(e.clone()).test_support());
+            body = body.child(div().id("stack-error").text_size(TEXT_BODY).text_color(colors.danger).child(e.clone()).test_support());
         }
         match &self.result {
             None if self.error.is_none() => {
-                body = body.child(div().text_size(px(12.)).text_color(colors.mute).child("Looking for groups…"));
+                body = body.child(div().text_size(TEXT_BODY).text_color(colors.mute).child("Looking for groups…"));
             }
             None => {}
             Some(r) => {
@@ -470,7 +471,7 @@ impl Render for StackDialog {
                         let line = summary(r);
                         div()
                             .id("stack-summary")
-                            .text_size(px(12.))
+                            .text_size(TEXT_BODY)
                             .text_color(colors.dim)
                             .aria_label(line.clone())
                             .child(line)
@@ -478,7 +479,7 @@ impl Render for StackDialog {
                     },
                 );
                 if !r.proposals.is_empty() {
-                    body = body.child(div().text_size(px(11.)).text_color(colors.mute).child(
+                    body = body.child(div().text_size(TEXT_META).text_color(colors.mute).child(
                         "Stacking hides the other frames from the grid and keeps them under the keeper, where the \
                          inspector's Stack section can unstack any of them again. Nothing is deleted.",
                     ));
@@ -490,7 +491,7 @@ impl Render for StackDialog {
                     body = body.child(
                         div()
                             .id("stack-done")
-                            .text_size(px(12.))
+                            .text_size(TEXT_BODY)
                             .text_color(colors.dim)
                             .child(format!("Stacked {} this session.", plural(stacked, "group", "groups")))
                             .aria_label(format!("Stacked {} this session.", plural(stacked, "group", "groups")))
@@ -523,7 +524,7 @@ impl Render for StackDialog {
                     .h(relative(0.82))
                     .flex()
                     .flex_col()
-                    .rounded(px(10.))
+                    .rounded(RADIUS_PANEL)
                     .bg(colors.panel)
                     .border_1()
                     .border_color(colors.border)
@@ -536,7 +537,7 @@ impl Render for StackDialog {
                             .h(px(44.))
                             .border_b_1()
                             .border_color(colors.line)
-                            .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).child("Stack bursts"))
+                            .child(div().text_size(TEXT_BODY).font_weight(FontWeight::SEMIBOLD).child("Stack bursts"))
                             .child(
                                 div()
                                     .id("stack-close")
@@ -548,7 +549,7 @@ impl Render for StackDialog {
                                     .rounded_full()
                                     .border_1()
                                     .border_color(colors.border)
-                                    .text_size(px(11.5))
+                                    .text_size(TEXT_BODY)
                                     .text_color(colors.dim)
                                     .cursor_pointer()
                                     .child("Close")

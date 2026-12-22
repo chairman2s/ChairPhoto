@@ -47,6 +47,7 @@ pub mod editors;
 pub mod storage;
 pub mod tags;
 
+use crate::shell::style::{RADIUS_PANEL, TEXT_BODY, TEXT_HEADING};
 use crate::model::AppModel;
 use crate::modules::panel::ModulesPanel;
 use crate::modules::ModuleRegistry;
@@ -520,8 +521,8 @@ impl Preferences {
             .id(tab.element_id())
             .px(px(10.))
             .py(px(6.))
-            .rounded(px(6.))
-            .text_size(px(12.5))
+            .rounded(RADIUS_PANEL)
+            .text_size(TEXT_BODY)
             .cursor_pointer()
             .text_color(if on { colors.txt } else { colors.dim })
             .when(on, |d| d.bg(colors.sel).font_weight(FontWeight::SEMIBOLD))
@@ -585,7 +586,7 @@ impl Render for Preferences {
             .flex_row()
             .gap(px(18.))
             .h(px(BODY_H))
-            .text_size(px(12.5))
+            .text_size(TEXT_BODY)
             .text_color(colors.txt)
             .child(nav)
             .child(div().id("prefs-content").flex_1().min_w_0().h_full().overflow_y_scroll().pr(px(8.)).child(content))
@@ -599,12 +600,12 @@ pub fn section(id: &'static str, title: &'static str, colors: Colors) -> gpui_ki
 
 /// `.prefs-section h3`.
 pub fn heading(title: impl Into<SharedString>, colors: Colors) -> Div {
-    div().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).text_color(colors.txt).child(title.into())
+    div().text_size(TEXT_HEADING).font_weight(FontWeight::SEMIBOLD).text_color(colors.txt).child(title.into())
 }
 
 /// A status line (`.modal-sub` under a section), findable in tests.
 pub fn status(id: &'static str, text: impl Into<SharedString>, colors: Colors) -> AnyElement {
-    div().id(id).text_size(px(11.5)).text_color(colors.dim).child(text.into()).test_support().into_any_element()
+    div().id(id).text_size(TEXT_BODY).text_color(colors.dim).child(text.into()).test_support().into_any_element()
 }
 
 /// `toLocaleString()` for a count: thousands grouped with commas.

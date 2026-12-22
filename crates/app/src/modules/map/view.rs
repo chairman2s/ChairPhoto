@@ -30,6 +30,7 @@
 //! nothing is fetched; when the host was never asked, a card asks. With no tiles the map is
 //! a plain background with a graticule, and markers and fences work as before.
 
+use crate::shell::style::{RADIUS_CONTROL, RADIUS_PANEL, TEXT_BODY, TEXT_META};
 use super::logic::{self, Consent, Draft, DraftStep};
 use super::state::{Load, MapState};
 use super::tiles::{release, MapTiles, TileDone, TileLayer, TILE_BUDGET};
@@ -836,7 +837,7 @@ impl MapView {
                     .flex()
                     .justify_center()
                     .items_center()
-                    .text_size(px(11.))
+                    .text_size(TEXT_META)
                     .font_weight(FontWeight::BOLD)
                     .text_color(colors.onaccent)
                     .child(n.to_string())
@@ -1013,9 +1014,9 @@ impl MapView {
                     .items_center()
                     .gap(px(4.))
                     .text_color(colors.dim)
-                    .text_size(px(12.))
+                    .text_size(TEXT_BODY)
                     .child("No photos with GPS data in this catalog.")
-                    .child(div().text_size(px(11.)).child("GPS is read from EXIF during scan."))
+                    .child(div().text_size(TEXT_META).child("GPS is read from EXIF during scan."))
                     .test_support()
                     .into_any_element(),
             ),
@@ -1029,7 +1030,7 @@ impl MapView {
                     .top(px(8.))
                     .left(px(260.))
                     .right(px(60.))
-                    .text_size(px(11.5))
+                    .text_size(TEXT_BODY)
                     .text_color(colors.danger)
                     .child(e)
                     .test_support()
@@ -1066,7 +1067,7 @@ impl MapView {
                 ui::body()
                     .w(px(420.))
                     .p(px(18.))
-                    .rounded(crate::shell::style::RADIUS)
+                    .rounded(crate::shell::style::RADIUS_PANEL)
                     .bg(colors.elev)
                     .border_1()
                     .border_color(colors.border)
@@ -1101,7 +1102,7 @@ impl MapView {
                 .bg(colors.elev)
                 .border_1()
                 .border_color(colors.border)
-                .rounded(px(6.))
+                .rounded(RADIUS_PANEL)
                 .text_color(colors.txt)
                 .cursor_pointer()
                 .child(label)
@@ -1136,11 +1137,11 @@ impl MapView {
             .overflow_y_scroll()
             .p(px(10.))
             .gap(px(8.))
-            .rounded(crate::shell::style::RADIUS)
+            .rounded(crate::shell::style::RADIUS_PANEL)
             .bg(colors.elev)
             .border_1()
             .border_color(colors.border)
-            .text_size(px(12.))
+            .text_size(TEXT_BODY)
             .child(
                 ui::row()
                     .justify_between()
@@ -1171,14 +1172,14 @@ impl MapView {
                 .flex_row()
                 .gap(px(8.))
                 .p(px(6.))
-                .rounded(px(6.))
+                .rounded(RADIUS_PANEL)
                 .when(selected, |d| d.bg(colors.sel))
                 .cursor_pointer()
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.selected_fence = Some(id);
                     cx.notify();
                 }))
-                .child(div().flex_none().w(px(4.)).rounded(px(2.)).bg(color(logic::fence_color(i))))
+                .child(div().flex_none().w(px(4.)).rounded(RADIUS_CONTROL).bg(color(logic::fence_color(i))))
                 .child(
                     div()
                         .flex()
@@ -1186,7 +1187,7 @@ impl MapView {
                         .min_w_0()
                         .gap(px(2.))
                         .child(div().text_color(colors.txt).child(f.name.clone()))
-                        .child(div().text_size(px(11.)).text_color(colors.dim).child(f.tag_path.clone()))
+                        .child(div().text_size(TEXT_META).text_color(colors.dim).child(f.tag_path.clone()))
                         .child(
                             ui::row()
                                 .child(ui::clickable(
@@ -1247,7 +1248,7 @@ impl MapView {
                     .flex_none()
                     .w(px(FRAME_W))
                     .h(px(FRAME_H))
-                    .rounded(px(4.))
+                    .rounded(RADIUS_CONTROL)
                     .overflow_hidden()
                     .bg(colors.panel)
                     .border_2()
@@ -1314,7 +1315,7 @@ impl MapView {
                     .child(
                         div()
                             .id("map-filmstrip-count")
-                            .text_size(px(12.))
+                            .text_size(TEXT_BODY)
                             .text_color(colors.txt)
                             .child(format!("{} at this location", ui::plural(n, "photo", "photos")))
                             .test_support(),
@@ -1368,7 +1369,7 @@ impl MapView {
             .bg(colors.panel)
             .border_t_1()
             .border_color(colors.line)
-            .text_size(px(11.))
+            .text_size(TEXT_META)
             .text_color(colors.dim)
             .child(div().id("map-count").child(count).test_support());
         if self.draft.is_some() {
@@ -1410,7 +1411,7 @@ impl MapView {
                 ui::body()
                     .w(px(400.))
                     .p(px(18.))
-                    .rounded(crate::shell::style::RADIUS)
+                    .rounded(crate::shell::style::RADIUS_PANEL)
                     .bg(colors.elev)
                     .border_1()
                     .border_color(colors.border)
@@ -1491,7 +1492,7 @@ fn center_note(id: &'static str, text: impl Into<SharedString>, colors: Colors) 
         .right_0()
         .flex()
         .justify_center()
-        .text_size(px(12.))
+        .text_size(TEXT_BODY)
         .text_color(colors.dim)
         .child(text.into())
         .test_support()

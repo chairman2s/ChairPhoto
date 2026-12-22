@@ -10,6 +10,7 @@
 //! fetch and write runs on a worker; Flickr's thumbnails are fetched only after a Preview,
 //! from Flickr's image hosts.
 
+use crate::shell::style::{RADIUS_CONTROL, RADIUS_PANEL, TEXT_BODY, TEXT_META};
 use crate::image_store::{ClaimId, ImageState, ImageStore};
 use crate::model::{AppModel, AppModelEvent};
 use crate::modules::{ModuleHost, ModuleSettings, SETTINGS_NOT_READY};
@@ -286,14 +287,14 @@ impl ImportPublishedPanel {
             .size(px(size))
             .flex_none()
             .overflow_hidden()
-            .rounded(px(4.))
+            .rounded(RADIUS_CONTROL)
             .child(inner)
             .test_support()
             .into_any_element()
     }
 
     fn flickr_thumb(&self, url: &Option<String>, title: &str, size: f32, colors: Colors) -> AnyElement {
-        let d = div().size(px(size)).flex_none().overflow_hidden().rounded(px(4.)).bg(colors.well);
+        let d = div().size(px(size)).flex_none().overflow_hidden().rounded(RADIUS_CONTROL).bg(colors.well);
         match url.as_ref().and_then(|u| self.remote.get(u).map(|image| (u, image))) {
             Some((url, image)) => d
                 .id(SharedString::from(format!("flickr-remote-{url}")))
@@ -305,7 +306,7 @@ impl ImportPublishedPanel {
                 .items_center()
                 .justify_center()
                 .p(px(4.))
-                .text_size(px(9.))
+                .text_size(TEXT_META)
                 .text_color(colors.mute)
                 .child(if title.is_empty() { "no preview".to_string() } else { title.to_string() })
                 .into_any_element(),
@@ -376,11 +377,11 @@ impl Render for ImportPublishedPanel {
                                 .flex()
                                 .flex_col()
                                 .min_w_0()
-                                .child(div().text_size(px(10.)).text_color(colors.mute).child(crate::inspector::publication_date(m.published_at)))
+                                .child(div().text_size(TEXT_META).text_color(colors.mute).child(crate::inspector::publication_date(m.published_at)))
                                 .child(
                                     div()
                                         .id(SharedString::from(format!("flickr-import-match-{}", m.flickr_id)))
-                                        .text_size(px(11.))
+                                        .text_size(TEXT_META)
                                         .text_color(colors.accent)
                                         .cursor_pointer()
                                         .child(file_name(&m.catalog_path))
@@ -405,7 +406,7 @@ impl Render for ImportPublishedPanel {
                                 .child(ui::sized_icon(format!("flickr-import-resolved-arrow-{flickr_id}"), IconName::ArrowRight)),
                         )
                         .child(self.thumb(m.catalog_id, MATCH_THUMB, colors, cx))
-                        .child(div().flex_1().min_w_0().text_size(px(11.)).child(file_name(&m.catalog_path)))
+                        .child(div().flex_1().min_w_0().text_size(TEXT_META).child(file_name(&m.catalog_path)))
                         .child(ui::clickable(
                             ui::chip(SharedString::from(format!("flickr-import-undo-{}", m.flickr_id)), "Undo", true, colors),
                             true,
@@ -414,7 +415,7 @@ impl Render for ImportPublishedPanel {
                 );
             }
             body = body
-                .child(div().text_size(px(11.5)).text_color(colors.ok).child(format!("Manually resolved ({}) — Flickr photo → your catalog file:", self.resolved.len())))
+                .child(div().text_size(TEXT_BODY).text_color(colors.ok).child(format!("Manually resolved ({}) — Flickr photo → your catalog file:", self.resolved.len())))
                 .child(list);
         }
 
@@ -430,7 +431,7 @@ impl Render for ImportPublishedPanel {
                     .pl(px(8.))
                     .border_l_2()
                     .border_color(colors.rating)
-                    .child(div().text_size(px(9.)).text_color(colors.accent).child("ON FLICKR"))
+                    .child(div().text_size(TEXT_META).text_color(colors.accent).child("On Flickr"))
                     .child(
                         ui::row()
                             .child(self.flickr_thumb(&a.thumb_url, &a.title, THUMB, colors))
@@ -440,13 +441,13 @@ impl Render for ImportPublishedPanel {
                                     .flex_col()
                                     .min_w_0()
                                     .gap(px(2.))
-                                    .child(div().text_size(px(12.)).child(if a.title.is_empty() { "untitled".to_string() } else { a.title.clone() }))
-                                    .child(div().text_size(px(10.)).text_color(colors.mute).child(crate::inspector::publication_date(a.published_at)))
-                                    .child(div().text_size(px(10.)).text_color(colors.mute).child(a.reason.clone()))
+                                    .child(div().text_size(TEXT_BODY).child(if a.title.is_empty() { "untitled".to_string() } else { a.title.clone() }))
+                                    .child(div().text_size(TEXT_META).text_color(colors.mute).child(crate::inspector::publication_date(a.published_at)))
+                                    .child(div().text_size(TEXT_META).text_color(colors.mute).child(a.reason.clone()))
                                     .child(
                                         div()
                                             .id(SharedString::from(format!("flickr-import-open-{}", a.flickr_id)))
-                                            .text_size(px(11.))
+                                            .text_size(TEXT_META)
                                             .text_color(colors.accent)
                                             .cursor_pointer()
                                             .child("Open on Flickr")
@@ -458,7 +459,7 @@ impl Render for ImportPublishedPanel {
                     let flickr_id = a.flickr_id.clone();
                     item = item.child(
                         ui::row()
-                            .child(div().text_size(px(11.)).text_color(colors.ok).child(format!("✓ {}", file_name(&m.catalog_path))))
+                            .child(div().text_size(TEXT_META).text_color(colors.ok).child(format!("✓ {}", file_name(&m.catalog_path))))
                             .child(ui::clickable(
                                 ui::chip(SharedString::from(format!("flickr-import-reopen-{}", a.flickr_id)), "Undo", true, colors),
                                 true,
@@ -478,23 +479,23 @@ impl Render for ImportPublishedPanel {
                                 .gap(px(2.))
                                 .p(px(4.))
                                 .w(px(THUMB + 8.))
-                                .rounded(px(6.))
+                                .rounded(RADIUS_PANEL)
                                 .border_1()
                                 .border_color(colors.border)
                                 .cursor_pointer()
                                 .hover(|s| s.border_color(colors.accent))
                                 .child(self.thumb(c.catalog_id, THUMB, colors, cx))
-                                .child(div().text_size(px(9.)).text_color(colors.dim).overflow_hidden().whitespace_nowrap().text_ellipsis().child(file_name(&c.catalog_path)))
-                                .child(div().text_size(px(9.)).text_color(colors.mute).child(when))
+                                .child(div().text_size(TEXT_META).text_color(colors.dim).overflow_hidden().whitespace_nowrap().text_ellipsis().child(file_name(&c.catalog_path)))
+                                .child(div().text_size(TEXT_META).text_color(colors.mute).child(when))
                                 .on_click(cx.listener(move |p, _, _, cx| p.resolve(&flickr_id, catalog_id, cx)))
                                 .test_support(),
                         );
                     }
-                    item = item.child(div().text_size(px(9.)).text_color(colors.mute).child("IN YOUR CATALOG — CLICK THE FILE THAT MATCHES")).child(cards);
+                    item = item.child(div().text_size(TEXT_META).text_color(colors.mute).child("In your catalog: click the file that matches")).child(cards);
                 }
                 list = list.child(item);
             }
-            body = body.child(div().text_size(px(11.5)).text_color(colors.rating).child("Ambiguous — pick the right file or skip (up to 50 shown):")).child(list);
+            body = body.child(div().text_size(TEXT_BODY).text_color(colors.rating).child("Ambiguous — pick the right file or skip (up to 50 shown):")).child(list);
         }
         body.test_support()
     }

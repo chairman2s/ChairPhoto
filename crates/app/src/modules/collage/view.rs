@@ -16,6 +16,7 @@
 //! catalog the selection was read from; a newer call of the same kind drops the older one's
 //! answer. `catalog:switched` closes the dialog.
 
+use crate::shell::style::{RADIUS_CONTROL};
 use super::CollageBackend;
 use crate::image_store::ImageState;
 use crate::modules::dialog::{self, DialogHost, Picked, SelectionSnapshot, NO_ROWS};
@@ -562,7 +563,7 @@ impl Render for CollageDialog {
                     .id(SharedString::from(format!("collage-bg-{}", &s[1..])))
                     .w(px(18.))
                     .h(px(18.))
-                    .rounded(px(3.))
+                    .rounded(RADIUS_CONTROL)
                     .border_1()
                     .border_color(colors.border)
                     .bg(color)

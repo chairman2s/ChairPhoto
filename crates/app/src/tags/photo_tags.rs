@@ -22,6 +22,7 @@
 //! Every read is off the UI thread and re-runs when the target changes or a tag write lands
 //! ([`TagsState::revision`]); a read for a superseded target is dropped.
 
+use crate::shell::style::{RADIUS_CONTROL, RADIUS_PANEL, TEXT_BODY};
 use super::groups::TagGroupsManager;
 use super::state::{run, run_as, TagDialog, TagsState};
 use crate::shell::style::Colors;
@@ -33,7 +34,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::Sizable as _;
 use gpui_kit::prelude::*;
-use gpui_kit::{div, px, App, Context, Entity, FontWeight, SharedString, Subscription, TestSupportExt as _, Window};
+use gpui_kit::{div, px, App, Context, Entity, SharedString, Subscription, TestSupportExt as _, Window};
 use std::collections::HashSet;
 
 /// The "From nearby photos" windows (`WINDOW_OPTIONS`), label and seconds.
@@ -309,7 +310,7 @@ impl Render for PhotoTags {
             self.input.update(cx, |i, cx| i.set_value("", window, cx));
         }
         let colors = Colors::get(cx);
-        let label = |t: &'static str| div().text_size(px(10.)).font_weight(FontWeight::BOLD).text_color(colors.mute).child(t);
+        let label = |t: &'static str| crate::shell::style::heading(t, colors);
         let Some(_) = self.target.active else {
             return div().id("photo-tags").child(ui::empty("photo-tags-none", "Select a photo", colors)).into_any_element();
         };
@@ -327,9 +328,9 @@ impl Render for PhotoTags {
                     .gap(px(4.))
                     .px(px(7.))
                     .py(px(2.))
-                    .rounded(px(6.))
+                    .rounded(RADIUS_PANEL)
                     .bg(colors.elev)
-                    .text_size(px(11.5))
+                    .text_size(TEXT_BODY)
                     .text_color(colors.txt)
                     .child(t.name.clone())
                     .tooltip(super::tip(match &t.auto_rule {
@@ -409,9 +410,9 @@ impl Render for PhotoTags {
                     .px(px(6.))
                     .h(px(22.))
                     .items_center()
-                    .rounded(px(4.))
+                    .rounded(RADIUS_CONTROL)
                     .cursor_pointer()
-                    .text_size(px(11.5))
+                    .text_size(TEXT_BODY)
                     .when(i == highlight, |r| r.bg(colors.sel))
                     .child(div().text_color(colors.mute).child(ancestor_prefix(&t.tag.full_path, &t.tag.name)))
                     .child(div().text_color(colors.txt).child(t.tag.name.clone()))
@@ -511,13 +512,13 @@ impl Render for PhotoTags {
             .gap(px(8.))
             .px(px(14.))
             .py(px(10.))
-            .child(label("TAGS"))
+            .child(label("Tags"))
             .child(chips.test_support())
             .child(copy_paste)
             .child(add)
             .child(ui::row().child(ui::sub("From nearby photos", colors)).child(window_menu))
             .child(nearby.test_support())
-            .child(label("QUICK TAGS"))
+            .child(label("Quick tags"))
             .child(group_chips.test_support())
             .child(quick.test_support())
             .into_any_element()

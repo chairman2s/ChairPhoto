@@ -17,6 +17,7 @@
 //! photo's tiers are held by the view's own image claim and given back when it leaves the
 //! photo or the card goes.
 
+use crate::shell::style::{RADIUS_PANEL, TEXT_BODY, TEXT_HEADING, TEXT_META, TEXT_TITLE};
 use crate::image_store::{ClaimId, ImageState, ImageStore};
 use crate::keymap::contexts;
 use crate::loupe::zoom::{fitted, ZoomImage};
@@ -295,7 +296,7 @@ impl CardView {
                         true,
                         cx.listener(|this, _, _, cx| this.view(None, cx)),
                     ))
-                    .child(div().text_size(px(12.)).text_color(colors.dim).child(name)),
+                    .child(div().text_size(TEXT_BODY).text_color(colors.dim).child(name)),
             )
             .child(div().flex_1().min_h_0().child(self.zoom.clone()))
             .into_any_element()
@@ -306,9 +307,9 @@ fn chip(text: SharedString, colors: Colors) -> gpui_kit::Div {
     div()
         .px(px(8.))
         .py(px(2.))
-        .rounded(px(10.))
+        .rounded(RADIUS_PANEL)
         .bg(colors.panel)
-        .text_size(px(11.))
+        .text_size(TEXT_META)
         .text_color(colors.dim)
         .child(text)
 }
@@ -327,7 +328,7 @@ impl Render for CardView {
                 .flex()
                 .items_center()
                 .gap(px(8.))
-                .text_size(px(18.))
+                .text_size(TEXT_TITLE)
                 .text_color(colors.txt)
                 .children(card.color.map(|c| div().size(px(10.)).rounded_full().bg(c)))
                 .child(
@@ -335,7 +336,7 @@ impl Render for CardView {
                 ),
         );
         if let Some(sub) = &card.subtitle {
-            head = head.child(div().text_size(px(12.)).text_color(colors.mute).child(sub.clone()));
+            head = head.child(div().text_size(TEXT_BODY).text_color(colors.mute).child(sub.clone()));
         }
         if !card.chips.is_empty() {
             head = head.child(div().flex().flex_wrap().gap(px(6.)).children(card.chips.iter().map(|c| chip(c.clone(), colors))));
@@ -345,13 +346,13 @@ impl Render for CardView {
                 div()
                     .flex()
                     .flex_col()
-                    .child(div().text_size(px(16.)).text_color(colors.txt).child(value.clone()))
-                    .child(div().text_size(px(10.)).text_color(colors.mute).child(label.clone()))
+                    .child(div().text_size(TEXT_HEADING).text_color(colors.txt).child(value.clone()))
+                    .child(div().text_size(TEXT_META).text_color(colors.mute).child(label.clone()))
             })));
         }
         if !card.related.is_empty() {
             head = head
-                .child(div().text_size(px(10.)).text_color(colors.mute).child("CONNECTED"))
+                .child(div().text_size(TEXT_META).text_color(colors.mute).child("Connected"))
                 .child(div().flex().flex_wrap().gap(px(6.)).children(card.related.iter().map(|r| {
                     let mut c = div().flex().items_center().gap(px(4.));
                     if let Some(color) = r.color {
@@ -394,7 +395,7 @@ impl Render for CardView {
                     .id(SharedString::from(format!("loupe-card-tile-{id}")))
                     .w(px(120.))
                     .h(px(120.))
-                    .rounded(px(6.))
+                    .rounded(RADIUS_PANEL)
                     .overflow_hidden()
                     .bg(colors.panel)
                     .cursor_pointer()
@@ -409,7 +410,7 @@ impl Render for CardView {
                 .child(
                     div()
                         .id("loupe-card-wall-head")
-                        .text_size(px(10.))
+                        .text_size(TEXT_META)
                         .text_color(colors.mute)
                         .child(wall_head.clone())
                         .aria_label(wall_head)

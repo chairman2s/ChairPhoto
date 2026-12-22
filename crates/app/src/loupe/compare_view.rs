@@ -15,6 +15,7 @@
 //! focus (as ↑/↓ do); Page Down/Up page the grid; K keeps the focused pane; the culling keys
 //! mark the focused pane only.
 
+use crate::shell::style::{COLOR_LABELS, Colors, RADIUS_CONTROL, TEXT_BODY, TEXT_META};
 use crate::image_store::ImageStore;
 use crate::keymap::contexts;
 use crate::loupe::compare::{CompareMode, MAX_PANES, MODE_PREF};
@@ -23,7 +24,6 @@ use crate::loupe::zoom::{ZoomImage, ZoomShared, ZoomView};
 use crate::loupe::*;
 use crate::machine_prefs::MachinePrefs;
 use crate::shell::state::ShellState;
-use crate::shell::style::{Colors, COLOR_LABELS};
 use crate::storage::ui;
 use chairphoto_core::catalog::{Photo, PickState};
 use chairphoto_core::image_pool::ImageKind;
@@ -156,14 +156,14 @@ impl CompareView {
         let id = photo.id;
         let mut head = div().flex().flex_none().items_center().gap(px(6.)).h(px(28.)).px(px(8.)).overflow_hidden();
         head = head.child(
-            div().text_size(px(12.)).text_color(colors.txt).whitespace_nowrap().child(file_name(&photo.path)),
+            div().text_size(TEXT_BODY).text_color(colors.txt).whitespace_nowrap().child(file_name(&photo.path)),
         );
-        let tag = |text: String, color| div().text_size(px(11.)).text_color(color).child(text);
+        let tag = |text: String, color| div().text_size(TEXT_META).text_color(color).child(text);
         if let Some(done) = champion {
             head = head.child(
                 div()
                     .id(("compare-champion", id as u64))
-                    .text_size(px(11.))
+                    .text_size(TEXT_META)
                     .text_color(colors.accent)
                     .child(if done { "♛ winner" } else { "champion" })
                     .test_support(),
@@ -201,7 +201,7 @@ impl CompareView {
             .flex_1()
             .min_w_0()
             .h_full()
-            .rounded(px(4.))
+            .rounded(RADIUS_CONTROL)
             .border_2()
             .border_color(if focused { colors.accent } else { gpui_kit::transparent_black() })
             .when(photo.pick_state == PickState::Reject, |d| d.opacity(0.55))
@@ -268,7 +268,7 @@ impl Render for CompareView {
                 .child(mode_chip("compare-mode-grid", "Grid", !duel, CompareMode::Grid, cx));
         }
         let text = |id: &'static str, s: String, color| {
-            div().id(id).text_size(px(12.)).text_color(color).child(s.clone()).aria_label(s).test_support()
+            div().id(id).text_size(TEXT_BODY).text_color(color).child(s.clone()).aria_label(s).test_support()
         };
         if duel {
             if done {
@@ -290,7 +290,7 @@ impl Render for CompareView {
                         .items_center()
                         .flex_wrap()
                         .gap(px(4.))
-                        .text_size(px(11.))
+                        .text_size(TEXT_META)
                         .text_color(colors.mute)
                         .child(ui::icon_label(IconName::ArrowLeft, false, "left wins ·"))
                         .child(ui::icon_label(
@@ -330,7 +330,7 @@ impl Render for CompareView {
                         .items_center()
                         .flex_wrap()
                         .gap(px(2.))
-                        .text_size(px(11.))
+                        .text_size(TEXT_META)
                         .text_color(colors.mute)
                         .child(ui::sized_icon("compare-page-hint-left", IconName::ArrowLeft))
                         .child("/")
@@ -348,7 +348,7 @@ impl Render for CompareView {
                     .items_center()
                     .flex_wrap()
                     .gap(px(2.))
-                    .text_size(px(12.))
+                    .text_size(TEXT_BODY)
                     .text_color(colors.txt)
                     .child(format!("Comparing {} —", panes.len()))
                     .child(ui::sized_icon("compare-status-arrow-left", IconName::ArrowLeft))
@@ -376,7 +376,7 @@ impl Render for CompareView {
             bar = bar.child(
                 div()
                     .id("compare-mixed")
-                    .text_size(px(11.5))
+                    .text_size(TEXT_BODY)
                     .text_color(colors.danger)
                     .child("⚠ mixed sizes")
                     .tooltip(move |window, cx| {

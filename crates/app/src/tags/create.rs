@@ -4,6 +4,7 @@
 //! them in order on one worker and stops at the first failure, naming it. Escape closes (the
 //! Dialog's own binding).
 
+use crate::shell::style::{RADIUS_PANEL, TEXT_BODY};
 use super::state::{bind_dialog, run_as, CatalogGuard, TagsState};
 use crate::shell::style::Colors;
 use crate::storage::{ui, CloseDialog};
@@ -103,14 +104,14 @@ impl Render for TagCreate {
         let paths = self.paths(cx);
         let base = self.parent.as_deref().map_or(0, depth);
         let n = paths.len();
-        let mut preview = div().id("tag-create-preview").flex().flex_col().gap(px(2.)).p(px(8.)).rounded(px(6.)).bg(colors.well);
+        let mut preview = div().id("tag-create-preview").flex().flex_col().gap(px(2.)).p(px(8.)).rounded(RADIUS_PANEL).bg(colors.well);
         if n == 0 {
             preview = preview.child(ui::sub("Type tag names above — they'll appear here", colors));
         } else {
             for p in paths.iter().take(PREVIEW_CAP) {
                 let indent = depth(p).saturating_sub(base + 1);
                 preview = preview.child(
-                    div().pl(px(indent as f32 * 14.)).text_size(px(12.)).child(p.rsplit('/').next().unwrap_or(p).to_string()),
+                    div().pl(px(indent as f32 * 14.)).text_size(TEXT_BODY).child(p.rsplit('/').next().unwrap_or(p).to_string()),
                 );
             }
             if n > PREVIEW_CAP {

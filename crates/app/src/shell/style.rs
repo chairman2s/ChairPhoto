@@ -9,8 +9,35 @@ use crate::theme::{standard, Palette, Tokens};
 use gpui_kit::component::Colorize as _;
 use gpui_kit::{point, px, App, BoxShadow, Hsla, Pixels};
 
-/// `--r` in App.css: the default corner radius.
-pub const RADIUS: Pixels = px(8.);
+// The type scale: five sizes, each far enough from the next to read as a different level.
+// Every `text_size` in the app is one of these; add a step here rather than a size in a view.
+
+/// Small details: counts, dates, captions under thumbnails, hints, badges.
+pub const TEXT_META: Pixels = px(11.);
+/// Most text: list rows, buttons, fields, section headings ([`heading`]).
+pub const TEXT_BODY: Pixels = px(12.5);
+/// A heading that stands above sections, such as a dialog's or a panel's title.
+pub const TEXT_HEADING: Pixels = px(14.);
+/// A photo's or a page's title.
+pub const TEXT_TITLE: Pixels = px(18.);
+/// The rare large figure or headline: statistics totals, the splash.
+pub const TEXT_DISPLAY: Pixels = px(24.);
+
+// Corner radii: two sizes and the full round. Controls are small and tight, panels and cards
+// softer; pills, chips and dots use `rounded_full()`.
+
+/// Buttons, fields, swatches, thumbnails in strips, badges.
+pub const RADIUS_CONTROL: Pixels = px(4.);
+/// Panels, cards, dialogs, popovers.
+pub const RADIUS_PANEL: Pixels = px(8.);
+
+/// A section heading: sentence case, semibold, in the dimmed colour. The one heading style
+/// of the inspector, the side panels and the module panels. Pass the text as written:
+/// headings are never upper-cased.
+pub fn heading(text: impl Into<gpui_kit::SharedString>, colors: Colors) -> gpui_kit::Div {
+    use gpui_kit::{div, FontWeight, ParentElement as _, Styled as _};
+    div().text_size(TEXT_BODY).font_weight(FontWeight::SEMIBOLD).text_color(colors.dim).child(text.into())
+}
 
 /// Every token of the active palette, parsed once per render.
 #[derive(Debug, Clone, Copy)]

@@ -16,6 +16,7 @@
 //! `rowHeight` — and the owed-IPTC list, one line per photo, a `uniform_list`. A row's
 //! buttons are built with the row, so they still carry what they were drawn for.
 
+use crate::shell::style::{TEXT_BODY, TEXT_META};
 use super::state::StorageEvent;
 use super::ui;
 use super::{CloseDialog, Runner, StorageState};
@@ -359,7 +360,7 @@ impl IdentityDebtPanel {
     }
 
     fn owed_section(&self, colors: Colors, cx: &mut Context<Self>) -> gpui_kit::Div {
-        let mut section = div().flex().flex_col().gap(px(4.)).child(div().text_size(px(12.)).child("IPTC owed to sidecars")).child(
+        let mut section = div().flex().flex_col().gap(px(4.)).child(div().text_size(TEXT_BODY).child("IPTC owed to sidecars")).child(
             ui::sub(
                 "Each row is a photo whose catalog IPTC has fields its sidecar has not received: the sidecar write \
                  failed after the save. Retry writes them now; the repair pass retries them too. Dismiss stops \
@@ -380,12 +381,12 @@ impl IdentityDebtPanel {
         if rows.is_empty() && self.owed_page == 0 {
             return section.child(ui::empty("owed-empty", "No photo owes IPTC to its sidecar.", colors));
         }
-        let header = |t: &'static str, w: f32| div().w(px(w)).flex_none().text_size(px(10.5)).text_color(colors.mute).child(t);
+        let header = |t: &'static str, w: f32| div().w(px(w)).flex_none().text_size(TEXT_META).text_color(colors.mute).child(t);
         section = section.child(
             div()
                 .flex()
                 .gap(px(8.))
-                .child(div().flex_1().text_size(px(10.5)).text_color(colors.mute).child("Path"))
+                .child(div().flex_1().text_size(TEXT_META).text_color(colors.mute).child("Path"))
                 .child(header("Fields", 160.))
                 .child(header("Tries", 40.))
                 .child(header("Last attempt", 130.))
@@ -446,7 +447,7 @@ impl IdentityDebtPanel {
         rows.into_iter()
             .map(|(i, r)| {
                 let id = |what: &str| SharedString::from(format!("{what}-{i}"));
-                let cell = |w: f32, text: String| div().w(px(w)).flex_none().text_size(px(11.)).text_color(colors.dim).truncate().child(text);
+                let cell = |w: f32, text: String| div().w(px(w)).flex_none().text_size(TEXT_META).text_color(colors.dim).truncate().child(text);
                 div()
                     .id(SharedString::from(format!("owed-row-{i}")))
                     .w_full()
@@ -456,7 +457,7 @@ impl IdentityDebtPanel {
                     .py(px(5.))
                     .border_b_1()
                     .border_color(colors.line)
-                    .child(div().flex_1().min_w_0().text_size(px(11.)).truncate().child(r.path.clone()))
+                    .child(div().flex_1().min_w_0().text_size(TEXT_META).truncate().child(r.path.clone()))
                     .child(cell(160., r.fields.join(", ")))
                     .child(cell(40., format!("{}×", r.attempts)))
                     .child(cell(130., when_line(r.last_attempt_at)))
@@ -493,7 +494,7 @@ impl IdentityDebtPanel {
                 let per_field = |w: f32, f: &dyn Fn(&PendingIdentityField) -> (String, Hsla)| {
                     div().w(px(w)).flex_none().flex().flex_col().children(p.fields.iter().map(|field| {
                         let (text, color) = f(field);
-                        div().h(px(FIELD_LINE_H)).text_size(px(11.)).text_color(color).truncate().child(text)
+                        div().h(px(FIELD_LINE_H)).text_size(TEXT_META).text_color(color).truncate().child(text)
                     }))
                 };
                 let volume = self.volumes.get(&p.volume_id).cloned().unwrap_or_else(|| format!("volume {}", p.volume_id));
@@ -509,9 +510,9 @@ impl IdentityDebtPanel {
                     .border_b_1()
                     .border_color(colors.line)
                     .child(per_field(86., &|f| (state_label(&f.state).into(), state_color(&f.state, colors))))
-                    .child(div().flex_1().min_w_0().text_size(px(11.)).truncate().child(p.path.clone()))
-                    .child(div().w(px(90.)).flex_none().text_size(px(11.)).truncate().child(volume))
-                    .child(div().w(px(150.)).flex_none().text_size(px(11.)).truncate().child(p.relative_path.clone()))
+                    .child(div().flex_1().min_w_0().text_size(TEXT_META).truncate().child(p.path.clone()))
+                    .child(div().w(px(90.)).flex_none().text_size(TEXT_META).truncate().child(volume))
+                    .child(div().w(px(150.)).flex_none().text_size(TEXT_META).truncate().child(p.relative_path.clone()))
                     .child(per_field(80., &|f| {
                         (if f.field == "identifier" { "UUID".into() } else { "import batch".into() }, colors.dim)
                     }))
@@ -964,13 +965,13 @@ impl Render for IdentityDebtPanel {
             }
             return body.child(empty.test_support());
         }
-        let header = |t: &'static str, w: f32| div().w(px(w)).flex_none().text_size(px(10.5)).text_color(colors.mute).child(t);
+        let header = |t: &'static str, w: f32| div().w(px(w)).flex_none().text_size(TEXT_META).text_color(colors.mute).child(t);
         body = body.child(
             div()
                 .flex()
                 .gap(px(8.))
                 .child(header("State", 86.))
-                .child(div().flex_1().text_size(px(10.5)).text_color(colors.mute).child("Path"))
+                .child(div().flex_1().text_size(TEXT_META).text_color(colors.mute).child("Path"))
                 .child(header("Volume", 90.))
                 .child(header("Relative path (on volume)", 150.))
                 .child(header("Field", 80.))

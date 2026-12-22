@@ -16,6 +16,7 @@
 //! Both dialogs close on a catalog switch (`dialog::close_on_switch`); what they hold is the
 //! old catalog's.
 
+use crate::shell::style::{TEXT_BODY};
 use super::state::{AlbumChoice, Eo1State};
 use crate::modules::dialog::{self, SelectionSnapshot, NO_ROWS};
 use crate::shell::style::Colors;
@@ -210,7 +211,7 @@ impl Render for Eo1Settings {
         }
         ui::body()
             .id("eo1-settings")
-            .text_size(px(12.))
+            .text_size(TEXT_BODY)
             .child(div().font_weight(FontWeight::SEMIBOLD).text_color(colors.txt).child("EO1 frame"))
             .child(ui::sub(
                 "Linked albums are written to the EO1 folder as 9:16 portrait JPEGs; the eo1bian-server reads them from there.",
@@ -344,7 +345,7 @@ impl LinkDialog {
 impl Render for LinkDialog {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = Colors::get(cx);
-        let mut body = ui::body().id("eo1-link-dialog").text_size(px(12.));
+        let mut body = ui::body().id("eo1-link-dialog").text_size(TEXT_BODY);
         match self.albums.clone() {
             None => body = body.child(ui::sub("Reading albums…", colors)),
             Some((_, albums)) if albums.is_empty() => body = body.child(ui::empty("eo1-link-none", "There are no albums yet.", colors)),
@@ -454,7 +455,7 @@ impl Render for SendDialog {
         let n = self.snapshot.photos.len();
         let mut body = ui::body()
             .id("eo1-send-dialog")
-            .text_size(px(12.))
+            .text_size(TEXT_BODY)
             .child(ui::sub(format!("{} selected. Sent photos are recorded but not linked: a later sync leaves them.", ui::plural(n, "photo", "photos")), colors));
         if !self.existing.is_empty() {
             body = body.child(ui::label("EO1 albums", colors));

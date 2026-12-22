@@ -15,6 +15,7 @@
 //! A preview answer for a photo no longer chosen is dropped (`preview_attempt`), and a
 //! replaced or released preview's texture leaves the atlas. The dialog closes on a switch.
 
+use crate::shell::style::{TEXT_BODY};
 use super::state::Eo1State;
 use crate::modules::dialog::{self, SelectionSnapshot};
 use crate::shell::style::Colors;
@@ -357,7 +358,7 @@ impl Render for CropDialog {
         };
         ui::body()
             .id("eo1-crop-dialog")
-            .text_size(px(12.))
+            .text_size(TEXT_BODY)
             .child(ui::sub("The EO1 frame shows a 9:16 portrait slice. Square and landscape photos are not sent until a crop is confirmed.", colors))
             .child(ui::row().items_start().child(self.list(colors, cx)).child(self.stage(colors, cx)))
             .child(ui::sub(label, colors))

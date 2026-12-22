@@ -16,6 +16,7 @@
 //!
 //! [`CullState`] is the session as plain data; [`CullView`] draws it and owns its I/O.
 
+use crate::shell::style::{COLOR_LABELS, Colors, RADIUS_PANEL, TEXT_BODY, TEXT_HEADING, TEXT_META, TEXT_TITLE};
 use crate::image_store::{ImageState, ImageStore};
 use crate::keymap::contexts;
 use crate::library::*;
@@ -23,7 +24,6 @@ use crate::loupe::view::file_name;
 use crate::loupe::zoom::fitted;
 use crate::loupe::*;
 use crate::shell::state::{Mark, ShellState};
-use crate::shell::style::{Colors, COLOR_LABELS};
 use crate::storage::ui;
 use chairphoto_core::app::{with_catalog_as, AppState, CatalogIdentity};
 use chairphoto_core::catalog::{Photo, PickState};
@@ -411,12 +411,12 @@ impl CullView {
             .flex_col()
             .gap(px(10.))
             .p(px(28.))
-            .rounded(px(10.))
+            .rounded(RADIUS_PANEL)
             .bg(colors.panel)
             .border_1()
             .border_color(colors.border)
-            .text_size(px(13.))
-            .child(div().text_size(px(20.)).text_color(colors.txt).child("Session over"))
+            .text_size(TEXT_BODY)
+            .child(div().text_size(TEXT_TITLE).text_color(colors.txt).child("Session over"))
             .child(div().id("cull-summary-lead").text_color(colors.dim).child(lead.clone()).aria_label(lead).test_support())
             .child(row("Decided", decided))
             .child(row("Picked", stats.picked.to_string()))
@@ -428,7 +428,7 @@ impl CullView {
                 d.child(
                     div()
                         .text_color(colors.mute)
-                        .text_size(px(12.))
+                        .text_size(TEXT_BODY)
                         .child("Your place is saved — starting a session again picks up here."),
                 )
             })
@@ -548,14 +548,14 @@ impl Render for CullView {
             .flex()
             .gap(px(14.))
             .items_center()
-            .text_size(px(13.))
+            .text_size(TEXT_BODY)
             .child(div().id("cull-pos").child(pos.clone()).aria_label(pos).test_support())
             .child(div().id("cull-name").child(name.clone()).aria_label(name).test_support())
             .children(self.state.resume_note.clone().map(|n| {
                 div().id("cull-note").text_color(colors.mute).child(n.clone()).aria_label(n).test_support()
             }));
         let (rating, pick, label) = self.state.shown().unwrap_or((0, PickState::None, String::new()));
-        let mut state = div().flex().gap(px(10.)).items_center().text_size(px(13.));
+        let mut state = div().flex().gap(px(10.)).items_center().text_size(TEXT_BODY);
         if rating > 0 {
             let stars = "★".repeat(rating as usize);
             state = state.child(
@@ -592,7 +592,7 @@ impl Render for CullView {
             .gap(px(8.))
             .child(state)
             .child(div().h(px(3.)).w_full().bg(colors.line).child(div().h_full().w(relative(fill)).bg(colors.accent)))
-            .child(div().text_size(px(11.)).text_color(colors.mute).child("h — keys · Esc — end session"));
+            .child(div().text_size(TEXT_META).text_color(colors.mute).child("h — keys · Esc — end session"));
         let help = self.state.help.then(|| {
             let row = |k: AnyElement, v: &'static str| {
                 div().flex().gap(px(16.)).child(div().w(px(90.)).text_color(colors.txt).child(k)).child(
@@ -635,11 +635,11 @@ impl Render for CullView {
                         .flex_col()
                         .gap(px(6.))
                         .p(px(22.))
-                        .rounded(px(10.))
+                        .rounded(RADIUS_PANEL)
                         .bg(colors.panel)
-                        .text_size(px(13.))
+                        .text_size(TEXT_BODY)
                         .on_click(|_, _, cx| cx.stop_propagation())
-                        .child(div().text_size(px(16.)).child("Keys"))
+                        .child(div().text_size(TEXT_HEADING).child("Keys"))
                         .child(row("0 – 5".into_any_element(), "rating"))
                         .child(row("p / x / u".into_any_element(), "pick · reject · clear"))
                         .child(row("r y g b v".into_any_element(), "colour label"))
@@ -667,7 +667,7 @@ impl Render for CullView {
                                 .flex_wrap()
                                 .items_center()
                                 .gap(px(4.))
-                                .text_size(px(12.))
+                                .text_size(TEXT_BODY)
                                 .text_color(colors.mute)
                                 .child("Every decision moves you on, exactly as it does in the grid — press")
                                 .child(ui::sized_icon("cull-help-note-arrow", IconName::ArrowLeft))

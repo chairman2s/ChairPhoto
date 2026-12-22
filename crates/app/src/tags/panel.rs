@@ -19,6 +19,7 @@
 //!   a click outside closes it (gpui-component's `ContextMenu`). Outcomes go to the status
 //!   line.
 
+use crate::shell::style::{RADIUS_CONTROL, RADIUS_PANEL, TEXT_BODY, TEXT_META};
 use super::state::{CatalogGuard, TagDialog, TagsState};
 use super::{create, editor, merge, move_tag, split};
 use crate::modules::ModuleRegistry;
@@ -55,11 +56,11 @@ impl Render for DragChip {
         div()
             .px(px(8.))
             .py(px(3.))
-            .rounded(px(6.))
+            .rounded(RADIUS_PANEL)
             .bg(colors.elev)
             .border_1()
             .border_color(colors.accent)
-            .text_size(px(12.))
+            .text_size(TEXT_BODY)
             .text_color(colors.txt)
             .child(self.0.clone())
     }
@@ -335,7 +336,7 @@ impl TagPanel {
                     .id(SharedString::from(format!("tag-twisty-{id}")))
                     .flex_none()
                     .w(px(12.))
-                    .text_size(px(9.))
+                    .text_size(TEXT_META)
                     .text_color(colors.mute)
                     .cursor_pointer()
                     .child(if collapsed { "▸" } else { "▾" })
@@ -359,7 +360,7 @@ impl TagPanel {
                     .cursor_pointer()
                     .child(div().truncate().child(tag.tag.name.clone()))
                     .when(tag.tag.private, |r| {
-                        r.child(div().flex_none().text_size(px(10.)).child("🔒")).tooltip(super::tip(
+                        r.child(div().flex_none().text_size(TEXT_META).child("🔒")).tooltip(super::tip(
                             "Private — hidden from external/cloud AI (local AI still uses it)",
                         ))
                     })
@@ -369,10 +370,10 @@ impl TagPanel {
                                 .id(SharedString::from(format!("tag-auto-{id}")))
                                 .flex_none()
                                 .px(px(4.))
-                                .rounded(px(4.))
+                                .rounded(RADIUS_CONTROL)
                                 .border_1()
                                 .border_color(colors.border)
-                                .text_size(px(9.5))
+                                .text_size(TEXT_META)
                                 .text_color(colors.mute)
                                 .child("auto")
                                 .tooltip(super::tip(format!("auto-tag ({rule})"))),
@@ -381,13 +382,13 @@ impl TagPanel {
                     .on_click(cx.listener(move |p, _, _, cx| p.select(Some(id), cx)))
                     .test_support(),
             )
-            .child(div().flex_none().text_size(px(10.5)).text_color(colors.mute).child(tag_tree::grouped(tag.photo_count.max(0) as usize)))
+            .child(div().flex_none().text_size(TEXT_META).text_color(colors.mute).child(tag_tree::grouped(tag.photo_count.max(0) as usize)))
             .child(
                 div()
                     .id(SharedString::from(format!("tag-edit-{id}")))
                     .flex_none()
                     .px(px(3.))
-                    .text_size(px(11.))
+                    .text_size(TEXT_META)
                     .text_color(colors.mute)
                     .cursor_pointer()
                     .hover(|s| s.text_color(colors.txt))
@@ -499,13 +500,13 @@ impl Render for TagPanel {
                         .gap(px(2.))
                         .px(px(6.))
                         .h(px(22.))
-                        .rounded(px(4.))
+                        .rounded(RADIUS_CONTROL)
                         .cursor_pointer()
-                        .text_size(px(11.5))
+                        .text_size(TEXT_BODY)
                         .when(i == highlight, |r| r.bg(colors.sel))
                         .child(div().text_color(colors.mute).truncate().child(ancestor_prefix(&t.tag.full_path, &t.tag.name)))
                         .child(div().text_color(colors.txt).child(t.tag.name.clone()))
-                        .child(div().ml_auto().text_size(px(10.)).text_color(colors.mute).child(t.photo_count.to_string()))
+                        .child(div().ml_auto().text_size(TEXT_META).text_color(colors.mute).child(t.photo_count.to_string()))
                         .on_hover(cx.listener(move |p, hovered: &bool, _, cx| {
                             if *hovered {
                                 p.highlight = i;
@@ -517,7 +518,7 @@ impl Render for TagPanel {
                 })))
             })
             .when(!query.trim().is_empty() && matches.is_empty(), |s| {
-                s.child(div().id("tag-search-none").py(px(4.)).text_size(px(11.)).text_color(colors.mute).child("No matching tag").test_support())
+                s.child(div().id("tag-search-none").py(px(4.)).text_size(TEXT_META).text_color(colors.mute).child("No matching tag").test_support())
             });
 
         let all = div()
@@ -561,13 +562,13 @@ impl Render for TagPanel {
             .flex()
             .flex_col()
             .w_full()
-            .text_size(px(12.5))
+            .text_size(TEXT_BODY)
             .child(header)
             .child(search)
             .child(all)
             .children(rows)
             .when(loaded && tags.is_empty(), |p| {
-                p.child(div().id("tag-empty").px(px(14.)).py(px(4.)).text_size(px(11.)).text_color(colors.mute).child("No tags yet").test_support())
+                p.child(div().id("tag-empty").px(px(14.)).py(px(4.)).text_size(TEXT_META).text_color(colors.mute).child("No tags yet").test_support())
             })
     }
 }

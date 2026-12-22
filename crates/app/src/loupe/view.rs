@@ -28,6 +28,7 @@
 //! Keys ([`contexts::LOUPE`]): ←/→/↑/↓ step (Shift extends), Enter/Esc back to the grid, C
 //! Compare, and the culling keys, which mark the targets and advance as in the grid.
 
+use crate::shell::style::{COLOR_LABELS, Colors, TEXT_BODY, TEXT_META};
 use crate::image_store::{ClaimId, ImageStore};
 use crate::keymap::contexts;
 use crate::library::*;
@@ -39,7 +40,6 @@ use crate::model::AppModel;
 use crate::modules::{ModuleRegistry, PanelSlot};
 use crate::shell::actions::OpenCompare;
 use crate::shell::state::{Mark, ShellState, StageView};
-use crate::shell::style::{Colors, COLOR_LABELS};
 use crate::storage::ui;
 use chairphoto_core::app::{with_catalog_as, CatalogIdentity};
 use chairphoto_core::catalog::{Photo, PickState};
@@ -504,7 +504,7 @@ impl LoupeView {
         tags = tags.child(
             div()
                 .id("loupe-filename")
-                .text_size(px(13.))
+                .text_size(TEXT_BODY)
                 .text_color(colors.txt)
                 .whitespace_nowrap()
                 .child(name.clone())
@@ -512,7 +512,7 @@ impl LoupeView {
                 .test_support(),
         );
         let tag = |id: &'static str, text: String, color: Hsla| {
-            div().id(id).text_size(px(11.5)).text_color(color).child(text.clone()).aria_label(text).test_support()
+            div().id(id).text_size(TEXT_BODY).text_color(color).child(text.clone()).aria_label(text).test_support()
         };
         match photo.pick_state {
             PickState::Reject => tags = tags.child(tag("loupe-tag-reject", "rejected".into(), colors.danger)),
@@ -591,7 +591,7 @@ impl LoupeView {
                     .flex()
                     .items_center()
                     .gap(px(4.))
-                    .text_size(px(11.))
+                    .text_size(TEXT_META)
                     .text_color(colors.mute)
                     .whitespace_nowrap()
                     .child(hint_prefix)

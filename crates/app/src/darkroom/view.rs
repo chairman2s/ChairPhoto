@@ -13,6 +13,7 @@
 //! Lens and Crop & Rotate on the right rail; the crop box, perspective quad and level line
 //! over the frame; the proof sheet and duel (`crate::loupe`) over the whole view.
 
+use crate::shell::style::{RADIUS_CONTROL, RADIUS_PANEL, TEXT_BODY, TEXT_META};
 use super::session::Darkroom;
 use super::stage::FrameTier;
 use crate::image_store::ImageState;
@@ -549,7 +550,7 @@ impl DarkroomView {
                     shell.update(cx, |s, cx| s.show_library(cx))
                 },
             ))
-            .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).child("Darkroom"))
+            .child(div().text_size(TEXT_BODY).font_weight(FontWeight::SEMIBOLD).child("Darkroom"))
             .children(self.render_shelf(d, colors))
             .child(
                 div()
@@ -557,7 +558,7 @@ impl DarkroomView {
                     .flex_none()
                     .w(px(HINT_WIDTH))
                     .whitespace_nowrap()
-                    .text_size(px(11.))
+                    .text_size(TEXT_META)
                     .text_color(colors.mute)
                     .child(hint)
                     .test_support(),
@@ -589,7 +590,7 @@ impl DarkroomView {
                         .border_1()
                         .border_color(color)
                         .text_color(color)
-                        .text_size(px(11.))
+                        .text_size(TEXT_META)
                         .child(label)
                         .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(title.clone()).build(window, cx))
                         .test_support(),
@@ -697,7 +698,7 @@ impl DarkroomView {
             }
             None if s.failure().is_none() => {
                 stage = stage.items_center().justify_center().flex().child(
-                    div().text_size(px(12.)).text_color(colors.mute).child("Rendering…"),
+                    div().text_size(TEXT_BODY).text_color(colors.mute).child("Rendering…"),
                 );
             }
             None => {}
@@ -711,10 +712,10 @@ impl DarkroomView {
                     .left(px(8.))
                     .px(px(8.))
                     .py(px(3.))
-                    .rounded(px(6.))
+                    .rounded(RADIUS_PANEL)
                     .bg(colors.danger)
                     .text_color(colors.onaccent)
-                    .text_size(px(11.))
+                    .text_size(TEXT_META)
                     .child(format!("Render failed — the stage shows an older frame ({})", f.message))
                     .test_support(),
             );
@@ -760,7 +761,7 @@ impl DarkroomView {
                     .mt(px(-thick / 2.))
                     .w_full()
                     .h(px(thick))
-                    .rounded(px(1.))
+                    .rounded(RADIUS_CONTROL)
                     .bg(bar)
                     .test_support(),
             )
@@ -784,7 +785,7 @@ impl DarkroomView {
                     .flex()
                     .flex_col()
                     .justify_end()
-                    .rounded(px(3.))
+                    .rounded(RADIUS_CONTROL)
                     .bg(colors.well)
                     .cursor_ns_resize()
                     .tooltip(crate::shell::title_bar::tooltip(ZONE_TOOLTIPS[i]))
@@ -802,9 +803,9 @@ impl DarkroomView {
                         }),
                     )
                     .children(tone_strip::delta_label(dz).map(|l| {
-                        div().absolute().top(px(2.)).w_full().flex().justify_center().text_size(px(10.)).text_color(colors.txt).child(l)
+                        div().absolute().top(px(2.)).w_full().flex().justify_center().text_size(TEXT_META).text_color(colors.txt).child(l)
                     }))
-                    .child(div().w_full().h(gpui_kit::relative(heights[i] as f32)).rounded(px(3.)).bg(rgb(ZONE_FILLS[i])))
+                    .child(div().w_full().h(gpui_kit::relative(heights[i] as f32)).rounded(RADIUS_CONTROL).bg(rgb(ZONE_FILLS[i])))
                     .child(Self::zone_marker(i, dz, dragging, colors))
                     .test_support(),
             );
@@ -814,7 +815,7 @@ impl DarkroomView {
             .flex_row()
             .gap(px(2.))
             .px(px(12.))
-            .children(ZONE_LABELS.iter().map(|l| div().flex_1().text_size(px(9.)).text_color(colors.mute).child(*l)));
+            .children(ZONE_LABELS.iter().map(|l| div().flex_1().text_size(TEXT_META).text_color(colors.mute).child(*l)));
         div().flex().flex_col().flex_none().child(strip).child(labels).into_any_element()
     }
 
@@ -929,7 +930,7 @@ impl DarkroomView {
                     .flex_none()
                     .w(px(STRIP_LAYOUT.frame))
                     .h_full()
-                    .rounded(px(4.))
+                    .rounded(RADIUS_CONTROL)
                     .overflow_hidden()
                     .border_2()
                     .border_color(if is_current { colors.accent } else { colors.canvas })
@@ -975,7 +976,7 @@ impl DarkroomView {
                 div()
                     .flex()
                     .justify_between()
-                    .text_size(px(11.))
+                    .text_size(TEXT_META)
                     .child(div().text_color(colors.dim).child(label))
                     .child(div().text_color(colors.txt).child(control.label_value(v, working, kelvin))),
             )
@@ -986,7 +987,7 @@ impl DarkroomView {
 
     fn group(title: &str, colors: Colors) -> gpui_kit::Div {
         div().flex().flex_col().gap(px(2.)).pb(px(10.)).child(
-            div().text_size(px(11.)).font_weight(FontWeight::SEMIBOLD).text_color(colors.dim).pb(px(4.)).child(title.to_string()),
+            div().text_size(TEXT_META).font_weight(FontWeight::SEMIBOLD).text_color(colors.dim).pb(px(4.)).child(title.to_string()),
         )
     }
 
@@ -1031,7 +1032,7 @@ impl DarkroomView {
         for d in TONE_SLIDERS {
             tone = tone.child(self.slider_row(Control::Tone(d.key), &working, k, colors, cx));
         }
-        tone = tone.child(div().text_size(px(10.)).text_color(colors.mute).child("Double-click a slider to reset it."));
+        tone = tone.child(div().text_size(TEXT_META).text_color(colors.mute).child("Double-click a slider to reset it."));
         rail = rail.child(tone);
         let mut colour = Self::group("Color", colors);
         for d in COLOR_SLIDERS {
@@ -1085,7 +1086,7 @@ impl DarkroomView {
         }
 
         // LUT.
-        fx = fx.child(div().pt(px(8.)).text_size(px(11.)).text_color(colors.dim).child("LUT (.cube)"));
+        fx = fx.child(div().pt(px(8.)).text_size(TEXT_META).text_color(colors.dim).child("LUT (.cube)"));
         let mut luts = div().id("dk-luts").flex().flex_wrap().gap(px(4.));
         let current = look.lut.value().map(|l| l.file.clone());
         luts = luts.child(clickable(on(chip("dk-lut-none", "None", true, colors), current.is_none()), true, {
@@ -1175,7 +1176,7 @@ impl Render for DarkroomView {
             .text_color(colors.txt)
             .child(bar)
             .children(error.map(|e| {
-                div().id("dk-error").px(px(12.)).py(px(4.)).bg(colors.danger).text_color(colors.onaccent).text_size(px(11.)).child(e).test_support()
+                div().id("dk-error").px(px(12.)).py(px(4.)).bg(colors.danger).text_color(colors.onaccent).text_size(TEXT_META).child(e).test_support()
             }))
             .child(
                 div()

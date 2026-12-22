@@ -7,6 +7,7 @@
 //! binding: otherwise Esc would also close the loupe (`CloseLoupe`) and Enter would too
 //! (`LoupeConfirm`), since the field sits inside the loupe's key context.
 
+use crate::shell::style::{TEXT_BODY, TEXT_META};
 use super::logic::{picker_rows, step_highlight, PickerRow};
 use crate::shell::style::Colors;
 use chairphoto_core::catalog::Tag;
@@ -114,7 +115,7 @@ impl Render for PersonPicker {
             div()
                 .px(px(10.))
                 .py(px(4.))
-                .text_size(px(11.))
+                .text_size(TEXT_META)
                 .text_color(colors.mute)
                 .child(if self.tags.is_empty() { "No tags found" } else { "No match" })
         });
@@ -131,7 +132,7 @@ impl Render for PersonPicker {
                     .id(SharedString::from(format!("{}-row-{i}", self.id)))
                     .px(px(10.))
                     .py(px(4.))
-                    .text_size(px(12.))
+                    .text_size(TEXT_BODY)
                     .text_color(color)
                     .cursor_pointer()
                     .when(i == highlight, |d| d.bg(colors.sel))

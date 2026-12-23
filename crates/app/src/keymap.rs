@@ -61,6 +61,13 @@ pub mod contexts {
 /// menu or input sits inside.
 const MUTED_IN_MENUS_AND_INPUTS: &[&str] = &["[", "]"];
 
+/// One-key shortcuts of views that hold a text input (the loupe holds the faces overlay's
+/// person picker): inside an input they are typed. Without this, "p" in the picker ran Pick
+/// and stepped to the next photo (2026-12-23). `every_plain_key_is_typed_in_an_input` checks
+/// that every unmodified printable binding is listed here or in [`MUTED_IN_MENUS_AND_INPUTS`].
+const TYPED_IN_INPUTS: &[&str] =
+    &["0", "1", "2", "3", "4", "5", "p", "x", "u", "r", "y", "g", "b", "v", "n", "c", "k", "h", "?", "space"];
+
 actions!(
     chairphoto,
     [
@@ -94,7 +101,32 @@ pub fn bindings() -> Vec<KeyBinding> {
         bindings.push(KeyBinding::new(key, NoAction, Some(contexts::MENU)));
         bindings.push(KeyBinding::new(key, NoAction, Some(contexts::INPUT)));
     }
+    for key in TYPED_IN_INPUTS {
+        bindings.push(KeyBinding::new(key, NoAction, Some(contexts::INPUT)));
+    }
     bindings.extend(crate::library::bindings());
     bindings.extend(crate::loupe::bindings());
     bindings
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every binding of an unmodified printable key (or space), in any context, is muted in a
+    /// text input, so a view that holds an input never runs it while the user types — the
+    /// loupe's "p" did (2026-12-23). A new one-key shortcut must join [`TYPED_IN_INPUTS`].
+    #[test]
+    fn every_plain_key_is_typed_in_an_input() {
+        let muted: Vec<&str> = TYPED_IN_INPUTS.iter().chain(MUTED_IN_MENUS_AND_INPUTS).copied().collect();
+        for binding in bindings() {
+            let [stroke] = binding.keystrokes() else { continue };
+            let stroke = stroke.inner();
+            let plain = !stroke.modifiers.modified();
+            let printable = stroke.key == "space" || stroke.key.chars().count() == 1;
+            if plain && printable {
+                assert!(muted.contains(&stroke.key.as_str()), "{:?} is bound but types nothing in an input", stroke.key);
+            }
+        }
+    }
 }

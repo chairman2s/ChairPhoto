@@ -802,11 +802,24 @@ impl DarkroomView {
                             cx.stop_propagation();
                         }),
                     )
-                    .children(tone_strip::delta_label(dz).map(|l| {
-                        div().absolute().top(px(2.)).w_full().flex().justify_center().text_size(TEXT_META).text_color(colors.txt).child(l)
-                    }))
                     .child(div().w_full().h(gpui_kit::relative(heights[i] as f32)).rounded(RADIUS_CONTROL).bg(rgb(ZONE_FILLS[i])))
                     .child(Self::zone_marker(i, dz, dragging, colors))
+                    // Last, so it paints over the fill and the marker; on its own backing,
+                    // since the fills run from near-black to white.
+                    .children(tone_strip::delta_label(dz).map(|l| {
+                        div().absolute().top(px(2.)).w_full().flex().justify_center().child(
+                            div()
+                                .id(SharedString::from(format!("dk-zone-{i}-delta")))
+                                .px(px(4.))
+                                .rounded(RADIUS_CONTROL)
+                                .bg(colors.panel.opacity(0.85))
+                                .text_size(TEXT_META)
+                                .text_color(colors.txt)
+                                .aria_label(l.clone())
+                                .child(l)
+                                .test_support(),
+                        )
+                    }))
                     .test_support(),
             );
         }

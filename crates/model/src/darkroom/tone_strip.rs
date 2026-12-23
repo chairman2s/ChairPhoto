@@ -47,9 +47,11 @@ pub fn fill_heights(masses: &[f32]) -> [f64; ZONE_COUNT] {
     std::array::from_fn(|i| masses.get(i).map_or(0.0, |m| *m as f64 / max))
 }
 
-/// The delta label over a zone: `+0.5`, `-1.2`; none at 0.
+/// The delta label over a zone: `+0.5`, `-1.2`; none for an offset that rounds to 0.0 (a
+/// one-pixel nudge is 1/60 EV, which would otherwise read "-0.0").
 pub fn delta_label(dz: f64) -> Option<String> {
-    (dz != 0.0).then(|| format!("{}{}", if dz > 0.0 { "+" } else { "" }, crate::js_compat::to_fixed(dz, 1)))
+    let magnitude = crate::js_compat::to_fixed(dz.abs(), 1);
+    (dz.is_finite() && magnitude != "0.0").then(|| format!("{}{magnitude}", if dz > 0.0 { "+" } else { "-" }))
 }
 
 /// Where a zone's drag marker sits in the zone's box, as a share of its height from the top
@@ -109,6 +111,16 @@ mod tests {
         assert_eq!(delta_label(0.0), None);
         assert_eq!(delta_label(0.5).as_deref(), Some("+0.5"));
         assert_eq!(delta_label(-1.25).as_deref(), Some("-1.3"));
+    }
+
+    /// An offset that rounds to 0.0 has no label: a one-pixel nudge (1/60 EV) read "-0.0".
+    #[test]
+    fn an_offset_that_rounds_to_zero_has_no_label() {
+        assert_eq!(delta_label(-1.0 / PX_PER_EV), None);
+        assert_eq!(delta_label(0.04), None);
+        assert_eq!(delta_label(-0.049), None);
+        assert_eq!(delta_label(0.05).as_deref(), Some("+0.1"));
+        assert_eq!(delta_label(-0.06).as_deref(), Some("-0.1"));
     }
 
     // --- the drag marker (#271) ---

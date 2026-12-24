@@ -117,6 +117,14 @@ impl Entry {
         names
     }
 
+    /// The other addresses it was sent to, for this album.
+    pub fn elsewhere(&self, server: &str, album: &str) -> Vec<String> {
+        let mut servers: Vec<_> = self.sent.iter().filter(|s| s.album == album && s.server != server).map(|s| s.server.clone()).collect();
+        servers.sort();
+        servers.dedup();
+        servers
+    }
+
     fn square(&self) -> bool {
         self.view.as_ref().is_some_and(|v| v.size.0 == v.size.1)
     }
@@ -822,6 +830,14 @@ impl SendForm {
                 let text = format!("Another version is in {album} already: {}. The frames may show both.", others.join(", "));
                 col = col.child(div().id("chairframe-other-version").child(ui::sub(text, colors)).test_support());
             }
+        }
+        let elsewhere = self.album.as_ref().map(|album| p.elsewhere(&self.address, album)).unwrap_or_default();
+        if !elsewhere.is_empty() {
+            let text = format!(
+                "This photo was sent to {} before. If that is the same server, moved, say so in Preferences first: otherwise it gets a second file.",
+                elsewhere.join(", ")
+            );
+            col = col.child(div().id("chairframe-sent-elsewhere").child(ui::sub(text, colors)).test_support());
         }
         if !server.knows_shapes && plays_twice(&p.ticks) {
             col = col.child(ui::error(

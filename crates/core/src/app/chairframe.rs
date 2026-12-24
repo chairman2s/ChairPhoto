@@ -89,7 +89,11 @@ impl std::fmt::Debug for Settings {
 impl Settings {
     /// The address, the same however it was typed: what a sent file is recorded with.
     pub fn server(&self) -> String {
-        self.address.trim().trim_end_matches('/').to_lowercase()
+        let address = self.address.trim().trim_end_matches('/');
+        // Only the scheme and the host are the same in either case.
+        let host = address.find("://").map_or(0, |i| i + 3);
+        let path = address[host..].find('/').map_or(address.len(), |i| host + i);
+        format!("{}{}", address[..path].to_lowercase(), &address[path..])
     }
 }
 
@@ -265,7 +269,14 @@ pub fn find<'a>(
     there: &[Photo],
 ) -> Option<(&'a Sent, Standing)> {
     let same = |s: &&Sent| s.album == album && s.cut == cut && s.is_of(version);
-    sent.iter().filter(same).find_map(|s| standing(s, server, there).map(|now| (s, now)))
+    // After a server moved there can be two. One whose file is there comes first, the newest of
+    // them: otherwise its file would be taken for gone along with the other's.
+    let rank = |now: Standing| match now {
+        Standing::There => 0,
+        Standing::Changed => 1,
+        Standing::Gone => 2,
+    };
+    sent.iter().filter(same).filter_map(|s| standing(s, server, there).map(|now| (s, now))).min_by_key(|(_, now)| rank(*now))
 }
 
 // ── What the form opens with ──────────────────────────────────────────────────
@@ -804,7 +815,8 @@ impl SendJob {
                     (s.id, s.name.clone())
                 }
                 Some((_, Standing::Gone)) | None => {
-                    // Its file is not there: one the user wants anew, or one that never arrived.
+                    // None of its files is there ([`find`] puts those first): the user wants it
+                    // anew, or it never arrived.
                     for old in sent.iter().filter(|s| s.server == server && s.album == self.album && s.cut == cut && s.is_of(photo.version)) {
                         drop_record(c, old)?;
                     }
@@ -989,8 +1001,9 @@ pub fn leftovers(state: &AppState, expected: CatalogIdentity) -> Result<Leftover
 }
 
 /// The user says that the server that was at the address `from` is the one at `to`, the
-/// address in Preferences: the files sent there are on this one.
-pub fn server_moved(state: &AppState, expected: CatalogIdentity, from: &str, to: &str) -> Result<(), String> {
+/// address in Preferences: the files sent there are on this one. Answers how many records
+/// stay behind, because a file of the same name was sent to this address since.
+pub fn server_moved(state: &AppState, expected: CatalogIdentity, from: &str, to: &str) -> Result<usize, String> {
     let _turn = turn(state)?;
     super::with_catalog_as(state, expected, |c| {
         // The question named this address; it may have been changed since.

@@ -46,6 +46,10 @@ pub struct ChairframeSettings {
     /// The strays' Remove was pressed once.
     asking: bool,
     removing: bool,
+    /// The address whose "moved" was pressed once.
+    asking_moved: Option<String>,
+    /// Why files are still at another address.
+    pub moved_note: Option<String>,
     /// What the last Remove did.
     pub strays_note: Option<String>,
     _events: Subscription,
@@ -84,6 +88,8 @@ impl ChairframeSettings {
             saved: String::new(),
             asking: false,
             removing: false,
+            asking_moved: None,
+            moved_note: None,
             strays_note: None,
             _events,
         };
@@ -103,6 +109,7 @@ impl ChairframeSettings {
         self.left = Leftovers::default();
         self.saved.clear();
         (self.asking, self.removing, self.strays_note) = (false, false, None);
+        (self.asking_moved, self.moved_note) = (None, None);
         cx.notify();
     }
 
@@ -144,7 +151,7 @@ impl ChairframeSettings {
     fn read_leftovers(&mut self, from: CatalogIdentity, cx: &mut Context<Self>) {
         self.run(cx, move |app, _| leftovers(app, from), |v, result, _| match result {
             Ok(left) if left == v.left => {}
-            Ok(left) => (v.left, v.asking) = (left, false),
+            Ok(left) => (v.left, v.asking, v.asking_moved) = (left, false, None),
             Err(e) => v.strays_note = Some(e),
         });
     }
@@ -169,10 +176,17 @@ impl ChairframeSettings {
     fn moved(&mut self, old: String, cx: &mut Context<Self>) {
         let Some(from) = self.loaded.filter(|_| !self.removing) else { return };
         let to = self.saved.clone();
-        (self.removing, self.strays_note) = (true, None);
+        (self.removing, self.asking_moved, self.moved_note) = (true, None, None);
         self.run(cx, move |app, _| server_moved(app, from, &old, &to), move |v, result, cx| {
             v.removing = false;
-            v.strays_note = result.err();
+            v.moved_note = match result {
+                Ok(0) => None,
+                Ok(n) => Some(format!(
+                    "{} stayed behind: a file of the same name was sent to the new address since. Forget the old one in the photo's Publish tab.",
+                    ui::plural(n, "file", "files")
+                )),
+                Err(e) => Some(e),
+            };
             v.read_leftovers(from, cx);
         });
     }
@@ -185,11 +199,28 @@ impl ChairframeSettings {
         let mut col = div().id("chairframe-elsewhere").flex().flex_col().gap(px(4.)).child(ui::label("Files sent to another address", colors));
         for (i, (server, n)) in self.left.elsewhere.iter().enumerate() {
             let old = server.clone();
-            let chip = ui::chip(SharedString::from(format!("chairframe-moved-{i}")), "It is the same server, moved", on, colors);
+            let chip = |name: &str, label: String| ui::chip(SharedString::from(format!("chairframe-{name}-{i}")), label, on, colors);
             col = col.child(ui::sub(format!("{} to {server}", ui::plural(*n, "file", "files")), colors));
-            col = col.child(ui::row().child(ui::clickable(chip, on, cx.listener(move |v, _, _, cx| v.moved(old.clone(), cx)))));
+            col = col.child(if self.asking_moved.as_ref() == Some(server) {
+                ui::row()
+                    .child(ui::clickable(
+                        chip("moved-yes", format!("Yes, it is at {} now", self.saved)),
+                        on,
+                        cx.listener(move |v, _, _, cx| v.moved(old.clone(), cx)),
+                    ))
+                    .child(ui::clickable(chip("moved-no", "No".into()), on, cx.listener(|v, _, _, cx| {
+                        v.asking_moved = None;
+                        cx.notify();
+                    })))
+            } else {
+                ui::row().child(ui::clickable(chip("moved", "It is the same server, moved…".into()), on, cx.listener(move |v, _, _, cx| {
+                    v.asking_moved = Some(old.clone());
+                    cx.notify();
+                })))
+            });
         }
-        let why = format!("If they are on the server at {} now, ChairPhoto can replace and remove them again.", self.saved);
+        col = col.children(self.moved_note.clone().map(|note| ui::sub(note, colors)));
+        let why = format!("If they are on the server at {} now, ChairPhoto can replace and remove them again. This cannot be undone.", self.saved);
         Some(col.child(ui::sub(why, colors)).test_support())
     }
 

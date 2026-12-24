@@ -962,7 +962,17 @@ fn the_preferences_ask_whether_the_server_moved(cx: &mut TestAppContext) {
     .unwrap();
     view.update(cx, |v, cx| v.save(cx));
     work(cx);
+    let form = rig.form(cx);
+    form.update(cx, |f, cx| f.pick_album("Cabin".into(), cx));
+    work(cx);
+    assert!(rig.shows("chairframe-sent-elsewhere", cx), "the form warns of a second file");
+    cx.update_window(rig.app.window(), |_, window, cx| window.close_all_dialogs(cx)).unwrap();
+    let view = preferences(&rig, cx);
+    work(cx);
     rig.click("chairframe-moved-0", cx);
+    assert!(rig.shows("chairframe-elsewhere", cx), "one press only asks");
+    view.read_with(cx, |v, _| assert_eq!(v.left.elsewhere.len(), 1));
+    rig.click("chairframe-moved-yes-0", cx);
     work(cx);
     assert!(!rig.shows("chairframe-elsewhere", cx));
     let panel = publish_tab(&rig, cx);

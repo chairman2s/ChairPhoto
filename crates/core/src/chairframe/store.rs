@@ -198,11 +198,11 @@ pub fn servers(conn: &Connection) -> rusqlite::Result<Vec<(String, usize)>> {
 }
 
 /// The server at address `from` is at `to` now. A file that has a namesake there, sent since,
-/// stays behind.
-pub fn move_server(conn: &Connection, from: &str, to: &str) -> rusqlite::Result<()> {
+/// stays behind; answers how many do.
+pub fn move_server(conn: &Connection, from: &str, to: &str) -> rusqlite::Result<usize> {
     ensure_schema(conn)?;
     conn.execute("UPDATE OR IGNORE chairframe__sent SET server = ?2 WHERE server = ?1", [from, to])?;
-    Ok(())
+    conn.query_row("SELECT COUNT(*) FROM chairframe__sent WHERE server = ?1", [from], |r| r.get(0))
 }
 
 /// The upload of file `id` surely did not arrive: what was there before still is.

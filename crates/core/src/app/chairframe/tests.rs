@@ -863,7 +863,7 @@ fn a_server_that_moved_keeps_its_files() {
     assert_eq!(left().elsewhere, [(old.clone(), 2)]);
     assert!(server_moved(&rig.state, rig.id(), &old, "http://somewhere").is_err());
     assert_eq!(left().elsewhere, [(old.clone(), 2)]);
-    server_moved(&rig.state, rig.id(), &old, &new).unwrap();
+    assert_eq!(server_moved(&rig.state, rig.id(), &old, &new), Ok(0));
     assert!(left().elsewhere.is_empty());
     assert_eq!(rig.published(photo).albums[0].elsewhere, None);
     assert_eq!(rig.send(&[whole(photo, "Jul")]), all_sent(1, 1));
@@ -873,6 +873,34 @@ fn a_server_that_moved_keeps_its_files() {
     assert_eq!(rig.send(&[whole(photo, "Jul")]).files, 0);
     forget(&rig.state, rig.id(), &rig.ids(photo, "Cabin")).unwrap();
     assert!(rig.publications(photo).0.is_empty());
+}
+
+/// Sent again before the user said that the server moved: there are two files, and either can
+/// be deleted without the other being forgotten.
+#[test]
+fn a_second_file_from_before_the_move_does_not_hide_the_first() {
+    let rig = Rig::new("moved-late");
+    let photo = rig.photo("a.jpg");
+    let old = rig.server.address();
+    let new = old.replace("127.0.0.1", "localhost");
+    rig.send(&[whole(photo, "Jul")]);
+    rig.set(|s| s.address = new.clone());
+    rig.send(&[whole(photo, "Jul")]);
+    assert_eq!(rig.files().len(), 2);
+    server_moved(&rig.state, rig.id(), &old, &new).unwrap();
+    rig.client().delete_photo("Cabin", "Jul 2.jpg").unwrap();
+    assert_eq!(rig.send(&[SendPhoto { again: vec![None], ..whole(photo, "Jul") }]), all_sent(1, 1));
+    assert_eq!(rig.files(), ["Jul.jpg"], "replaced");
+    assert_eq!(rig.remove(photo, "Cabin").unwrap(), Removed { gone: 1, ..removed(1) });
+    assert!(rig.files().is_empty());
+}
+
+#[test]
+fn an_address_is_the_same_however_it_was_typed() {
+    let server = |a: &str| Settings { address: a.into(), ..Default::default() }.server();
+    assert_eq!(server(" HTTP://Frames:8090/ "), "http://frames:8090");
+    assert_eq!(server("http://Frames/House/"), "http://frames/House");
+    assert_eq!(server(""), "");
 }
 
 #[test]

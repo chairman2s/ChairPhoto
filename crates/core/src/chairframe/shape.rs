@@ -14,6 +14,13 @@ const MAX_SIDE: u32 = 100;
 /// How far a frame may be from a well-known shape and still be called by its name.
 const NAME_TOLERANCE: f64 = 0.005;
 
+/// How far an odd screen may be from the simple shape it is given: inside [`TOLERANCE`], so
+/// the file still plays there.
+const SIMPLE_TOLERANCE: f64 = 0.015;
+
+/// The largest side of a reduced fraction that still reads as a shape (5:3, not 99:58).
+const SIMPLE_SIDE: u32 = 20;
+
 /// The shapes people know by name, landscape. Tried before the reduced fraction, so 1280×800
 /// is 16:10 and not 8:5, and 1366×768 is 16:9.
 const KNOWN: &[(u32, u32)] = &[(16, 9), (16, 10), (4, 3), (3, 2), (5, 4)];
@@ -33,8 +40,8 @@ impl Shape {
         (side.contains(&width) && side.contains(&height) && width != height).then_some(Shape { width, height })
     }
 
-    /// The shape of a `width`×`height` pixel screen. `None` for an unknown (zero) size and
-    /// for a screen so near square that no shape but a square one fits it.
+    /// The shape of a `width`×`height` pixel screen. `None` for an unknown (zero) size, for a
+    /// square or all but square screen, and for one longer than 100:1.
     pub fn of_screen(width: u32, height: u32) -> Option<Shape> {
         if width == 0 || height == 0 || width == height {
             return None;
@@ -50,13 +57,17 @@ impl Shape {
         }
         let divisor = gcd(width, height);
         if let Some(exact) = Shape::new(width / divisor, height / divisor) {
-            return Some(exact);
+            if exact.width.max(exact.height) <= SIMPLE_SIDE {
+                return Some(exact);
+            }
         }
-        // An odd size (1072×1448): the nearest shape the server can be told.
+        // An odd size (1072×1448, 1024×600): the simplest shape near enough.
         (1..=MAX_SIDE)
-            .filter_map(|h| Shape::new((aspect * f64::from(h)).round() as u32, h))
-            .filter(|s| near(s, TOLERANCE))
-            .min_by(|a, b| (a.aspect() - aspect).abs().total_cmp(&(b.aspect() - aspect).abs()))
+            .filter_map(|short| {
+                let long = |ratio: f64| (ratio * f64::from(short)).round() as u32;
+                if aspect > 1.0 { Shape::new(long(aspect), short) } else { Shape::new(short, long(1.0 / aspect)) }
+            })
+            .find(|s| near(s, SIMPLE_TOLERANCE))
     }
 
     pub fn width(self) -> u32 {
@@ -154,6 +165,8 @@ mod tests {
         assert_eq!(of(800, 1280).as_deref(), Some("10:16"));
         assert_eq!(of(1366, 768).as_deref(), Some("16:9"));
         assert_eq!(of(800, 480).as_deref(), Some("5:3"), "a reduced fraction");
+        assert_eq!(of(1072, 1448).as_deref(), Some("3:4"), "an e-reader's, not 57:77");
+        assert_eq!(of(1024, 600).as_deref(), Some("12:7"), "not 99:58");
     }
 
     #[test]

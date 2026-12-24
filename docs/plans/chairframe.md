@@ -88,4 +88,14 @@ ChairPhoto asks `GET /api/ui/info` (S4) and falls back on an older server. `feat
 4. Records, "Published to", Remove.
 5. Remove the EO1 module.
 
+Found in the review of step 1, for the later steps:
+
+- **Names** (step 2): a title may hold a line break, `/` or another character the server refuses in a file name. Make the
+  name from it as the server tidies one (runs of spaces become one, NFC), since the client refuses the rest.
+- **Offers** (step 3): use `Device::screen`, not `size`. A frame whose reported screen contradicts the orientation set on
+  the server plays no file of its own shape, so it is offered none; say so in the dialog.
+- **Sending** (step 3): one upload cannot be cancelled half-way, only between files.
+- **Records** (step 4): after an upload that timed out, look in `Client::photos` before calling it unsent. A `waiting`
+  file lists no frames there, which does not mean that it plays nowhere.
+
 Each step is a branch through the full suite and a separate review (AGENTS.md "Build and test").

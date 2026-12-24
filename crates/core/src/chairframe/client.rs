@@ -21,6 +21,9 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(20);
 /// How long one upload may take: a few MB over the house's Wi-Fi, and the server's look at it.
 const UPLOAD_TIMEOUT: Duration = Duration::from_secs(300);
 
+/// The most of the server's own words to show, in characters.
+const MAX_DETAIL: usize = 300;
+
 /// Why the server did not do it, in words for the user ([`fmt::Display`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
@@ -77,7 +80,18 @@ pub struct Device {
     pub name: String,
     /// Its screen in pixels, `None` when the server does not know it.
     pub size: Option<(u32, u32)>,
+    /// How the server is told it hangs: it plays only files of this orientation there.
+    pub portrait: Option<bool>,
     pub eink: bool,
+}
+
+impl Device {
+    /// The screen to offer a shape for. `None` when its size is unknown, and when it
+    /// contradicts the orientation set on the server, which then plays no file of the
+    /// screen's own shape there.
+    pub fn screen(&self) -> Option<(u32, u32)> {
+        self.size.filter(|&(w, h)| self.portrait.is_none_or(|portrait| portrait == (h > w)))
+    }
 }
 
 /// A file ChairPhoto (or another program or phone) sent, as the server has it.
@@ -100,7 +114,8 @@ pub struct Photo {
     /// The title it was sent with. (`title` in the answer is what the frames show.)
     #[serde(default)]
     pub own_title: Option<String>,
-    /// The frames that can play it now.
+    /// The frames that can play it. Empty in a list ([`Client::photos`]) while the file is
+    /// still `waiting`, which does not mean that it plays nowhere.
     #[serde(default)]
     pub frames: Vec<FrameRef>,
     /// Exactly this file was there already.
@@ -127,6 +142,10 @@ impl Client {
     pub fn new(address: &str, key: &str) -> Result<Client, Error> {
         let base = Url::parse(address.trim()).map_err(|_| Error::Address)?;
         if !matches!(base.scheme(), "http" | "https") || base.host_str().is_none() {
+            return Err(Error::Address);
+        }
+        // They would be sent as a second `Authorization`, and the key would not be read.
+        if !base.username().is_empty() || base.password().is_some() {
             return Err(Error::Address);
         }
         let key = match key.trim() {
@@ -179,6 +198,7 @@ impl Client {
             width: Option<u32>,
             height: Option<u32>,
             display: Option<String>,
+            orientation: Option<String>,
         }
         let answer: Answer = self.call(self.request(Method::GET, &["api", "ui", "devices"]))?;
         Ok(answer
@@ -195,6 +215,11 @@ impl Client {
                 let usual = || (d.kind == "eo1").then_some((1080, 1920));
                 Device {
                     size: reported.or_else(screen).or_else(usual).filter(|&(w, h)| w > 0 && h > 0),
+                    portrait: match d.orientation.as_deref() {
+                        Some("portrait") => Some(true),
+                        Some("landscape") => Some(false),
+                        _ => None,
+                    },
                     eink: d.display.as_deref() == Some("eink") || d.kind == "eink",
                     id: d.id,
                     name: d.name,
@@ -286,9 +311,11 @@ impl Client {
     }
 
     fn keyed(&self, method: Method, path: &[&str]) -> Result<RequestBuilder, Error> {
-        // `Url` drops these two instead of encoding them, which would address another call.
-        if path.iter().any(|s| matches!(*s, "" | "." | "..")) {
-            return Err(Error::Refused("a name cannot be empty, \".\" or \"..\"".into()));
+        // `Url` drops dot segments, and strips tabs and newlines, instead of encoding them,
+        // which would address another call. The server takes no control character or `/` in
+        // a name.
+        if path.iter().any(|s| matches!(*s, "" | "." | "..") || s.contains(|c: char| c.is_control() || c == '/')) {
+            return Err(Error::Refused("a name cannot be empty, \".\" or \"..\", or hold a / or a line break".into()));
         }
         let key = self.key.clone().ok_or(Error::Key)?;
         Ok(self.request(method, path).header(AUTHORIZATION, key))
@@ -325,13 +352,13 @@ fn failure(status: StatusCode, body: &[u8]) -> Error {
     // `{"detail": "in words"}`; a list instead when the request itself was malformed.
     let detail = serde_json::from_slice::<serde_json::Value>(body)
         .ok()
-        .and_then(|v| v.get("detail")?.as_str().map(str::to_string))
+        .and_then(|v| Some(v.get("detail")?.as_str()?.chars().take(MAX_DETAIL).collect::<String>()))
         .unwrap_or_else(|| status.to_string());
     match status.as_u16() {
         401 => Error::Key,
         404 => Error::NotFound(detail),
         413 | 422 => Error::Refused(detail),
-        503 => Error::NoKeyOnServer,
+        503 if detail.contains("NOTIFY_KEY") => Error::NoKeyOnServer,
         507 => Error::Full,
         _ => Error::Unexpected(format!("{status}: {detail}")),
     }
@@ -360,7 +387,7 @@ mod tests {
         for good in ["http://192.168.1.13:8090", " https://frames.lan/ ", "http://host/under/a/path/"] {
             assert!(Client::new(good, "").is_ok(), "{good}");
         }
-        for bad in ["", "192.168.1.13:8090", "ftp://x", "http://", "file:///etc"] {
+        for bad in ["", "192.168.1.13:8090", "ftp://x", "http://", "file:///etc", "http://user:pw@host", "http://user@host"] {
             assert_eq!(Client::new(bad, "k").err(), Some(Error::Address), "{bad}");
         }
         assert_eq!(Client::new("http://x", "a\nb").err(), Some(Error::Key), "no header can hold it");
@@ -457,7 +484,8 @@ mod tests {
     fn names_that_would_change_the_address_are_refused_before_the_network() {
         let server = TestServer::start();
         let client = connect(&server);
-        for name in ["", ".", ".."] {
+        // `Url` also strips tabs and newlines, before it looks for dots.
+        for name in ["", ".", "..", ".\t.", "..\n", "\t", "a\tb.jpg", "a\u{0}.jpg", "a/b.jpg"] {
             assert!(matches!(client.delete_photo("A", name), Err(Error::Refused(_))), "{name:?}");
             assert!(matches!(client.photos(name), Err(Error::Refused(_))), "{name:?}");
         }
@@ -471,6 +499,46 @@ mod tests {
         let answer = connect(&server).put_photo("A", "a.jpg", b"x".to_vec(), None, None);
         assert!(matches!(answer, Err(Error::Unexpected(_))), "{answer:?}");
         assert_eq!((server.requests(), elsewhere.requests()), (1, 0));
+    }
+
+    /// Runs itself again in a process of its own, whose environment names a proxy: set here,
+    /// it would reach the other tests' clients.
+    #[test]
+    fn a_proxy_in_the_environment_gets_nothing() {
+        const SERVER: &str = "CHAIRFRAME_TEST_SERVER";
+        if let Ok(address) = std::env::var(SERVER) {
+            Client::new(&address, KEY).unwrap().devices().unwrap();
+            return;
+        }
+        let (server, proxy) = (TestServer::start(), TestServer::start());
+        let module = module_path!().split_once("::").unwrap().1;
+        let name = format!("{module}::a_proxy_in_the_environment_gets_nothing");
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &name, "--test-threads=1"])
+            .env(SERVER, server.address())
+            .envs(["http_proxy", "HTTP_PROXY", "all_proxy", "ALL_PROXY"].map(|v| (v, proxy.address())))
+            .env_remove("no_proxy")
+            .env_remove("NO_PROXY")
+            .output()
+            .unwrap();
+        assert!(child.status.success(), "{}", String::from_utf8_lossy(&child.stdout));
+        assert_eq!((server.requests(), proxy.requests()), (1, 0));
+    }
+
+    /// The server plays only files of a device's set orientation there, whatever it reports.
+    #[test]
+    fn a_screen_that_contradicts_its_orientation_is_offered_no_shape() {
+        let server = TestServer::start();
+        server.answer_next(
+            200,
+            r#"{"devices": [
+                {"id": "a", "name": "A", "type": "lcd", "orientation": "landscape", "width": 1200, "height": 1920},
+                {"id": "b", "name": "B", "type": "lcd", "orientation": "portrait", "width": 1200, "height": 1920},
+                {"id": "c", "name": "C", "type": "lcd", "width": 1920, "height": 1200}
+            ]}"#,
+        );
+        let screens: Vec<_> = connect(&server).devices().unwrap().iter().map(Device::screen).collect();
+        assert_eq!(screens, [None, Some((1200, 1920)), Some((1920, 1200))]);
     }
 
     #[test]
@@ -492,7 +560,9 @@ mod tests {
         assert_eq!(answered(422, r#"{"detail": "square: 1080×1080"}"#), Error::Refused("square: 1080×1080".into()));
         assert_eq!(answered(413, r#"{"detail": "too big"}"#), Error::Refused("too big".into()));
         assert_eq!(answered(422, r#"{"detail": [{"msg": "x"}]}"#), Error::Refused("422 Unprocessable Entity".into()));
-        assert_eq!(answered(503, r#"{"detail": "off"}"#), Error::NoKeyOnServer);
+        assert_eq!(answered(503, r#"{"detail": "this is off: set NOTIFY_KEY on the server"}"#), Error::NoKeyOnServer);
+        assert!(matches!(answered(503, "a proxy's page"), Error::Unexpected(_)));
+        assert_eq!(answered(422, &format!(r#"{{"detail": "{}"}}"#, "é".repeat(5000))), Error::Refused("é".repeat(300)));
         assert_eq!(answered(507, "{}"), Error::Full);
         assert!(matches!(answered(200, "<html>"), Error::Unexpected(_)));
     }

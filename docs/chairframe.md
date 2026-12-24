@@ -42,23 +42,28 @@ was never seen) or "the server cannot show it".
 | City and country in the file | off | `chairframe.include_place` |
 | Names of the people in the file | off | `chairframe.include_people` |
 
-Below them, only when there are any: files sent to another address, with "It is the same
+The form's last album and shapes are kept as `chairframe.last_album` and `chairframe.last_shapes`.
+
+Below the settings, only when there are any: files sent to another address, with "It is the same
 server, moved…", and files of photos that are no longer in the catalog, with Remove and Forget.
 
 ## Rules that must hold
 
 **Privacy.** Enabling the module and setting the address is the opt-in (AGENTS.md "Privacy and
-originals"). It talks only to that address. Photos leave only on Send. Opening the form asks
-the server for its frames and albums; the inspector asks for its frames, at most every ten
-minutes, and only while its Publish tab shows a photo that was sent.
+originals"). It talks only to that address. Photos leave only on Send. Opening the form
+and saving the preferences ask the server for its frames and albums. Choosing an album, also
+the one the form opens with, asks what it holds. The inspector asks for the frames, at most
+every ten minutes, and only while its Publish tab shows a photo that was sent.
 
-**The file says only what `render::Meta` holds**: title and capture date, and what the
-switches allow. It is written fresh, never copied from the original, so no camera serial,
+**The file says only what `render::Meta` holds**: title, capture date and time, and
+what the switches allow, besides what describes the picture itself (upright, sRGB). It is written fresh, never copied from the original, so no camera serial,
 keyword or caption gets out. The position is the catalog's. Only confirmed faces are named.
 
 **Never touch what is not ChairPhoto's.** Before each replace and each delete the server is
 asked what the album holds. A file is ChairPhoto's while it has the name and the sha256 that
-ChairPhoto recorded (`standing`). One that changed is left alone and reported. One that was
+ChairPhoto recorded, or that of an upload whose end was never seen (`standing`). One that
+changed is left alone and reported; Remove also drops its record, so ChairPhoto no longer
+counts it as its own. One that was
 deleted there is sent again only when the user ticks its shape again. The API has no
 conditional `PUT` or `DELETE`, so a change in the moment between the two is lost.
 

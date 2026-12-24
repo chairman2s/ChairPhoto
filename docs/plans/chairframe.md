@@ -81,7 +81,7 @@ ChairPhoto asks `GET /api/ui/info` (S4) and falls back on an older server. `feat
 - **Removed**: album links and Sync, Send selection, the SMB share setting, the share marker, writer stamps, the rescan
   call, and their menu actions. Their module tables are no longer read. The owner's real catalog has none of them
   (checked 2026-12-21), so nothing needs converting.
-- **Kept and reused**: the crop maths (`crates/core/src/eo1/crop.rs`: `default_crop`, `fit`, `zoom`, `pan`,
+- **Kept and reused**: the crop maths (`crates/core/src/chairframe/crop.rs`: `default_crop`, `fit`, `zoom`, `pan`,
   `pixel_rect`), generalised from 9:16 to any shape, plus the exact-size render and the crop dialog's drag and zoom.
 - `docs/eo1.md` became `docs/chairframe.md`, and AGENTS.md's routing row moved with it.
 

@@ -290,6 +290,33 @@ mod tests {
         }
     }
 
+    /// The JPEG's segments before its picture: marker and payload.
+    fn segments(bytes: &[u8]) -> Vec<(u8, &[u8])> {
+        let (mut out, mut i) = (Vec::new(), 2);
+        while i + 4 <= bytes.len() && bytes[i] == 0xFF && bytes[i + 1] != 0xDA {
+            let end = i + 2 + usize::from(u16::from_be_bytes([bytes[i + 2], bytes[i + 3]]));
+            out.push((bytes[i + 1], &bytes[i + 4..end]));
+            i = end;
+        }
+        out
+    }
+
+    #[test]
+    fn a_file_is_tagged_srgb_and_its_chroma_is_4_2_0() {
+        let out = encode(&picture(1600, 1000), None, 0, &Meta::default()).unwrap();
+        let segments = segments(&out.bytes);
+        // After its name come the profile's part number and how many parts there are.
+        let icc = segments.iter().find(|(m, p)| *m == 0xE2 && p.starts_with(b"ICC_PROFILE\0")).expect("a profile").1;
+        let (seen, srgb) = (moxcms::ColorProfile::new_from_slice(&icc[14..]).unwrap(), moxcms::ColorProfile::new_srgb());
+        for (a, b) in [(seen.red_colorant, srgb.red_colorant), (seen.green_colorant, srgb.green_colorant), (seen.blue_colorant, srgb.blue_colorant)] {
+            assert!((a.x - b.x).abs() < 1e-3 && (a.y - b.y).abs() < 1e-3 && (a.z - b.z).abs() < 1e-3, "{a:?} {b:?}");
+        }
+        // The frame header: precision, height, width, how many components, then each one's
+        // id, sampling factors and table.
+        let header = segments.iter().find(|(m, _)| matches!(m, 0xC0 | 0xC2)).expect("a frame header").1;
+        assert_eq!([header[7], header[10], header[13]], [0x22, 0x11, 0x11]);
+    }
+
     #[test]
     fn the_crop_is_the_part_that_was_chosen() {
         // The left half is black, the right half white.

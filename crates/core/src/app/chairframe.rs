@@ -396,7 +396,7 @@ impl Crops {
 }
 
 /// Whether the Faces module is enabled in this catalog: centring on faces is optional.
-pub(super) fn faces_enabled(catalog: &Catalog) -> bool {
+fn faces_enabled(catalog: &Catalog) -> bool {
     cfg!(feature = "faces")
         && catalog
             .get_setting("modules.enabled")
@@ -406,12 +406,12 @@ pub(super) fn faces_enabled(catalog: &Catalog) -> bool {
 }
 
 #[cfg(feature = "faces")]
-pub(super) fn tagged_faces(catalog: &Catalog, photo_id: i64) -> Vec<(f64, f64, f64, f64)> {
+fn tagged_faces(catalog: &Catalog, photo_id: i64) -> Vec<(f64, f64, f64, f64)> {
     crate::plugins::faces::store::tagged_face_boxes(catalog.conn(), photo_id).unwrap_or_default()
 }
 
 #[cfg(not(feature = "faces"))]
-pub(super) fn tagged_faces(_: &Catalog, _: i64) -> Vec<(f64, f64, f64, f64)> {
+fn tagged_faces(_: &Catalog, _: i64) -> Vec<(f64, f64, f64, f64)> {
     Vec::new()
 }
 

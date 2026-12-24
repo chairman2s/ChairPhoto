@@ -895,6 +895,25 @@ fn a_second_file_from_before_the_move_does_not_hide_the_first() {
     assert!(rig.files().is_empty());
 }
 
+/// The same, with the first file changed on the server: it is still there, so it says no more
+/// than that, and neither record is dropped.
+#[test]
+fn a_changed_file_is_not_forgotten_with_a_deleted_one() {
+    let rig = Rig::new("moved-changed");
+    let photo = rig.photo("a.jpg");
+    let old = rig.server.address();
+    let new = old.replace("127.0.0.1", "localhost");
+    rig.send(&[whole(photo, "Jul")]);
+    rig.set(|s| s.address = new.clone());
+    rig.send(&[whole(photo, "Jul")]);
+    server_moved(&rig.state, rig.id(), &old, &new).unwrap();
+    rig.client().delete_photo("Cabin", "Jul 2.jpg").unwrap();
+    rig.client().put_photo("Cabin", "Jul.jpg", b"someone else's".to_vec(), None, None).unwrap();
+    let out = rig.send(&[SendPhoto { again: vec![None], ..whole(photo, "Jul") }]);
+    assert_eq!(out.problems, ["a.jpg, whole photo: \"Jul.jpg\" was changed on the server, so it was left alone"]);
+    assert_eq!((rig.sent(photo).len(), rig.file("Jul.jpg")), (2, b"someone else's".to_vec()));
+}
+
 #[test]
 fn an_address_is_the_same_however_it_was_typed() {
     let server = |a: &str| Settings { address: a.into(), ..Default::default() }.server();

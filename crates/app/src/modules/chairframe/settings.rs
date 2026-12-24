@@ -182,7 +182,7 @@ impl ChairframeSettings {
             v.moved_note = match result {
                 Ok(0) => None,
                 Ok(n) => Some(format!(
-                    "{} stayed behind: a file of the same name was sent to the new address since. Forget the old one in the photo's Publish tab.",
+                    "{} stayed behind: a file of the same name was sent to the new address since. Forget the old one in the photo's Publish tab, or below if the photo is no longer in the catalog.",
                     ui::plural(n, "file", "files")
                 )),
                 Err(e) => Some(e),

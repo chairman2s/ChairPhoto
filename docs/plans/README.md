@@ -21,6 +21,7 @@ current files with `docs/codemap.md`.
 | `darkroom/` (00–04, mockups) | done | Slices 1–8 are done. Increments 1–2 are done; increment 3 was decided against. Open: the Phase 2 `wgpu` gate (`00-status.md`), with its exit criteria unmet. Paths are pre-cutover. |
 | `raw-foundation/` (00–04, mockups) | done | Slices 1–9 are done (`00-status.md`). Paths are pre-cutover. |
 | `lens-corrections/00-plan.md` | active | Slice 1 is done. The plan calls slices 2–3 "built, not committed", but `lens: { builtin }` is now in `model/editing.rs` and the lens pass is in `core/plugins/edit/`. Slice 4 (default for new edits) is open. |
+| `chairframe.md` | active | Publishing to ChairFrame-Server frames, replacing the EO1 module. Nothing is built yet; its server requests are in ChairFrame-Server `docs/chairphoto.md`. |
 | `gpui/parity.md` | reference | One row per React file → its GPUI port and status. It is 3.7k lines: grep the inventory for the file or area rather than reading it whole. |
 | `gpui/shell-apis.md` | done | Research behind the shipped shell (#96). |
 | `gpui/map.md` | done | Research behind the Map module (#116; built in #119). |

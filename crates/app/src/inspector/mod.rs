@@ -386,6 +386,8 @@ pub struct PhotoInspector {
     /// "Mark as published": the platform, and the version (`None` = Original).
     pub platform: Entity<InputState>,
     pub publish_version: Option<i64>,
+    /// The platforms whose publications a module's own panel shows, under "Published to".
+    left_to_panels: Vec<gpui_kit::SharedString>,
     /// The Storage section's last action message for the photo shown.
     pub storage_msg: Option<String>,
     /// Photos with a Back up, Offload or Restore in flight from this inspector: their
@@ -480,6 +482,7 @@ impl PhotoInspector {
             renaming: None,
             platform,
             publish_version: None,
+            left_to_panels: Vec::new(),
             storage_msg: None,
             storage_running: HashSet::new(),
             replace_confirm: None,
@@ -1254,6 +1257,14 @@ impl PhotoInspector {
     pub fn set_publish_version(&mut self, version: Option<i64>, cx: &mut Context<Self>) {
         self.publish_version = version;
         cx.notify();
+    }
+
+    /// Leave the publications to these platforms to the modules' panels.
+    pub fn leave_to_panels(&mut self, platforms: Vec<gpui_kit::SharedString>, cx: &mut Context<Self>) {
+        if self.left_to_panels != platforms {
+            self.left_to_panels = platforms;
+            cx.notify();
+        }
     }
 
     /// ✕ on a publication (no confirm, as React).

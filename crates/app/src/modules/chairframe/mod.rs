@@ -1,26 +1,29 @@
 //! The ChairFrame module (docs/plans/chairframe.md): publishes photos to the house's photo
-//! frames through ChairFrame-Server. It contributes a publish target ([`form::SendForm`]) and
-//! a preferences tab ([`settings::ChairframeSettings`]). Core does the work
+//! frames through ChairFrame-Server. It contributes a publish target ([`form::SendForm`]), the
+//! inspector's list of where a photo is ([`published::PublishedPanel`]) and a preferences tab
+//! ([`settings::ChairframeSettings`]). Core does the work
 //! (`chairphoto_core::app::chairframe`), on workers.
 //!
 //! A send outlives the form that started it: [`Sender`], one per loaded module, owns it, puts
 //! its progress and its result on the status line, and lets a form opened later cancel it.
 //!
 //! **Privacy.** Enabling the module and setting the server's address is the feature-specific
-//! opt-in. Opening the form asks that server for its frames and albums; photos leave only on
+//! opt-in. Opening the form asks that server for its frames and albums, and the inspector's
+//! publish tab asks for its frames when it shows a photo that was sent; photos leave only on
 //! Send.
 
 pub mod form;
+pub mod published;
 pub mod settings;
 
 #[cfg(test)]
 mod tests;
 
 use super::dialog::DialogHost;
-use super::{view, Contributions, Module, ModuleHost, ModuleInstance, ModuleMeta, PublishTarget, SettingsPanel};
+use super::{view, Contributions, Module, ModuleHost, ModuleInstance, ModuleMeta, Panel, PanelSlot, PublishTarget, SettingsPanel};
 use crate::model::AppModelEvent;
 use crate::storage::Runner;
-use chairphoto_core::app::chairframe::{claim_send, over_the_network, show_off_frame, Connect, FrameRenderer, Outcome, SendPhoto, SEND_CANCELLED};
+use chairphoto_core::app::chairframe::{claim_send, over_the_network, show_off_frame, Connect, FrameRenderer, Outcome, SendPhoto, PLATFORM, SEND_CANCELLED};
 use chairphoto_core::app::{CatalogIdentity, CoreEvent};
 use chairphoto_core::chairframe::shape::Cut;
 use chairphoto_model::chairframe::{outcome_line, progress_line};
@@ -65,7 +68,7 @@ impl Module for ChairframeModule {
                  Photos go only to the server address you set in its preferences.",
             )
             .backend_feature("chairframe")
-            .publication_marker(CHAIRFRAME_ID)
+            .publication_marker(PLATFORM)
     }
 
     fn load(&self, host: ModuleHost, cx: &mut App) -> Result<Box<dyn ModuleInstance>, String> {
@@ -85,7 +88,13 @@ impl ModuleInstance for Instance {
             let dialog = DialogHost::new(host.model(), host.shell(), None, cx);
             form::SendForm::new(dialog, backend.clone(), sender.clone(), window, cx)
         });
+        let (host, backend, sender) = (self.host.clone(), self.backend.clone(), self.sender.clone());
+        let published = view(move |_, cx| {
+            let dialog = DialogHost::new(host.model(), host.shell(), None, cx);
+            published::PublishedPanel::new(dialog, backend.connect.clone(), sender.clone(), cx)
+        });
         Contributions {
+            panels: vec![Panel { id: "chairframe-published".into(), label: "ChairFrame".into(), slot: PanelSlot::Publish, view: published }],
             settings: vec![SettingsPanel { id: "chairframe-settings".into(), view: preferences }],
             publish_targets: vec![PublishTarget { id: CHAIRFRAME_ID.into(), label: "ChairFrame".into(), view: form, width: Some(FORM_WIDTH) }],
             ..Default::default()
@@ -195,6 +204,10 @@ impl Sender {
     fn land(&mut self, outcome: Outcome, cx: &mut Context<Self>) {
         self.running = None;
         self.ended += 1;
+        if outcome.files > 0 {
+            // "Published: ChairFrame" may be new among the filters, or hold more photos.
+            self.host.model.update(cx, |m, cx| m.refresh(cx));
+        }
         self.host.status(line_of(&outcome), cx);
         self.last = Some(outcome);
         cx.notify();

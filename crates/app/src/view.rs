@@ -525,6 +525,9 @@ impl Render for RootView {
         };
         let sidebar_panels = module_panel::render_panel_blocks(&self.modules, PanelSlot::Sidebar, colors, window, cx);
         let inspector_panels = module_panel::render_panel_blocks(&self.modules, PanelSlot::Inspector, colors, window, cx);
+        let publish_panels = module_panel::render_panel_blocks(&self.modules, PanelSlot::Publish, colors, window, cx);
+        let own = self.modules.read(cx).markers_with_a_panel();
+        self.inspector.update(cx, |i, cx| i.leave_to_panels(own, cx));
         let rail_views = self.modules.read(cx).main_views();
         let shell_entity = self.shell.clone();
         let model_entity = self.model.clone();
@@ -547,7 +550,7 @@ impl Render for RootView {
         let browser =
             (show_left || overlay_left).then(|| self.render_collection_browser(shell, colors, sidebar_panels, cx));
         let inspector =
-            (show_right || overlay_right).then(|| self.render_inspector(shell, colors, inspector_panels, cx));
+            (show_right || overlay_right).then(|| self.render_inspector(shell, colors, inspector_panels, publish_panels, cx));
 
         let mut body = div().id("body").relative().flex().flex_row().flex_1().min_h_0().child(rail);
         let (browser_col, overlay_browser) = if show_left { (browser, None) } else { (None, browser) };

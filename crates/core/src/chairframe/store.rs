@@ -108,20 +108,29 @@ impl Sent {
     pub fn is_of(&self, version_id: Option<i64>) -> bool {
         self.version_id == version_id && (version_id.is_some() || self.version_name.is_none())
     }
+
+    /// Whether a file of it is known to have arrived.
+    pub fn arrived(&self) -> bool {
+        !self.sha256.is_empty()
+    }
 }
 
 /// Record a file that is about to be sent, in place of the one of the same photo, version and
 /// shape in the same album, and of any the album had under this name. Written before the
 /// upload, so that however the upload ends, the file is known again as ChairPhoto's own:
-/// `sha256` is the file it replaces (empty = none), `sending` the new one.
-pub fn record_sending(conn: &Connection, file: &Sent) -> rusqlite::Result<()> {
+/// `sha256` is the file it replaces (empty = none), `sending` the new one. Answers the records
+/// it replaced. Run it in a transaction.
+pub fn record_sending(conn: &Connection, file: &Sent) -> rusqlite::Result<Vec<Sent>> {
     ensure_schema(conn)?;
-    let tx = conn.unchecked_transaction()?;
-    if let Some(before) = sent_as(&tx, file.photo_id, file.version_id, &file.album, file.cut)? {
-        tx.execute("DELETE FROM chairframe__sent WHERE album = ?1 AND name = ?2", params![before.album, before.name])?;
+    let mut replaced: Vec<Sent> = sent_as(conn, file.photo_id, file.version_id, &file.album, file.cut)?.into_iter().collect();
+    let sql = format!("SELECT {SENT} FROM chairframe__sent WHERE album = ?1 AND name = ?2");
+    let namesake = conn.query_row(&sql, params![file.album, file.name], row_to_sent).optional()?;
+    replaced.extend(namesake.filter(|n| !replaced.contains(n)));
+    for before in &replaced {
+        forget(conn, &before.album, &before.name)?;
     }
-    tx.execute(
-        "INSERT OR REPLACE INTO chairframe__sent
+    conn.execute(
+        "INSERT INTO chairframe__sent
             (photo_id, version_id, version_name, album, name, shape, title, sha256, sent_at, sending)
          VALUES (?1, ?2, (SELECT name FROM photo_versions WHERE id = ?2), ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         params![
@@ -136,15 +145,38 @@ pub fn record_sending(conn: &Connection, file: &Sent) -> rusqlite::Result<()> {
             file.sending,
         ],
     )?;
-    tx.commit()
+    Ok(replaced)
 }
 
-/// The upload recorded under `name` arrived, and the server keeps it as `kept_as`.
+/// The upload recorded under `name` arrived, and the server keeps it as `kept_as`. The
+/// version's other files take its present name too, so that they still belong together when it
+/// is deleted.
 pub fn record_arrived(conn: &Connection, album: &str, name: &str, kept_as: &str, sha256: &str) -> rusqlite::Result<()> {
     conn.execute(
         "UPDATE OR REPLACE chairframe__sent SET name = ?3, sha256 = ?4, sending = NULL, sent_at = ?5 WHERE album = ?1 AND name = ?2",
         params![album, name, kept_as, sha256, now()],
     )?;
+    conn.execute(
+        "UPDATE chairframe__sent SET version_name = (SELECT name FROM photo_versions v WHERE v.id = version_id)
+         WHERE version_id = (SELECT version_id FROM chairframe__sent WHERE album = ?1 AND name = ?2)",
+        params![album, kept_as],
+    )?;
+    Ok(())
+}
+
+/// The upload recorded under `name` arrived, but no frame will show it. It stays ChairPhoto's
+/// own to replace, and counts as no file sent.
+pub fn record_rejected(conn: &Connection, album: &str, name: &str, kept_as: &str, sha256: &str) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE OR REPLACE chairframe__sent SET name = ?3, sha256 = '', sending = ?4 WHERE album = ?1 AND name = ?2",
+        params![album, name, kept_as, sha256],
+    )?;
+    Ok(())
+}
+
+/// Drop the record of a file.
+pub fn forget(conn: &Connection, album: &str, name: &str) -> rusqlite::Result<()> {
+    conn.execute("DELETE FROM chairframe__sent WHERE album = ?1 AND name = ?2", params![album, name])?;
     Ok(())
 }
 

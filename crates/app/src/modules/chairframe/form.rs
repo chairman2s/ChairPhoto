@@ -106,6 +106,18 @@ impl Entry {
         standing(sent, there)
     }
 
+    /// The names of its other versions that are in the album.
+    pub fn others_there(&self, album: &str, there: &[Photo]) -> Vec<String> {
+        let mut names = Vec::new();
+        for s in self.sent.iter().filter(|s| s.album == album && !s.is_of(self.version)) {
+            let name = s.version_name.clone().unwrap_or_else(|| "Original".into());
+            if standing(s, there) == Some(Standing::There) && !names.contains(&name) {
+                names.push(name);
+            }
+        }
+        names
+    }
+
     fn square(&self) -> bool {
         self.view.as_ref().is_some_and(|v| v.size.0 == v.size.1)
     }
@@ -799,6 +811,13 @@ impl SendForm {
                     .child(div().pl(px(22.)).child(ui::sub(notes.join(". "), colors)))
                     .test_support(),
             );
+        }
+        if let (Some(album), Some(there)) = (&self.album, &self.there) {
+            let others = p.others_there(album, there);
+            if !others.is_empty() {
+                let text = format!("Another version is in {album} already: {}. The frames may show both.", others.join(", "));
+                col = col.child(div().id("chairframe-other-version").child(ui::sub(text, colors)).test_support());
+            }
         }
         if !server.knows_shapes && plays_twice(&p.ticks) {
             col = col.child(ui::error(

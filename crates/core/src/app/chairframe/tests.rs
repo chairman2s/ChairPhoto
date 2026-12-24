@@ -5,6 +5,7 @@ use super::*;
 use crate::chairframe::test_server::{TestServer, KEY as TEST_KEY};
 use crate::test_support::TestTmpDir;
 use std::sync::atomic::AtomicUsize;
+use std::sync::Mutex;
 
 struct Rig {
     state: AppState,
@@ -511,6 +512,9 @@ impl Server for OddServer {
         self.1.after_put.iter().for_each(|f| f());
         if self.1.lose_answer.is_some() { lost() } else { answer }
     }
+    fn delete_photo(&self, album: &str, name: &str) -> Result<bool, Error> {
+        self.0.delete_photo(album, name)
+    }
 }
 
 #[test]
@@ -611,4 +615,201 @@ fn the_position_goes_along_and_place_and_people_only_when_asked() {
     assert!(!has_position(&file) && says(&file, "Larvik") && says(&file, "Norge"));
     assert_eq!(says(&file, "Kari"), cfg!(feature = "faces"));
     assert!(!says(&file, "Guess") && !says(&file, "Nobody"), "only confirmed names");
+}
+
+// ── Where a photo is ──────────────────────────────────────────────────────────
+
+impl Rig {
+    fn client(&self) -> Client {
+        Client::new(&self.server.address(), TEST_KEY).unwrap()
+    }
+
+    /// The versions the catalog says were published to ChairFrame, and what the filter finds.
+    fn publications(&self, photo: i64) -> (Vec<Option<String>>, bool) {
+        self.with(|c| {
+            let mut names: Vec<_> = c.list_publications(photo).unwrap().into_iter().filter(|p| p.platform == PLATFORM).map(|p| p.version_name).collect();
+            names.sort();
+            (names, c.published_platforms().unwrap().iter().any(|p| p == PLATFORM))
+        })
+    }
+
+    fn remove(&self, photo: i64, album: &str) -> Result<Removed, String> {
+        remove(&self.state, self.id(), &over_the_network(), photo, album)
+    }
+
+    fn published(&self, photo: i64) -> Published {
+        published(&self.state, self.id(), photo).unwrap()
+    }
+}
+
+fn removed(files: usize) -> Removed {
+    Removed { album: "Cabin".into(), files, ..Default::default() }
+}
+
+#[test]
+fn a_photo_is_published_while_any_of_its_files_is_left() {
+    let rig = Rig::new("published");
+    let photo = rig.photo("a.jpg");
+    let mono = rig.with(|c| c.create_version(photo, "Mono").unwrap());
+    create_album(&rig.state, rig.id(), &over_the_network(), "Home").unwrap();
+    let both = [SendPhoto { cuts: vec![cut("9x16"), None], ..whole(photo, "Jul") }, SendPhoto { version: Some(mono), ..whole(photo, "Mono") }];
+    rig.send(&both);
+    claim_send(&rig.state, rig.id(), "Home", &[], &[whole(photo, "Jul")]).unwrap().run(&over_the_network(), &rig.frames());
+    assert_eq!(rig.publications(photo), (vec![None, Some("Mono".into())], true));
+    let p = rig.published(photo);
+    let mut names: Vec<_> = p.albums.iter().map(|a| (a.album.as_str(), a.versions.len(), a.files())).collect();
+    names.sort();
+    assert_eq!((names, p.marks.len()), (vec![("Cabin", 2, 3), ("Home", 1, 1)], 0));
+
+    assert_eq!(rig.remove(photo, "Cabin").unwrap(), removed(3));
+    assert!(rig.client().photos("Cabin").unwrap().is_empty());
+    assert_eq!(rig.client().photos("Home").unwrap().len(), 1, "another album's files stay");
+    assert_eq!(rig.publications(photo), (vec![None], true), "the original is in Home still");
+    assert_eq!(rig.remove(photo, "Home").unwrap().files, 1);
+    assert_eq!(rig.publications(photo), (vec![], false));
+    assert_eq!(rig.published(photo), Published::default());
+}
+
+#[test]
+fn removing_leaves_what_someone_else_made_of_a_file() {
+    let rig = Rig::new("remove-changed");
+    let (photo, other) = (rig.photo("a.jpg"), rig.photo("b.jpg"));
+    rig.send(&[SendPhoto { cuts: vec![cut("9x16"), cut("16x10"), None], ..whole(photo, "Jul") }, whole(other, "Aug")]);
+    let client = rig.client();
+    let theirs = rig.file("Aug.jpg");
+    client.put_photo("Cabin", "Jul.jpg", theirs.clone(), None, None).unwrap();
+    client.delete_photo("Cabin", "Jul (9x16).jpg").unwrap();
+    let out = rig.remove(photo, "Cabin").unwrap();
+    assert_eq!(out, Removed { files: 1, gone: 1, left: vec!["Jul.jpg".into()], ..removed(0) });
+    assert_eq!(rig.file("Jul.jpg"), theirs);
+    assert_eq!(rig.file("Aug.jpg"), theirs, "nor is another photo's file touched");
+    assert_eq!((rig.publications(photo).0.len(), rig.publications(other).0.len()), (0, 1));
+}
+
+#[test]
+fn an_album_deleted_on_the_server_can_be_removed_here() {
+    let rig = Rig::new("remove-album");
+    let photo = rig.photo("a.jpg");
+    rig.send(&[whole(photo, "Jul")]);
+    let gone = |listed: bool| -> Connect {
+        let address = rig.server.address();
+        Arc::new(move |_, _| Ok(Box::new(NoAlbum(Client::new(&address, TEST_KEY)?, listed))))
+    };
+    // A server that has the album but not the call: nothing is known to be gone.
+    assert!(remove(&rig.state, rig.id(), &gone(true), photo, "Cabin").unwrap_err().contains("did not find it"));
+    assert_eq!(rig.sent(photo), ["Jul.jpg"]);
+    assert_eq!(remove(&rig.state, rig.id(), &gone(false), photo, "Cabin").unwrap(), Removed { gone: 1, ..removed(0) });
+    assert!(rig.sent(photo).is_empty() && rig.publications(photo).0.is_empty());
+}
+
+/// Answers 404 for an album's photos.
+struct NoAlbum(Client, bool);
+
+impl Server for NoAlbum {
+    fn features(&self) -> Result<Features, Error> {
+        self.0.features()
+    }
+    fn devices(&self) -> Result<Vec<Device>, Error> {
+        self.0.devices()
+    }
+    fn albums(&self) -> Result<Vec<String>, Error> {
+        if self.1 { self.0.albums() } else { Ok(vec!["Other".into()]) }
+    }
+    fn create_album(&self, name: &str) -> Result<String, Error> {
+        self.0.create_album(name)
+    }
+    fn photos(&self, _: &str) -> Result<Vec<Photo>, Error> {
+        Err(Error::NotFound("no such album".into()))
+    }
+    fn put_photo(&self, album: &str, name: &str, jpeg: Vec<u8>, shape: Option<Shape>, title: Option<&str>) -> Result<Photo, Error> {
+        self.0.put_photo(album, name, jpeg, shape, title)
+    }
+    fn delete_photo(&self, _: &str, _: &str) -> Result<bool, Error> {
+        panic!("nothing is there to delete")
+    }
+}
+
+#[test]
+fn without_the_server_or_during_a_send_nothing_is_removed() {
+    let rig = Rig::new("remove-down");
+    let photo = rig.photo("a.jpg");
+    rig.send(&[whole(photo, "Jul")]);
+    let down: Connect = Arc::new(|_, _| Ok(Box::new(Client::new("http://127.0.0.1:1", TEST_KEY)?)));
+    assert!(remove(&rig.state, rig.id(), &down, photo, "Cabin").unwrap_err().contains("does not answer"));
+    // From inside a send's render, so that the send is surely under way.
+    let (state, id, frames) = (rig.state.clone(), rig.id(), rig.frames());
+    let tries: FrameRenderer = Arc::new(move |item| {
+        let refused = remove(&state, id, &over_the_network(), photo, "Cabin").unwrap_err();
+        assert!(refused.contains("being sent"), "{refused}");
+        frames(item)
+    });
+    assert_eq!(rig.claim(&[whole(photo, "Jul")]).unwrap().run(&over_the_network(), &tries), all_sent(1, 1));
+    assert_eq!((rig.sent(photo).len(), rig.publications(photo).0.len()), (1, 1));
+}
+
+/// The switch lands while the server is asked: the answer is for a catalog that is closed.
+#[test]
+fn a_catalog_switch_stops_a_removal() {
+    let rig = Rig::new("remove-switch");
+    let photo = rig.photo("a.jpg");
+    rig.send(&[whole(photo, "Jul")]);
+    let (read, state) = (rig.id(), rig.state.clone());
+    let (path, root) = (rig.dir.join("other.chairphoto"), rig.dir.join("photos"));
+    let old = Arc::new(Mutex::new(None));
+    let (kept, address) = (old.clone(), rig.server.address());
+    let switches: Connect = Arc::new(move |_, _| {
+        // After the settings were read, before the files are.
+        let mut open = state.catalog.lock().unwrap();
+        if kept.lock().unwrap().is_none() {
+            let other = Catalog::open(&path, &root).unwrap();
+            *kept.lock().unwrap() = open.replace(other);
+        }
+        Ok(Box::new(Client::new(&address, TEST_KEY)?))
+    });
+    assert_eq!(remove(&rig.state, read, &switches, photo, "Cabin").unwrap_err(), CATALOG_CHANGED);
+    assert_eq!(rig.client().photos("Cabin").unwrap().len(), 1);
+    *rig.state.catalog.lock().unwrap() = old.lock().unwrap().take();
+    assert_eq!(rig.sent(photo), ["Jul.jpg"]);
+}
+
+#[test]
+fn a_file_that_never_arrived_is_not_published() {
+    let rig = Rig::new("unpublished");
+    let photo = rig.photo("a.jpg");
+    let send = |odds: Connect| rig.claim(&[whole(photo, "Jul")]).unwrap().run(&odds, &rig.frames());
+    send(odd(&rig, |o| o.lose_answer = Some(false)));
+    assert_eq!((rig.published(photo), rig.publications(photo).0.len()), (Published::default(), 0));
+    rig.send(&[whole(photo, "Jul")]);
+    assert_eq!(rig.published(photo).albums.len(), 1);
+    // What replaced it cannot be shown, so nothing of it is on a frame.
+    send(odd(&rig, |o| o.reject = true));
+    assert_eq!((rig.published(photo), rig.publications(photo).0.len()), (Published::default(), 0));
+    assert_eq!(rig.send(&[whole(photo, "Jul")]), all_sent(1, 1), "and it is still ours to replace");
+    assert_eq!(rig.client().photos("Cabin").unwrap().len(), 1);
+}
+
+#[test]
+fn a_deleted_versions_files_keep_its_name_and_can_be_removed() {
+    let rig = Rig::new("orphans");
+    let photo = rig.photo("a.jpg");
+    let mono = rig.with(|c| c.create_version(photo, "Mono").unwrap());
+    rig.send(&[SendPhoto { version: Some(mono), ..whole(photo, "Jul") }]);
+    rig.with(|c| c.rename_version(mono, "Silver").unwrap());
+    rig.send(&[SendPhoto { version: Some(mono), cuts: vec![cut("9x16")], ..whole(photo, "Jul") }]);
+    rig.with(|c| c.delete_version(mono).unwrap());
+    let p = rig.published(photo);
+    let versions: Vec<_> = p.albums[0].versions.iter().map(|v| (v.name.as_deref(), v.cuts.len())).collect();
+    assert_eq!((versions, p.marks.len()), (vec![(Some("Silver"), 2)], 0));
+    assert_eq!(rig.remove(photo, "Cabin").unwrap(), removed(2));
+    assert!(rig.publications(photo).0.is_empty());
+}
+
+#[test]
+fn a_mark_made_by_hand_is_shown_as_one() {
+    let rig = Rig::new("marks");
+    let photo = rig.photo("a.jpg");
+    rig.with(|c| c.record_publication(photo, None, PLATFORM, None).unwrap());
+    rig.with(|c| c.record_publication(photo, None, "flickr", None).unwrap());
+    let p = rig.published(photo);
+    assert_eq!((p.albums.len(), p.marks.len()), (0, 1));
 }

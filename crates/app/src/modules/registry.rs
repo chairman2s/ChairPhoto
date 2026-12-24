@@ -395,6 +395,15 @@ impl ModuleRegistry {
             .collect()
     }
 
+    /// The publication markers of the enabled modules that show their publications themselves
+    /// ([`PanelSlot::Publish`]).
+    pub fn markers_with_a_panel(&self) -> Vec<SharedString> {
+        self.live()
+            .filter(|(_, c)| c.panels.iter().any(|p| p.slot == PanelSlot::Publish))
+            .map(|(meta, _)| meta.marker().to_string().into())
+            .collect()
+    }
+
     /// Enabled modules' actions grouped by module, omitting modules with none.
     pub fn action_groups(&self) -> Vec<ActionGroup> {
         self.live()

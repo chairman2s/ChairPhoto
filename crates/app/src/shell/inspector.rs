@@ -6,7 +6,7 @@
 //! tags tab shows the tagging block ([`crate::tags::photo_tags::PhotoTags`], #107: chips,
 //! copy/paste, add-tag, nearby, quick-tag groups), then the enabled modules' inspector panels
 //! ([`crate::modules::PanelSlot::Inspector`]), as `PhotoInspector.tsx` did, while a photo is
-//! active.
+//! active. Under the publish body come the panels of [`crate::modules::PanelSlot::Publish`].
 
 use crate::shell::style::{COLOR_LABELS, Colors, RADIUS_PANEL, TEXT_META, TEXT_TITLE};
 use crate::shell::state::{InspectorTab, ShellState, Side};
@@ -21,10 +21,13 @@ impl RootView {
         shell: &ShellState,
         colors: Colors,
         module_panels: Option<AnyElement>,
+        publish_panels: Option<AnyElement>,
         cx: &Context<Self>,
     ) -> AnyElement {
         let module_panels =
             module_panels.filter(|_| shell.inspector_tab == InspectorTab::Tags && shell.library.selection().active.is_some());
+        let publish_panels =
+            publish_panels.filter(|_| shell.inspector_tab == InspectorTab::Publish && shell.loupe_target().is_some());
         let active = shell.library.selection().active;
         // The header names the photo the body describes ([`ShellState::loupe_target`]:
         // Compare's focused pane, else the active photo — React's `shellPhoto`).
@@ -110,7 +113,9 @@ impl RootView {
                         (InspectorTab::Tags, Some(_)) => body.child(self.photo_tags.clone()).children(
                             module_panels.map(|panels| div().id("module-slot-inspector").flex().flex_col().child(panels)),
                         ),
-                        _ => body.child(self.inspector.clone()),
+                        _ => body.child(self.inspector.clone()).children(
+                            publish_panels.map(|panels| div().id("module-slot-publish").flex().flex_col().child(panels)),
+                        ),
                     }),
             )
             .into_any_element()

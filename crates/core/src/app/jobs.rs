@@ -52,7 +52,7 @@
 //! | `localsend::claim_send` (a LocalSend send start) | catalog → the LocalSend abort |
 //! | `eo1::claim_sync` (an EO1 sync or Send selection start) | catalog → the EO1 abort |
 //! | `chairframe::claim_send` (a ChairFrame send start) | catalog → the ChairFrame abort, joined ([`AbortGeneration::join_numbered`]), never tripped |
-//! | a ChairFrame send (`chairframe::SendJob::run`) | the one-send-at-a-time turn (`chairframe::SENDING`) → catalog, per read or record: the turn is taken with no lock held, and nothing takes it while holding another |
+//! | a ChairFrame send (`chairframe::SendJob::run`) or removal (`chairframe::remove`) | the one-send-at-a-time turn ([`JobRegistry::chairframe_turn`]) → catalog, per read or record: the turn is taken with no lock held, and nothing takes it while holding another |
 //! | an EO1 run (`eo1::Eo1Job::run_with`) and Unlink (`eo1::unlink`) | the EO1 writer (`eo1::WRITER`) → catalog, per record write: the writer is taken with no lock held, and nothing takes it while holding another |
 //! | `uploads::claim_upload` (a Flickr/SmugMug upload or an Instagram post start) | catalog → that service's upload abort, joined ([`AbortGeneration::join_numbered`]), never tripped |
 //! | [`AbortGeneration::install_fresh_if_owner`] (a card import committing to index) | the scan abort → the import abort |
@@ -588,6 +588,10 @@ pub struct JobRegistry {
     /// terminal result, and its `chairframe:progress` events carry the job id.
     #[cfg(feature = "chairframe")]
     pub chairframe: AbortGeneration,
+    /// One ChairFrame send at a time: two would pick the same free name in an album. A
+    /// removal takes the turn too, or is refused.
+    #[cfg(feature = "chairframe")]
+    pub chairframe_turn: Mutex<()>,
     /// Publishing photos to Flickr (`app::uploads`, `app::flickr`): the render and the
     /// upload. Unlike the families above, publishes run side by side: each claim joins the
     /// installed generation under the catalog lock ([`AbortGeneration::join_numbered`],
@@ -672,6 +676,8 @@ impl JobRegistry {
             eo1: _,
             #[cfg(feature = "chairframe")]
             chairframe: _,
+            #[cfg(feature = "chairframe")]
+            chairframe_turn: _,
             upload_flickr: _,
             upload_smugmug: _,
             upload_instagram: _,
@@ -730,6 +736,8 @@ impl JobRegistry {
             eo1,
             #[cfg(feature = "chairframe")]
             chairframe,
+            #[cfg(feature = "chairframe")]
+            chairframe_turn: _,
             upload_flickr,
             upload_smugmug,
             upload_instagram,

@@ -4,6 +4,7 @@
 //! pictures, so no test needs a decoder.
 
 use super::form::SendForm;
+use super::published::PublishedPanel;
 use super::settings::ChairframeSettings;
 use super::{Backend, ChairframeModule, Sender, CHAIRFRAME_ID};
 use crate::modules::dialog::{self, DialogHost};
@@ -32,6 +33,8 @@ struct House {
     /// (album, file)
     files: Vec<(String, Photo)>,
     down: bool,
+    /// Frames that are no longer in the house.
+    unplugged: Vec<String>,
     /// Every (address, key) connected to.
     connected: Vec<(String, String)>,
     /// The size of every file sent, in order.
@@ -53,7 +56,11 @@ impl Server for Door {
     }
     fn devices(&self) -> Result<Vec<Device>, Error> {
         let frame = |name: &str, size, portrait| Device { id: name.into(), name: name.into(), size: Some(size), portrait: Some(portrait), eink: false };
-        self.open().map(|_| vec![frame("EO1", (1080, 1920), true), frame("Exibel", (1280, 800), false)])
+        self.open().map(|h| {
+            let mut frames = vec![frame("EO1", (1080, 1920), true), frame("Exibel", (1280, 800), false)];
+            frames.retain(|f| !h.unplugged.contains(&f.name));
+            frames
+        })
     }
     fn albums(&self) -> Result<Vec<String>, Error> {
         self.open().map(|h| h.albums.clone())
@@ -83,6 +90,12 @@ impl Server for Door {
         house.files.retain(|(a, p)| (a.as_str(), p.name.as_str()) != (album, name));
         house.files.push((album.into(), photo.clone()));
         Ok(photo)
+    }
+    fn delete_photo(&self, album: &str, name: &str) -> Result<bool, Error> {
+        let mut house = self.open()?;
+        let before = house.files.len();
+        house.files.retain(|(a, p)| (a.as_str(), p.name.as_str()) != (album, name));
+        Ok(house.files.len() < before)
     }
 }
 
@@ -672,4 +685,141 @@ fn the_preferences_of_one_catalog_are_never_saved_to_another(cx: &mut TestAppCon
     view.read_with(cx, |v, _| {
         assert_eq!((v.shown.clone(), v.loaded), (Settings::default(), Some(catalog_identity(&rig.app.state).unwrap())));
     });
+}
+
+// ── Where a photo is ──────────────────────────────────────────────────────────
+
+/// The inspector's block on the publish tab, as the window shows it: the module is enabled
+/// in the app's own registry.
+fn publish_tab(rig: &Rig, cx: &mut TestAppContext) -> Entity<PublishedPanel> {
+    rig.app.wired.shell.update(cx, |s, cx| s.set_inspector_tab(crate::shell::state::InspectorTab::Publish, cx));
+    let (model, shell, connect, sender) = (rig.app.wired.model.clone(), rig.app.wired.shell.clone(), rig.backend.connect.clone(), rig.sender.clone());
+    let panel = cx
+        .update_window(rig.app.window(), |_, window, cx| {
+            let host = DialogHost::new(&model, &shell, None, cx);
+            let panel = cx.new(|cx| PublishedPanel::new(host, connect, sender, cx));
+            dialog::open("Published", 400., true, panel.clone(), window, cx);
+            panel
+        })
+        .unwrap();
+    work(cx);
+    panel
+}
+
+fn send_both_shapes(rig: &Rig, cx: &mut TestAppContext) {
+    let form = rig.form(cx);
+    form.update(cx, |f, cx| {
+        f.pick_album("Cabin".into(), cx);
+        f.toggle(cut("9x16"), true, cx);
+        f.toggle(cut("16x10"), true, cx);
+    });
+    work(cx);
+    rig.click("chairframe-send", cx);
+    work(cx);
+    cx.update_window(rig.app.window(), |_, window, cx| window.close_all_dialogs(cx)).unwrap();
+    assert_eq!(rig.files().len(), 2);
+}
+
+#[gpui_kit::test]
+fn removing_asks_first_and_then_deletes_the_albums_files(cx: &mut TestAppContext) {
+    let rig = Rig::new("cf-remove", 1, cx);
+    send_both_shapes(&rig, cx);
+    let panel = publish_tab(&rig, cx);
+    assert!(rig.shows("chairframe-album-0", cx));
+    rig.click("chairframe-remove-0", cx);
+    work(cx);
+    assert_eq!(rig.files().len(), 2, "one press only asks");
+    rig.click("chairframe-remove-no-0", cx);
+    rig.click("chairframe-remove-0", cx);
+    rig.click("chairframe-remove-yes-0", cx);
+    work(cx);
+    assert!(rig.files().is_empty());
+    assert_eq!(rig.status(cx), "ChairFrame: Removed 2 files from Cabin.");
+    panel.read_with(cx, |p, _| assert!(p.published.as_ref().unwrap().albums.is_empty() && !p.removing));
+}
+
+#[gpui_kit::test]
+fn a_removal_without_the_server_says_why_and_keeps_the_record(cx: &mut TestAppContext) {
+    let rig = Rig::new("cf-remove-down", 1, cx);
+    send_both_shapes(&rig, cx);
+    let panel = publish_tab(&rig, cx);
+    rig.house.lock().unwrap().down = true;
+    rig.click("chairframe-remove-0", cx);
+    rig.click("chairframe-remove-yes-0", cx);
+    work(cx);
+    panel.read_with(cx, |p, _| {
+        assert!(p.note.as_ref().unwrap().contains("does not answer"));
+        assert_eq!(p.published.as_ref().unwrap().albums[0].files(), 2);
+    });
+}
+
+#[gpui_kit::test]
+fn a_shape_whose_frame_is_gone_is_marked(cx: &mut TestAppContext) {
+    let rig = Rig::new("cf-unplugged", 1, cx);
+    send_both_shapes(&rig, cx);
+    rig.house.lock().unwrap().unplugged.push("Exibel".into());
+    let panel = publish_tab(&rig, cx);
+    let line = panel.read_with(cx, |p, _| p.version_line(p.shown.unwrap(), &p.published.as_ref().unwrap().albums[0].versions[0]));
+    assert!(line.starts_with("Original · 9:16, 16:10 (no frame of this shape now) · "), "{line}");
+}
+
+/// Two catalogs whose photos have the same ids: what is listed, and what a press removes,
+/// belongs to the one the photo was read from.
+#[gpui_kit::test]
+fn a_switch_empties_the_list_and_stops_a_removal(cx: &mut TestAppContext) {
+    let rig = Rig::new("cf-remove-switch", 1, cx);
+    send_both_shapes(&rig, cx);
+    let panel = publish_tab(&rig, cx);
+    rig.click("chairframe-remove-0", cx);
+    let (other, _) = colliding_catalog(&rig.dir, "other", 1);
+    core_switch(&rig.app, other);
+    rig.click("chairframe-remove-yes-0", cx);
+    work(cx);
+    assert_eq!(rig.files().len(), 2, "the switch had not reached the window yet");
+    deliver_switch(&rig.app, cx);
+    work(cx);
+    panel.read_with(cx, |p, _| assert!(p.published.as_ref().is_none_or(|p| p.albums.is_empty()) && p.asking.is_none()));
+}
+
+#[gpui_kit::test]
+fn the_server_is_not_asked_about_a_photo_that_was_never_sent(cx: &mut TestAppContext) {
+    let rig = Rig::new("cf-unsent", 1, cx);
+    publish_tab(&rig, cx);
+    assert!(rig.house.lock().unwrap().connected.is_empty());
+}
+
+#[gpui_kit::test]
+fn the_form_says_when_another_version_is_in_the_album(cx: &mut TestAppContext) {
+    let rig = Rig::new("cf-other-version", 1, cx);
+    send_both_shapes(&rig, cx);
+    let mono = rig.app.state.catalog.lock().unwrap().as_ref().unwrap().create_version(rig.ids[0], "Mono").unwrap();
+    // The new version is what the grid shows, so the form starts on it.
+    let form = rig.form(cx);
+    form.read_with(cx, |f, _| assert_eq!(f.photos[0].version, Some(mono)));
+    assert!(rig.shows("chairframe-other-version", cx));
+    form.update(cx, |f, cx| f.pick_version(None, cx));
+    work(cx);
+    assert!(!rig.shows("chairframe-other-version", cx), "the original is the one that is there");
+}
+
+/// Where the module is on, its publications are listed in its own block, not twice.
+#[gpui_kit::test]
+fn the_inspector_leaves_its_publications_to_the_module(cx: &mut TestAppContext) {
+    let rig = Rig::new("cf-inspector", 1, cx);
+    let id = {
+        let catalog = rig.app.state.catalog.lock().unwrap();
+        let c = catalog.as_ref().unwrap();
+        c.record_publication(rig.ids[0], None, "flickr", None).unwrap();
+        c.record_publication(rig.ids[0], None, CHAIRFRAME_ID, None).unwrap()
+    };
+    let flickr = format!("publication-{}", id - 1);
+    rig.app.wired.shell.update(cx, |s, cx| s.set_inspector_tab(crate::shell::state::InspectorTab::Publish, cx));
+    work(cx);
+    assert!(rig.shows(&format!("publication-{id}"), cx) && rig.shows(&flickr, cx));
+    cx.update(|cx| ModuleRegistry::enable(&rig.app.wired.modules, CHAIRFRAME_ID, cx));
+    work(cx);
+    assert!(rig.shows(&flickr, cx) && !rig.shows(&format!("publication-{id}"), cx));
+    assert!(rig.shows("chairframe-published", cx));
+    work(cx);
+    assert!(rig.shows(&format!("chairframe-unmark-{id}"), cx));
 }

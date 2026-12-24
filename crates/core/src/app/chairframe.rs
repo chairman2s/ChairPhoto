@@ -7,7 +7,9 @@
 //! - [`open`]: what the form starts from, for each photo: versions, title, what was sent.
 //! - [`picture`]: a photo's version for the crop stage, with its crop for each shape.
 //! - [`claim_send`] then [`SendJob::run`]: one cancellable job that renders every photo once,
-//!   makes one JPEG per shape, sends it, and records it (`chairframe__sent`).
+//!   makes one JPEG per shape, sends it, and records it: each file in `chairframe__sent`, and
+//!   the photo's version once in the catalog's `publications`, which the Library filters on.
+//! - [`published`], [`remove`]: where a photo is, and taking it out of an album again.
 //!
 //! **Sending never overwrites what someone else changed.** A file ChairPhoto sent before is
 //! replaced only while the server still has the bytes it sent ([`Standing::There`]), asked right
@@ -25,7 +27,7 @@
 //! network is never waited for with the catalog lock held.
 
 use super::{AppState, CatalogIdentity, CoreEvent, EventSink, CATALOG_CHANGED};
-use crate::catalog::{Catalog, PhotoVersion};
+use crate::catalog::{Catalog, PhotoVersion, Publication};
 use crate::chairframe::client::{Client, Device, Error, Features, Photo};
 use crate::chairframe::crop::{self, CropRect, DrawnCrop};
 use crate::chairframe::render::{self, Meta, Place};
@@ -36,7 +38,7 @@ use crate::export::ResolvedItem;
 use image::{DynamicImage, GenericImageView};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, TryLockError};
 
 #[cfg(test)]
 mod tests;
@@ -137,6 +139,7 @@ pub trait Server: Send + Sync {
     fn create_album(&self, name: &str) -> Result<String, Error>;
     fn photos(&self, album: &str) -> Result<Vec<Photo>, Error>;
     fn put_photo(&self, album: &str, name: &str, jpeg: Vec<u8>, shape: Option<Shape>, title: Option<&str>) -> Result<Photo, Error>;
+    fn delete_photo(&self, album: &str, name: &str) -> Result<bool, Error>;
 }
 
 impl Server for Client {
@@ -157,6 +160,9 @@ impl Server for Client {
     }
     fn put_photo(&self, album: &str, name: &str, jpeg: Vec<u8>, shape: Option<Shape>, title: Option<&str>) -> Result<Photo, Error> {
         Client::put_photo(self, album, name, jpeg, shape, title)
+    }
+    fn delete_photo(&self, album: &str, name: &str) -> Result<bool, Error> {
+        Client::delete_photo(self, album, name)
     }
 }
 
@@ -195,6 +201,11 @@ pub fn look(state: &AppState, expected: CatalogIdentity, connect: &Connect) -> R
     let server = connected(state, expected, connect)?;
     let ask = || Ok(House { features: server.features()?, frames: server.devices()?, albums: server.albums()? });
     ask().map_err(|e: Error| e.to_string())
+}
+
+/// The house's frames.
+pub fn frames(state: &AppState, expected: CatalogIdentity, connect: &Connect) -> Result<Vec<Device>, String> {
+    connected(state, expected, connect)?.devices().map_err(|e| e.to_string())
 }
 
 /// Make an album; answers the name the server gave it.
@@ -486,9 +497,6 @@ pub struct Outcome {
 
 pub const SEND_CANCELLED: &str = "Cancelled";
 
-/// One send at a time: two would pick the same free name in an album.
-static SENDING: Mutex<()> = Mutex::new(());
-
 /// Claim a send of `photos` to `album`, read under one catalog lock (catalog → the ChairFrame
 /// abort, joined). The crops drawn, the album and `ticked` (the shapes to start the next photo
 /// with) are kept in the same lock hold.
@@ -603,7 +611,7 @@ impl SendJob {
     pub fn run(self, connect: &Connect, render: &FrameRenderer) -> Outcome {
         let mut out = Outcome { album: self.album.clone(), ..Default::default() };
         // A panic in another send left nothing half-made: the lock guards no data.
-        let _turn = SENDING.lock().unwrap_or_else(|e| e.into_inner());
+        let _turn = self.state.jobs.chairframe_turn.lock().unwrap_or_else(|e| e.into_inner());
         out.stopped = self.send_all(connect, render, &mut out).err();
         out
     }
@@ -707,7 +715,11 @@ impl SendJob {
                         sending: Some(sha256(&file.bytes)),
                         sent_at: 0,
                     };
-                    Ok(store::record_sending(c.conn(), &sending)?)
+                    let tx = c.conn().unchecked_transaction()?;
+                    for replaced in store::record_sending(&tx, &sending)? {
+                        unpublish_if_gone(c, &replaced)?;
+                    }
+                    Ok(tx.commit()?)
                 })?;
                 let answer = match self.put(server.as_ref(), features, &name, file.bytes, cut, &meta.title) {
                     Ok(answer) => answer,
@@ -719,7 +731,20 @@ impl SendJob {
                 };
                 // When the catalog was switched meanwhile, the record made above still tells.
                 let recorded = super::with_catalog_as(&self.state, self.read, |c| {
-                    Ok(store::record_arrived(c.conn(), &self.album, &name, &answer.name, &answer.sha256)?)
+                    let tx = c.conn().unchecked_transaction()?;
+                    if answer.status == "rejected" {
+                        store::record_rejected(&tx, &self.album, &name, &answer.name, &answer.sha256)?;
+                        for sent in store::sent(&tx, photo.photo_id)?.iter().filter(|s| s.is_of(photo.version)) {
+                            unpublish_if_gone(c, sent)?;
+                        }
+                    } else {
+                        store::record_arrived(&tx, &self.album, &name, &answer.name, &answer.sha256)?;
+                        // Unless the version was deleted meanwhile: a publication needs one.
+                        if photo.version.is_none_or(|id| c.get_version(id).is_ok_and(|v| v.is_some())) {
+                            c.record_publication(photo.photo_id, photo.version, PLATFORM, None)?;
+                        }
+                    }
+                    Ok(tx.commit()?)
                 });
                 if answer.status == "rejected" {
                     let why = answer.detail.unwrap_or_else(|| "no reason given".into());
@@ -754,5 +779,155 @@ impl SendJob {
 
     fn progress(&self, done: usize, total: usize) {
         self.state.send(CoreEvent::ChairframeProgress(super::ChairframeProgress { done, total, job: self.job }));
+    }
+}
+
+// ── Where a photo is ──────────────────────────────────────────────────────────
+
+/// The module's publication marker (docs/publications.md).
+pub const PLATFORM: &str = "chairframe";
+
+/// A photo's files in one album.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InAlbum {
+    pub album: String,
+    /// The newest first.
+    pub versions: Vec<InVersion>,
+}
+
+/// One version's files in an album.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InVersion {
+    /// `None` = the original.
+    pub name: Option<String>,
+    pub cuts: Vec<Cut>,
+    /// When the last of them was sent, in Unix seconds.
+    pub sent_at: i64,
+}
+
+impl InAlbum {
+    pub fn files(&self) -> usize {
+        self.versions.iter().map(|v| v.cuts.len()).sum()
+    }
+}
+
+/// Where a photo was sent, as ChairPhoto recorded it. The server is not asked.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Published {
+    /// The album sent to last comes first.
+    pub albums: Vec<InAlbum>,
+    /// "Mark as published" with this platform, by hand: there is no file behind it.
+    pub marks: Vec<Publication>,
+}
+
+pub fn published(state: &AppState, expected: CatalogIdentity, photo_id: i64) -> Result<Published, String> {
+    super::with_catalog_as(state, expected, |c| {
+        let sent: Vec<Sent> = store::sent(c.conn(), photo_id)?.into_iter().filter(Sent::arrived).collect();
+        let mut marks = c.list_publications(photo_id)?;
+        marks.retain(|p| p.platform == PLATFORM && !sent.iter().any(|s| is_about(p, s)));
+        let mut albums: Vec<InAlbum> = Vec::new();
+        for s in sent {
+            let at = albums.iter().position(|a| a.album == s.album).unwrap_or_else(|| {
+                albums.push(InAlbum { album: s.album.clone(), versions: Vec::new() });
+                albums.len() - 1
+            });
+            let versions = &mut albums[at].versions;
+            match versions.iter_mut().find(|v| v.name == s.version_name) {
+                Some(v) => v.cuts.push(s.cut),
+                None => versions.push(InVersion { name: s.version_name, cuts: vec![s.cut], sent_at: s.sent_at }),
+            }
+        }
+        Ok(Published { albums, marks })
+    })
+}
+
+/// Whether the publication is of the version this file was made from. Of deleted versions
+/// only the name is left.
+fn is_about(p: &Publication, s: &Sent) -> bool {
+    p.photo_id == s.photo_id && p.version_id == s.version_id && (p.version_id.is_some() || p.version_name == s.version_name)
+}
+
+/// Drop the publication of `sent`'s version when none of its files is left in any album.
+fn unpublish_if_gone(c: &Catalog, sent: &Sent) -> crate::catalog::Result<()> {
+    let left = store::sent(c.conn(), sent.photo_id)?;
+    for p in c.list_publications(sent.photo_id)? {
+        if p.platform == PLATFORM && is_about(&p, sent) && !left.iter().any(|s| s.arrived() && is_about(&p, s)) {
+            c.delete_publication(p.id)?;
+        }
+    }
+    Ok(())
+}
+
+/// What a [`remove`] did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Removed {
+    pub album: String,
+    /// Files deleted on the server.
+    pub files: usize,
+    /// Files that were deleted there already.
+    pub gone: usize,
+    /// The names of files someone changed on the server: they stay there, and ChairPhoto no
+    /// longer counts them as its own.
+    pub left: Vec<String>,
+    /// Why it ended before the last file. The rest is still recorded.
+    pub stopped: Option<String>,
+}
+
+/// Delete a photo's files from an album on the server, and their records. A file that was
+/// changed on the server is left there. `Err`: nothing was done.
+pub fn remove(state: &AppState, expected: CatalogIdentity, connect: &Connect, photo_id: i64, album: &str) -> Result<Removed, String> {
+    // A send may be replacing these very files.
+    let _turn = match state.jobs.chairframe_turn.try_lock() {
+        Ok(turn) => turn,
+        Err(TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(TryLockError::WouldBlock) => return Err("Photos are being sent to ChairFrame. Try again when that is done.".into()),
+    };
+    let server = connected(state, expected, connect)?;
+    let mut files = super::with_catalog_as(state, expected, |c| Ok(store::sent(c.conn(), photo_id)?))?;
+    files.retain(|s| s.album == album);
+    // Before anything is deleted: a wrong key, or no server.
+    still_there(server.as_ref(), album).map_err(|e| e.to_string())?;
+    let mut out = Removed { album: album.into(), ..Default::default() };
+    for file in &files {
+        if let Err(why) = remove_one(state, expected, server.as_ref(), file, &mut out) {
+            out.stopped = Some(why);
+            break;
+        }
+    }
+    Ok(out)
+}
+
+fn remove_one(state: &AppState, expected: CatalogIdentity, server: &dyn Server, file: &Sent, out: &mut Removed) -> Result<(), String> {
+    let words = |e: Error| e.to_string();
+    // Asked right before each delete, as before each upload.
+    let there = still_there(server, &file.album).map_err(words)?;
+    // The user is looking at another catalog now: delete nothing more for this one.
+    super::with_catalog_as(state, expected, |_| Ok(()))?;
+    match standing(file, &there) {
+        Some(Standing::There) => match server.delete_photo(&file.album, &file.name).map_err(words)? {
+            true => out.files += 1,
+            false => out.gone += 1,
+        },
+        Some(Standing::Changed) => out.left.push(file.name.clone()),
+        Some(Standing::Gone) => out.gone += 1,
+        None => {}
+    }
+    super::with_catalog_as(state, expected, |c| {
+        let tx = c.conn().unchecked_transaction()?;
+        store::forget(&tx, &file.album, &file.name)?;
+        unpublish_if_gone(c, file)?;
+        Ok(tx.commit()?)
+    })
+}
+
+/// What the album holds; nothing when it was deleted.
+fn still_there(server: &dyn Server, album: &str) -> Result<Vec<Photo>, Error> {
+    match server.photos(album) {
+        // A server without this call answers the same: ask for its albums.
+        Err(Error::NotFound(why)) => match server.albums()?.iter().any(|a| a.to_lowercase() == album.to_lowercase()) {
+            true => Err(Error::NotFound(why)),
+            false => Ok(Vec::new()),
+        },
+        answer => answer,
     }
 }

@@ -41,8 +41,8 @@ with the shapes ticked last time.
   - Before a replace or a delete, ChairPhoto compares the server's `sha256` with the one it sent. A file that changed
     or went is left alone, and the user is told.
   - No rescan call: the server takes an upload at once.
-- **Records**: a `publications` row per photo, version, album and shape, with platform `chairframe`
-  (`docs/publications.md`). "Published to" groups them by album, for example "ChairFrame · Cabin · 9:16, 3:4 · 21 Dec",
+- **Records**: every file in `chairframe__sent` (album, name, version, shape), and one `publications` row per photo and
+  version with platform `chairframe` (`docs/publications.md`), there while any of its files is in any album. "Published to" groups them by album, for example "ChairFrame · Cabin · 9:16, 3:4 · 21 Dec",
   and the filter facet is `published:chairframe`.
   - "Remove from Cabin" deletes that album's files on the server and their records.
   - A shape no frame has any more is marked "no frame of this shape now".
@@ -92,7 +92,9 @@ ChairPhoto asks `GET /api/ui/info` (S4) and falls back on an older server. `feat
 3. The Publish target with the preview, shapes and crops, and the preferences. **Built**
    (`crates/core/src/app/chairframe.rs`, `crates/app/src/modules/chairframe/`). It already records every file it sends
    (`chairframe__sent`), since re-sending needs that. Crops drawn in the form are kept when Send is pressed.
-4. Records, "Published to", Remove.
+4. Records, "Published to", Remove. **Built** (`published` and `remove` in `crates/core/src/app/chairframe.rs`,
+   `crates/app/src/modules/chairframe/published.rs`). A file changed on the server stays there on Remove, and ChairPhoto
+   stops counting it as its own.
 5. Remove the EO1 module.
 
 Found in the review of step 1, for the later steps:

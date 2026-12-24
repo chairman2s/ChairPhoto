@@ -9,7 +9,7 @@
 //!   is enabled. Nothing assumes the implementor is compiled in, so a future extension host
 //!   (after parity, sandboxed) can implement the same trait.
 //! - **Contributions are data plus view factories** ([`Contributions`]): panels at the four
-//!   slots ([`PanelSlot`]: inspector, sidebar, loupe, tag editor), actions, publish targets,
+//!   slots ([`PanelSlot`]: inspector, sidebar, loupe, tag editor, publish), actions, publish targets,
 //!   settings panels and main views. The shell renders them; a module never reaches into the
 //!   shell's views.
 //! - **Services.** Every [`CoreEvent`] reaches each *enabled* module's
@@ -193,10 +193,14 @@ pub enum PanelSlot {
     Loupe,
     /// Inside the tag editor (the tag being edited is the editor's). Mounted by #107.
     TagEditor,
+    /// The inspector's publish tab, under "Published to". That list leaves the publications
+    /// with the module's marker to this panel.
+    Publish,
 }
 
 impl PanelSlot {
-    pub const ALL: [PanelSlot; 4] = [PanelSlot::Inspector, PanelSlot::Sidebar, PanelSlot::Loupe, PanelSlot::TagEditor];
+    pub const ALL: [PanelSlot; 5] =
+        [PanelSlot::Inspector, PanelSlot::Sidebar, PanelSlot::Loupe, PanelSlot::TagEditor, PanelSlot::Publish];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -204,11 +208,12 @@ impl PanelSlot {
             PanelSlot::Sidebar => "sidebar",
             PanelSlot::Loupe => "loupe",
             PanelSlot::TagEditor => "tag-editor",
+            PanelSlot::Publish => "publish",
         }
     }
 }
 
-/// A panel at one of the four slots.
+/// A panel at one of the slots.
 #[derive(Clone)]
 pub struct Panel {
     pub id: SharedString,

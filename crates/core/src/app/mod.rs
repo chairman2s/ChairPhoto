@@ -19,6 +19,8 @@ pub mod ai;
 mod boot;
 pub mod catalogs;
 pub mod editing;
+#[cfg(feature = "chairframe")]
+pub mod chairframe;
 #[cfg(feature = "eo1")]
 pub mod eo1;
 #[cfg(feature = "flickr")]

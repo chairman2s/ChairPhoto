@@ -35,6 +35,8 @@
 //! writer → catalog (a run takes catalog locks for its records while it holds the writer);
 //! nothing takes the writer while holding the catalog.
 
+use super::chairframe::{faces_enabled, tagged_faces};
+pub use super::chairframe::{show_off_frame, FrameRenderer};
 use super::{AppState, CatalogIdentity, CoreEvent, EventSink, CATALOG_CHANGED};
 use crate::catalog::{Catalog, CatalogError};
 use crate::eo1::crop::{self, CropRect, Shape};
@@ -679,16 +681,6 @@ pub const NO_FOLDER: &str = "Set the EO1 folder in Preferences first.";
 /// The share went away during a run: it stops, and the next sync finishes the work.
 pub const SHARE_GONE: &str = "The EO1 folder went away during the sync (is the share mounted?); the rest is left for the next sync.";
 
-/// Renders a photo's frame: its chosen version, upright, as the Show-off export renders it.
-/// The production one is [`show_off_frame`]; tests hand in one that needs no decoder.
-pub type FrameRenderer = Arc<dyn Fn(&ResolvedItem) -> Result<DynamicImage, String> + Send + Sync>;
-
-/// The production frame renderer: `export::render_export_image`, the pixels every JPEG
-/// export is made from — the version on the EXIF-oriented frame, turned by the user rotation.
-pub fn show_off_frame() -> FrameRenderer {
-    Arc::new(crate::export::render_export_image)
-}
-
 /// Called with each `.part` file once its bytes are written, before it is renamed into place.
 /// The production one does nothing; a test returns an error there to stop a run half-way.
 pub type PartHook = Arc<dyn Fn(&Path) -> Result<(), String> + Send + Sync>;
@@ -732,27 +724,6 @@ fn sha_hex(parts: &[&str]) -> String {
 /// renders on its EXIF-oriented frame (6bb3a472); before, such a version came out in its
 /// stored frame, sideways, and its remembered size was the stored one.
 const RENDER_FORMAT: &str = "eo1-render-2";
-
-/// Whether the Faces module is enabled in this catalog (its default-crop centring is
-/// optional: off, or compiled out, the crop is centred).
-fn faces_enabled(catalog: &Catalog) -> bool {
-    cfg!(feature = "faces")
-        && catalog
-            .get_setting("modules.enabled")
-            .ok()
-            .flatten()
-            .is_some_and(|v| v.split(',').any(|id| id.trim() == "faces"))
-}
-
-#[cfg(feature = "faces")]
-fn tagged_faces(catalog: &Catalog, photo_id: i64) -> Vec<(f64, f64, f64, f64)> {
-    crate::plugins::faces::store::tagged_face_boxes(catalog.conn(), photo_id).unwrap_or_default()
-}
-
-#[cfg(not(feature = "faces"))]
-fn tagged_faces(_: &Catalog, _: i64) -> Vec<(f64, f64, f64, f64)> {
-    Vec::new()
-}
 
 /// A photo's chosen version (its cover; none = the original) and what identifies its look.
 struct ChosenVersion {

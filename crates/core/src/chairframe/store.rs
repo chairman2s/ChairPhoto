@@ -1,16 +1,20 @@
-//! The module's own table (docs/plugin-system.md "Plugin data storage"), created lazily by
+//! The module's own tables (docs/plugin-system.md "Plugin data storage"), created lazily by
 //! [`ensure_schema`]; no core table is altered.
 //!
 //! `chairframe__crops`: the crop someone drew for a photo, version and frame shape, shared by
 //! all albums, with the photo's user rotation when it was drawn. `version_id` is `NULL` for
 //! the unedited original. A deleted version takes its crops with it: SQLite may give its id
 //! to the next version, which must not inherit them.
+//!
+//! `chairframe__sent`: every file ChairPhoto sent and what is in it, by the name the server
+//! keeps it under. A deleted version leaves its name behind, so its files are never taken for
+//! the original's.
 
 use super::crop::{CropRect, DrawnCrop};
 use super::shape::Shape;
 use rusqlite::{params, Connection, OptionalExtension};
 
-/// Create the table if it is missing. Idempotent.
+/// Create the tables if they are missing. Idempotent.
 pub fn ensure_schema(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS chairframe__crops (
@@ -22,8 +26,113 @@ pub fn ensure_schema(conn: &Connection) -> rusqlite::Result<()> {
             updated_at    INTEGER NOT NULL
         );
         CREATE UNIQUE INDEX IF NOT EXISTS chairframe__crops_key
-            ON chairframe__crops (photo_id, IFNULL(version_id, 0), shape);",
+            ON chairframe__crops (photo_id, IFNULL(version_id, 0), shape);
+        CREATE TABLE IF NOT EXISTS chairframe__sent (
+            album         TEXT    NOT NULL,
+            name          TEXT    NOT NULL,
+            photo_id      INTEGER NOT NULL REFERENCES photos(id) ON DELETE CASCADE,
+            version_id    INTEGER REFERENCES photo_versions(id) ON DELETE SET NULL,
+            version_name  TEXT,
+            shape         TEXT    NOT NULL, -- '' = the whole photo
+            title         TEXT    NOT NULL,
+            sha256        TEXT    NOT NULL,
+            sent_at       INTEGER NOT NULL,
+            PRIMARY KEY (album, name)
+        );
+        CREATE INDEX IF NOT EXISTS chairframe__sent_photo ON chairframe__sent (photo_id);",
     )
+}
+
+/// A file ChairPhoto sent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Sent {
+    pub photo_id: i64,
+    /// `None` = the original, or a version that was deleted since: see `version_name`.
+    pub version_id: Option<i64>,
+    /// The version's name when it was sent. [`record_sent`] reads it from the catalog.
+    pub version_name: Option<String>,
+    pub album: String,
+    pub name: String,
+    /// The shape it was cropped to, `None` = the whole photo.
+    pub cut: Option<Shape>,
+    pub title: String,
+    pub sha256: String,
+    /// Unix seconds. [`record_sent`] sets it.
+    pub sent_at: i64,
+}
+
+const SENT: &str = "photo_id, version_id, version_name, album, name, shape, title, sha256, sent_at";
+
+fn row_to_sent(r: &rusqlite::Row<'_>) -> rusqlite::Result<Sent> {
+    Ok(Sent {
+        photo_id: r.get(0)?,
+        version_id: r.get(1)?,
+        version_name: r.get(2)?,
+        album: r.get(3)?,
+        name: r.get(4)?,
+        cut: r.get::<_, String>(5)?.parse().ok(),
+        title: r.get(6)?,
+        sha256: r.get(7)?,
+        sent_at: r.get(8)?,
+    })
+}
+
+/// Everything sent of a photo, newest first.
+pub fn sent(conn: &Connection, photo_id: i64) -> rusqlite::Result<Vec<Sent>> {
+    ensure_schema(conn)?;
+    let sql = format!("SELECT {SENT} FROM chairframe__sent WHERE photo_id = ?1 ORDER BY sent_at DESC, rowid DESC");
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map([photo_id], row_to_sent)?;
+    rows.collect()
+}
+
+/// The file sent of this photo, version and shape to this album.
+pub fn sent_as(
+    conn: &Connection,
+    photo_id: i64,
+    version_id: Option<i64>,
+    album: &str,
+    cut: Option<Shape>,
+) -> rusqlite::Result<Option<Sent>> {
+    let same = |s: &Sent| s.album == album && s.cut == cut && s.is_of(version_id);
+    Ok(sent(conn, photo_id)?.into_iter().find(same))
+}
+
+impl Sent {
+    /// Whether it was made from this version (`None` = the original).
+    pub fn is_of(&self, version_id: Option<i64>) -> bool {
+        self.version_id == version_id && (version_id.is_some() || self.version_name.is_none())
+    }
+}
+
+/// Record a file that was sent, in place of the one sent before of the same photo, version
+/// and shape to the same album, and of any the album had under this name.
+pub fn record_sent(conn: &Connection, file: &Sent) -> rusqlite::Result<()> {
+    ensure_schema(conn)?;
+    let tx = conn.unchecked_transaction()?;
+    if let Some(before) = sent_as(&tx, file.photo_id, file.version_id, &file.album, file.cut)? {
+        tx.execute("DELETE FROM chairframe__sent WHERE album = ?1 AND name = ?2", params![before.album, before.name])?;
+    }
+    tx.execute(
+        "INSERT OR REPLACE INTO chairframe__sent
+            (photo_id, version_id, version_name, album, name, shape, title, sha256, sent_at)
+         VALUES (?1, ?2, (SELECT name FROM photo_versions WHERE id = ?2), ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![
+            file.photo_id,
+            file.version_id,
+            file.album,
+            file.name,
+            file.cut.map(|s| s.to_string()).unwrap_or_default(),
+            file.title,
+            file.sha256,
+            now(),
+        ],
+    )?;
+    tx.commit()
+}
+
+fn now() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
 }
 
 /// The crop drawn for this photo, version and shape.
@@ -44,7 +153,6 @@ pub fn crop(conn: &Connection, photo_id: i64, version_id: Option<i64>, shape: Sh
 /// Keep a crop for this photo, version and shape, in place of the one before.
 pub fn set_crop(conn: &Connection, photo_id: i64, version_id: Option<i64>, shape: Shape, crop: DrawnCrop) -> rusqlite::Result<()> {
     ensure_schema(conn)?;
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
     let CropRect { x, y, w, h } = crop.rect;
     conn.execute(
         "INSERT INTO chairframe__crops (photo_id, version_id, shape, x, y, w, h, rotation, updated_at)
@@ -52,7 +160,7 @@ pub fn set_crop(conn: &Connection, photo_id: i64, version_id: Option<i64>, shape
          ON CONFLICT (photo_id, IFNULL(version_id, 0), shape) DO UPDATE SET
             x = excluded.x, y = excluded.y, w = excluded.w, h = excluded.h,
             rotation = excluded.rotation, updated_at = excluded.updated_at",
-        params![photo_id, version_id, shape.to_string(), x, y, w, h, crop.rotation.rem_euclid(360), now],
+        params![photo_id, version_id, shape.to_string(), x, y, w, h, crop.rotation.rem_euclid(360), now()],
     )?;
     Ok(())
 }
@@ -115,5 +223,38 @@ mod tests {
         assert_eq!(first, second, "the id is used again, which is what this is about");
         assert_eq!(crop(c.conn(), photo, Some(second), tall).unwrap(), None);
         assert_eq!(crop(c.conn(), photo, None, tall).unwrap(), Some(drawn(0.1, 0)), "the original's stays");
+    }
+
+    fn file(photo_id: i64, version_id: Option<i64>, name: &str, cut: Option<Shape>) -> Sent {
+        let (album, title, sha256) = ("Cabin".into(), "Sunset".into(), "aa".into());
+        Sent { photo_id, version_id, version_name: None, album, name: name.into(), cut, title, sha256, sent_at: 0 }
+    }
+
+    #[test]
+    fn a_file_is_recorded_per_version_album_and_shape() {
+        let (c, _dir, photo) = catalog_with_photo("sent");
+        let version = c.create_version(photo, "Mono").unwrap();
+        let (conn, tall) = (c.conn(), Shape::new(9, 16));
+        record_sent(conn, &file(photo, None, "a (9x16).jpg", tall)).unwrap();
+        record_sent(conn, &file(photo, None, "a.jpg", None)).unwrap();
+        record_sent(conn, &file(photo, Some(version), "a 2 (9x16).jpg", tall)).unwrap();
+        record_sent(conn, &file(photo, None, "b (9x16).jpg", tall)).unwrap();
+        let name = |version, album, cut| sent_as(conn, photo, version, album, cut).unwrap().map(|s| s.name);
+        assert_eq!(name(None, "Cabin", tall).as_deref(), Some("b (9x16).jpg"), "in place of the one before");
+        assert_eq!(name(None, "Cabin", None).as_deref(), Some("a.jpg"));
+        assert_eq!(name(Some(version), "Cabin", tall).as_deref(), Some("a 2 (9x16).jpg"));
+        assert_eq!(name(None, "Home", tall), None);
+        assert_eq!(sent(conn, photo).unwrap().len(), 3);
+    }
+
+    #[test]
+    fn a_deleted_versions_files_are_not_the_originals() {
+        let (c, _dir, photo) = catalog_with_photo("sent-deleted");
+        let version = c.create_version(photo, "Mono").unwrap();
+        record_sent(c.conn(), &file(photo, Some(version), "a.jpg", None)).unwrap();
+        c.delete_version(version).unwrap();
+        assert_eq!(sent_as(c.conn(), photo, None, "Cabin", None).unwrap(), None);
+        let left = sent(c.conn(), photo).unwrap();
+        assert_eq!((left[0].version_id, left[0].version_name.as_deref()), (None, Some("Mono")));
     }
 }

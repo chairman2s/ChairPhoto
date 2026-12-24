@@ -519,6 +519,21 @@ pub fn tagged_face_boxes(conn: &Connection, photo_id: i64) -> rusqlite::Result<V
     Ok(out)
 }
 
+/// The names of the people this photo's faces were *confirmed* as, once each, in the order the
+/// faces were found. A suggested name is a guess, and stays out. Reading never creates the
+/// plugin's tables.
+pub fn confirmed_people(conn: &Connection, photo_id: i64) -> rusqlite::Result<Vec<String>> {
+    if !table_exists(conn, "faces__faces")? {
+        return Ok(Vec::new());
+    }
+    let mut stmt = conn.prepare(
+        "SELECT t.name FROM faces__faces f JOIN tags t ON t.id = f.person_tag_id
+          WHERE f.photo_id = ?1 AND f.state = 'confirmed' GROUP BY t.id ORDER BY MIN(f.id)",
+    )?;
+    let rows = stmt.query_map([photo_id], |r| r.get(0))?;
+    rows.collect()
+}
+
 // ── Build the initial queue from the catalog ──────────────────────────────────
 
 /// Populate `faces__queue` with every photo that has not yet been run through the detector

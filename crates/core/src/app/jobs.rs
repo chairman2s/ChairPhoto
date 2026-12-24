@@ -31,7 +31,7 @@
 //! **catalog → abort generations → status slots**, and within each of the last two groups
 //! the declaration order of [`JobRegistry`]: scan, face indexing, face matching, sharpness,
 //! pHash, trash, import, reconcile, Smart Tagging, identity repair, identity conflict
-//! resolution, burst analysis, export, bundle export, slideshow, LocalSend send, EO1 sync, the Flickr,
+//! resolution, burst analysis, export, bundle export, slideshow, LocalSend send, EO1 sync, ChairFrame send, the Flickr,
 //! SmugMug and Instagram uploads, the cache warm-up, the import dialog's card scan.
 //!
 //! Every nested acquisition in the backend obeys it:
@@ -51,6 +51,8 @@
 //! | `slideshow::claim_slideshow` (a slideshow render start) | catalog → the slideshow abort |
 //! | `localsend::claim_send` (a LocalSend send start) | catalog → the LocalSend abort |
 //! | `eo1::claim_sync` (an EO1 sync or Send selection start) | catalog → the EO1 abort |
+//! | `chairframe::claim_send` (a ChairFrame send start) | catalog → the ChairFrame abort, joined ([`AbortGeneration::join_numbered`]), never tripped |
+//! | a ChairFrame send (`chairframe::SendJob::run`) | the one-send-at-a-time turn (`chairframe::SENDING`) → catalog, per read or record: the turn is taken with no lock held, and nothing takes it while holding another |
 //! | an EO1 run (`eo1::Eo1Job::run_with`) and Unlink (`eo1::unlink`) | the EO1 writer (`eo1::WRITER`) → catalog, per record write: the writer is taken with no lock held, and nothing takes it while holding another |
 //! | `uploads::claim_upload` (a Flickr/SmugMug upload or an Instagram post start) | catalog → that service's upload abort, joined ([`AbortGeneration::join_numbered`]), never tripped |
 //! | [`AbortGeneration::install_fresh_if_owner`] (a card import committing to index) | the scan abort → the import abort |
@@ -580,6 +582,12 @@ pub struct JobRegistry {
     /// `eo1:progress` events carry the job id.
     #[cfg(feature = "eo1")]
     pub eo1: AbortGeneration,
+    /// Sending photos to ChairFrame-Server (`app::chairframe`): the renders and the uploads.
+    /// Each send joins the generation, so that one does not cancel another, and has a cancel
+    /// flag of its own; a catalog switch stops them all. No status slot: a send returns its own
+    /// terminal result, and its `chairframe:progress` events carry the job id.
+    #[cfg(feature = "chairframe")]
+    pub chairframe: AbortGeneration,
     /// Publishing photos to Flickr (`app::uploads`, `app::flickr`): the render and the
     /// upload. Unlike the families above, publishes run side by side: each claim joins the
     /// installed generation under the catalog lock ([`AbortGeneration::join_numbered`],
@@ -662,6 +670,8 @@ impl JobRegistry {
             localsend: _,
             #[cfg(feature = "eo1")]
             eo1: _,
+            #[cfg(feature = "chairframe")]
+            chairframe: _,
             upload_flickr: _,
             upload_smugmug: _,
             upload_instagram: _,
@@ -718,6 +728,8 @@ impl JobRegistry {
             localsend,
             #[cfg(feature = "eo1")]
             eo1,
+            #[cfg(feature = "chairframe")]
+            chairframe,
             upload_flickr,
             upload_smugmug,
             upload_instagram,
@@ -751,6 +763,8 @@ impl JobRegistry {
             localsend: localsend.lock()?,
             #[cfg(feature = "eo1")]
             eo1: eo1.lock()?,
+            #[cfg(feature = "chairframe")]
+            chairframe: chairframe.lock()?,
             upload_flickr: upload_flickr.lock()?,
             upload_smugmug: upload_smugmug.lock()?,
             upload_instagram: upload_instagram.lock()?,
@@ -787,6 +801,8 @@ pub struct AbortGuards<'a> {
     localsend: MutexGuard<'a, Arc<AtomicBool>>,
     #[cfg(feature = "eo1")]
     eo1: MutexGuard<'a, Arc<AtomicBool>>,
+    #[cfg(feature = "chairframe")]
+    chairframe: MutexGuard<'a, Arc<AtomicBool>>,
     upload_flickr: MutexGuard<'a, Arc<AtomicBool>>,
     upload_smugmug: MutexGuard<'a, Arc<AtomicBool>>,
     upload_instagram: MutexGuard<'a, Arc<AtomicBool>>,
@@ -823,6 +839,8 @@ impl AbortGuards<'_> {
             localsend,
             #[cfg(feature = "eo1")]
             eo1,
+            #[cfg(feature = "chairframe")]
+            chairframe,
             upload_flickr,
             upload_smugmug,
             upload_instagram,
@@ -854,6 +872,8 @@ impl AbortGuards<'_> {
         localsend.store(true, Ordering::Relaxed);
         #[cfg(feature = "eo1")]
         eo1.store(true, Ordering::Relaxed);
+        #[cfg(feature = "chairframe")]
+        chairframe.store(true, Ordering::Relaxed);
         upload_flickr.store(true, Ordering::Relaxed);
         upload_smugmug.store(true, Ordering::Relaxed);
         upload_instagram.store(true, Ordering::Relaxed);
@@ -907,6 +927,8 @@ impl AbortGuards<'_> {
                 ref mut localsend,
             #[cfg(feature = "eo1")]
                 ref mut eo1,
+            #[cfg(feature = "chairframe")]
+                ref mut chairframe,
             ref mut upload_flickr,
             ref mut upload_smugmug,
             ref mut upload_instagram,
@@ -947,6 +969,10 @@ impl AbortGuards<'_> {
         #[cfg(feature = "eo1")]
         {
             **eo1 = Arc::new(AtomicBool::new(false));
+        }
+        #[cfg(feature = "chairframe")]
+        {
+            **chairframe = Arc::new(AtomicBool::new(false));
         }
         **upload_flickr = Arc::new(AtomicBool::new(false));
         **upload_smugmug = Arc::new(AtomicBool::new(false));
@@ -1366,6 +1392,8 @@ mod tests {
         let (localsend, _) = registry.localsend.install_fresh_numbered().unwrap();
         #[cfg(feature = "eo1")]
         let (eo1, _) = registry.eo1.install_fresh_numbered().unwrap();
+        #[cfg(feature = "chairframe")]
+        let (chairframe, _) = registry.chairframe.join_numbered().unwrap();
         let uploads = [&registry.upload_flickr, &registry.upload_smugmug, &registry.upload_instagram]
             .map(|g| g.join_numbered().unwrap().0);
         let (cache, _) = registry.cache.install_fresh_numbered().unwrap();
@@ -1395,6 +1423,8 @@ mod tests {
         assert!(localsend.load(Ordering::Relaxed), "and a LocalSend send");
         #[cfg(feature = "eo1")]
         assert!(eo1.load(Ordering::Relaxed), "and an EO1 sync");
+        #[cfg(feature = "chairframe")]
+        assert!(chairframe.load(Ordering::Relaxed), "and a ChairFrame send");
         assert!(uploads.iter().all(|u| u.load(Ordering::Relaxed)), "and every publish upload");
         assert!(identity.abort.load(Ordering::Relaxed), "and the identity repair pass");
         assert!(

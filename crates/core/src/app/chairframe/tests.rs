@@ -1,0 +1,437 @@
+//! Publishing to ChairFrame: against the loopback mock server (`chairframe::test_server`),
+//! and against [`Odd`] for what a real connection does badly.
+
+use super::*;
+use crate::chairframe::test_server::{TestServer, KEY as TEST_KEY};
+use crate::test_support::TestTmpDir;
+use std::sync::atomic::AtomicUsize;
+
+struct Rig {
+    state: AppState,
+    dir: TestTmpDir,
+    server: TestServer,
+    renders: Arc<AtomicUsize>,
+    /// What every photo renders as.
+    size: (u32, u32),
+    seen: Arc<Seen>,
+}
+
+#[derive(Default)]
+struct Seen(Mutex<Vec<(usize, usize)>>);
+impl EventSink for Seen {
+    fn send(&self, event: CoreEvent) {
+        if let CoreEvent::ChairframeProgress(p) = event {
+            self.0.lock().unwrap().push((p.done, p.total));
+        }
+    }
+}
+
+fn cut(text: &str) -> Cut {
+    Some(text.parse().unwrap())
+}
+
+impl Rig {
+    /// An open catalog set up for a mock server that has the album Cabin.
+    fn new(tag: &str) -> Rig {
+        let dir = TestTmpDir::new(&format!("chairframe-app-{tag}"));
+        std::fs::create_dir_all(dir.join("photos")).unwrap();
+        let state = AppState::default();
+        let seen = Arc::new(Seen::default());
+        state.set_events(seen.clone());
+        *state.catalog.lock().unwrap() = Some(Catalog::open(&dir.join("c.chairphoto"), &dir.join("photos")).unwrap());
+        let server = TestServer::start();
+        let rig = Rig { state, dir, server, renders: Arc::default(), size: (600, 400), seen };
+        rig.set(|s| *s = Settings { address: rig.server.address(), key: TEST_KEY.into(), ..Settings::default() });
+        create_album(&rig.state, rig.id(), &over_the_network(), "Cabin").unwrap();
+        rig
+    }
+
+    fn id(&self) -> CatalogIdentity {
+        super::super::catalog_identity(&self.state).unwrap()
+    }
+
+    fn with<T>(&self, f: impl FnOnce(&Catalog) -> T) -> T {
+        f(self.state.catalog.lock().unwrap().as_ref().unwrap())
+    }
+
+    fn set(&self, change: impl FnOnce(&mut Settings)) {
+        let mut settings = read_settings(&self.state, self.id()).unwrap();
+        change(&mut settings);
+        save_settings(&self.state, self.id(), &settings).unwrap();
+    }
+
+    fn photo(&self, name: &str) -> i64 {
+        let path = self.dir.join("photos").join(name);
+        std::fs::write(&path, b"x").unwrap();
+        self.with(|c| c.upsert_photo(&path, None, 0, 1).unwrap().id)
+    }
+
+    /// Left to right black to white, top to bottom without and with blue.
+    fn frames(&self) -> FrameRenderer {
+        let (renders, (w, h)) = (self.renders.clone(), self.size);
+        Arc::new(move |_| {
+            renders.fetch_add(1, Ordering::SeqCst);
+            let pixel = |x: u32, y: u32| image::Rgb([(x * 255 / w) as u8, (x * 255 / w) as u8, (y * 255 / h) as u8]);
+            Ok(DynamicImage::ImageRgb8(image::RgbImage::from_fn(w, h, pixel)))
+        })
+    }
+
+    fn claim(&self, photos: &[SendPhoto]) -> Result<SendJob, String> {
+        claim_send(&self.state, self.id(), "Cabin", &[cut("9x16")], photos)
+    }
+
+    fn send(&self, photos: &[SendPhoto]) -> Outcome {
+        self.claim(photos).unwrap().run(&over_the_network(), &self.frames())
+    }
+
+    fn file(&self, name: &str) -> Vec<u8> {
+        self.server.file("Cabin", name).unwrap_or_else(|| panic!("no {name}"))
+    }
+
+    fn sent(&self, photo: i64) -> Vec<String> {
+        self.with(|c| store::sent(c.conn(), photo).unwrap()).into_iter().map(|s| s.name).collect()
+    }
+}
+
+fn whole(photo_id: i64, title: &str) -> SendPhoto {
+    SendPhoto { photo_id, version: None, title: title.into(), cuts: vec![None], drawn: vec![] }
+}
+
+fn all_sent(photos: usize, files: usize) -> Outcome {
+    Outcome { album: "Cabin".into(), photos, files, problems: vec![], stopped: None }
+}
+
+/// The mean brightness of a sent file, 0–255.
+fn brightness(jpeg: &[u8]) -> f64 {
+    let seen = image::load_from_memory(jpeg).unwrap().to_rgb8();
+    seen.pixels().map(|p| f64::from(p.0[0])).sum::<f64>() / f64::from(seen.width() * seen.height())
+}
+
+// ── Settings ──────────────────────────────────────────────────────────────────
+
+#[test]
+fn the_settings_are_kept_and_the_key_is_never_printed() {
+    let rig = Rig::new("settings");
+    let fresh = Settings::default();
+    assert!(fresh.gps && !fresh.place && !fresh.people && fresh.long_edge == 3840);
+    let want = Settings { address: "http://frames:8090".into(), key: "hush".into(), long_edge: 1920, gps: false, place: true, people: true };
+    rig.set(|s| *s = Settings { address: " http://frames:8090 ".into(), ..want.clone() });
+    assert_eq!(read_settings(&rig.state, rig.id()).unwrap(), want);
+    assert!(!format!("{want:?}").contains("hush"));
+    let bad = Settings { address: "frames:8090".into(), ..want.clone() };
+    assert!(save_settings(&rig.state, rig.id(), &bad).unwrap_err().contains("address"));
+    assert_eq!(read_settings(&rig.state, rig.id()).unwrap(), want, "and nothing was changed");
+    rig.set(|s| s.address = String::new());
+    assert!(look(&rig.state, rig.id(), &over_the_network()).unwrap_err().contains("Set the ChairFrame server's address"));
+}
+
+#[test]
+fn the_server_is_asked_what_it_has() {
+    let rig = Rig::new("look");
+    let house = look(&rig.state, rig.id(), &over_the_network()).unwrap();
+    assert_eq!((house.albums, house.frames[0].name.as_str()), (vec!["Cabin".to_string()], "EO1"));
+    assert!(house.features.shape);
+}
+
+// ── The form's start ──────────────────────────────────────────────────────────
+
+#[test]
+fn the_form_opens_with_the_grids_version_and_what_was_sent() {
+    let rig = Rig::new("open");
+    let (a, b) = (rig.photo("a.jpg"), rig.photo("b.jpg"));
+    let mono = rig.with(|c| c.create_version(a, "Mono").unwrap());
+    let photos = [SendPhoto { version: Some(mono), cuts: vec![cut("9x16"), None], ..whole(a, "Sunset") }];
+    claim_send(&rig.state, rig.id(), "Cabin", &[None, cut("3x4")], &photos).unwrap().run(&over_the_network(), &rig.frames());
+    let open = open(&rig.state, rig.id(), &[b, a]).unwrap();
+    assert_eq!((open.last_album.as_deref(), open.last_cuts), (Some("Cabin"), vec![None, cut("3x4")]));
+    let [b, a] = &open.photos[..] else { panic!() };
+    assert_eq!((b.name.as_str(), b.title.as_str(), b.sent.len()), ("b.jpg", "b", 0));
+    assert_eq!((a.title.as_str(), a.sent.len(), a.versions.len()), ("Sunset", 2, 1), "the title it went out with");
+    assert_eq!(a.version, rig.with(|c| c.cover_of(a.id).unwrap()).map(|v| v.0));
+}
+
+#[test]
+fn the_stage_shows_the_drawn_crop_or_a_default() {
+    let mut rig = Rig::new("picture");
+    rig.size = (2400, 1600);
+    let photo = rig.photo("a.jpg");
+    let (tall, wide): (Shape, Shape) = ("9x16".parse().unwrap(), "16x10".parse().unwrap());
+    let rect = CropRect { x: 0.0, y: 0.0, w: 0.375, h: 1.0 };
+    rig.with(|c| store::set_crop(c.conn(), photo, None, tall, DrawnCrop { rect, rotation: 0 }).unwrap());
+    let seen = picture(&rig.state, rig.id(), photo, None, &[tall, wide], &rig.frames()).unwrap();
+    assert_eq!((seen.size, seen.image.dimensions()), ((2400, 1600), (1200, 800)));
+    assert_eq!(seen.crops, [(tall, rect, true), (wide, crop::default_crop(1.5, wide.aspect(), None), false)]);
+}
+
+// ── Sending ───────────────────────────────────────────────────────────────────
+
+#[test]
+fn each_shape_becomes_a_file_from_one_render() {
+    let rig = Rig::new("send");
+    let (a, b) = (rig.photo("a.jpg"), rig.photo("b.jpg"));
+    let photos = [
+        SendPhoto { cuts: vec![cut("9x16"), cut("16x10"), None], ..whole(a, "Jul") },
+        SendPhoto { cuts: vec![], ..whole(b, "Not this one") },
+        whole(b, " "),
+    ];
+    assert_eq!(rig.send(&photos), all_sent(2, 4));
+    assert_eq!(rig.renders.load(Ordering::SeqCst), 2);
+    let size = |name: &str| image::load_from_memory(&rig.file(name)).unwrap().dimensions();
+    assert_eq!([size("Jul (9x16).jpg"), size("Jul (16x10).jpg"), size("Jul.jpg")], [(225, 400), (600, 375), (600, 400)]);
+    assert_eq!(rig.sent(b), ["b.jpg"], "without a title: the original's name");
+    let sent = rig.with(|c| store::sent_as(c.conn(), a, None, "Cabin", cut("9x16")).unwrap().unwrap());
+    let there = photos_in(&rig.state, rig.id(), &over_the_network(), "Cabin").unwrap();
+    assert_eq!(standing(&sent, &there), Standing::There);
+    let file = there.iter().find(|p| p.name == sent.name).unwrap();
+    assert_eq!((file.shape.as_deref(), file.own_title.as_deref()), (Some("9x16"), Some("Jul")));
+    let progress = rig.seen.0.lock().unwrap().clone();
+    assert_eq!((progress.first(), progress.last()), (Some(&(0, 4)), Some(&(4, 4))));
+}
+
+/// One photo can have a portrait crop and a landscape crop, and they are kept.
+#[test]
+fn each_shape_has_its_own_crop_and_it_is_kept() {
+    let rig = Rig::new("crops");
+    let photo = rig.photo("a.jpg");
+    let (tall, square_ish): (Shape, Shape) = ("9x16".parse().unwrap(), "3x4".parse().unwrap());
+    let at = |shape: Shape, x: f64| {
+        let rect = crop::default_crop(1.5, shape.aspect(), Some((x, 0.5)));
+        (shape, DrawnCrop { rect, rotation: 0 })
+    };
+    let both = vec![Some(tall), Some(square_ish)];
+    rig.send(&[SendPhoto { cuts: both.clone(), drawn: vec![at(tall, 0.0), at(square_ish, 1.0)], ..whole(photo, "Jul") }]);
+    let look = || (brightness(&rig.file("Jul (9x16).jpg")), brightness(&rig.file("Jul (3x4).jpg")));
+    let (dark, light) = look();
+    assert!(dark < 70.0 && light > 180.0, "{dark} {light}");
+    // Nothing drawn this time: the same crops again.
+    assert_eq!(rig.send(&[SendPhoto { cuts: both, ..whole(photo, "Jul") }]), all_sent(1, 2));
+    assert_eq!(look(), (dark, light));
+}
+
+#[test]
+fn sending_again_replaces_the_file_under_its_old_name() {
+    let mut rig = Rig::new("again");
+    let (a, b) = (rig.photo("a.jpg"), rig.photo("b.jpg"));
+    rig.send(&[whole(a, "Jul")]);
+    let first = rig.file("Jul.jpg");
+    rig.size = (300, 200);
+    assert_eq!(rig.send(&[whole(a, "Nyttår"), whole(b, "jul")]), all_sent(2, 2));
+    assert_ne!(rig.file("Jul.jpg"), first);
+    assert_eq!((rig.sent(a), rig.sent(b)), (vec!["Jul.jpg".to_string()], vec!["jul 2.jpg".to_string()]));
+    let there = photos_in(&rig.state, rig.id(), &over_the_network(), "Cabin").unwrap();
+    assert_eq!(there.iter().find(|p| p.name == "Jul.jpg").unwrap().own_title.as_deref(), Some("Nyttår"));
+}
+
+#[test]
+fn a_file_changed_on_the_server_is_left_alone_and_a_deleted_one_is_sent_anew() {
+    let rig = Rig::new("changed");
+    let photo = rig.photo("a.jpg");
+    rig.send(&[whole(photo, "Jul")]);
+    let client = Client::new(&rig.server.address(), TEST_KEY).unwrap();
+    client.put_photo("Cabin", "Jul.jpg", b"someone else's".to_vec(), None, None).unwrap();
+    let out = rig.send(&[whole(photo, "Jul")]);
+    assert_eq!((out.files, out.photos, out.stopped), (0, 0, None));
+    assert_eq!(out.problems, ["a.jpg, whole photo: \"Jul.jpg\" was changed on the server, so it was left alone"]);
+    assert_eq!(rig.file("Jul.jpg"), b"someone else's");
+    client.delete_photo("Cabin", "Jul.jpg").unwrap();
+    assert_eq!(rig.send(&[whole(photo, "Jul")]), all_sent(1, 1));
+}
+
+#[test]
+fn what_cannot_be_sent_is_reported_and_the_rest_goes() {
+    let mut rig = Rig::new("problems");
+    rig.size = (400, 400);
+    let (a, b, gone, film) = (rig.photo("a.jpg"), rig.photo("b.jpg"), rig.photo("gone.jpg"), rig.photo("film.mp4"));
+    let others = rig.with(|c| c.create_version(b, "Mono").unwrap());
+    std::fs::remove_file(rig.dir.join("photos/gone.jpg")).unwrap();
+    let photos = [
+        SendPhoto { version: Some(others), drawn: vec![("9x16".parse().unwrap(), DrawnCrop { rect: CropRect { x: 0.0, y: 0.0, w: 0.5, h: 0.9 }, rotation: 0 })], ..whole(a, "") },
+        whole(gone, ""),
+        whole(film, ""),
+        SendPhoto { cuts: vec![None, cut("9x16")], ..whole(b, "") },
+    ];
+    let out = rig.send(&photos);
+    assert_eq!((out.photos, out.files, &out.stopped), (1, 1, &None));
+    assert_eq!(out.problems[..3], ["a.jpg: this version no longer exists", "gone.jpg: the original is offline", "film.mp4: a video cannot be sent"]);
+    assert_eq!(out.problems[3], format!("b.jpg, whole photo: {}", render::SQUARE));
+    assert_eq!(rig.sent(b), ["b (9x16).jpg"]);
+    let strays: i64 = rig.with(|c| c.conn().query_row("SELECT COUNT(*) FROM chairframe__crops", [], |r| r.get(0)).unwrap());
+    assert_eq!(strays, 0, "no crop of a version that is not the photo's");
+}
+
+#[test]
+fn a_refused_file_does_not_stop_the_others_but_a_wrong_key_does() {
+    let rig = Rig::new("refused");
+    let photo = rig.photo("a.jpg");
+    let wrong = |s: &mut Settings| s.key = "wrong".into();
+    rig.set(wrong);
+    let drawn = vec![("9x16".parse().unwrap(), DrawnCrop { rect: CropRect { x: 0.0, y: 0.0, w: 0.375, h: 1.0 }, rotation: 0 })];
+    let out = rig.send(&[SendPhoto { drawn, ..whole(photo, "") }]);
+    assert!(out.stopped.unwrap().contains("did not accept the key"));
+    assert_eq!(rig.renders.load(Ordering::SeqCst), 0, "asked before the slow part");
+    let kept = rig.with(|c| store::crop(c.conn(), photo, None, "9x16".parse().unwrap()).unwrap());
+    assert!(kept.is_some(), "the crops drawn are kept");
+
+    let refuses_whole = odd(&rig, |o| o.refuse_whole = true);
+    rig.set(|s| s.key = TEST_KEY.into());
+    let photos = [SendPhoto { cuts: vec![None, cut("9x16")], ..whole(photo, "") }];
+    let out = rig.claim(&photos).unwrap().run(&refuses_whole, &rig.frames());
+    assert_eq!(out.problems, ["a.jpg, whole photo: the server refused it: not this one"]);
+    assert_eq!((out.files, out.stopped), (1, None));
+}
+
+#[test]
+fn a_send_needs_an_album_a_shape_and_its_own_catalog() {
+    let rig = Rig::new("needs");
+    let photo = rig.photo("a.jpg");
+    let claim = |album: &str, p: SendPhoto| claim_send(&rig.state, rig.id(), album, &[], &[p]).err().unwrap();
+    assert_eq!(claim(" ", whole(photo, "")), "Pick an album first.");
+    assert_eq!(claim("Cabin", SendPhoto { cuts: vec![], ..whole(photo, "") }), "Tick at least one shape.");
+    let before = rig.id();
+    let other = Catalog::open(&rig.dir.join("other.chairphoto"), &rig.dir.join("photos")).unwrap();
+    *rig.state.catalog.lock().unwrap() = Some(other);
+    assert_eq!(claim_send(&rig.state, before, "Cabin", &[], &[whole(photo, "")]).err().unwrap(), CATALOG_CHANGED);
+    assert_eq!(picture(&rig.state, before, photo, None, &[], &rig.frames()).err().unwrap(), CATALOG_CHANGED);
+    assert_eq!(open(&rig.state, before, &[photo]).err().unwrap(), CATALOG_CHANGED);
+}
+
+// ── Stopping ──────────────────────────────────────────────────────────────────
+
+#[test]
+fn cancel_stops_before_the_next_file_and_stops_only_its_own_send() {
+    let rig = Rig::new("cancel");
+    let photo = rig.photo("a.jpg");
+    let photos = [SendPhoto { cuts: vec![None, cut("9x16")], ..whole(photo, "") }];
+    let (job, other) = (rig.claim(&photos).unwrap(), rig.claim(&photos).unwrap());
+    let own = job.abort_handle();
+    let cancels = odd(&rig, |o| o.after_put = Some(Arc::new(move || own.store(true, Ordering::SeqCst))));
+    let out = job.run(&cancels, &rig.frames());
+    assert_eq!((out.files, out.stopped.as_deref()), (1, Some(SEND_CANCELLED)));
+    assert_eq!(rig.sent(photo), ["a.jpg"], "what arrived is recorded");
+    assert_eq!(other.run(&over_the_network(), &rig.frames()), all_sent(1, 2));
+}
+
+#[test]
+fn a_catalog_switch_stops_the_send() {
+    let rig = Rig::new("switch");
+    let photo = rig.photo("a.jpg");
+    let job = rig.claim(&[whole(photo, "")]).unwrap();
+    super::super::detach_catalog_and_trip_jobs(&rig.state).unwrap();
+    let other = Catalog::open(&rig.dir.join("other.chairphoto"), &rig.dir.join("photos")).unwrap();
+    super::super::publish_catalog_and_reset_jobs(&rig.state, other).unwrap();
+    let asked = rig.server.requests();
+    assert_eq!(job.run(&over_the_network(), &rig.frames()).stopped.as_deref(), Some(CATALOG_CHANGED));
+    assert_eq!(rig.server.requests(), asked, "nothing was sent or asked");
+}
+
+// ── A connection that breaks, and an older server ─────────────────────────────
+
+/// The mock server, answering some calls differently.
+#[derive(Clone, Default)]
+struct Odd {
+    refuse_whole: bool,
+    /// The answer to an upload is lost; the file arrived or not.
+    lose_answer: Option<bool>,
+    old: bool,
+    after_put: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+struct OddServer(Client, Odd);
+
+fn odd(_: &Rig, change: impl FnOnce(&mut Odd)) -> Connect {
+    let mut how = Odd::default();
+    change(&mut how);
+    Arc::new(move |address, key| Ok(Box::new(OddServer(Client::new(address, key)?, how.clone()))))
+}
+
+impl Server for OddServer {
+    fn features(&self) -> Result<Features, Error> {
+        if self.1.old { Ok(Features::default()) } else { self.0.features() }
+    }
+    fn devices(&self) -> Result<Vec<Device>, Error> {
+        self.0.devices()
+    }
+    fn albums(&self) -> Result<Vec<String>, Error> {
+        self.0.albums()
+    }
+    fn create_album(&self, name: &str) -> Result<String, Error> {
+        self.0.create_album(name)
+    }
+    fn photos(&self, album: &str) -> Result<Vec<Photo>, Error> {
+        self.0.photos(album)
+    }
+    fn put_photo(&self, album: &str, name: &str, jpeg: Vec<u8>, shape: Option<Shape>, title: Option<&str>) -> Result<Photo, Error> {
+        if self.1.refuse_whole && shape.is_none() {
+            return Err(Error::Refused("not this one".into()));
+        }
+        let lost = || Err(Error::Unreachable("it took too long".into()));
+        if self.1.lose_answer == Some(false) {
+            return lost();
+        }
+        let answer = self.0.put_photo(album, name, jpeg, shape, title);
+        self.1.after_put.iter().for_each(|f| f());
+        if self.1.lose_answer.is_some() { lost() } else { answer }
+    }
+}
+
+#[test]
+fn a_file_whose_answer_was_lost_counts_when_it_arrived() {
+    let rig = Rig::new("lost");
+    let photo = rig.photo("a.jpg");
+    let run = |arrived| rig.claim(&[whole(photo, "")]).unwrap().run(&odd(&rig, |o| o.lose_answer = Some(arrived)), &rig.frames());
+    let out = run(false);
+    assert_eq!((out.files, out.stopped.as_deref()), (0, Some("The ChairFrame server does not answer: it took too long")));
+    assert!(rig.sent(photo).is_empty());
+    assert_eq!(run(true), all_sent(1, 1));
+    assert_eq!(rig.sent(photo), ["a.jpg"]);
+}
+
+#[test]
+fn an_older_server_is_not_told_shapes_or_titles() {
+    let rig = Rig::new("old");
+    let photo = rig.photo("a.jpg");
+    rig.claim(&[SendPhoto { cuts: vec![cut("9x16")], ..whole(photo, "Jul") }]).unwrap().run(&odd(&rig, |o| o.old = true), &rig.frames());
+    let there = photos_in(&rig.state, rig.id(), &over_the_network(), "Cabin").unwrap();
+    assert_eq!((there[0].name.as_str(), &there[0].shape, &there[0].own_title), ("Jul (9x16).jpg", &None, &None));
+}
+
+// ── What the file says ────────────────────────────────────────────────────────
+
+fn says(jpeg: &[u8], text: &str) -> bool {
+    String::from_utf8_lossy(jpeg).contains(text)
+}
+
+fn has_position(jpeg: &[u8]) -> bool {
+    let exif = exif::Reader::new().read_from_container(&mut std::io::Cursor::new(jpeg)).unwrap();
+    exif.get_field(exif::Tag::GPSLatitude, exif::In::PRIMARY).is_some()
+}
+
+#[test]
+fn the_position_goes_along_and_place_and_people_only_when_asked() {
+    let rig = Rig::new("meta");
+    let photo = rig.photo("a.jpg");
+    rig.with(|c| {
+        let sql = "UPDATE photos SET gps_latitude = 59.9, gps_longitude = 10.7, iptc_city = 'Larvik', iptc_country = 'Norge' WHERE id = ?1";
+        c.conn().execute(sql, [photo]).unwrap();
+    });
+    #[cfg(feature = "faces")]
+    rig.with(|c| {
+        use crate::plugins::faces::store as faces;
+        faces::ensure_schema(c.conn()).unwrap();
+        for (name, state) in [("Kari", "confirmed"), ("Guess", "suggested"), ("Nobody", "ignored")] {
+            let tag = c.create_tag(&format!("People|{name}")).unwrap();
+            let face = faces::insert_face(c.conn(), photo, "[0.1,0.1,0.2,0.2]", "[]", 0.9, None, "test", 1).unwrap();
+            c.conn().execute("UPDATE faces__faces SET person_tag_id = ?1, state = ?2 WHERE id = ?3", rusqlite::params![tag, state, face]).unwrap();
+        }
+    });
+    rig.send(&[whole(photo, "Jul")]);
+    let file = rig.file("Jul.jpg");
+    assert!(has_position(&file) && !says(&file, "Larvik") && !says(&file, "Norge") && !says(&file, "Kari"));
+
+    rig.set(|s| (s.gps, s.place, s.people) = (false, true, true));
+    rig.send(&[whole(photo, "Jul")]);
+    let file = rig.file("Jul.jpg");
+    assert!(!has_position(&file) && says(&file, "Larvik") && says(&file, "Norge"));
+    assert_eq!(says(&file, "Kari"), cfg!(feature = "faces"));
+    assert!(!says(&file, "Guess") && !says(&file, "Nobody"), "only confirmed names");
+}

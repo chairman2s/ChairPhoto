@@ -88,7 +88,7 @@ layer.
 | Flickr / SmugMug / Instagram | `modules/flickr/`, `modules/smugmug/`, `modules/instagram/` | — | `flickr.rs`, `smugmug.rs`, `instagram.rs` | `flickr/`, `smugmug/`, `instagram/` | `flickr.md`, `smugmug.md`, `instagram.md` |
 | LocalSend / Snapchat | `modules/localsend/` | `publishing.rs` | `localsend.rs` | `localsend/` | `localsend.md`, `adr/0001-*` |
 | EO1 frame (eo1bian-server) | `modules/eo1/` (`Eo1State`, `crop.rs` the Set EO1 crop modal) | `eo1.rs` | `eo1.rs` (`claim_sync`, `Eo1Job::run`) | `eo1/` (`crop.rs`, `render.rs`, `store.rs`) | `eo1.md` |
-| ChairFrame publishing (being built, replaces EO1) | — | — | — | `chairframe/` (`shape.rs`, `crop.rs`, `client.rs` `Client`, `render.rs`, `naming.rs`, `store.rs`, `test_server.rs`) | `plans/chairframe.md` |
+| ChairFrame publishing (being built, replaces EO1) | `modules/chairframe/` (`Sender`, `form.rs` `SendForm`, `settings.rs`) | `chairframe.rs` | `chairframe.rs` (`open`, `picture`, `claim_send`, `SendJob::run`) | `chairframe/` (`shape.rs`, `crop.rs`, `client.rs` `Client`, `render.rs`, `naming.rs`, `store.rs`, `test_server.rs`) | `plans/chairframe.md` |
 | Performance harness | `crates/app/examples/*_bench.rs` | — | — | `catalog/performance_harness.rs`, `thumbnails/bench.rs`, `plugins/edit/bench.rs` | `performance-harness.md` |
 
 ## Tests

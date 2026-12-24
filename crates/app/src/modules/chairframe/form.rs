@@ -72,6 +72,9 @@ pub struct Entry {
     pub ticks: Vec<Cut>,
     /// The user ticked or unticked something: the ticks are theirs.
     touched: bool,
+    /// The files (album, version, cut) that were deleted on the server and that the user
+    /// ticked again, seeing that.
+    again: Vec<(String, Option<i64>, Cut)>,
     /// The crops drawn here, each on the version it was drawn on.
     drawn: Vec<(Option<i64>, Shape, DrawnCrop)>,
     pub view: Option<View>,
@@ -90,6 +93,7 @@ impl Entry {
             sent: p.sent,
             ticks: Vec::new(),
             touched: false,
+            again: Vec::new(),
             drawn: Vec::new(),
             view: None,
             trouble: None,
@@ -99,7 +103,7 @@ impl Entry {
     /// How this version's file for `cut` stands in the album; `None` = none was sent there.
     fn standing(&self, cut: Cut, album: &str, there: &[Photo]) -> Option<Standing> {
         let sent = self.sent.iter().find(|s| s.album == album && s.cut == cut && s.is_of(self.version))?;
-        Some(standing(sent, there))
+        standing(sent, there)
     }
 
     fn square(&self) -> bool {
@@ -133,6 +137,8 @@ pub struct SendForm {
     backend: Backend,
     sender: Entity<Sender>,
     from: Option<CatalogIdentity>,
+    /// What was selected when the form opened.
+    subject: PublishSubject,
     pub photos: Vec<Entry>,
     /// The photo on the stage.
     pub at: usize,
@@ -159,7 +165,7 @@ pub struct SendForm {
     pub title: Entity<InputState>,
     /// Put the photo's title in the field on the next render, which has the window.
     fill_title: bool,
-    /// Bumped to drop the picture that is being rendered.
+    /// Bumped when the shapes change: a picture without their crops is dropped.
     picture_attempt: u64,
     rendering: bool,
     drag: Option<(f64, f64)>,
@@ -205,7 +211,11 @@ impl SendForm {
             }
         })
         .detach();
-        let ended = sender.read(cx).ended;
+        // What an earlier send did is not news here.
+        let ended = sender.update(cx, |s, _| {
+            s.last = s.last.take().filter(|_| s.busy());
+            s.ended
+        });
         let mut form = SendForm {
             host,
             backend,
@@ -215,6 +225,7 @@ impl SendForm {
             at: 0,
             opened: false,
             empty: subject.targets.is_empty(),
+            subject: subject.clone(),
             last_cuts: Vec::new(),
             last_album: None,
             long_edge: 0,
@@ -284,6 +295,7 @@ impl SendForm {
             (Ok(opening), None) => {
                 for p in opening.photos {
                     if let Some(entry) = form.photos.iter_mut().find(|e| e.id == p.id) {
+                        entry.again.clear();
                         entry.sent = p.sent;
                     }
                 }
@@ -294,14 +306,23 @@ impl SendForm {
 
     fn start(&mut self, opening: Opening, subject: PublishSubject, cx: &mut Context<Self>) {
         self.photos = opening.photos.into_iter().map(Entry::new).collect();
-        // The photo the loupe shows goes out as it is shown there.
-        if let Some(active) = subject.active.and_then(|a| self.photos.iter_mut().find(|p| p.id == a.id)) {
+        // The photo the loupe shows goes out as it is shown there; any other, as in the grid.
+        let picked = subject.in_loupe || subject.active_version.is_some();
+        if let Some(active) = subject.active.filter(|_| picked).and_then(|a| self.photos.iter_mut().find(|p| p.id == a.id)) {
             active.version = subject.active_version;
         }
         (self.last_cuts, self.last_album, self.long_edge) = (opening.last_cuts, opening.last_album, opening.long_edge);
         self.opened = true;
         self.fill_title = true;
         self.settle(cx);
+    }
+
+    /// After a failure: read again what could not be read.
+    pub fn try_again(&mut self, cx: &mut Context<Self>) {
+        if !self.opened {
+            self.read_photos(Some(self.subject.clone()), cx);
+        }
+        self.ask_server(cx);
     }
 
     /// Ask the server for its frames and albums.
@@ -335,6 +356,7 @@ impl SendForm {
             return;
         }
         // The pictures were rendered without the crops of shapes that are known only now.
+        self.picture_attempt += 1;
         self.drop_views(|_| true, cx);
         if let Some(server) = &self.server {
             let listed = |a: &String| server.albums.contains(a);
@@ -354,11 +376,12 @@ impl SendForm {
         ticked.or_else(|| self.cuts.first().copied()).flatten()
     }
 
-    /// Set the ticks of every photo the user has not ticked themselves.
+    /// Set the ticks of every photo the user has not ticked themselves. No tick, theirs or
+    /// not, stays on a file that was changed or deleted on the server before they saw that.
     fn tick(&mut self) {
         let there = self.there.as_deref().unwrap_or_default();
         let album = self.album.as_deref().unwrap_or_default();
-        for p in self.photos.iter_mut().filter(|p| !p.touched) {
+        for p in &mut self.photos {
             let (mut kept, mut lost) = (Vec::new(), Vec::new());
             if self.there.is_some() {
                 for &cut in &self.cuts {
@@ -369,7 +392,12 @@ impl SendForm {
                     }
                 }
             }
-            p.ticks = starting_cuts(&self.cuts, &kept, &lost, &self.last_cuts);
+            if p.touched {
+                let known = |c: &Cut| p.again.contains(&(album.to_string(), p.version, *c));
+                p.ticks.retain(|c| !lost.contains(c) || known(c));
+            } else {
+                p.ticks = starting_cuts(&self.cuts, &kept, &lost, &self.last_cuts);
+            }
         }
     }
 
@@ -404,13 +432,17 @@ impl SendForm {
         if name.is_empty() {
             return;
         }
-        self.run(cx, move |app, from, backend| create_album(app, from, &backend.connect, &name), |form, result, cx| match result {
+        let attempt = self.album_attempt;
+        self.run(cx, move |app, from, backend| create_album(app, from, &backend.connect, &name), move |form, result, cx| match result {
             Ok(album) => {
                 if let Some(server) = form.server.as_mut().filter(|s| !s.albums.contains(&album)) {
                     server.albums.push(album.clone());
                 }
                 form.naming_album = false;
-                form.pick_album(album, cx);
+                // Not when another album was chosen meanwhile.
+                if form.album_attempt == attempt {
+                    form.pick_album(album, cx);
+                }
             }
             Err(e) => form.error = Some(e),
         });
@@ -446,6 +478,13 @@ impl SendForm {
         let order = &self.cuts;
         let Some(p) = self.photos.get_mut(self.at) else { return };
         p.touched = true;
+        if let (Some(album), Some(there)) = (&self.album, &self.there) {
+            let file = (album.clone(), p.version, cut);
+            p.again.retain(|f| *f != file);
+            if on && p.standing(cut, album, there) == Some(Standing::Gone) {
+                p.again.push(file);
+            }
+        }
         p.ticks = order.iter().copied().filter(|c| if *c == cut { on } else { p.ticks.contains(c) }).collect();
         self.show(cut, cx);
     }
@@ -473,8 +512,6 @@ impl SendForm {
     /// Let go of the pictures of the photos at the places `which` names, to be rendered
     /// again when they are needed.
     fn drop_views(&mut self, which: impl Fn(usize) -> bool, cx: &mut Context<Self>) {
-        self.picture_attempt += 1;
-        self.rendering = false;
         for (_, p) in self.photos.iter_mut().enumerate().filter(|(i, _)| which(*i)) {
             p.trouble = None;
             if let Some(view) = p.view.take() {
@@ -501,14 +538,16 @@ impl SendForm {
                 Ok((crate::image_store::to_bgra(p.image), p.size, p.rotation, p.crops))
             },
             move |form, result, cx| {
-                if form.picture_attempt != attempt {
+                form.rendering = false;
+                let wanted = form.picture_attempt == attempt && i.abs_diff(form.at) <= KEEP;
+                let p = &mut form.photos[i];
+                if !wanted || p.version != version || p.view.is_some() {
                     if let Ok((image, ..)) = result {
                         cx.defer(move |cx| cx.drop_image(image, None));
                     }
+                    form.render_next(cx);
                     return;
                 }
-                form.rendering = false;
-                let p = &mut form.photos[i];
                 match result {
                     Ok((image, size, rotation, crops)) => {
                         let aspect = f64::from(size.0) / f64::from(size.1);
@@ -549,6 +588,7 @@ impl SendForm {
                 version: p.version,
                 title: p.title.clone(),
                 cuts: p.cuts(),
+                again: p.again.iter().filter(|(a, v, _)| *a == album && *v == p.version).map(|f| f.2).collect(),
                 drawn: p.drawn.iter().filter(|(v, ..)| *v == p.version).map(|&(_, s, d)| (s, d)).collect(),
             })
             .collect();
@@ -840,7 +880,7 @@ impl Render for SendForm {
                 b.child(ui::row().child(ui::error("chairframe-error", e, colors)).child(ui::clickable(
                     ui::chip("chairframe-try-again", "Try again", again, colors),
                     again,
-                    cx.listener(|f, _, _, cx| f.ask_server(cx)),
+                    cx.listener(|f, _, _, cx| f.try_again(cx)),
                 )))
             })
             .child(self.footer(colors, cx))

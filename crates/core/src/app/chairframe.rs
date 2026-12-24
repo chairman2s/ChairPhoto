@@ -13,7 +13,9 @@
 //! replaced only while the server still has the bytes it sent ([`Standing::There`]), asked right
 //! before each upload. (The API has no conditional `PUT`, so a change within that moment is lost.) One that
 //! was changed there is left alone and reported. One that was deleted there is sent as a new
-//! file, but only when the user ticks its shape again: the form opens with it unticked.
+//! file only when the user, who saw that it was deleted, ticked its shape again
+//! ([`SendPhoto::again`]). Every upload is recorded before it starts, so a file whose arrival
+//! was never confirmed is still known as ChairPhoto's own.
 //!
 //! **Privacy** (AGENTS.md "Privacy and originals"). Setting the server's address is the opt-in.
 //! A photo leaves only in [`SendJob::run`], to that address. Never log the settings: they hold
@@ -216,12 +218,13 @@ pub enum Standing {
     Gone,
 }
 
-/// How `sent` stands among the files its album holds.
-pub fn standing(sent: &Sent, there: &[Photo]) -> Standing {
+/// How `sent` stands among the files its album holds. `None`: it never arrived.
+pub fn standing(sent: &Sent, there: &[Photo]) -> Option<Standing> {
     match there.iter().find(|p| p.name == sent.name) {
-        Some(p) if p.sha256 == sent.sha256 => Standing::There,
-        Some(_) => Standing::Changed,
-        None => Standing::Gone,
+        Some(p) if p.sha256 == sent.sha256 || Some(&p.sha256) == sent.sending.as_ref() => Some(Standing::There),
+        _ if sent.sha256.is_empty() => None,
+        Some(_) => Some(Standing::Changed),
+        None => Some(Standing::Gone),
     }
 }
 
@@ -438,6 +441,8 @@ pub struct SendPhoto {
     pub version: Option<i64>,
     pub title: String,
     pub cuts: Vec<Cut>,
+    /// Those of `cuts` whose file the user saw was deleted on the server, and wants again.
+    pub again: Vec<Cut>,
     /// The crops drawn in the form: kept in the catalog, whether or not the sending works.
     pub drawn: Vec<(Shape, DrawnCrop)>,
 }
@@ -447,6 +452,7 @@ struct Planned {
     photo_id: i64,
     version: Option<i64>,
     cuts: Vec<Cut>,
+    again: Vec<Cut>,
     /// `Err`: why it cannot be sent.
     ready: Result<(ResolvedItem, Crops, Meta), String>,
 }
@@ -560,13 +566,18 @@ fn plan(c: &Catalog, settings: &Settings, p: &SendPhoto) -> crate::catalog::Resu
             Ok((item, crops, meta))
         }
     };
-    Ok(Planned { name: file_name(&photo.path), photo_id: p.photo_id, version: p.version, cuts: p.cuts.clone(), ready })
+    Ok(Planned { name: file_name(&photo.path), photo_id: p.photo_id, version: p.version, cuts: p.cuts.clone(), again: p.again.clone(), ready })
 }
 
 fn position(c: &Catalog, photo_id: i64) -> crate::catalog::Result<Option<(f64, f64)>> {
     let (lat, lng): (Option<f64>, Option<f64>) =
         c.conn().query_row("SELECT gps_latitude, gps_longitude FROM photos WHERE id = ?1", [photo_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
     Ok(lat.zip(lng))
+}
+
+fn sha256(bytes: &[u8]) -> String {
+    use sha2::Digest;
+    sha2::Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
 }
 
 impl SendJob {
@@ -649,13 +660,26 @@ impl SendJob {
                     }
                 };
                 let before = super::with_catalog_as(&self.state, self.read, |c| {
-                    Ok(store::sent_as(c.conn(), photo.photo_id, photo.version, &self.album, cut)?)
+                    let exists = match photo.version {
+                        Some(id) => c.get_version(id)?.is_some(),
+                        None => c.get_photo(photo.photo_id).is_ok(),
+                    };
+                    let sent = store::sent_as(c.conn(), photo.photo_id, photo.version, &self.album, cut)?;
+                    Ok(exists.then_some(sent))
                 })?;
+                let Some(before) = before else {
+                    out.problems.push(problem("it was deleted from the catalog".into()));
+                    continue;
+                };
                 // Asked now, not when the send began: rendering takes a while, and others use
                 // the album too.
                 let there = server.photos(&self.album).map_err(words)?;
-                let name = match before.map(|b| (standing(&b, &there), b.name)) {
+                let name = match before.and_then(|b| Some((standing(&b, &there)?, b.name))) {
                     Some((Standing::There, name)) => name,
+                    Some((Standing::Gone, name)) if !photo.again.contains(&cut) => {
+                        out.problems.push(problem(format!("\"{name}\" was deleted on the server, so it was not sent again")));
+                        continue;
+                    }
                     Some((Standing::Changed, name)) => {
                         out.problems.push(problem(format!("\"{name}\" was changed on the server, so it was left alone")));
                         continue;
@@ -665,6 +689,26 @@ impl SendJob {
                         naming::file_name(&meta.title, cut, taken)
                     }
                 };
+                if let Some(why) = self.stop() {
+                    return Err(why);
+                }
+                let replaces = there.iter().find(|p| p.name == name).map(|p| p.sha256.clone());
+                super::with_catalog_as(&self.state, self.read, |c| {
+                    let sending = Sent {
+                        photo_id: photo.photo_id,
+                        version_id: photo.version,
+                        version_name: None,
+                        // As the form knows the album; the server finds it whatever its case.
+                        album: self.album.clone(),
+                        name: name.clone(),
+                        cut,
+                        title: meta.title.clone(),
+                        sha256: replaces.unwrap_or_default(),
+                        sending: Some(sha256(&file.bytes)),
+                        sent_at: 0,
+                    };
+                    Ok(store::record_sending(c.conn(), &sending)?)
+                })?;
                 let answer = match self.put(server.as_ref(), features, &name, file.bytes, cut, &meta.title) {
                     Ok(answer) => answer,
                     Err(Error::Refused(why)) => {
@@ -673,32 +717,21 @@ impl SendJob {
                     }
                     Err(e) => return Err(e.to_string()),
                 };
-                // It is on the server from here on, whatever happens next.
-                out.files += 1;
-                if sent == 0 {
-                    out.photos += 1;
-                }
-                sent += 1;
-                super::with_catalog_as(&self.state, self.read, |c| {
-                    let sent = Sent {
-                        photo_id: photo.photo_id,
-                        version_id: photo.version,
-                        version_name: None,
-                        // As the form knows the album; the server finds it whatever its case.
-                        album: self.album.clone(),
-                        name: answer.name.clone(),
-                        cut,
-                        title: meta.title.clone(),
-                        sha256: answer.sha256.clone(),
-                        sent_at: 0,
-                    };
-                    Ok(store::record_sent(c.conn(), &sent)?)
-                })
-                .map_err(|e| format!("\"{}\" was sent but not recorded: {e}", answer.name))?;
+                // When the catalog was switched meanwhile, the record made above still tells.
+                let recorded = super::with_catalog_as(&self.state, self.read, |c| {
+                    Ok(store::record_arrived(c.conn(), &self.album, &name, &answer.name, &answer.sha256)?)
+                });
                 if answer.status == "rejected" {
                     let why = answer.detail.unwrap_or_else(|| "no reason given".into());
                     out.problems.push(problem(format!("the server cannot show it: {why}")));
+                } else {
+                    out.files += 1;
+                    if sent == 0 {
+                        out.photos += 1;
+                    }
+                    sent += 1;
                 }
+                recorded?;
             }
         }
         self.progress(total, total);
@@ -708,10 +741,7 @@ impl SendJob {
     /// Send one file. When the connection broke, the file may still have arrived: look before
     /// calling it unsent.
     fn put(&self, server: &dyn Server, can: Features, name: &str, jpeg: Vec<u8>, cut: Cut, title: &str) -> Result<Photo, Error> {
-        let sha256 = {
-            use sha2::Digest;
-            sha2::Sha256::digest(&jpeg).iter().map(|b| format!("{b:02x}")).collect::<String>()
-        };
+        let sha256 = sha256(&jpeg);
         let shape = cut.filter(|_| can.shape);
         match server.put_photo(&self.album, name, jpeg, shape, can.title.then_some(title)) {
             Err(Error::Unreachable(why)) => {

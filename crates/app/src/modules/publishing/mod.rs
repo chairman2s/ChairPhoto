@@ -30,6 +30,7 @@ pub mod panel;
 #[cfg(test)]
 pub(crate) mod tests;
 
+use crate::shell::state::Surface;
 use crate::shell::ShellState;
 use crate::storage::Runner;
 use chairphoto_core::app::uploads::{RenderedJob, UploadJob, UploadService};
@@ -59,6 +60,9 @@ pub struct PublishSubject {
     pub active: Option<ActivePhoto>,
     /// The version the loupe shows for the active photo (`None` = Original).
     pub active_version: Option<i64>,
+    /// The loupe or the Darkroom is open, so `active_version` is what the user is looking at. From the grid
+    /// it is `None` unless one was picked, though the grid shows the photo's cover version.
+    pub in_loupe: bool,
     /// The catalog the ids were read from; `None` when no rows have been read (every backend
     /// call then refuses).
     pub catalog: Option<CatalogIdentity>,
@@ -73,6 +77,7 @@ impl PublishSubject {
             targets: sel.targets.clone(),
             active,
             active_version: shell.active_version().map(|v| v.id),
+            in_loupe: shell.loupe_open || shell.surface == Surface::Develop,
             catalog: shell.rows_from(),
         }
     }

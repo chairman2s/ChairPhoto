@@ -94,7 +94,7 @@ impl Rig {
 }
 
 fn whole(photo_id: i64, title: &str) -> SendPhoto {
-    SendPhoto { photo_id, version: None, title: title.into(), cuts: vec![None], drawn: vec![] }
+    SendPhoto { photo_id, version: None, title: title.into(), cuts: vec![None], again: vec![], drawn: vec![] }
 }
 
 fn all_sent(photos: usize, files: usize) -> Outcome {
@@ -181,7 +181,7 @@ fn each_shape_becomes_a_file_from_one_render() {
     assert_eq!(rig.sent(b), ["b.jpg"], "without a title: the original's name");
     let sent = rig.with(|c| store::sent_as(c.conn(), a, None, "Cabin", cut("9x16")).unwrap().unwrap());
     let there = photos_in(&rig.state, rig.id(), &over_the_network(), "Cabin").unwrap();
-    assert_eq!(standing(&sent, &there), Standing::There);
+    assert_eq!(standing(&sent, &there), Some(Standing::There));
     let file = there.iter().find(|p| p.name == sent.name).unwrap();
     assert_eq!((file.shape.as_deref(), file.own_title.as_deref()), (Some("9x16"), Some("Jul")));
     let progress = rig.seen.0.lock().unwrap().clone();
@@ -206,6 +206,45 @@ fn each_shape_has_its_own_crop_and_it_is_kept() {
     // Nothing drawn this time: the same crops again.
     assert_eq!(rig.send(&[SendPhoto { cuts: both, ..whole(photo, "Jul") }]), all_sent(1, 2));
     assert_eq!(look(), (dark, light));
+}
+
+#[test]
+fn a_crop_follows_the_photo_when_it_is_turned() {
+    let rig = Rig::new("turned");
+    let photo = rig.photo("a.jpg");
+    let tall: Shape = "9x16".parse().unwrap();
+    let rect = crop::default_crop(1.5, tall.aspect(), Some((0.0, 0.5)));
+    let send = |drawn| {
+        rig.send(&[SendPhoto { cuts: vec![Some(tall)], drawn, ..whole(photo, "Jul") }]);
+        brightness(&rig.file("Jul (9x16).jpg"))
+    };
+    assert!(send(vec![(tall, DrawnCrop { rect, rotation: 0 })]) < 70.0);
+    rig.with(|c| c.rotate_photo(photo, 180).unwrap());
+    // The fake render does not turn, so the left of the photo is now at the bright right.
+    assert!(send(vec![]) > 180.0);
+}
+
+#[cfg(feature = "faces")]
+#[test]
+fn a_crop_nobody_drew_centres_on_the_faces() {
+    use crate::plugins::faces::store as faces;
+    let rig = Rig::new("faces");
+    let photo = rig.photo("a.jpg");
+    rig.with(|c| {
+        faces::ensure_schema(c.conn()).unwrap();
+        let tag = c.create_tag("People|Kari").unwrap();
+        let face = faces::insert_face(c.conn(), photo, "[0.9,0.4,0.1,0.1]", "[]", 0.9, None, "test", 1).unwrap();
+        c.conn().execute("UPDATE faces__faces SET person_tag_id = ?1, state = 'confirmed' WHERE id = ?2", [tag, face]).unwrap();
+    });
+    let send = || {
+        rig.send(&[SendPhoto { cuts: vec![cut("9x16")], ..whole(photo, "Jul") }]);
+        brightness(&rig.file("Jul (9x16).jpg"))
+    };
+    assert!((90.0..165.0).contains(&send()), "Faces is off: the middle");
+    rig.with(|c| c.set_setting("modules.enabled", "ai,faces").unwrap());
+    assert!(send() > 180.0);
+    rig.with(|c| c.rotate_photo(photo, 180).unwrap());
+    assert!(send() < 70.0, "turned with the photo");
 }
 
 #[test]
@@ -234,7 +273,10 @@ fn a_file_changed_on_the_server_is_left_alone_and_a_deleted_one_is_sent_anew() {
     assert_eq!(out.problems, ["a.jpg, whole photo: \"Jul.jpg\" was changed on the server, so it was left alone"]);
     assert_eq!(rig.file("Jul.jpg"), b"someone else's");
     client.delete_photo("Cabin", "Jul.jpg").unwrap();
-    assert_eq!(rig.send(&[whole(photo, "Jul")]), all_sent(1, 1));
+    let out = rig.send(&[whole(photo, "Jul")]);
+    assert_eq!((out.files, &out.problems[..]), (0, &["a.jpg, whole photo: \"Jul.jpg\" was deleted on the server, so it was not sent again".to_string()][..]));
+    let seen = SendPhoto { again: vec![None], ..whole(photo, "Jul") };
+    assert_eq!(rig.send(&[seen]), all_sent(1, 1), "the user saw that, and ticked it again");
 }
 
 /// Rendering takes a while: what counts is what the server has when the file is sent.
@@ -332,6 +374,71 @@ fn cancel_stops_before_the_next_file_and_stops_only_its_own_send() {
 }
 
 #[test]
+fn a_switch_during_an_upload_does_not_make_the_file_a_strangers() {
+    let rig = Rig::new("switch-put");
+    let photo = rig.photo("a.jpg");
+    rig.send(&[whole(photo, "Jul")]);
+    let (state, path, root) = (rig.state.clone(), rig.dir.join("other.chairphoto"), rig.dir.join("photos"));
+    let old = Arc::new(Mutex::new(None));
+    let kept = old.clone();
+    let switches = odd(&rig, |o| {
+        o.after_put = Some(Arc::new(move || {
+            let mut open = state.catalog.lock().unwrap();
+            *kept.lock().unwrap() = open.replace(Catalog::open(&path, &root).unwrap());
+        }))
+    });
+    let mut bigger = rig;
+    bigger.size = (300, 200);
+    let out = bigger.claim(&[whole(photo, "Jul")]).unwrap().run(&switches, &bigger.frames());
+    assert_eq!((out.files, out.stopped.as_deref()), (1, Some(CATALOG_CHANGED)));
+    *bigger.state.catalog.lock().unwrap() = old.lock().unwrap().take();
+    bigger.size = (600, 400);
+    assert_eq!(bigger.send(&[whole(photo, "Jul")]), all_sent(1, 1), "replaced, not taken for someone else's");
+    assert_eq!(bigger.sent(photo), ["Jul.jpg"]);
+}
+
+#[test]
+fn a_version_deleted_during_its_upload_does_not_stop_the_rest() {
+    let rig = Rig::new("version-put");
+    let (a, b) = (rig.photo("a.jpg"), rig.photo("b.jpg"));
+    let mono = rig.with(|c| c.create_version(a, "Mono").unwrap());
+    let state = rig.state.clone();
+    let deletes = odd(&rig, |o| {
+        o.after_put = Some(Arc::new(move || {
+            let _ = state.catalog.lock().unwrap().as_ref().unwrap().delete_version(mono);
+        }))
+    });
+    let photos = [SendPhoto { version: Some(mono), cuts: vec![None, cut("9x16")], ..whole(a, "") }, whole(b, "")];
+    let out = rig.claim(&photos).unwrap().run(&deletes, &rig.frames());
+    assert_eq!((out.files, out.stopped), (2, None));
+    assert_eq!(out.problems, ["a.jpg, 9:16: it was deleted from the catalog"]);
+    let sent = rig.with(|c| store::sent(c.conn(), a).unwrap());
+    assert_eq!((sent[0].version_name.as_deref(), sent[0].sending.as_ref(), sent[0].sha256.is_empty()), (Some("Mono"), None, false));
+}
+
+/// Two sends that ran side by side would pick the same free name.
+#[test]
+fn sends_take_turns() {
+    let rig = Rig::new("turns");
+    let (a, b) = (rig.photo("a.jpg"), rig.photo("b.jpg"));
+    let (first, second) = (rig.claim(&[whole(a, "Jul")]).unwrap(), rig.claim(&[whole(b, "Jul")]).unwrap());
+    let second = Mutex::new(Some((second, rig.frames())));
+    let started = Arc::new(Mutex::new(None));
+    let (frames, thread, renders) = (rig.frames(), started.clone(), rig.renders.clone());
+    let starts_the_other: FrameRenderer = Arc::new(move |item| {
+        let (job, its_frames) = second.lock().unwrap().take().unwrap();
+        *thread.lock().unwrap() = Some(std::thread::spawn(move || job.run(&over_the_network(), &its_frames)));
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        assert_eq!(renders.load(Ordering::SeqCst), 0, "the other one waits");
+        frames(item)
+    });
+    assert_eq!(first.run(&over_the_network(), &starts_the_other), all_sent(1, 1));
+    let thread = started.lock().unwrap().take().unwrap();
+    assert_eq!(thread.join().unwrap(), all_sent(1, 1));
+    assert_eq!((rig.sent(a), rig.sent(b)), (vec!["Jul.jpg".to_string()], vec!["Jul 2.jpg".to_string()]));
+}
+
+#[test]
 fn a_catalog_switch_stops_the_send() {
     let rig = Rig::new("switch");
     let photo = rig.photo("a.jpg");
@@ -353,6 +460,9 @@ struct Odd {
     /// The answer to an upload is lost; the file arrived or not.
     lose_answer: Option<bool>,
     old: bool,
+    reject: bool,
+    /// How many times `photos` still answers.
+    looks: Option<Arc<AtomicUsize>>,
     after_put: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
@@ -378,6 +488,12 @@ impl Server for OddServer {
         self.0.create_album(name)
     }
     fn photos(&self, album: &str) -> Result<Vec<Photo>, Error> {
+        if let Some(left) = &self.1.looks {
+            if left.load(Ordering::SeqCst) == 0 {
+                return Err(Error::Unreachable("gone".into()));
+            }
+            left.fetch_sub(1, Ordering::SeqCst);
+        }
         self.0.photos(album)
     }
     fn put_photo(&self, album: &str, name: &str, jpeg: Vec<u8>, shape: Option<Shape>, title: Option<&str>) -> Result<Photo, Error> {
@@ -388,7 +504,10 @@ impl Server for OddServer {
         if self.1.lose_answer == Some(false) {
             return lost();
         }
-        let answer = self.0.put_photo(album, name, jpeg, shape, title);
+        let mut answer = self.0.put_photo(album, name, jpeg, shape, title);
+        if let (true, Ok(photo)) = (self.1.reject, &mut answer) {
+            (photo.status, photo.detail) = ("rejected".into(), Some("not a picture".into()));
+        }
         self.1.after_put.iter().for_each(|f| f());
         if self.1.lose_answer.is_some() { lost() } else { answer }
     }
@@ -401,9 +520,47 @@ fn a_file_whose_answer_was_lost_counts_when_it_arrived() {
     let run = |arrived| rig.claim(&[whole(photo, "")]).unwrap().run(&odd(&rig, |o| o.lose_answer = Some(arrived)), &rig.frames());
     let out = run(false);
     assert_eq!((out.files, out.stopped.as_deref()), (0, Some("The ChairFrame server does not answer: it took too long")));
-    assert!(rig.sent(photo).is_empty());
     assert_eq!(run(true), all_sent(1, 1));
-    assert_eq!(rig.sent(photo), ["a.jpg"]);
+    assert_eq!(rig.sent(photo), ["a.jpg"], "under the name it was first tried with");
+}
+
+/// A replacement that never arrived is not mistaken for the file it was to replace.
+#[test]
+fn a_replacement_that_did_not_arrive_is_not_called_sent() {
+    let mut rig = Rig::new("lost-replacement");
+    let photo = rig.photo("a.jpg");
+    rig.send(&[whole(photo, "")]);
+    rig.size = (300, 200);
+    let out = rig.claim(&[whole(photo, "")]).unwrap().run(&odd(&rig, |o| o.lose_answer = Some(false)), &rig.frames());
+    assert_eq!((out.files, out.stopped.is_some()), (0, true));
+    assert_eq!(rig.send(&[whole(photo, "")]), all_sent(1, 1), "and the old one is still ours to replace");
+}
+
+/// The file arrived, but the connection was gone before anyone could tell.
+#[test]
+fn a_file_that_arrived_unnoticed_is_replaced_the_next_time() {
+    let mut rig = Rig::new("unnoticed");
+    let photo = rig.photo("a.jpg");
+    let photos = [whole(photo, "Jul")];
+    for size in [(600, 400), (300, 200)] {
+        rig.size = size;
+        let breaks = odd(&rig, |o| (o.lose_answer, o.looks) = (Some(true), Some(Arc::new(AtomicUsize::new(2)))));
+        let out = rig.claim(&photos).unwrap().run(&breaks, &rig.frames());
+        assert_eq!((out.files, out.stopped.is_some()), (0, true));
+    }
+    rig.size = (450, 300);
+    assert_eq!(rig.send(&photos), all_sent(1, 1));
+    let there = photos_in(&rig.state, rig.id(), &over_the_network(), "Cabin").unwrap();
+    assert_eq!(there.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["Jul.jpg"], "no second one beside it");
+}
+
+#[test]
+fn a_file_the_server_cannot_show_is_a_problem_and_not_a_sent_one() {
+    let rig = Rig::new("rejected");
+    let photo = rig.photo("a.jpg");
+    let out = rig.claim(&[whole(photo, "")]).unwrap().run(&odd(&rig, |o| o.reject = true), &rig.frames());
+    assert_eq!((out.photos, out.files, out.stopped), (0, 0, None));
+    assert_eq!(out.problems, ["a.jpg, whole photo: the server cannot show it: not a picture"]);
 }
 
 #[test]

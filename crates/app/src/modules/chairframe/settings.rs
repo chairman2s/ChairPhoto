@@ -31,6 +31,8 @@ pub struct ChairframeSettings {
     pub loaded: Option<CatalogIdentity>,
     /// Bumped by a switch: an answer for the catalog before is dropped.
     generation: u64,
+    /// A Save is being written: the next one waits, so that the last one is what is kept.
+    saving: bool,
     pub status: String,
     _events: Subscription,
 }
@@ -59,6 +61,7 @@ impl ChairframeSettings {
             fill: None,
             loaded: None,
             generation: 0,
+            saving: false,
             status: String::new(),
             _events,
         };
@@ -71,6 +74,7 @@ impl ChairframeSettings {
     fn clear(&mut self, cx: &mut Context<Self>) {
         self.generation += 1;
         self.loaded = None;
+        self.saving = false;
         self.shown = Settings::default();
         self.fill = Some(Default::default());
         self.status.clear();
@@ -117,6 +121,9 @@ impl ChairframeSettings {
             cx.notify();
             return;
         };
+        if self.saving {
+            return;
+        }
         let (address, key) = match &self.fill {
             Some(waiting) => waiting.clone(),
             None => (self.address.read(cx).value().to_string(), self.key.read(cx).value().to_string()),
@@ -124,17 +131,21 @@ impl ChairframeSettings {
         let settings = Settings { address: address.trim().into(), key: key.trim().into(), ..self.shown.clone() };
         let off = settings.address.is_empty();
         self.status = "Saving…".into();
-        self.run(cx, move |app, _| save_settings(app, from, &settings), move |v, saved, cx| match saved {
-            Err(e) => v.status = e,
-            Ok(()) if off => v.status = "Saved. Without an address nothing can be sent.".into(),
-            Ok(()) => {
-                v.status = "Saved. Asking the server…".into();
-                v.run(cx, move |app, connect| look(app, from, connect), |v, house, _| {
-                    v.status = match house {
-                        Ok(house) => format!("Saved. {}", found(&house)),
-                        Err(e) => format!("Saved, but: {e}"),
-                    }
-                });
+        self.saving = true;
+        self.run(cx, move |app, _| save_settings(app, from, &settings), move |v, saved, cx| {
+            v.saving = false;
+            match saved {
+                Err(e) => v.status = e,
+                Ok(()) if off => v.status = "Saved. Without an address nothing can be sent.".into(),
+                Ok(()) => {
+                    v.status = "Saved. Asking the server…".into();
+                    v.run(cx, move |app, connect| look(app, from, connect), |v, house, _| {
+                        v.status = match house {
+                            Ok(house) => format!("Saved. {}", found(&house)),
+                            Err(e) => format!("Saved, but: {e}"),
+                        }
+                    });
+                }
             }
         });
     }
@@ -194,7 +205,7 @@ impl Render for ChairframeSettings {
             .child(div().flex().flex_col().gap(px(6.)).child(gps).child(place).child(people))
             .child(
                 ui::row()
-                    .child(ui::clickable(ui::primary("chairframe-save", "Save", ready, colors), ready, cx.listener(|v, _, _, cx| v.save(cx))))
+                    .child(ui::clickable(ui::primary("chairframe-save", "Save", ready && !self.saving, colors), ready && !self.saving, cx.listener(|v, _, _, cx| v.save(cx))))
                     .child(div().id("chairframe-settings-status").child(ui::sub(self.status.clone(), colors)).test_support()),
             )
             .test_support()

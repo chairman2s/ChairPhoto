@@ -35,7 +35,8 @@ pub fn ensure_schema(conn: &Connection) -> rusqlite::Result<()> {
             version_name  TEXT,
             shape         TEXT    NOT NULL, -- '' = the whole photo
             title         TEXT    NOT NULL,
-            sha256        TEXT    NOT NULL,
+            sha256        TEXT    NOT NULL, -- '' = not known to have arrived
+            sending       TEXT,             -- the sha256 of an upload whose end is not known
             sent_at       INTEGER NOT NULL,
             PRIMARY KEY (album, name)
         );
@@ -49,19 +50,22 @@ pub struct Sent {
     pub photo_id: i64,
     /// `None` = the original, or a version that was deleted since: see `version_name`.
     pub version_id: Option<i64>,
-    /// The version's name when it was sent. [`record_sent`] reads it from the catalog.
+    /// The version's name when it was sent. [`record_sending`] reads it from the catalog.
     pub version_name: Option<String>,
     pub album: String,
     pub name: String,
     /// The shape it was cropped to, `None` = the whole photo.
     pub cut: Option<Shape>,
     pub title: String,
+    /// Of the file that arrived; empty when none is known to have.
     pub sha256: String,
-    /// Unix seconds. [`record_sent`] sets it.
+    /// Of an upload that was started and whose end was never seen: it may have arrived.
+    pub sending: Option<String>,
+    /// Unix seconds.
     pub sent_at: i64,
 }
 
-const SENT: &str = "photo_id, version_id, version_name, album, name, shape, title, sha256, sent_at";
+const SENT: &str = "photo_id, version_id, version_name, album, name, shape, title, sha256, sent_at, sending";
 
 fn row_to_sent(r: &rusqlite::Row<'_>) -> rusqlite::Result<Sent> {
     Ok(Sent {
@@ -74,6 +78,7 @@ fn row_to_sent(r: &rusqlite::Row<'_>) -> rusqlite::Result<Sent> {
         title: r.get(6)?,
         sha256: r.get(7)?,
         sent_at: r.get(8)?,
+        sending: r.get(9)?,
     })
 }
 
@@ -105,9 +110,11 @@ impl Sent {
     }
 }
 
-/// Record a file that was sent, in place of the one sent before of the same photo, version
-/// and shape to the same album, and of any the album had under this name.
-pub fn record_sent(conn: &Connection, file: &Sent) -> rusqlite::Result<()> {
+/// Record a file that is about to be sent, in place of the one of the same photo, version and
+/// shape in the same album, and of any the album had under this name. Written before the
+/// upload, so that however the upload ends, the file is known again as ChairPhoto's own:
+/// `sha256` is the file it replaces (empty = none), `sending` the new one.
+pub fn record_sending(conn: &Connection, file: &Sent) -> rusqlite::Result<()> {
     ensure_schema(conn)?;
     let tx = conn.unchecked_transaction()?;
     if let Some(before) = sent_as(&tx, file.photo_id, file.version_id, &file.album, file.cut)? {
@@ -115,8 +122,8 @@ pub fn record_sent(conn: &Connection, file: &Sent) -> rusqlite::Result<()> {
     }
     tx.execute(
         "INSERT OR REPLACE INTO chairframe__sent
-            (photo_id, version_id, version_name, album, name, shape, title, sha256, sent_at)
-         VALUES (?1, ?2, (SELECT name FROM photo_versions WHERE id = ?2), ?3, ?4, ?5, ?6, ?7, ?8)",
+            (photo_id, version_id, version_name, album, name, shape, title, sha256, sent_at, sending)
+         VALUES (?1, ?2, (SELECT name FROM photo_versions WHERE id = ?2), ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         params![
             file.photo_id,
             file.version_id,
@@ -126,9 +133,19 @@ pub fn record_sent(conn: &Connection, file: &Sent) -> rusqlite::Result<()> {
             file.title,
             file.sha256,
             now(),
+            file.sending,
         ],
     )?;
     tx.commit()
+}
+
+/// The upload recorded under `name` arrived, and the server keeps it as `kept_as`.
+pub fn record_arrived(conn: &Connection, album: &str, name: &str, kept_as: &str, sha256: &str) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE OR REPLACE chairframe__sent SET name = ?3, sha256 = ?4, sending = NULL, sent_at = ?5 WHERE album = ?1 AND name = ?2",
+        params![album, name, kept_as, sha256, now()],
+    )?;
+    Ok(())
 }
 
 fn now() -> i64 {
@@ -227,7 +244,7 @@ mod tests {
 
     fn file(photo_id: i64, version_id: Option<i64>, name: &str, cut: Option<Shape>) -> Sent {
         let (album, title, sha256) = ("Cabin".into(), "Sunset".into(), "aa".into());
-        Sent { photo_id, version_id, version_name: None, album, name: name.into(), cut, title, sha256, sent_at: 0 }
+        Sent { photo_id, version_id, version_name: None, album, name: name.into(), cut, title, sha256, sending: None, sent_at: 0 }
     }
 
     #[test]
@@ -235,10 +252,10 @@ mod tests {
         let (c, _dir, photo) = catalog_with_photo("sent");
         let version = c.create_version(photo, "Mono").unwrap();
         let (conn, tall) = (c.conn(), Shape::new(9, 16));
-        record_sent(conn, &file(photo, None, "a (9x16).jpg", tall)).unwrap();
-        record_sent(conn, &file(photo, None, "a.jpg", None)).unwrap();
-        record_sent(conn, &file(photo, Some(version), "a 2 (9x16).jpg", tall)).unwrap();
-        record_sent(conn, &file(photo, None, "b (9x16).jpg", tall)).unwrap();
+        record_sending(conn, &file(photo, None, "a (9x16).jpg", tall)).unwrap();
+        record_sending(conn, &file(photo, None, "a.jpg", None)).unwrap();
+        record_sending(conn, &file(photo, Some(version), "a 2 (9x16).jpg", tall)).unwrap();
+        record_sending(conn, &file(photo, None, "b (9x16).jpg", tall)).unwrap();
         let name = |version, album, cut| sent_as(conn, photo, version, album, cut).unwrap().map(|s| s.name);
         assert_eq!(name(None, "Cabin", tall).as_deref(), Some("b (9x16).jpg"), "in place of the one before");
         assert_eq!(name(None, "Cabin", None).as_deref(), Some("a.jpg"));
@@ -251,7 +268,7 @@ mod tests {
     fn a_deleted_versions_files_are_not_the_originals() {
         let (c, _dir, photo) = catalog_with_photo("sent-deleted");
         let version = c.create_version(photo, "Mono").unwrap();
-        record_sent(c.conn(), &file(photo, Some(version), "a.jpg", None)).unwrap();
+        record_sending(c.conn(), &file(photo, Some(version), "a.jpg", None)).unwrap();
         c.delete_version(version).unwrap();
         assert_eq!(sent_as(c.conn(), photo, None, "Cabin", None).unwrap(), None);
         let left = sent(c.conn(), photo).unwrap();

@@ -89,7 +89,9 @@ ChairPhoto asks `GET /api/ui/info` (S4) and falls back on an older server. `feat
 1. Core client for the server (devices, albums, upload, list, delete, info), tested against a mock server. **Built.**
 2. Crops per shape, and the render with JPEG metadata. **Built** (`crates/core/src/chairframe/`: `crop`, `store`,
    `render`, `naming`). The EO1 module already uses this crop maths and JPEG writer.
-3. The Publish target with the preview, shapes and crops.
+3. The Publish target with the preview, shapes and crops, and the preferences. **Built**
+   (`crates/core/src/app/chairframe.rs`, `crates/app/src/modules/chairframe/`). It already records every file it sends
+   (`chairframe__sent`), since re-sending needs that. Crops drawn in the form are kept when Send is pressed.
 4. Records, "Published to", Remove.
 5. Remove the EO1 module.
 
@@ -102,5 +104,7 @@ Found in the review of step 1, for the later steps:
 - **Sending** (step 3): one upload cannot be cancelled half-way, only between files.
 - **Records** (step 4): after an upload that timed out, look in `Client::photos` before calling it unsent. A `waiting`
   file lists no frames there, which does not mean that it plays nowhere.
+- **Records** (step 4): a `chairframe__sent` row with an empty `sha256` is a file that is not known to have arrived;
+  do not list it as published. Say in the form when another version of the photo is already in the album.
 
 Each step is a branch through the full suite and a separate review (AGENTS.md "Build and test").

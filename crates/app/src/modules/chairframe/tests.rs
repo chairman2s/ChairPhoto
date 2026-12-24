@@ -397,6 +397,108 @@ fn another_version_has_its_own_picture_and_crops(cx: &mut TestAppContext) {
     assert_eq!(x(cx), 0.0, "drawn before, and not lost");
 }
 
+#[gpui_kit::test]
+fn from_the_grid_a_photo_goes_out_as_the_grid_shows_it(cx: &mut TestAppContext) {
+    let rig = Rig::new("cf-cover", 1, cx);
+    let id = rig.ids[0];
+    let mono = {
+        let catalog = rig.app.state.catalog.lock().unwrap();
+        let c = catalog.as_ref().unwrap();
+        let mono = c.create_version(id, "Mono").unwrap();
+        c.conn().execute("INSERT OR REPLACE INTO photo_cover (photo_id, version_id, rev) VALUES (?1, ?2, 1)", [id, mono]).unwrap();
+        c.get_version(mono).unwrap().unwrap()
+    };
+    let shell = rig.app.wired.shell.clone();
+    let version = |cx: &mut TestAppContext| rig.form(cx).read_with(cx, |f, _| f.photos[0].version);
+    assert_eq!(version(cx), Some(mono.id));
+    shell.update(cx, |s, _| s.loupe_open = true);
+    assert_eq!(version(cx), None, "the loupe shows the original");
+    shell.update(cx, |s, cx| s.set_active_version(Some(mono.clone()), cx));
+    assert_eq!(version(cx), Some(mono.id));
+}
+
+/// Its tick was set in another album, or before the file was deleted: neither says that the
+/// user wants it back.
+#[gpui_kit::test]
+fn a_deleted_file_needs_a_new_tick(cx: &mut TestAppContext) {
+    let rig = Rig::new("cf-again", 1, cx);
+    let form = start_a_send(&rig, cx);
+    work(cx);
+    assert_eq!(rig.files().len(), 1);
+    rig.house.lock().unwrap().files.clear();
+    // The form still thinks that it is there.
+    rig.click("chairframe-send", cx);
+    work(cx);
+    assert!(rig.files().is_empty());
+    assert!(rig.status(cx).contains("was deleted on the server"), "{}", rig.status(cx));
+    form.read_with(cx, |f, _| assert!(f.photos[0].ticks.is_empty(), "read again after the send"));
+    form.update(cx, |f, cx| {
+        f.pick_album("Home".into(), cx);
+        f.toggle(cut("9x16"), true, cx);
+    });
+    work(cx);
+    form.update(cx, |f, cx| f.pick_album("Cabin".into(), cx));
+    work(cx);
+    form.read_with(cx, |f, _| assert!(f.photos[0].ticks.is_empty(), "ticked for Home"));
+    rig.click("chairframe-tick-9x16", cx);
+    rig.click("chairframe-send", cx);
+    work(cx);
+    assert_eq!(rig.files().len(), 1);
+}
+
+#[gpui_kit::test]
+fn one_picture_is_rendered_at_a_time(cx: &mut TestAppContext) {
+    let rig = Rig::new("cf-pile", 9, cx);
+    let form = rig.form(cx);
+    for _ in 0..7 {
+        rig.click("chairframe-next", cx);
+    }
+    let waiting = cx.update(|cx| Runner::get(cx).hold_pending());
+    assert_eq!(waiting.len(), 1);
+    cx.update(|cx| Runner::get(cx).release(waiting));
+    work(cx);
+    form.read_with(cx, |f, _| {
+        let shown: Vec<usize> = (0..9).filter(|&i| f.photos[i].view.is_some()).collect();
+        assert_eq!((f.at, shown), (7, vec![7, 8]), "the ones far away were let go or never kept");
+    });
+}
+
+#[gpui_kit::test]
+fn try_again_reads_the_photos_too(cx: &mut TestAppContext) {
+    let rig = Rig::new("cf-reread", 1, cx);
+    let form = rig.form_unanswered(cx);
+    let catalog = rig.app.state.catalog.lock().unwrap().take();
+    work(cx);
+    form.read_with(cx, |f, _| assert!(f.error.is_some() && f.photos.is_empty()));
+    *rig.app.state.catalog.lock().unwrap() = catalog;
+    rig.click("chairframe-try-again", cx);
+    work(cx);
+    form.read_with(cx, |f, _| assert!(f.error.is_none() && f.photos[0].view.is_some() && f.cuts.len() == 3));
+}
+
+#[gpui_kit::test]
+fn a_square_photo_is_not_sent_whole(cx: &mut TestAppContext) {
+    let mut rig = Rig::new("cf-square", 1, cx);
+    rig.backend.frames = Arc::new(|_| Ok(image::DynamicImage::new_rgb8(900, 900)));
+    let form = rig.form(cx);
+    form.update(cx, |f, cx| {
+        f.toggle(None, true, cx);
+        f.toggle(cut("9x16"), true, cx);
+    });
+    form.read_with(cx, |f, _| assert_eq!(f.photos[0].cuts(), [cut("9x16")]));
+}
+
+#[gpui_kit::test]
+fn only_this_sends_progress_is_shown(cx: &mut TestAppContext) {
+    let rig = Rig::new("cf-progress", 1, cx);
+    start_a_send(&rig, cx);
+    let stranger = CoreEvent::ChairframeProgress(chairphoto_core::app::ChairframeProgress { done: 5, total: 9, job: 9999 });
+    rig.app.state.send(stranger);
+    cx.run_until_parked();
+    assert!(!rig.status(cx).contains("of 9"));
+    rig.sender.read_with(cx, |s, _| assert_eq!(s.progress(), None));
+}
+
 // ── A send, the dialog and the catalog ────────────────────────────────────────
 
 fn start_a_send(rig: &Rig, cx: &mut TestAppContext) -> Entity<SendForm> {
@@ -476,6 +578,19 @@ fn it_is_a_wide_publish_target_built_only_when_it_is_chosen(cx: &mut TestAppCont
     assert_eq!(rig.house.lock().unwrap().connected[0], ("http://house:8090".into(), "k".into()));
 }
 
+#[gpui_kit::test]
+fn turning_the_module_off_cancels_its_send(cx: &mut TestAppContext) {
+    use crate::modules::ModuleInstance as _;
+    let rig = Rig::new("cf-off", 1, cx);
+    start_a_send(&rig, cx);
+    let (model, shell) = (rig.app.wired.model.clone(), rig.app.wired.shell.clone());
+    let host = ModuleHost::new(ChairframeModule::default().meta(), rig.app.state.clone(), RestoredCatalog::default(), model, shell);
+    let mut instance = super::Instance { host, backend: rig.backend.clone(), sender: rig.sender.clone() };
+    cx.update(|cx| instance.on_unload(cx));
+    work(cx);
+    assert!(rig.files().is_empty());
+}
+
 fn preferences(rig: &Rig, cx: &mut TestAppContext) -> Entity<ChairframeSettings> {
     let restored = RestoredCatalog::default();
     restored.set(catalog_identity(&rig.app.state).ok());
@@ -508,6 +623,36 @@ fn the_preferences_are_saved_and_the_server_asked(cx: &mut TestAppContext) {
     let kept = read_settings(&rig.app.state, catalog_identity(&rig.app.state).unwrap()).unwrap();
     let want = Settings { address: "http://house:8090".into(), key: "k".into(), long_edge: 1920, gps: false, place: false, people: true };
     assert_eq!(kept, want);
+}
+
+/// They hold what may be sent about people: what the tab shows is what is kept.
+#[gpui_kit::test]
+fn a_second_save_waits_for_the_first(cx: &mut TestAppContext) {
+    let rig = Rig::new("cf-settings-twice", 1, cx);
+    let view = preferences(&rig, cx);
+    work(cx);
+    view.update(cx, |v, cx| {
+        v.shown.people = true;
+        v.save(cx);
+        v.shown.people = false;
+        v.save(cx);
+    });
+    assert_eq!(cx.update(|cx| Runner::get(cx).hold_pending()).len(), 1);
+}
+
+#[gpui_kit::test]
+fn a_late_answer_does_not_fill_in_another_catalogs_preferences(cx: &mut TestAppContext) {
+    let rig = Rig::new("cf-settings-late", 1, cx);
+    let view = preferences(&rig, cx);
+    assert_eq!(step(cx), 1); // read, before the switch
+    work(cx);
+    view.update(cx, |v, cx| v.save(cx));
+    assert_eq!(cx.update(|cx| Runner::get(cx).run_pending()), 1); // done, and not landed
+    let (other, _) = colliding_catalog(&rig.dir, "other", 1);
+    core_switch(&rig.app, other);
+    deliver_switch(&rig.app, cx);
+    work(cx);
+    view.read_with(cx, |v, _| assert_eq!((v.status.as_str(), v.shown.address.as_str()), ("", "")));
 }
 
 #[gpui_kit::test]

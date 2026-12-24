@@ -3763,3 +3763,37 @@ fn each_tone_zone_draws_a_marker_at_its_offset(cx: &mut TestAppContext) {
     let (z, m) = geometry(5, cx);
     assert!(m.bottom() <= z.bottom(), "clamped inside the zone's bottom: {m:?} in {z:?}");
 }
+
+/// A zone's offset is labelled at the zone's top, and an offset that rounds to 0.0 (a
+/// one-pixel nudge) is not labelled at all: it read "-0.0" (2026-12-23).
+#[gpui_kit::test]
+fn each_tone_zone_labels_its_offset_unless_it_rounds_to_zero(cx: &mut TestAppContext) {
+    let rig = rig("dk-zone-delta", 1, cx);
+    advance(cx, SETTLE * 2);
+    work(cx);
+    let d = rig.darkroom(cx);
+    d.update(cx, |d, cx| {
+        let next = chairphoto_model::darkroom::controls::set_zones(
+            &d.open.as_ref().unwrap().working,
+            vec![0.0, 0.5, -1.0 / 60.0, 0.0, 0.0, 0.0, 0.0, -1.25],
+        );
+        d.apply(next, None, cx)
+    });
+    cx.run_until_parked();
+    rig.render(cx);
+    cx.update_window(rig.app.window(), |_, window, _| {
+        for (i, want) in [(0, None), (1, Some("+0.5")), (2, None), (7, Some("-1.3"))] {
+            let id = format!("dk-zone-{i}-delta");
+            match want {
+                None => assert!(window.try_find(id.clone()).is_none(), "zone {i} is unlabelled"),
+                Some(text) => {
+                    let label = window.find(id.clone());
+                    assert_eq!(label.label(), Some(text), "zone {i}");
+                    let (z, l) = (window.find(format!("dk-zone-{i}")).bounds(), label.bounds());
+                    assert!(l.top() >= z.top() && l.bottom() < z.bottom(), "zone {i}'s label sits inside it: {l:?} in {z:?}");
+                }
+            }
+        }
+    })
+    .unwrap();
+}

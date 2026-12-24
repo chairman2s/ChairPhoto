@@ -11,6 +11,7 @@ pub mod bundle;
 pub mod burst;
 pub mod burst_analysis;
 pub mod catalog;
+pub mod chairframe;
 #[cfg(feature = "collage")]
 pub mod collage;
 pub mod companions;

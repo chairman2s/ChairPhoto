@@ -40,7 +40,7 @@ required-features = ["edit"]
 [features]
 # The same names as the core's features, forwarded one by one, with the core's default set plus
 # the app-only `tag-graph`.
-default = ["ai", "edit", "raw", "instagram", "collage", "slideshow", "localsend", "map", "faces", "smarttags", "eo1", "tag-graph"]
+default = ["ai", "edit", "raw", "instagram", "collage", "slideshow", "localsend", "map", "faces", "smarttags", "eo1", "chairframe", "tag-graph"]
 ai = ["chairphoto-core/ai"]
 localsend = ["chairphoto-core/localsend"]
 flickr = ["chairphoto-core/flickr"]
@@ -57,6 +57,8 @@ slideshow = ["chairphoto-core/slideshow"]
 raw = ["chairphoto-core/raw"]
 # The EO1 frame module (`modules::eo1`): sync linked albums into an eo1bian-server library.
 eo1 = ["chairphoto-core/eo1"]
+# ChairFrame publishing, which replaces `eo1` (docs/plans/chairframe.md). Core only so far.
+chairframe = ["chairphoto-core/chairframe"]
 # The module registry's dev module (`modules::dev_module`), which contributes to every slot:
 # for looking at the slots in the running app. Never in `default`; tests get it anyway.
 dev-module = []

@@ -628,6 +628,7 @@ fn the_preferences_are_saved_and_the_server_asked(cx: &mut TestAppContext) {
     view.read_with(cx, |v, _| assert!(v.status.contains("still loading"), "no blank fields over the stored key"));
     work(cx);
     rig.click("chairframe-gps", cx);
+    rig.click("chairframe-place", cx);
     rig.click("chairframe-people", cx);
     rig.click("chairframe-edge-1920", cx);
     rig.click("chairframe-save", cx);

@@ -39,7 +39,7 @@ was never seen) or "the server cannot show it".
 | Key, the server's `NOTIFY_KEY` | none | `chairframe.key` |
 | Longest side of the files | 3840 px (or 1920) | `chairframe.long_edge` |
 | GPS position in the file | on | `chairframe.include_gps` |
-| City and country in the file | off | `chairframe.include_place` |
+| City and country in the file | on | `chairframe.include_place` |
 | Names of the people in the file | off | `chairframe.include_people` |
 
 The form's last album and shapes are kept as `chairframe.last_album` and `chairframe.last_shapes`.

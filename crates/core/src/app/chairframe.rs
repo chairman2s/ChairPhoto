@@ -73,7 +73,7 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { address: String::new(), key: String::new(), long_edge: LONG_EDGES[0], gps: true, place: false, people: false }
+        Settings { address: String::new(), key: String::new(), long_edge: LONG_EDGES[0], gps: true, place: true, people: false }
     }
 }
 

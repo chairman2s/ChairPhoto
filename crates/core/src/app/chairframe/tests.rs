@@ -114,8 +114,8 @@ fn brightness(jpeg: &[u8]) -> f64 {
 fn the_settings_are_kept_and_the_key_is_never_printed() {
     let rig = Rig::new("settings");
     let fresh = Settings::default();
-    assert!(fresh.gps && !fresh.place && !fresh.people && fresh.long_edge == 3840);
-    let want = Settings { address: "http://frames:8090".into(), key: "hush".into(), long_edge: 1920, gps: false, place: true, people: true };
+    assert!(fresh.gps && fresh.place && !fresh.people && fresh.long_edge == 3840);
+    let want = Settings { address: "http://frames:8090".into(), key: "hush".into(), long_edge: 1920, gps: false, place: false, people: true };
     rig.set(|s| *s = Settings { address: " http://frames:8090 ".into(), ..want.clone() });
     assert_eq!(read_settings(&rig.state, rig.id()).unwrap(), want);
     assert!(!format!("{want:?}").contains("hush"));
@@ -591,7 +591,7 @@ fn has_position(jpeg: &[u8]) -> bool {
 }
 
 #[test]
-fn the_position_goes_along_and_place_and_people_only_when_asked() {
+fn the_position_and_the_place_go_along_unless_turned_off_and_people_only_when_asked() {
     let rig = Rig::new("meta");
     let photo = rig.photo("a.jpg");
     rig.with(|c| {
@@ -610,12 +610,12 @@ fn the_position_goes_along_and_place_and_people_only_when_asked() {
     });
     rig.send(&[whole(photo, "Jul")]);
     let file = rig.file("Jul.jpg");
-    assert!(has_position(&file) && !says(&file, "Larvik") && !says(&file, "Norge") && !says(&file, "Kari"));
+    assert!(has_position(&file) && says(&file, "Larvik") && says(&file, "Norge") && !says(&file, "Kari"));
 
-    rig.set(|s| (s.gps, s.place, s.people) = (false, true, true));
+    rig.set(|s| (s.gps, s.place, s.people) = (false, false, true));
     rig.send(&[whole(photo, "Jul")]);
     let file = rig.file("Jul.jpg");
-    assert!(!has_position(&file) && says(&file, "Larvik") && says(&file, "Norge"));
+    assert!(!has_position(&file) && !says(&file, "Larvik") && !says(&file, "Norge"));
     assert_eq!(says(&file, "Kari"), cfg!(feature = "faces"));
     assert!(!says(&file, "Guess") && !says(&file, "Nobody"), "only confirmed names");
 }

@@ -132,10 +132,10 @@ pub fn strays(conn: &Connection) -> rusqlite::Result<Vec<Sent>> {
 }
 
 /// Give the files of photos that were removed and imported again back to them. Answers those
-/// files.
+/// files, the newest last.
 pub fn relink(conn: &Connection) -> rusqlite::Result<Vec<Sent>> {
     ensure_schema(conn)?;
-    let mut stmt = conn.prepare("SELECT s.id, p.id FROM chairframe__sent s JOIN photos p ON p.uuid = s.photo_uuid WHERE s.photo_id IS NULL")?;
+    let mut stmt = conn.prepare("SELECT s.id, p.id FROM chairframe__sent s JOIN photos p ON p.uuid = s.photo_uuid WHERE s.photo_id IS NULL ORDER BY s.sent_at")?;
     let back: Vec<(i64, i64)> = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
     let mut files = Vec::new();
     for (id, photo) in back {
@@ -182,10 +182,26 @@ pub fn record_new(conn: &Connection, file: &NewFile<'_>, sending: &str) -> rusql
     Ok(conn.last_insert_rowid())
 }
 
-/// Record that file `id` is about to be replaced. `there`: the sha256 of the one on `server`
-/// now, which is ChairPhoto's.
-pub fn record_replacing(conn: &Connection, id: i64, server: &str, there: &str, sending: &str) -> rusqlite::Result<()> {
-    conn.execute("UPDATE chairframe__sent SET server = ?2, sha256 = ?3, sending = ?4 WHERE id = ?1", params![id, server, there, sending])?;
+/// Record that file `id` is about to be replaced. `there`: the sha256 of the one on the
+/// server now, which is ChairPhoto's.
+pub fn record_replacing(conn: &Connection, id: i64, there: &str, sending: &str) -> rusqlite::Result<()> {
+    conn.execute("UPDATE chairframe__sent SET sha256 = ?2, sending = ?3 WHERE id = ?1", params![id, there, sending])?;
+    Ok(())
+}
+
+/// The addresses files were sent to, and how many to each.
+pub fn servers(conn: &Connection) -> rusqlite::Result<Vec<(String, usize)>> {
+    ensure_schema(conn)?;
+    let mut stmt = conn.prepare("SELECT server, COUNT(*) FROM chairframe__sent GROUP BY server ORDER BY server")?;
+    let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    rows.collect()
+}
+
+/// The server at address `from` is at `to` now. A file that has a namesake there, sent since,
+/// stays behind.
+pub fn move_server(conn: &Connection, from: &str, to: &str) -> rusqlite::Result<()> {
+    ensure_schema(conn)?;
+    conn.execute("UPDATE OR IGNORE chairframe__sent SET server = ?2 WHERE server = ?1", [from, to])?;
     Ok(())
 }
 
@@ -341,7 +357,7 @@ mod tests {
         assert_eq!(sent(conn, photo).unwrap(), [], "nothing was there");
         let id = record_new(conn, &file("a.jpg", photo, None), "aa").unwrap();
         record_arrived(conn, id, "a.jpg", "Sunset", "aa", true).unwrap();
-        record_replacing(conn, id, "http://a", "aa", "bb").unwrap();
+        record_replacing(conn, id, "aa", "bb").unwrap();
         record_unsent(conn, id).unwrap();
         let left = &sent(conn, photo).unwrap()[0];
         assert_eq!((left.sha256.as_str(), left.sending.as_ref(), left.shown), ("aa", None, true));

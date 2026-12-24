@@ -95,7 +95,8 @@ ChairPhoto asks `GET /api/ui/info` (S4) and falls back on an older server. `feat
    (`chairframe__sent`), since re-sending needs that. Crops drawn in the form are kept when Send is pressed.
 4. Records, "Published to", Remove. **Built** (`published` and `remove` in `crates/core/src/app/chairframe.rs`,
    `crates/app/src/modules/chairframe/published.rs`). A file changed on the server stays there on Remove, and ChairPhoto
-   stops counting it as its own. A file sent to another address stays recorded until it is removed there or forgotten.
+   stops counting it as its own. A file sent to another address stays recorded until it is removed there or forgotten;
+   after a change of address Preferences asks whether it is the same server, moved.
    Files of photos that left the catalog are listed in Preferences → ChairFrame, with Remove.
 5. Remove the EO1 module.
 

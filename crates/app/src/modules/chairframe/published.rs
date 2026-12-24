@@ -2,8 +2,9 @@
 //! photo shown is in, with each version's shapes and when it was sent, and "Remove", which
 //! deletes that album's files on the server after a second press.
 //!
-//! Files sent to another address than the one in Preferences say so. When this server does not
-//! have them Remove leaves them recorded, since they may still play there; Forget drops them.
+//! Files sent to another address than the one in Preferences say so. Remove leaves them
+//! recorded, since they may still play there; Forget drops them. That the same server has
+//! moved is said in Preferences.
 //!
 //! What it lists is ChairPhoto's own record, read while the tab shows and again when the
 //! catalog is read anew (a mark, a version renamed or deleted). The server is asked

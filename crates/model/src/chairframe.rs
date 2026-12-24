@@ -140,7 +140,7 @@ pub fn outcome_line(album: &str, photos: usize, files: usize, problems: &[String
 
 /// What a removal did, for the status line. `gone`: files that were deleted on the server
 /// already; `left`: the names of files changed there, which stay; `elsewhere`: files sent to
-/// another address, which this server does not have.
+/// another address, which stay recorded.
 pub fn removed_line(album: &str, files: usize, gone: usize, left: &[String], elsewhere: usize, stopped: Option<&str>) -> String {
     let mut line = match (files, gone) {
         (0, 0) => format!("Nothing was removed from {album}."),
@@ -154,7 +154,7 @@ pub fn removed_line(album: &str, files: usize, gone: usize, left: &[String], els
     }
     if elsewhere > 0 {
         let files = count(elsewhere, "file was", "files were");
-        line += &format!(" {files} sent to another address, and this server does not have them. Set that address to remove them, or forget them.");
+        line += &format!(" {files} sent to another address. If the server moved, say so in Preferences; if it is another one, set its address to remove them, or forget them.");
     }
     if let Some(why) = stopped {
         line += &format!(" Stopped: {why}");

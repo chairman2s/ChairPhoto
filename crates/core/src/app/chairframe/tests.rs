@@ -816,37 +816,63 @@ fn a_file_that_may_have_arrived_is_listed_but_not_published() {
     assert_eq!((now(), rig.files().len()), ((vec![Arrival::Shown], 1), 1));
 }
 
-/// Another address may be another server, whose files still play, or the same one, moved.
+/// The same photo sent to two servers makes the same file on both: neither is taken for the
+/// other's.
 #[test]
-fn a_new_address_does_not_make_the_files_forgotten() {
-    let rig = Rig::new("moved");
+fn a_file_on_another_server_is_neither_forgotten_nor_mistaken() {
+    let rig = Rig::new("two-servers");
     let photo = rig.photo("a.jpg");
     rig.send(&[whole(photo, "Jul")]);
-    let old = rig.server.address();
-    let other = TestServer::start();
+    let (first, second) = (rig.server.address(), TestServer::start());
     let elsewhere = Removed { elsewhere: 1, ..removed(0) };
-    rig.set(|s| s.address = other.address());
-    assert_eq!(rig.remove(photo, "Cabin").unwrap(), elsewhere, "no such album there");
-    create_album(&rig.state, rig.id(), &over_the_network(), "Cabin").unwrap();
+    rig.set(|s| s.address = second.address());
     assert_eq!(rig.remove(photo, "Cabin").unwrap(), elsewhere);
-    assert_eq!(rig.published(photo).albums[0].elsewhere.as_deref(), Some(old.as_str()));
-    assert_eq!((rig.files(), rig.publications(photo).0.len()), (vec!["Jul.jpg".into()], 1));
+    create_album(&rig.state, rig.id(), &over_the_network(), "Cabin").unwrap();
+    // Another version with the very same pixels and title, and then the original.
+    let copy = rig.with(|c| c.create_version(photo, "Copy").unwrap());
+    rig.send(&[SendPhoto { version: Some(copy), ..whole(photo, "Jul") }]);
+    assert_eq!(second.file("Cabin", "Jul.jpg"), Some(rig.file("Jul.jpg")));
+    rig.send(&[whole(photo, "Jul")]);
+    let on = |server: &str| {
+        let sent = rig.with(|c| store::sent(c.conn(), photo).unwrap());
+        let mut names: Vec<_> = sent.into_iter().filter(|s| s.server == server).map(|s| (s.name, s.version_name)).collect();
+        names.sort();
+        names
+    };
+    let copys = ("Jul.jpg".to_string(), Some("Copy".to_string()));
+    assert_eq!((on(&first), on(&second.address())), (vec![("Jul.jpg".into(), None)], vec![("Jul 2.jpg".into(), None), copys]));
 
-    // Sent to the new one it is a new file there, and the old one's record stays.
-    assert_eq!(rig.send(&[whole(photo, "Jul")]), all_sent(1, 1));
-    assert_eq!(rig.published(photo).albums.len(), 2);
-    assert_eq!(rig.remove(photo, "Cabin").unwrap(), Removed { files: 1, ..elsewhere });
-    assert_eq!(rig.publications(photo).0.len(), 1);
+    let ids: Vec<i64> = rig.published(photo).albums.into_iter().find(|a| a.elsewhere.is_some()).unwrap().ids;
+    let remove_those = || remove(&rig.state, rig.id(), &over_the_network(), &ids).unwrap();
+    assert_eq!(remove_those(), elsewhere);
+    assert!(second.file("Cabin", "Jul.jpg").is_some() && rig.server.file("Cabin", "Jul.jpg").is_some());
+    rig.set(|s| s.address = first.clone());
+    assert_eq!(remove_those(), removed(1));
+    assert!(second.file("Cabin", "Jul.jpg").is_some() && rig.server.file("Cabin", "Jul.jpg").is_none());
+}
 
-    // The same server under another address has the file, so it is known.
+#[test]
+fn a_server_that_moved_keeps_its_files() {
+    let rig = Rig::new("moved");
+    let photo = rig.photo("a.jpg");
+    rig.send(&[whole(photo, "Jul"), whole(rig.photo("b.jpg"), "Aug")]);
+    let old = rig.server.address();
     rig.set(|s| s.address = format!("{}/", old.replace("127.0.0.1", "localhost")));
-    assert_eq!(rig.published(photo).albums[0].elsewhere.as_deref(), Some(old.as_str()));
-    assert_eq!(rig.send(&[whole(photo, "Jul")]), all_sent(1, 1));
-    assert_eq!((rig.files(), rig.published(photo).albums.len()), (vec!["Jul.jpg".into()], 1));
+    let new = old.replace("127.0.0.1", "localhost");
+    let left = || leftovers(&rig.state, rig.id()).unwrap();
+    assert_eq!(left().elsewhere, [(old.clone(), 2)]);
+    assert!(server_moved(&rig.state, rig.id(), &old, "http://somewhere").is_err());
+    assert_eq!(left().elsewhere, [(old.clone(), 2)]);
+    server_moved(&rig.state, rig.id(), &old, &new).unwrap();
+    assert!(left().elsewhere.is_empty());
     assert_eq!(rig.published(photo).albums[0].elsewhere, None);
-
+    assert_eq!(rig.send(&[whole(photo, "Jul")]), all_sent(1, 1));
+    assert_eq!(rig.files().len(), 2, "replaced");
+    // A file deleted there is not sent again unasked.
+    rig.client().delete_photo("Cabin", "Jul.jpg").unwrap();
+    assert_eq!(rig.send(&[whole(photo, "Jul")]).files, 0);
     forget(&rig.state, rig.id(), &rig.ids(photo, "Cabin")).unwrap();
-    assert_eq!((rig.files().len(), rig.publications(photo).0.len()), (1, 0));
+    assert!(rig.publications(photo).0.is_empty());
 }
 
 #[test]
@@ -856,7 +882,7 @@ fn files_of_a_photo_that_left_the_catalog_can_be_removed_or_found_again() {
     rig.send(&[whole(a, "Jul"), whole(b, "Aug")]);
     let uuid: String = rig.with(|c| c.conn().query_row("SELECT uuid FROM photos WHERE id = ?1", [a], |r| r.get(0)).unwrap());
     rig.with(|c| (c.remove_photo(a).unwrap(), c.remove_photo(b).unwrap()));
-    let names = || strays(&rig.state, rig.id()).unwrap().into_iter().map(|s| s.name).collect::<Vec<_>>();
+    let names = || leftovers(&rig.state, rig.id()).unwrap().strays.into_iter().map(|s| s.name).collect::<Vec<_>>();
     assert_eq!(names(), ["Aug.jpg", "Jul.jpg"]);
 
     // Imported again, with the identity its sidecar kept.
@@ -867,7 +893,7 @@ fn files_of_a_photo_that_left_the_catalog_can_be_removed_or_found_again() {
     assert_eq!(rig.send(&[whole(again, "Jul")]), all_sent(1, 1));
     assert_eq!(rig.files().len(), 2, "replaced, with no second one beside it");
 
-    let ids: Vec<i64> = strays(&rig.state, rig.id()).unwrap().iter().map(|s| s.id).collect();
+    let ids: Vec<i64> = leftovers(&rig.state, rig.id()).unwrap().strays.iter().map(|s| s.id).collect();
     assert_eq!(remove(&rig.state, rig.id(), &over_the_network(), &ids).unwrap(), removed(1));
     assert_eq!((names(), rig.files()), (vec![], vec!["Jul.jpg".into()]));
 }
@@ -884,7 +910,26 @@ fn a_photo_removed_during_its_upload_does_not_stop_the_rest() {
     });
     let out = rig.claim(&[whole(a, ""), whole(b, "")]).unwrap().run(&removes, &rig.frames());
     assert_eq!(out, all_sent(2, 2));
-    assert_eq!(strays(&rig.state, rig.id()).unwrap().len(), 1);
+    assert_eq!(leftovers(&rig.state, rig.id()).unwrap().strays.len(), 1);
+}
+
+#[test]
+fn a_photo_whose_id_was_used_again_is_not_taken_for_it() {
+    let rig = Rig::new("photo-id");
+    let a = rig.photo("a.jpg");
+    let path = rig.dir.join("photos/new.jpg");
+    std::fs::write(&path, b"x").unwrap();
+    let (state, frames) = (rig.state.clone(), rig.frames());
+    let swaps: FrameRenderer = Arc::new(move |item| {
+        let open = state.catalog.lock().unwrap();
+        let c = open.as_ref().unwrap();
+        c.remove_photo(a).unwrap();
+        assert_eq!(c.upsert_photo(&path, None, 0, 1).unwrap().id, a);
+        drop(open);
+        frames(item)
+    });
+    let out = rig.claim(&[whole(a, "")]).unwrap().run(&over_the_network(), &swaps);
+    assert_eq!((out.files, out.problems.len(), rig.files().len()), (0, 1, 0));
 }
 
 /// SQLite gives a deleted version's id to the next one, of whatever photo.

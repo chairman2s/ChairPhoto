@@ -7,7 +7,8 @@
 //! catalog read fills it again, and Save refuses until the fields show that catalog's values.
 //!
 //! Photos that were removed from the catalog have no inspector to be taken off the frames in:
-//! their files are listed here, with Remove.
+//! their files are listed here, with Remove. And after the address was changed, this is where
+//! the user says that it is still the same server.
 
 use super::super::ModuleHost;
 use super::published::line_of_removal;
@@ -15,9 +16,8 @@ use crate::model::AppModelEvent;
 use crate::modules::publishing::oauth::NOT_LOADED;
 use crate::shell::style::{Colors, TEXT_BODY};
 use crate::storage::{ui, Runner};
-use chairphoto_core::app::chairframe::{forget, look, read_settings, remove, save_settings, strays, Connect, House, Settings, LONG_EDGES};
+use chairphoto_core::app::chairframe::{forget, leftovers, look, read_settings, remove, save_settings, server_moved, Connect, Leftovers, House, Settings, LONG_EDGES};
 use chairphoto_core::app::{AppState, CatalogIdentity, CoreEvent};
-use chairphoto_core::chairframe::store::Sent;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::Disableable as _;
 use gpui_kit::prelude::*;
@@ -39,9 +39,11 @@ pub struct ChairframeSettings {
     /// A Save is being written: the next one waits, so that the last one is what is kept.
     saving: bool,
     pub status: String,
-    /// The files on the frames whose photo is no longer in the catalog.
-    pub strays: Vec<Sent>,
-    /// Their Remove was pressed once.
+    /// The files no photo's inspector can take off the frames.
+    pub left: Leftovers,
+    /// The address as it is saved.
+    saved: String,
+    /// The strays' Remove was pressed once.
     asking: bool,
     removing: bool,
     /// What the last Remove did.
@@ -62,7 +64,7 @@ impl ChairframeSettings {
                     this.load(open, cx);
                 } else if let Some(open) = open {
                     // A photo may have been removed.
-                    this.read_strays(open, cx);
+                    this.read_leftovers(open, cx);
                 }
             }
             _ => {}
@@ -78,7 +80,8 @@ impl ChairframeSettings {
             generation: 0,
             saving: false,
             status: String::new(),
-            strays: Vec::new(),
+            left: Leftovers::default(),
+            saved: String::new(),
             asking: false,
             removing: false,
             strays_note: None,
@@ -97,7 +100,8 @@ impl ChairframeSettings {
         self.shown = Settings::default();
         self.fill = Some(Default::default());
         self.status.clear();
-        self.strays.clear();
+        self.left = Leftovers::default();
+        self.saved.clear();
         (self.asking, self.removing, self.strays_note) = (false, false, None);
         cx.notify();
     }
@@ -128,18 +132,19 @@ impl ChairframeSettings {
         self.run(cx, move |app, _| read_settings(app, from), move |v, result, _| match result {
             Ok(settings) => {
                 v.fill = Some((settings.address.clone(), settings.key.clone()));
+                v.saved = settings.server();
                 v.shown = settings;
                 v.loaded = Some(from);
             }
             Err(e) => v.status = e,
         });
-        self.read_strays(from, cx);
+        self.read_leftovers(from, cx);
     }
 
-    fn read_strays(&mut self, from: CatalogIdentity, cx: &mut Context<Self>) {
-        self.run(cx, move |app, _| strays(app, from), |v, result, _| match result {
-            Ok(files) if files == v.strays => {}
-            Ok(files) => (v.strays, v.asking) = (files, false),
+    fn read_leftovers(&mut self, from: CatalogIdentity, cx: &mut Context<Self>) {
+        self.run(cx, move |app, _| leftovers(app, from), |v, result, _| match result {
+            Ok(left) if left == v.left => {}
+            Ok(left) => (v.left, v.asking) = (left, false),
             Err(e) => v.strays_note = Some(e),
         });
     }
@@ -147,7 +152,7 @@ impl ChairframeSettings {
     /// Delete the listed files on the server, or only `forget` them.
     fn clear_strays(&mut self, only_forget: bool, cx: &mut Context<Self>) {
         let Some(from) = self.loaded.filter(|_| !self.removing) else { return };
-        let files: Vec<i64> = self.strays.iter().map(|s| s.id).collect();
+        let files: Vec<i64> = self.left.strays.iter().map(|s| s.id).collect();
         (self.removing, self.asking, self.strays_note) = (true, false, None);
         let work = move |app: &AppState, connect: &Connect| match only_forget {
             true => forget(app, from, &files).map(|()| "Forgot them. Nothing was deleted.".to_string()),
@@ -156,21 +161,52 @@ impl ChairframeSettings {
         self.run(cx, work, move |v, result, cx| {
             v.removing = false;
             v.strays_note = Some(result.unwrap_or_else(|e| e));
-            v.read_strays(from, cx);
+            v.read_leftovers(from, cx);
         });
     }
 
+    /// The server that was at `old` is the one at the address saved now.
+    fn moved(&mut self, old: String, cx: &mut Context<Self>) {
+        let Some(from) = self.loaded.filter(|_| !self.removing) else { return };
+        let to = self.saved.clone();
+        (self.removing, self.strays_note) = (true, None);
+        self.run(cx, move |app, _| server_moved(app, from, &old, &to), move |v, result, cx| {
+            v.removing = false;
+            v.strays_note = result.err();
+            v.read_leftovers(from, cx);
+        });
+    }
+
+    fn render_elsewhere(&self, colors: Colors, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        if self.left.elsewhere.is_empty() || self.saved.is_empty() {
+            return None;
+        }
+        let on = !self.removing;
+        let mut col = div().id("chairframe-elsewhere").flex().flex_col().gap(px(4.)).child(ui::label("Files sent to another address", colors));
+        for (i, (server, n)) in self.left.elsewhere.iter().enumerate() {
+            let old = server.clone();
+            let chip = ui::chip(SharedString::from(format!("chairframe-moved-{i}")), "It is the same server, moved", on, colors);
+            col = col.child(ui::sub(format!("{} to {server}", ui::plural(*n, "file", "files")), colors));
+            col = col.child(ui::row().child(ui::clickable(chip, on, cx.listener(move |v, _, _, cx| v.moved(old.clone(), cx)))));
+        }
+        let why = format!("If they are on the server at {} now, ChairPhoto can replace and remove them again.", self.saved);
+        Some(col.child(ui::sub(why, colors)).test_support())
+    }
+
     fn render_strays(&self, colors: Colors, cx: &mut Context<Self>) -> Option<impl IntoElement> {
-        if self.strays.is_empty() && self.strays_note.is_none() {
+        if self.left.strays.is_empty() && self.strays_note.is_none() {
             return None;
         }
         const LISTED: usize = 8;
-        let n = self.strays.len();
+        let n = self.left.strays.len();
         let mut col = div().id("chairframe-strays").flex().flex_col().gap(px(4.)).child(ui::label("Photos no longer in this catalog", colors));
         if n > 0 {
             let on = !self.removing;
             col = col.child(ui::sub(format!("{} of theirs may still be on the frames:", ui::plural(n, "file", "files")), colors));
-            let lines = self.strays.iter().take(LISTED).map(|s| ui::sub(format!("{} · {}", s.album, s.name), colors));
+            let lines = self.left.strays.iter().take(LISTED).map(|s| {
+                let at = if s.server == self.saved { String::new() } else { format!(" · {}", s.server) };
+                ui::sub(format!("{} · {}{at}", s.album, s.name), colors)
+            });
             col = col.children(lines);
             if n > LISTED {
                 col = col.child(ui::sub(format!("and {} more", n - LISTED), colors));
@@ -209,11 +245,15 @@ impl ChairframeSettings {
             None => (self.address.read(cx).value().to_string(), self.key.read(cx).value().to_string()),
         };
         let settings = Settings { address: address.trim().into(), key: key.trim().into(), ..self.shown.clone() };
-        let off = settings.address.is_empty();
+        let (off, saved_as) = (settings.address.is_empty(), settings.server());
         self.status = "Saving…".into();
         self.saving = true;
         self.run(cx, move |app, _| save_settings(app, from, &settings), move |v, saved, cx| {
             v.saving = false;
+            if saved.is_ok() {
+                v.saved = saved_as;
+                v.read_leftovers(from, cx);
+            }
             match saved {
                 Err(e) => v.status = e,
                 Ok(()) if off => v.status = "Saved. Without an address nothing can be sent.".into(),
@@ -271,7 +311,7 @@ impl Render for ChairframeSettings {
         let field = |label: &'static str, id: &'static str, input: &Entity<InputState>| {
             div().flex().flex_col().gap(px(4.)).child(ui::label(label, colors)).child(div().id(id).w(px(360.)).child(Input::new(input)).test_support())
         };
-        let strays = self.render_strays(colors, cx);
+        let (elsewhere, strays) = (self.render_elsewhere(colors, cx), self.render_strays(colors, cx));
         ui::body()
             .id("chairframe-settings")
             .text_size(TEXT_BODY)
@@ -289,6 +329,7 @@ impl Render for ChairframeSettings {
                     .child(ui::clickable(ui::primary("chairframe-save", "Save", ready && !self.saving, colors), ready && !self.saving, cx.listener(|v, _, _, cx| v.save(cx))))
                     .child(div().id("chairframe-settings-status").child(ui::sub(self.status.clone(), colors)).test_support()),
             )
+            .children(elsewhere)
             .children(strays)
             .test_support()
     }

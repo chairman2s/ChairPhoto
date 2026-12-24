@@ -922,7 +922,7 @@ fn the_preferences_take_down_files_of_photos_that_are_gone(cx: &mut TestAppConte
     work(cx);
     assert!(rig.files().is_empty());
     view.read_with(cx, |v, _| {
-        assert!(v.strays.is_empty());
+        assert!(v.left.strays.is_empty());
         assert_eq!(v.strays_note.as_deref(), Some("Removed 2 files from the frames."));
     });
 }
@@ -947,4 +947,24 @@ fn the_form_keeps_the_album_chosen_last_and_no_old_result(cx: &mut TestAppContex
     work(cx);
     form.read_with(cx, |f, _| assert_eq!(f.album.as_deref(), Some("Home")));
     assert!(rig.house.lock().unwrap().albums.contains(&"Attic".to_string()));
+}
+
+#[gpui_kit::test]
+fn the_preferences_ask_whether_the_server_moved(cx: &mut TestAppContext) {
+    let rig = Rig::new("cf-moved", 1, cx);
+    send_both_shapes(&rig, cx);
+    let view = preferences(&rig, cx);
+    work(cx);
+    assert!(!rig.shows("chairframe-elsewhere", cx));
+    cx.update_window(rig.app.window(), |_, window, cx| {
+        view.update(cx, |v, cx| v.address.update(cx, |i, cx| i.set_value("http://moved:8090/", window, cx)))
+    })
+    .unwrap();
+    view.update(cx, |v, cx| v.save(cx));
+    work(cx);
+    rig.click("chairframe-moved-0", cx);
+    work(cx);
+    assert!(!rig.shows("chairframe-elsewhere", cx));
+    let panel = publish_tab(&rig, cx);
+    panel.read_with(cx, |p, _| assert_eq!(p.published.as_ref().unwrap().albums[0].elsewhere, None));
 }

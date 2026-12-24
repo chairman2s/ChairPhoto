@@ -82,16 +82,15 @@ ChairPhoto asks `GET /api/ui/info` (S4) and falls back on an older server. `feat
 
 ## Order of work
 
-1. Core client for the server (devices, albums, upload, list, delete, info), tested against a mock server.
-2. Crops per shape, and the render with JPEG metadata.
+1. Core client for the server (devices, albums, upload, list, delete, info), tested against a mock server. **Built.**
+2. Crops per shape, and the render with JPEG metadata. **Built** (`crates/core/src/chairframe/`: `crop`, `store`,
+   `render`, `naming`). The EO1 module already uses this crop maths and JPEG writer.
 3. The Publish target with the preview, shapes and crops.
 4. Records, "Published to", Remove.
 5. Remove the EO1 module.
 
 Found in the review of step 1, for the later steps:
 
-- **Names** (step 2): a title may hold a line break, `/` or another character the server refuses in a file name. Make the
-  name from it as the server tidies one (runs of spaces become one, NFC), since the client refuses the rest.
 - **Offers** (step 3): use `Device::screen`, not `size`. A frame whose reported screen contradicts the orientation set on
   the server plays no file of its own shape, so it is offered none; say so in the dialog.
 - **Sending** (step 3): one upload cannot be cancelled half-way, only between files.

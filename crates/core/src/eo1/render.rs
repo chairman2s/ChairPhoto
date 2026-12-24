@@ -14,10 +14,9 @@
 //! - XMP with the title and caption (`dc:title`, `dc:description`).
 
 use super::crop::{output_size, pixel_rect, CropRect, FRAME_HEIGHT};
-use exif::experimental::Writer as ExifWriter;
+use crate::chairframe::render;
 use exif::{Field, In, Tag, Value};
 use image::{DynamicImage, GenericImageView};
-use std::sync::OnceLock;
 
 /// What the EO1 file carries besides pixels.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -47,12 +46,6 @@ pub struct Eo1Jpeg {
     pub soft: bool,
 }
 
-/// The sRGB ICC profile every render embeds.
-pub fn srgb_icc() -> &'static [u8] {
-    static ICC: OnceLock<Vec<u8>> = OnceLock::new();
-    ICC.get_or_init(|| moxcms::ColorProfile::new_srgb().encode().unwrap_or_default())
-}
-
 /// Crop `frame` (the version, upright) to `crop`, scale and encode it (see the module docs).
 pub fn encode(frame: &DynamicImage, crop: CropRect, out: Eo1Output, meta: &Eo1Meta) -> Result<Eo1Jpeg, String> {
     let (fw, fh) = frame.dimensions();
@@ -68,34 +61,8 @@ pub fn encode(frame: &DynamicImage, crop: CropRect, out: Eo1Output, meta: &Eo1Me
         cropped.resize_exact(ow, oh, image::imageops::FilterType::Lanczos3)
     };
     let rgb = scaled.to_rgb8();
-    let (w16, h16) = (u16::try_from(ow).map_err(|_| "too wide")?, u16::try_from(oh).map_err(|_| "too tall")?);
-
-    let mut bytes = Vec::new();
-    let mut encoder = jpeg_encoder::Encoder::new(&mut bytes, out.quality.clamp(1, 100));
-    encoder.set_sampling_factor(jpeg_encoder::SamplingFactor::R_4_2_0);
-    encoder.add_exif_metadata(&exif_block(meta)?).map_err(|e| e.to_string())?;
-    encoder.add_app_segment(1, xmp_segment(meta)).map_err(|e| e.to_string())?;
-    let icc = srgb_icc();
-    if icc.is_empty() {
-        return Err("the sRGB profile could not be built".into());
-    }
-    encoder.add_icc_profile(icc).map_err(|e| e.to_string())?;
-    encoder.encode(rgb.as_raw(), w16, h16, jpeg_encoder::ColorType::Rgb).map_err(|e| e.to_string())?;
+    let bytes = render::jpeg(&rgb, out.quality, &exif_block(meta)?, &xmp_packet(meta))?;
     Ok(Eo1Jpeg { bytes, width: ow, height: oh, soft: oh < FRAME_HEIGHT })
-}
-
-/// EXIF's `YYYY:MM:DD HH:MM:SS` from the catalog's capture time, if it reads as one.
-fn exif_date(capture_time: Option<&str>) -> Option<String> {
-    let t = capture_time?.trim();
-    let b = t.as_bytes();
-    if b.len() < 19 || !t.is_char_boundary(19) {
-        return None;
-    }
-    let digits = |r: std::ops::Range<usize>| b[r].iter().all(u8::is_ascii_digit);
-    if !(digits(0..4) && digits(5..7) && digits(8..10) && digits(11..13) && digits(14..16) && digits(17..19)) {
-        return None;
-    }
-    Some(format!("{}:{}:{} {}", &t[0..4], &t[5..7], &t[8..10], &t[11..19]))
 }
 
 /// The TIFF block of the render's EXIF (see the module docs).
@@ -109,58 +76,17 @@ fn exif_block(meta: &Eo1Meta) -> Result<Vec<u8>, String> {
     if !caption.is_empty() {
         fields.push(Field { tag: Tag::ImageDescription, ifd_num: In::PRIMARY, value: ascii(caption) });
     }
-    if let Some(date) = exif_date(meta.capture_time.as_deref()) {
+    if let Some((date, time)) = render::exif_date(meta.capture_time.as_deref()) {
+        let date = format!("{date} {time}");
         fields.push(Field { tag: Tag::DateTimeOriginal, ifd_num: In::PRIMARY, value: ascii(&date) });
         fields.push(Field { tag: Tag::DateTime, ifd_num: In::PRIMARY, value: ascii(&date) });
     }
-    let mut writer = ExifWriter::new();
-    for f in &fields {
-        writer.push_field(f);
-    }
-    let mut buf = std::io::Cursor::new(Vec::new());
-    writer.write(&mut buf, false).map_err(|e| e.to_string())?;
-    Ok(buf.into_inner())
+    render::exif_bytes(&fields)
 }
 
-fn xml_escape(s: &str) -> String {
-    s.chars()
-        .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
-        .fold(String::new(), |mut out, c| {
-            match c {
-                '&' => out.push_str("&amp;"),
-                '<' => out.push_str("&lt;"),
-                '>' => out.push_str("&gt;"),
-                '"' => out.push_str("&quot;"),
-                c => out.push(c),
-            }
-            out
-        })
-}
-
-/// The APP1 XMP segment: the title and caption, when there are any.
-fn xmp_segment(meta: &Eo1Meta) -> Vec<u8> {
-    let alt = |name: &str, value: &str| {
-        let v = value.trim();
-        if v.is_empty() {
-            String::new()
-        } else {
-            format!("<dc:{name}><rdf:Alt><rdf:li xml:lang=\"x-default\">{}</rdf:li></rdf:Alt></dc:{name}>", xml_escape(v))
-        }
-    };
-    let packet = format!(
-        "<?xpacket begin=\"\u{feff}\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?>\
-         <x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\
-         <rdf:Description rdf:about=\"\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\">{}{}</rdf:Description>\
-         </rdf:RDF></x:xmpmeta><?xpacket end=\"w\"?>",
-        alt("title", &meta.title),
-        alt("description", &meta.caption),
-    );
-    let mut segment = b"http://ns.adobe.com/xap/1.0/\0".to_vec();
-    segment.extend_from_slice(packet.as_bytes());
-    // An APP segment holds at most 65533 bytes; titles and captions are far smaller, but a
-    // pathological caption must not fail the render.
-    segment.truncate(65533);
-    segment
+/// The XMP packet: the title and caption, when there are any.
+fn xmp_packet(meta: &Eo1Meta) -> String {
+    render::xmp_wrap(&(render::alternative("dc:title", &meta.title) + &render::alternative("dc:description", &meta.caption)))
 }
 
 #[cfg(test)]

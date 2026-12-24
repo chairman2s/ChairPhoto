@@ -85,11 +85,11 @@ slideshow = []
 # crate's encoder writes 4:4:4 only); `moxcms`, already in the tree as `image`'s colour
 # dependency, supplies the sRGB ICC profile; `reqwest` (already optional) makes the one network
 # call, the server's rescan POST, and only when the user set a server address. See docs/eo1.md.
-eo1 = ["dep:reqwest", "dep:jpeg-encoder", "dep:moxcms"]
+eo1 = ["chairframe", "dep:reqwest", "dep:jpeg-encoder", "dep:moxcms"]
 # Publishing to the house's photo frames through ChairFrame-Server's upload API. `reqwest`
 # (already optional) talks only to the address the user set. Replaces `eo1` when it is done.
-# See docs/plans/chairframe.md.
-chairframe = ["dep:reqwest"]
+# The EO1 module shares its JPEG writer, so `eo1` turns it on. See docs/plans/chairframe.md.
+chairframe = ["dep:reqwest", "dep:jpeg-encoder", "dep:moxcms", "dep:icu_normalizer", "dep:icu_properties"]
 # Full RAW decode via LibRaw (FFI): full-resolution edited export today, and the Develop
 # working image (docs/plans/raw-foundation). LibRaw is **vendored** — a pinned git submodule
 # at crates/core/vendor/LibRaw, compiled by build.rs with the `cc` crate and linked statically
@@ -218,6 +218,10 @@ kamadak-exif = "0.6.1"
 # Only compiled when the `eo1` feature is on (see [features]). Pure Rust, no dependencies of
 # its own: the EO1 render's JPEG encoder (4:2:0 chroma, ICC and APP1 segments).
 jpeg-encoder = { version = "0.7.1", optional = true }
+# Only compiled when the `chairframe` feature is on. Already in Cargo.lock through `url`'s
+# `idna`, so no new download: file names in the composed form (NFC) the server keeps them in, and without what does not print.
+icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"], optional = true }
+icu_properties = { version = "2", default-features = false, features = ["compiled_data"], optional = true }
 # Only compiled when the `eo1` feature is on. Already resolved in Cargo.lock at 0.8.1 as
 # `image`'s dependency, so no new download: the sRGB ICC profile the EO1 render embeds.
 moxcms = { version = "0.8", default-features = false, optional = true }

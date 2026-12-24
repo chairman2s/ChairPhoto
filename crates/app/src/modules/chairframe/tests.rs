@@ -657,7 +657,7 @@ fn a_second_save_waits_for_the_first(cx: &mut TestAppContext) {
 fn a_late_answer_does_not_fill_in_another_catalogs_preferences(cx: &mut TestAppContext) {
     let rig = Rig::new("cf-settings-late", 1, cx);
     let view = preferences(&rig, cx);
-    assert_eq!(step(cx), 1); // read, before the switch
+    assert_eq!(step(cx), 2); // read, before the switch: the settings and the files left behind
     work(cx);
     view.update(cx, |v, cx| v.save(cx));
     assert_eq!(cx.update(|cx| Runner::get(cx).run_pending()), 1); // done, and not landed
@@ -749,7 +749,7 @@ fn a_removal_without_the_server_says_why_and_keeps_the_record(cx: &mut TestAppCo
     work(cx);
     panel.read_with(cx, |p, _| {
         assert!(p.note.as_ref().unwrap().contains("does not answer"));
-        assert_eq!(p.published.as_ref().unwrap().albums[0].files(), 2);
+        assert_eq!(p.published.as_ref().unwrap().albums[0].ids.len(), 2);
     });
 }
 
@@ -759,7 +759,10 @@ fn a_shape_whose_frame_is_gone_is_marked(cx: &mut TestAppContext) {
     send_both_shapes(&rig, cx);
     rig.house.lock().unwrap().unplugged.push("Exibel".into());
     let panel = publish_tab(&rig, cx);
-    let line = panel.read_with(cx, |p, _| p.version_line(p.shown.unwrap(), &p.published.as_ref().unwrap().albums[0].versions[0]));
+    let line = panel.read_with(cx, |p, _| {
+        let a = &p.published.as_ref().unwrap().albums[0];
+        p.version_line(p.shown.unwrap(), a, &a.versions[0])
+    });
     assert!(line.starts_with("Original · 9:16, 16:10 (no frame of this shape now) · "), "{line}");
 }
 
@@ -822,4 +825,126 @@ fn the_inspector_leaves_its_publications_to_the_module(cx: &mut TestAppContext) 
     assert!(rig.shows("chairframe-published", cx));
     work(cx);
     assert!(rig.shows(&format!("chairframe-unmark-{id}"), cx));
+}
+
+/// A mark made, or a version renamed, while the tab is open.
+#[gpui_kit::test]
+fn the_list_follows_the_catalog(cx: &mut TestAppContext) {
+    let rig = Rig::new("cf-follow", 1, cx);
+    let panel = publish_tab(&rig, cx);
+    rig.app.state.catalog.lock().unwrap().as_ref().unwrap().record_publication(rig.ids[0], None, CHAIRFRAME_ID, None).unwrap();
+    rig.app.wired.model.update(cx, |m, cx| m.refresh(cx));
+    work(cx);
+    panel.read_with(cx, |p, _| assert_eq!(p.published.as_ref().unwrap().marks.len(), 1));
+    send_both_shapes(&rig, cx);
+    panel.read_with(cx, |p, _| assert_eq!(p.published.as_ref().unwrap().albums.len(), 1, "and a send"));
+}
+
+#[gpui_kit::test]
+fn nothing_is_asked_while_the_inspector_is_hidden(cx: &mut TestAppContext) {
+    let rig = Rig::new("cf-hidden", 1, cx);
+    send_both_shapes(&rig, cx);
+    rig.app.wired.shell.update(cx, |s, cx| s.hide_panel(crate::shell::state::Side::Right, cx));
+    rig.house.lock().unwrap().connected.clear();
+    let panel = publish_tab(&rig, cx);
+    panel.read_with(cx, |p, _| assert!(p.published.is_none()));
+    assert!(rig.house.lock().unwrap().connected.is_empty());
+    rig.app.wired.shell.update(cx, |s, cx| s.toggle_panel(crate::shell::state::Side::Right, cx));
+    work(cx);
+    panel.read_with(cx, |p, _| assert!(p.published.is_some()));
+    assert_eq!(rig.house.lock().unwrap().connected.len(), 1);
+    // Read again, the answer about the frames is still fresh.
+    rig.app.wired.model.update(cx, |m, cx| m.refresh(cx));
+    work(cx);
+    assert_eq!(rig.house.lock().unwrap().connected.len(), 1);
+}
+
+/// An answer about one photo that lands while another is shown.
+#[gpui_kit::test]
+fn a_photos_list_and_question_go_with_it(cx: &mut TestAppContext) {
+    let rig = Rig::new("cf-next-photo", 2, cx);
+    let show = |i: usize, cx: &mut TestAppContext| {
+        let id = rig.ids[i];
+        rig.app.wired.shell.update(cx, |s, cx| s.select_with(cx, |l| l.select(id, Default::default())));
+        cx.run_until_parked();
+    };
+    show(0, cx);
+    send_both_shapes(&rig, cx);
+    let panel = publish_tab(&rig, cx);
+    rig.click("chairframe-remove-0", cx);
+    // Read for the first, landing after the second is shown and read.
+    rig.app.wired.model.update(cx, |m, cx| m.refresh(cx));
+    cx.run_until_parked();
+    let first = cx.update(|cx| Runner::get(cx).hold_pending());
+    show(1, cx);
+    work(cx);
+    cx.update(|cx| Runner::get(cx).release(first));
+    work(cx);
+    panel.read_with(cx, |p, _| assert!(p.published.as_ref().unwrap().albums.is_empty() && p.asking.is_none()));
+}
+
+#[gpui_kit::test]
+fn files_sent_to_another_address_can_be_forgotten(cx: &mut TestAppContext) {
+    let rig = Rig::new("cf-elsewhere", 1, cx);
+    send_both_shapes(&rig, cx);
+    let kept = std::mem::take(&mut rig.house.lock().unwrap().files);
+    let from = catalog_identity(&rig.app.state).unwrap();
+    let settings = read_settings(&rig.app.state, from).unwrap();
+    save_settings(&rig.app.state, from, &Settings { address: "http://new:8090".into(), ..settings }).unwrap();
+    let panel = publish_tab(&rig, cx);
+    rig.click("chairframe-remove-0", cx);
+    rig.click("chairframe-remove-yes-0", cx);
+    work(cx);
+    panel.read_with(cx, |p, _| {
+        assert!(p.note.as_ref().unwrap().contains("another address"), "{:?}", p.note);
+        assert_eq!(p.published.as_ref().unwrap().albums.len(), 1);
+    });
+    rig.click("chairframe-remove-0", cx);
+    rig.click("chairframe-forget-0", cx);
+    work(cx);
+    panel.read_with(cx, |p, _| assert!(p.published.as_ref().unwrap().albums.is_empty()));
+    assert_eq!(kept.len(), 2);
+}
+
+#[gpui_kit::test]
+fn the_preferences_take_down_files_of_photos_that_are_gone(cx: &mut TestAppContext) {
+    let rig = Rig::new("cf-strays", 1, cx);
+    send_both_shapes(&rig, cx);
+    let view = preferences(&rig, cx);
+    work(cx);
+    assert!(!rig.shows("chairframe-strays", cx));
+    rig.app.state.catalog.lock().unwrap().as_ref().unwrap().remove_photo(rig.ids[0]).unwrap();
+    rig.app.wired.model.update(cx, |m, cx| m.refresh(cx));
+    work(cx);
+    rig.click("chairframe-strays-remove", cx);
+    assert_eq!(rig.files().len(), 2, "one press only asks");
+    rig.click("chairframe-strays-yes", cx);
+    work(cx);
+    assert!(rig.files().is_empty());
+    view.read_with(cx, |v, _| {
+        assert!(v.strays.is_empty());
+        assert_eq!(v.strays_note.as_deref(), Some("Removed 2 files from the frames."));
+    });
+}
+
+/// An album made while another one was chosen meanwhile, and what an earlier send did.
+#[gpui_kit::test]
+fn the_form_keeps_the_album_chosen_last_and_no_old_result(cx: &mut TestAppContext) {
+    let rig = Rig::new("cf-late-album", 1, cx);
+    send_both_shapes(&rig, cx);
+    rig.sender.read_with(cx, |s, _| assert!(s.last.is_some()));
+    let form = rig.form(cx);
+    rig.sender.read_with(cx, |s, _| assert!(s.last.is_none()));
+    rig.click("chairframe-new-album", cx);
+    cx.update_window(rig.app.window(), |_, window, cx| {
+        form.update(cx, |f, cx| f.new_album.update(cx, |i, cx| i.set_value("Attic", window, cx)))
+    })
+    .unwrap();
+    form.update(cx, |f, cx| {
+        f.create_album(cx);
+        f.pick_album("Home".into(), cx);
+    });
+    work(cx);
+    form.read_with(cx, |f, _| assert_eq!(f.album.as_deref(), Some("Home")));
+    assert!(rig.house.lock().unwrap().albums.contains(&"Attic".to_string()));
 }

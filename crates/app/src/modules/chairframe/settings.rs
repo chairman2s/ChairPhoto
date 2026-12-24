@@ -5,14 +5,19 @@
 //! The tab outlives a catalog switch, so it follows the open catalog, as the OAuth sections
 //! do (`publishing::oauth`): a switch empties it and drops every answer in flight, the next
 //! catalog read fills it again, and Save refuses until the fields show that catalog's values.
+//!
+//! Photos that were removed from the catalog have no inspector to be taken off the frames in:
+//! their files are listed here, with Remove.
 
 use super::super::ModuleHost;
+use super::published::line_of_removal;
 use crate::model::AppModelEvent;
 use crate::modules::publishing::oauth::NOT_LOADED;
 use crate::shell::style::{Colors, TEXT_BODY};
 use crate::storage::{ui, Runner};
-use chairphoto_core::app::chairframe::{look, read_settings, save_settings, Connect, House, Settings, LONG_EDGES};
+use chairphoto_core::app::chairframe::{forget, look, read_settings, remove, save_settings, strays, Connect, House, Settings, LONG_EDGES};
 use chairphoto_core::app::{AppState, CatalogIdentity, CoreEvent};
+use chairphoto_core::chairframe::store::Sent;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::Disableable as _;
 use gpui_kit::prelude::*;
@@ -34,6 +39,13 @@ pub struct ChairframeSettings {
     /// A Save is being written: the next one waits, so that the last one is what is kept.
     saving: bool,
     pub status: String,
+    /// The files on the frames whose photo is no longer in the catalog.
+    pub strays: Vec<Sent>,
+    /// Their Remove was pressed once.
+    asking: bool,
+    removing: bool,
+    /// What the last Remove did.
+    pub strays_note: Option<String>,
     _events: Subscription,
 }
 
@@ -48,6 +60,9 @@ impl ChairframeSettings {
                 if let Some(open) = open.filter(|&o| Some(o) != this.loaded) {
                     this.clear(cx);
                     this.load(open, cx);
+                } else if let Some(open) = open {
+                    // A photo may have been removed.
+                    this.read_strays(open, cx);
                 }
             }
             _ => {}
@@ -63,6 +78,10 @@ impl ChairframeSettings {
             generation: 0,
             saving: false,
             status: String::new(),
+            strays: Vec::new(),
+            asking: false,
+            removing: false,
+            strays_note: None,
             _events,
         };
         if let Some(open) = host.settings().catalog() {
@@ -78,6 +97,8 @@ impl ChairframeSettings {
         self.shown = Settings::default();
         self.fill = Some(Default::default());
         self.status.clear();
+        self.strays.clear();
+        (self.asking, self.removing, self.strays_note) = (false, false, None);
         cx.notify();
     }
 
@@ -112,6 +133,65 @@ impl ChairframeSettings {
             }
             Err(e) => v.status = e,
         });
+        self.read_strays(from, cx);
+    }
+
+    fn read_strays(&mut self, from: CatalogIdentity, cx: &mut Context<Self>) {
+        self.run(cx, move |app, _| strays(app, from), |v, result, _| match result {
+            Ok(files) if files == v.strays => {}
+            Ok(files) => (v.strays, v.asking) = (files, false),
+            Err(e) => v.strays_note = Some(e),
+        });
+    }
+
+    /// Delete the listed files on the server, or only `forget` them.
+    fn clear_strays(&mut self, only_forget: bool, cx: &mut Context<Self>) {
+        let Some(from) = self.loaded.filter(|_| !self.removing) else { return };
+        let files: Vec<i64> = self.strays.iter().map(|s| s.id).collect();
+        (self.removing, self.asking, self.strays_note) = (true, false, None);
+        let work = move |app: &AppState, connect: &Connect| match only_forget {
+            true => forget(app, from, &files).map(|()| "Forgot them. Nothing was deleted.".to_string()),
+            false => remove(app, from, connect, &files).map(|r| line_of_removal("the frames", &r)),
+        };
+        self.run(cx, work, move |v, result, cx| {
+            v.removing = false;
+            v.strays_note = Some(result.unwrap_or_else(|e| e));
+            v.read_strays(from, cx);
+        });
+    }
+
+    fn render_strays(&self, colors: Colors, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        if self.strays.is_empty() && self.strays_note.is_none() {
+            return None;
+        }
+        const LISTED: usize = 8;
+        let n = self.strays.len();
+        let mut col = div().id("chairframe-strays").flex().flex_col().gap(px(4.)).child(ui::label("Photos no longer in this catalog", colors));
+        if n > 0 {
+            let on = !self.removing;
+            col = col.child(ui::sub(format!("{} of theirs may still be on the frames:", ui::plural(n, "file", "files")), colors));
+            let lines = self.strays.iter().take(LISTED).map(|s| ui::sub(format!("{} · {}", s.album, s.name), colors));
+            col = col.children(lines);
+            if n > LISTED {
+                col = col.child(ui::sub(format!("and {} more", n - LISTED), colors));
+            }
+            let chip = |id: &'static str, label: &'static str| ui::chip(id, label, on, colors);
+            col = col.child(if self.asking {
+                ui::row()
+                    .child(ui::clickable(chip("chairframe-strays-yes", "Remove from the frames"), on, cx.listener(|v, _, _, cx| v.clear_strays(false, cx))))
+                    .child(ui::clickable(chip("chairframe-strays-forget", "Only forget them"), on, cx.listener(|v, _, _, cx| v.clear_strays(true, cx))))
+                    .child(ui::clickable(chip("chairframe-strays-no", "Keep"), on, cx.listener(|v, _, _, cx| {
+                        v.asking = false;
+                        cx.notify();
+                    })))
+            } else {
+                ui::row().child(ui::clickable(chip("chairframe-strays-remove", "Remove…"), on, cx.listener(|v, _, _, cx| {
+                    v.asking = true;
+                    cx.notify();
+                })))
+            });
+        }
+        Some(col.children(self.strays_note.clone().map(|note| ui::sub(note, colors))).test_support())
     }
 
     /// Save, then ask the server what it has.
@@ -191,6 +271,7 @@ impl Render for ChairframeSettings {
         let field = |label: &'static str, id: &'static str, input: &Entity<InputState>| {
             div().flex().flex_col().gap(px(4.)).child(ui::label(label, colors)).child(div().id(id).w(px(360.)).child(Input::new(input)).test_support())
         };
+        let strays = self.render_strays(colors, cx);
         ui::body()
             .id("chairframe-settings")
             .text_size(TEXT_BODY)
@@ -208,6 +289,7 @@ impl Render for ChairframeSettings {
                     .child(ui::clickable(ui::primary("chairframe-save", "Save", ready && !self.saving, colors), ready && !self.saving, cx.listener(|v, _, _, cx| v.save(cx))))
                     .child(div().id("chairframe-settings-status").child(ui::sub(self.status.clone(), colors)).test_support()),
             )
+            .children(strays)
             .test_support()
     }
 }

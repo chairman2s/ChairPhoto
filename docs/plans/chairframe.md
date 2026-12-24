@@ -41,7 +41,8 @@ with the shapes ticked last time.
   - Before a replace or a delete, ChairPhoto compares the server's `sha256` with the one it sent. A file that changed
     or went is left alone, and the user is told.
   - No rescan call: the server takes an upload at once.
-- **Records**: every file in `chairframe__sent` (album, name, version, shape), and one `publications` row per photo and
+- **Records**: every file in `chairframe__sent` (server address, album, name, version, shape), written before the upload
+  starts, and one `publications` row per photo and
   version with platform `chairframe` (`docs/publications.md`), there while any of its files is in any album. "Published to" groups them by album, for example "ChairFrame · Cabin · 9:16, 3:4 · 21 Dec",
   and the filter facet is `published:chairframe`.
   - "Remove from Cabin" deletes that album's files on the server and their records.
@@ -94,7 +95,8 @@ ChairPhoto asks `GET /api/ui/info` (S4) and falls back on an older server. `feat
    (`chairframe__sent`), since re-sending needs that. Crops drawn in the form are kept when Send is pressed.
 4. Records, "Published to", Remove. **Built** (`published` and `remove` in `crates/core/src/app/chairframe.rs`,
    `crates/app/src/modules/chairframe/published.rs`). A file changed on the server stays there on Remove, and ChairPhoto
-   stops counting it as its own.
+   stops counting it as its own. A file sent to another address stays recorded until it is removed there or forgotten.
+   Files of photos that left the catalog are listed in Preferences → ChairFrame, with Remove.
 5. Remove the EO1 module.
 
 Found in the review of step 1, for the later steps:
@@ -106,7 +108,6 @@ Found in the review of step 1, for the later steps:
 - **Sending** (step 3): one upload cannot be cancelled half-way, only between files.
 - **Records** (step 4): after an upload that timed out, look in `Client::photos` before calling it unsent. A `waiting`
   file lists no frames there, which does not mean that it plays nowhere.
-- **Records** (step 4): a `chairframe__sent` row with an empty `sha256` is a file that is not known to have arrived;
-  do not list it as published. Say in the form when another version of the photo is already in the album.
+- **Records** (step 4): a file that is not known to have arrived has no publication, and is listed as "may have arrived".
 
 Each step is a branch through the full suite and a separate review (AGENTS.md "Build and test").

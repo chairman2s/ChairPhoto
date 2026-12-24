@@ -2,21 +2,27 @@
 //! photo shown is in, with each version's shapes and when it was sent, and "Remove", which
 //! deletes that album's files on the server after a second press.
 //!
-//! What it lists is ChairPhoto's own record, read while the tab is open. The server is asked
+//! Files sent to another address than the one in Preferences say so. When this server does not
+//! have them Remove leaves them recorded, since they may still play there; Forget drops them.
+//!
+//! What it lists is ChairPhoto's own record, read while the tab shows and again when the
+//! catalog is read anew (a mark, a version renamed or deleted). The server is asked
 //! only for its frames, to say which shapes no frame has any more: once a photo that was sent
 //! is shown, and again when that answer is [`FRAMES_AGE`] old. Without an answer nothing is
 //! marked.
 //!
 //! Everything is bound to the catalog the photo was read from; a row's Remove captures that
-//! catalog, photo and album when it is drawn.
+//! catalog, photo and files when it is drawn.
 
 use super::Sender;
 use crate::inspector::publication_date;
 use crate::modules::dialog::DialogHost;
-use crate::shell::state::InspectorTab;
+use crate::model::AppModelEvent;
+use crate::shell::state::{InspectorTab, Side, Surface};
 use crate::shell::style::{Colors, TEXT_BODY};
 use crate::storage::{ui, Runner};
-use chairphoto_core::app::chairframe::{frames, published, remove, Connect, InAlbum, InVersion, Published, Removed};
+use chairphoto_core::app::chairframe::{forget, frames, published, remove, Arrival, Connect, InAlbum, InVersion, Published, Removed};
+use chairphoto_core::chairframe::shape::Cut;
 use chairphoto_core::app::{with_catalog_as, AppState, CatalogIdentity};
 use chairphoto_model::chairframe::{cuts_line, removed_line, Frame};
 use gpui_kit::prelude::*;
@@ -28,6 +34,20 @@ const FRAMES_AGE: Duration = Duration::from_secs(600);
 /// A photo, in the catalog its id was read from.
 type Shown = (CatalogIdentity, i64);
 
+/// What the house has, by the catalog and the address that were asked, and when.
+struct House {
+    from: CatalogIdentity,
+    server: String,
+    asked: Instant,
+    /// `None` until it has answered.
+    frames: Option<Vec<Frame>>,
+}
+
+/// What a removal did, in words. `place`: what the files were removed from.
+pub fn line_of_removal(place: &str, r: &Removed) -> String {
+    removed_line(place, r.files, r.gone, &r.left, r.elsewhere, r.stopped.as_deref())
+}
+
 pub struct PublishedPanel {
     host: DialogHost,
     connect: Connect,
@@ -38,11 +58,10 @@ pub struct PublishedPanel {
     pub note: Option<String>,
     /// Bumped by every read: an older answer is dropped.
     attempt: u64,
-    /// The album whose Remove was pressed once.
-    pub asking: Option<String>,
+    /// The files whose Remove was pressed once.
+    pub asking: Option<Vec<i64>>,
     pub removing: bool,
-    /// The house's frames, by the catalog whose server has them, and when it was asked.
-    frames: Option<(CatalogIdentity, Instant, Option<Vec<Frame>>)>,
+    house: Option<House>,
     ended: u64,
     _subscriptions: Vec<Subscription>,
 }
@@ -51,6 +70,11 @@ impl PublishedPanel {
     pub fn new(host: DialogHost, connect: Connect, sender: Entity<Sender>, cx: &mut Context<Self>) -> Self {
         let _subscriptions = vec![
             cx.observe(&host.shell, |this: &mut Self, _, cx| this.sync(cx)),
+            cx.subscribe(&host.model, |this: &mut Self, _, event: &AppModelEvent, cx| {
+                if matches!(event, AppModelEvent::CatalogRead) && this.shown.is_some() {
+                    this.read(cx);
+                }
+            }),
             cx.observe(&sender, |this: &mut Self, sender, cx| {
                 let ended = sender.read(cx).ended;
                 if std::mem::replace(&mut this.ended, ended) != ended {
@@ -70,7 +94,7 @@ impl PublishedPanel {
             attempt: 0,
             asking: None,
             removing: false,
-            frames: None,
+            house: None,
             ended,
             _subscriptions,
         };
@@ -81,7 +105,7 @@ impl PublishedPanel {
     /// Follow the photo the inspector shows, while its publish tab is open.
     fn sync(&mut self, cx: &mut Context<Self>) {
         let shell = self.host.shell.read(cx);
-        let open = shell.inspector_tab == InspectorTab::Publish;
+        let open = shell.inspector_tab == InspectorTab::Publish && shell.panel_visible(Side::Right) && shell.surface != Surface::Develop;
         let shown = shell.rows_from().zip(shell.loupe_target().map(|p| p.id)).filter(|_| open);
         if shown != self.shown {
             self.shown = shown;
@@ -121,49 +145,55 @@ impl PublishedPanel {
             }
             match result {
                 Ok(p) => {
-                    let sent = !p.albums.is_empty();
-                    panel.published = Some(p);
-                    if sent {
-                        panel.ask_for_frames(from, cx);
+                    if !p.albums.is_empty() {
+                        panel.ask_for_frames(from, &p.server, cx);
                     }
+                    panel.published = Some(p);
                 }
                 Err(e) => panel.note = Some(e),
             }
         });
     }
 
-    fn ask_for_frames(&mut self, from: CatalogIdentity, cx: &mut Context<Self>) {
-        if self.frames.as_ref().is_some_and(|(of, at, _)| *of == from && at.elapsed() < FRAMES_AGE) {
+    fn ask_for_frames(&mut self, from: CatalogIdentity, server: &str, cx: &mut Context<Self>) {
+        let before = self.house.take().filter(|h| h.from == from && h.server == server);
+        if before.as_ref().is_some_and(|h| h.asked.elapsed() < FRAMES_AGE) {
+            self.house = before;
             return;
         }
-        let before = self.frames.take().filter(|(of, ..)| *of == from).and_then(|(.., f)| f);
         let asked = Instant::now();
-        self.frames = Some((from, asked, before));
+        self.house = Some(House { from, server: server.into(), asked, frames: before.and_then(|h| h.frames) });
         self.run(cx, move |app, connect| frames(app, from, connect), move |panel, result, _| {
-            if let (Ok(devices), Some((of, at, seen))) = (result, panel.frames.as_mut()) {
-                if (*of, *at) == (from, asked) {
-                    *seen = Some(devices.into_iter().map(|d| Frame { name: d.name, size: d.size, portrait: d.portrait }).collect());
-                }
+            if let (Ok(devices), Some(house)) = (result, panel.house.as_mut().filter(|h| h.asked == asked)) {
+                house.frames = Some(devices.into_iter().map(|d| Frame { name: d.name, size: d.size, portrait: d.portrait }).collect());
             }
         });
     }
 
-    /// Delete the photo's files in `album`. `of`: the photo whose row was pressed.
-    pub fn remove(&mut self, of: Shown, album: String, cx: &mut Context<Self>) {
+    /// Delete these files, which were sent of the photo `of` to `album`.
+    pub fn remove(&mut self, of: Shown, album: String, files: Vec<i64>, cx: &mut Context<Self>) {
+        self.act(of, cx, move |app, connect| Ok(line_of_removal(&album, &remove(app, of.0, connect, &files)?)));
+    }
+
+    /// Drop the records of these files and leave the files where they are.
+    fn forget(&mut self, of: Shown, album: String, files: Vec<i64>, cx: &mut Context<Self>) {
+        self.act(of, cx, move |app, _| {
+            forget(app, of.0, &files)?;
+            Ok(format!("Forgot the files in {album}. Nothing was deleted."))
+        });
+    }
+
+    fn act(&mut self, of: Shown, cx: &mut Context<Self>, work: impl FnOnce(&AppState, &Connect) -> Result<String, String> + Send + 'static) {
         if self.removing {
             return;
         }
         (self.removing, self.asking, self.note) = (true, None, None);
-        let (from, id) = of;
-        self.run(cx, move |app, connect| remove(app, from, connect, id, &album), move |panel, result, cx| {
+        self.run(cx, work, move |panel, result, cx| {
             panel.removing = false;
-            let line = match &result {
-                Ok(Removed { album, files, gone, left, stopped }) => removed_line(album, *files, *gone, left, stopped.as_deref()),
-                Err(e) => e.clone(),
-            };
             if result.is_ok() {
                 panel.host.model.update(cx, |m, cx| m.refresh(cx));
             }
+            let line = result.unwrap_or_else(|e| e);
             panel.host.status(format!("ChairFrame: {line}"), cx);
             if panel.shown == Some(of) {
                 panel.note = Some(line);
@@ -185,36 +215,56 @@ impl PublishedPanel {
         });
     }
 
-    pub(super) fn version_line(&self, of: Shown, v: &InVersion) -> String {
-        let seen = self.frames.as_ref().filter(|(from, ..)| *from == of.0).and_then(|(.., f)| f.as_deref());
+    pub(super) fn version_line(&self, of: Shown, a: &InAlbum, v: &InVersion) -> String {
+        // The frames of the address in Preferences say nothing about another one's.
+        let house = self.house.as_ref().filter(|h| h.from == of.0 && a.elsewhere.is_none());
+        let files: Vec<(Cut, Option<&str>)> = v
+            .files
+            .iter()
+            .map(|&(cut, arrival)| {
+                let note = match arrival {
+                    Arrival::Shown => None,
+                    Arrival::Unsure => Some("may have arrived"),
+                    Arrival::Rejected => Some("the server cannot show it"),
+                };
+                (cut, note)
+            })
+            .collect();
         let name = v.name.as_deref().unwrap_or("Original");
-        format!("{name} · {} · {}", cuts_line(&v.cuts, seen), publication_date(v.sent_at))
+        format!("{name} · {} · {}", cuts_line(&files, house.and_then(|h| h.frames.as_deref())), publication_date(v.sent_at))
     }
 
     fn album(&self, i: usize, of: Shown, a: &InAlbum, busy: bool, colors: Colors, cx: &mut Context<Self>) -> AnyElement {
-        let asked = self.asking.as_ref() == Some(&a.album);
+        let asked = self.asking.as_ref() == Some(&a.ids);
         let chip = |name: &str, label: String, on: bool| ui::chip(SharedString::from(format!("chairframe-{name}-{i}")), label, on, colors);
         let mut head = ui::row().child(div().flex_1().min_w_0().text_size(TEXT_BODY).text_color(colors.txt).child(a.album.clone()));
         if asked {
-            let album = a.album.clone();
-            head = head
-                .child(ui::clickable(
-                    chip("remove-yes", format!("Remove {}", ui::plural(a.files(), "file", "files")), !busy),
+            let (album, ids) = (a.album.clone(), a.ids.clone());
+            head = head.child(ui::clickable(
+                chip("remove-yes", format!("Remove {}", ui::plural(ids.len(), "file", "files")), !busy),
+                !busy,
+                cx.listener(move |p, _, _, cx| p.remove(of, album.clone(), ids.clone(), cx)),
+            ));
+            if a.elsewhere.is_some() {
+                let (album, ids) = (a.album.clone(), a.ids.clone());
+                head = head.child(ui::clickable(
+                    chip("forget", "Forget".into(), !busy),
                     !busy,
-                    cx.listener(move |p, _, _, cx| p.remove(of, album.clone(), cx)),
-                ))
-                .child(ui::clickable(chip("remove-no", "Keep".into(), true), true, cx.listener(|p, _, _, cx| {
-                    p.asking = None;
-                    cx.notify();
-                })));
+                    cx.listener(move |p, _, _, cx| p.forget(of, album.clone(), ids.clone(), cx)),
+                ));
+            }
+            head = head.child(ui::clickable(chip("remove-no", "Keep".into(), true), true, cx.listener(|p, _, _, cx| {
+                p.asking = None;
+                cx.notify();
+            })));
         } else {
-            let album = a.album.clone();
+            let ids = a.ids.clone();
             head = head.child(ui::clickable(chip("remove", "Remove…".into(), !busy), !busy, cx.listener(move |p, _, _, cx| {
-                p.asking = Some(album.clone());
+                p.asking = Some(ids.clone());
                 cx.notify();
             })));
         }
-        let lines = a.versions.iter().map(|v| ui::sub(self.version_line(of, v), colors));
+        let lines = a.versions.iter().map(|v| ui::sub(self.version_line(of, a, v), colors));
         div()
             .id(SharedString::from(format!("chairframe-album-{i}")))
             .flex()
@@ -222,6 +272,7 @@ impl PublishedPanel {
             .gap(px(2.))
             .py(px(4.))
             .child(head)
+            .children(a.elsewhere.as_ref().map(|server| ui::sub(format!("Sent to {server}"), colors)))
             .children(lines)
             .test_support()
             .into_any_element()
@@ -234,7 +285,7 @@ impl Render for PublishedPanel {
         let mut body = div().id("chairframe-published").flex().flex_col().gap(px(2.));
         let busy = self.removing || self.sender.read(cx).busy();
         if let (Some(of), Some(p)) = (self.shown, self.published.clone()) {
-            if p == Published::default() {
+            if p.albums.is_empty() && p.marks.is_empty() {
                 body = body.child(ui::sub("Not in any album", colors));
             }
             for (i, a) in p.albums.iter().enumerate() {

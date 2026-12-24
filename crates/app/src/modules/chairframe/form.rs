@@ -21,7 +21,7 @@ use crate::modules::dialog::{self, DialogHost, NO_ROWS};
 use crate::modules::publishing::{PublishSubject, VersionPicker};
 use crate::shell::style::{Colors, TEXT_BODY};
 use crate::storage::{ui, Runner};
-use chairphoto_core::app::chairframe::{create_album, look, open, photos_in, picture, standing, House, OpenPhoto, Opening, SendPhoto, Standing};
+use chairphoto_core::app::chairframe::{create_album, look, open, photos_in, picture, find, standing, House, OpenPhoto, Opening, SendPhoto, Standing};
 use chairphoto_core::app::CatalogIdentity;
 use chairphoto_core::catalog::PhotoVersion;
 use chairphoto_core::chairframe::client::Photo;
@@ -101,17 +101,16 @@ impl Entry {
     }
 
     /// How this version's file for `cut` stands in the album; `None` = none was sent there.
-    fn standing(&self, cut: Cut, album: &str, there: &[Photo]) -> Option<Standing> {
-        let sent = self.sent.iter().find(|s| s.album == album && s.cut == cut && s.is_of(self.version))?;
-        standing(sent, there)
+    fn standing(&self, cut: Cut, server: &str, album: &str, there: &[Photo]) -> Option<Standing> {
+        find(&self.sent, server, album, self.version, cut, there).map(|(_, now)| now)
     }
 
     /// The names of its other versions that are in the album.
-    pub fn others_there(&self, album: &str, there: &[Photo]) -> Vec<String> {
+    pub fn others_there(&self, server: &str, album: &str, there: &[Photo]) -> Vec<String> {
         let mut names = Vec::new();
         for s in self.sent.iter().filter(|s| s.album == album && !s.is_of(self.version)) {
             let name = s.version_name.clone().unwrap_or_else(|| "Original".into());
-            if standing(s, there) == Some(Standing::There) && !names.contains(&name) {
+            if standing(s, server, there) == Some(Standing::There) && !names.contains(&name) {
                 names.push(name);
             }
         }
@@ -161,6 +160,8 @@ pub struct SendForm {
     last_cuts: Vec<Cut>,
     last_album: Option<String>,
     long_edge: u32,
+    /// The server's address, as the sent files are recorded with it.
+    address: String,
     server: Option<Seen>,
     asking: bool,
     /// The files that can be made: one per shape of the frames, and the whole photo.
@@ -241,6 +242,7 @@ impl SendForm {
             last_cuts: Vec::new(),
             last_album: None,
             long_edge: 0,
+            address: String::new(),
             server: None,
             asking: false,
             cuts: vec![None],
@@ -305,6 +307,7 @@ impl SendForm {
             (Err(e), _) => form.error = Some(e),
             (Ok(opening), Some(subject)) => form.start(opening, subject, cx),
             (Ok(opening), None) => {
+                form.address = opening.server;
                 for p in opening.photos {
                     if let Some(entry) = form.photos.iter_mut().find(|e| e.id == p.id) {
                         entry.again.clear();
@@ -324,6 +327,7 @@ impl SendForm {
             active.version = subject.active_version;
         }
         (self.last_cuts, self.last_album, self.long_edge) = (opening.last_cuts, opening.last_album, opening.long_edge);
+        self.address = opening.server;
         self.opened = true;
         self.fill_title = true;
         self.settle(cx);
@@ -397,7 +401,7 @@ impl SendForm {
             let (mut kept, mut lost) = (Vec::new(), Vec::new());
             if self.there.is_some() {
                 for &cut in &self.cuts {
-                    match p.standing(cut, album, there) {
+                    match p.standing(cut, &self.address, album, there) {
                         Some(Standing::There) => kept.push(cut),
                         Some(_) => lost.push(cut),
                         None => {}
@@ -493,7 +497,7 @@ impl SendForm {
         if let (Some(album), Some(there)) = (&self.album, &self.there) {
             let file = (album.clone(), p.version, cut);
             p.again.retain(|f| *f != file);
-            if on && p.standing(cut, album, there) == Some(Standing::Gone) {
+            if on && p.standing(cut, &self.address, album, there) == Some(Standing::Gone) {
                 p.again.push(file);
             }
         }
@@ -781,7 +785,7 @@ impl SendForm {
                 }
             }
             if let (Some(album), Some(there)) = (&self.album, &self.there) {
-                match p.standing(cut, album, there) {
+                match p.standing(cut, &self.address, album, there) {
                     Some(Standing::There) => notes.push("In the album; sending replaces it".into()),
                     Some(Standing::Changed) => notes.push("Changed on the server since; sending leaves it alone".into()),
                     Some(Standing::Gone) => notes.push("Was deleted on the server".into()),
@@ -813,7 +817,7 @@ impl SendForm {
             );
         }
         if let (Some(album), Some(there)) = (&self.album, &self.there) {
-            let others = p.others_there(album, there);
+            let others = p.others_there(&self.address, album, there);
             if !others.is_empty() {
                 let text = format!("Another version is in {album} already: {}. The frames may show both.", others.join(", "));
                 col = col.child(div().id("chairframe-other-version").child(ui::sub(text, colors)).test_support());

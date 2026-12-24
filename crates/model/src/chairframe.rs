@@ -139,17 +139,22 @@ pub fn outcome_line(album: &str, photos: usize, files: usize, problems: &[String
 }
 
 /// What a removal did, for the status line. `gone`: files that were deleted on the server
-/// already; `left`: the names of files changed there, which stay.
-pub fn removed_line(album: &str, files: usize, gone: usize, left: &[String], stopped: Option<&str>) -> String {
+/// already; `left`: the names of files changed there, which stay; `elsewhere`: files sent to
+/// another address, which this server does not have.
+pub fn removed_line(album: &str, files: usize, gone: usize, left: &[String], elsewhere: usize, stopped: Option<&str>) -> String {
     let mut line = match (files, gone) {
         (0, 0) => format!("Nothing was removed from {album}."),
-        (0, _) => format!("It was already gone from {album}."),
+        (0, _) => format!("Already gone from {album}."),
         _ => format!("Removed {} from {album}.", count(files, "file", "files")),
     };
     match left {
         [] => {}
         [one] => line += &format!(" \"{one}\" was changed on the server, so it stays there."),
         more => line += &format!(" {} were changed on the server, so they stay there.", count(more.len(), "file", "files")),
+    }
+    if elsewhere > 0 {
+        let files = count(elsewhere, "file was", "files were");
+        line += &format!(" {files} sent to another address, and this server does not have them. Set that address to remove them, or forget them.");
     }
     if let Some(why) = stopped {
         line += &format!(" Stopped: {why}");
@@ -158,14 +163,18 @@ pub fn removed_line(album: &str, files: usize, gone: usize, left: &[String], sto
 }
 
 /// The shapes of a version's files, for example "9:16, 3:4 (no frame of this shape now)".
-/// Without `frames` (the server has not answered) no shape is marked.
-pub fn cuts_line(cuts: &[Cut], frames: Option<&[Frame]>) -> String {
+/// Without `frames` (the server has not answered) no shape is marked. A file can have
+/// something else to say, which goes before that.
+pub fn cuts_line(files: &[(Cut, Option<&str>)], frames: Option<&[Frame]>) -> String {
     let unused = |c: Cut| c.is_some() && frames.is_some_and(|f| plays_on(c, None, f).is_empty());
-    let mut cuts = cuts.to_vec();
+    let mut files = files.to_vec();
     // The whole photo last, as in the form.
-    cuts.sort_by_key(|c| c.map_or((1, 0), |s| (0, (s.aspect() * 1000.0) as i64)));
-    let text = |c: Cut| format!("{}{}", cut_label(c), if unused(c) { " (no frame of this shape now)" } else { "" });
-    cuts.into_iter().map(text).collect::<Vec<_>>().join(", ")
+    files.sort_by_key(|(c, _)| c.map_or((1, 0), |s| (0, (s.aspect() * 1000.0) as i64)));
+    let text = |(c, note): (Cut, Option<&str>)| match note.or(unused(c).then_some("no frame of this shape now")) {
+        Some(note) => format!("{} ({note})", cut_label(c)),
+        None => cut_label(c),
+    };
+    files.into_iter().map(text).collect::<Vec<_>>().join(", ")
 }
 
 /// "ChairFrame: sending 3 of 12…"
@@ -201,21 +210,22 @@ mod tests {
 
     #[test]
     fn a_shape_no_frame_has_any_more_is_marked() {
-        let cuts = [None, cut("3x4"), cut("1x2"), cut("9x16")];
+        let cuts = [(None, None), (cut("3x4"), None), (cut("1x2"), None), (cut("9x16"), None)];
         assert_eq!(cuts_line(&cuts, None), "1:2, 9:16, 3:4, Whole photo");
         assert_eq!(cuts_line(&cuts, Some(&house())), "1:2 (no frame of this shape now), 9:16, 3:4, Whole photo");
+        assert_eq!(cuts_line(&[(cut("1x2"), Some("may have arrived"))], Some(&house())), "1:2 (may have arrived)");
     }
 
     #[test]
     fn a_removal_says_what_it_did() {
         let left = ["a.jpg".to_string(), "b.jpg".to_string()];
-        assert_eq!(removed_line("Cabin", 2, 1, &[], None), "Removed 2 files from Cabin.");
-        assert_eq!(removed_line("Cabin", 0, 1, &[], None), "It was already gone from Cabin.");
+        assert_eq!(removed_line("Cabin", 2, 1, &[], 0, None), "Removed 2 files from Cabin.");
+        assert_eq!(removed_line("Cabin", 0, 1, &[], 0, None), "Already gone from Cabin.");
         assert_eq!(
-            removed_line("Cabin", 1, 0, &left[..1], Some("No answer")),
+            removed_line("Cabin", 1, 0, &left[..1], 0, Some("No answer")),
             "Removed 1 file from Cabin. \"a.jpg\" was changed on the server, so it stays there. Stopped: No answer"
         );
-        assert_eq!(removed_line("Cabin", 0, 0, &left, None), "Nothing was removed from Cabin. 2 files were changed on the server, so they stay there.");
+        assert_eq!(removed_line("Cabin", 0, 0, &left, 0, None), "Nothing was removed from Cabin. 2 files were changed on the server, so they stay there.");
     }
 
     #[test]

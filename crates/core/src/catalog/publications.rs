@@ -98,6 +98,44 @@ impl Catalog {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
+    /// [`record_publication`](Self::record_publication) for a version that may have been
+    /// deleted since it was published, of which only `version_name` is left, and with the date
+    /// it was published.
+    pub fn record_publication_at(
+        &self,
+        photo_id: i64,
+        version_id: Option<i64>,
+        version_name: Option<&str>,
+        platform: &str,
+        published_at: i64,
+    ) -> Result<i64> {
+        let id = if version_id.is_some() || version_name.is_none() {
+            self.record_publication(photo_id, version_id, platform, None)?
+        } else {
+            let known: Option<i64> = self
+                .conn
+                .query_row(
+                    "SELECT id FROM publications
+                     WHERE photo_id = ?1 AND platform = ?2 AND version_id IS NULL AND version_name = ?3",
+                    params![photo_id, platform, version_name],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            match known {
+                Some(id) => id,
+                None => {
+                    self.conn.execute(
+                        "INSERT INTO publications (photo_id, version_name, platform, published_at, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+                        params![photo_id, version_name, platform, published_at, now()],
+                    )?;
+                    self.conn.last_insert_rowid()
+                }
+            }
+        };
+        self.conn.execute("UPDATE publications SET published_at = ?2 WHERE id = ?1", params![id, published_at])?;
+        Ok(id)
+    }
+
     /// Delete a single publication record (the photo/version are untouched).
     pub fn delete_publication(&self, id: i64) -> Result<()> {
         self.conn

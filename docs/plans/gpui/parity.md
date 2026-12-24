@@ -184,7 +184,7 @@ section.
 | `src/modules/compareDuel.ts` | Loupe and cull | #102 | `crates/model/src/compare_duel.rs` | checked |
 | `src/LoupeWindow.tsx` | Loupe and cull | #110 | `loupe/window.rs` | built |
 | `src/components/LoupeCardView.tsx` | Loupe and cull | #110 | `loupe/card.rs` | built |
-| `src/modules/loupe.ts` | Loupe and cull | #110 | `loupe/window.rs` | built |
+| `src/modules/loupe.ts` | Loupe and cull | #110 | `loupe/window.rs` | checked |
 | `src/components/darkroom/DarkroomView.tsx` | Darkroom | #111, #112 | `darkroom/view.rs` | built |
 | `src/components/darkroom/DevelopSurface.tsx` | Darkroom | #111 | `darkroom/session.rs` | checked |
 | `src/components/darkroom/Filmstrip.tsx` | Darkroom | #111, #134 | `DarkroomView::render_filmstrip` | checked |
@@ -1573,6 +1573,10 @@ Not checked: needs the owner (window rule).
 Re-check 2026-10-08: More ⋯ > "Open loupe in a new window" opened the window (placed on
 workspace 6), but opening it left workspace 5 active on the EIZO, so `app.sh shot --loupe`
 refused and nothing of it was seen.
+Owner check 2026-12-23 (release build, real mouse): the window opened, "No photo selected"
+showed with nothing selected, it followed the main window's selection, and a module card
+(the tag graph's node card) took over while set. Not exercised: hi-res zoom in the window,
+the Darkroom's print, a proof sheet's previewed candidate.
 
 ### `src/components/LoupeCardView.tsx`
 
@@ -1593,6 +1597,8 @@ check: dot, title, subtitle, chips, stats, CONNECTED;
 "N photos" wall paged 48 at a time ("Show more (N left)");
 a tile opens full-size with "← {title}" and Esc back
 Not checked: needs the owner (window rule).
+Owner check 2026-12-23 (release build): the tag graph's node card showed in the pop-out
+loupe. Not exercised: the "N photos" wall paging, opening a tile and Esc back.
 
 ### `src/modules/loupe.ts`
 
@@ -1611,6 +1617,8 @@ ready handshake makes the main window resend.
 check: one 1280×800 window, opened or raised from More ⋯ or a module;
 shared entities replace the events and the ready handshake
 Not checked: needs the owner (window rule).
+Owner check 2026-12-23 (release build, real mouse): one window opened; it follows the
+selection and shows a module's card.
 
 ## Darkroom
 
@@ -1770,6 +1778,11 @@ mass, drag ±2 EV at 60 px/EV, delta label, double-click resets.
 Visual check 2026-10-03 (#163): the 8 zones fill by mass and refill per photo; dragging not
 exercised.
 Visual check 2026-10-08: the 8 zones refill after an edit (shots 151533-bw, 151544-exp: +2.45 exposure shifts the mass into highlights/whites, Ctrl+Z restores it). Drag ±2 EV, the delta label and double-click reset were not exercised (`app.sh` has no drag).
+Owner check 2026-12-23 (release build, real mouse): dragging a zone up/down offsets it and
+shows its delta label. That first showed two bugs, fixed in aa83731e: the label was drawn
+under the zone's fill (unreadable on a full zone), and an offset under 0.05 EV read "-0.0";
+it now paints on top and an offset that rounds to zero has no label. Double-click reset not
+exercised.
 
 ### `src/components/EditControls.tsx`
 
@@ -1828,6 +1841,9 @@ filters, Fade, Vignette, Grain, Split toning, LUT list with Import…), Crop & R
 Overlay guides, Output W × H, Perspective and Straighten rails seen; stage zoom, crop
 handles and the level line not exercised. A long LUT name overflowed the rail (#180); since
 1c44374 the chip is cut to the rail with an ellipsis and shows the full name in a tooltip.
+Owner check 2026-12-23 (release build, real mouse): wheel zoom, drag to pan and Esc back to
+fit work on the stage. Crop handles, Enter zoom-to-crop and the level line still not
+exercised.
 Visually checked 2026-10-03 (`wf/visual-recheck`): the long Kodak LUT chip ends in "…" inside
 the rail (#180); its tooltip was not seen (the chip sits below the visible rail and the agent
 cannot scroll or hover without clicking). Stage zoom, crop handles and the level line remain
@@ -3084,7 +3100,12 @@ not appear, so naming, the People wall, suggestions, merge and the loupe overlay
 faces were not reached. The only detection is still the rope in the seven DSC07441 copies;
 the crowd in `_DSC7602.dng` gave none. With agent input (ydotool) the window repainted
 only on the next pointer move, and a click on a newly hovered control often needed the
-pointer to rest there first; whether that also happens with a real mouse is unchecked.
+pointer to rest there first. The owner checked a real mouse on 2026-12-23: no lag, so this
+points to the agent's input path rather than the app.
+Owner check 2026-12-23: typing a name in the loupe's face picker ran the loupe's one-key
+shortcuts ("p" picked and moved to the next photo). Fixed in 19d1b995: plain shortcut keys
+are typed, not run, inside a text input; the owner retyped "Test Person" there on
+2026-12-24 and the photo stayed.
 
 ### `src/modules/plugins/map.tsx`
 

@@ -4,13 +4,13 @@
 //! The pixels come from the Show-off export path (`export::render_export_image`), upright and
 //! with the version's edits. This crops them, scales them down to the long edge (never up),
 //! and encodes them with the sRGB profile and metadata **written fresh, never copied from the
-//! original**: what [`Meta`] holds and nothing else, so no GPS position, camera serial or
-//! keyword can reach the server.
+//! original**: what [`Meta`] holds and nothing else, so no camera serial or keyword can reach
+//! the server, and the position is the catalog's, which the user may have set or corrected.
 
 use super::crop::{output_size, pixel_rect, CropRect};
 use super::shape::Shape;
 use exif::experimental::Writer as ExifWriter;
-use exif::{Field, In, Tag, Value};
+use exif::{Field, In, Rational, Tag, Value};
 use image::{DynamicImage, GenericImageView};
 use std::sync::OnceLock;
 
@@ -23,13 +23,15 @@ pub const SQUARE: &str = "The frames cannot show a square picture. Pick a shape 
 /// The most an APP segment of a JPEG holds.
 const MAX_SEGMENT: usize = 65533;
 
-/// What the file says about the photo. The place and the people are the user's to switch on:
-/// leave them empty otherwise.
+/// What the file says about the photo. The position, the place and the people each have a
+/// switch: leave out what is off.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Meta {
     pub title: String,
     /// The capture time as the catalog stores it; `None` = unknown.
     pub capture_time: Option<String>,
+    /// Latitude and longitude in degrees, north and east positive.
+    pub gps: Option<(f64, f64)>,
     pub place: Place,
     pub people: Vec<String>,
 }
@@ -116,7 +118,35 @@ pub(crate) fn exif_date(capture_time: Option<&str>) -> Option<(String, String)> 
     Some((format!("{}:{}:{}", &t[0..4], &t[5..7], &t[8..10]), t[11..19].to_string()))
 }
 
-/// The upright orientation, sRGB, and the date taken.
+/// An angle as EXIF has it: degrees, minutes, and seconds to 1/10000 (3 mm). Rounded as a
+/// whole first, so there is never a 60th second.
+fn degrees_minutes_seconds(angle: f64) -> Value {
+    const PER_SECOND: u32 = 10_000;
+    let units = (angle.abs() * 3600.0 * f64::from(PER_SECOND)).round() as u64;
+    let (minute, degree) = (60 * u64::from(PER_SECOND), 3600 * u64::from(PER_SECOND));
+    let whole = |num: u64| Rational { num: num as u32, denom: 1 };
+    let seconds = Rational { num: (units % minute) as u32, denom: PER_SECOND };
+    Value::Rational(vec![whole(units / degree), whole(units % degree / minute), seconds])
+}
+
+/// The GPS fields of a position on the globe; none for anything else.
+fn gps_fields((lat, lng): (f64, f64)) -> Vec<Field> {
+    if !(lat.abs() <= 90.0 && lng.abs() <= 180.0) {
+        return Vec::new();
+    }
+    let side = |negative: bool, minus: &str, plus: &str| Value::Ascii(vec![if negative { minus } else { plus }.into()]);
+    [
+        (Tag::GPSVersionID, Value::Byte(vec![2, 3, 0, 0])),
+        (Tag::GPSLatitudeRef, side(lat < 0.0, "S", "N")),
+        (Tag::GPSLatitude, degrees_minutes_seconds(lat)),
+        (Tag::GPSLongitudeRef, side(lng < 0.0, "W", "E")),
+        (Tag::GPSLongitude, degrees_minutes_seconds(lng)),
+    ]
+    .map(|(tag, value)| Field { tag, ifd_num: In::PRIMARY, value })
+    .into()
+}
+
+/// The upright orientation, sRGB, the date taken, and the position.
 fn exif_block(meta: &Meta) -> Result<Vec<u8>, String> {
     let mut fields = vec![
         Field { tag: Tag::Orientation, ifd_num: In::PRIMARY, value: Value::Short(vec![1]) },
@@ -126,6 +156,7 @@ fn exif_block(meta: &Meta) -> Result<Vec<u8>, String> {
         let value = Value::Ascii(vec![format!("{date} {time}").into_bytes()]);
         fields.push(Field { tag: Tag::DateTimeOriginal, ifd_num: In::PRIMARY, value });
     }
+    fields.extend(meta.gps.into_iter().flat_map(gps_fields));
     exif_bytes(&fields)
 }
 
@@ -300,6 +331,33 @@ mod tests {
             "<Iptc4xmpExt:PersonInImage><rdf:Bag><rdf:li>Kari &amp; Ola</rdf:li><rdf:li>Per</rdf:li></rdf:Bag>",
         ] {
             assert!(packet.contains(there), "{there}: {packet}");
+        }
+    }
+
+    /// The position as another reader gets it from the file.
+    fn position(gps: (f64, f64)) -> Option<(f64, f64)> {
+        let meta = Meta { gps: Some(gps), ..Meta::default() };
+        let bytes = encode(&picture(90, 60), None, 0, &meta).unwrap().bytes;
+        let exif = exif::Reader::new().read_from_container(&mut std::io::Cursor::new(bytes)).unwrap();
+        let field = |tag| exif.get_field(tag, In::PRIMARY);
+        let angle = |tag, side, minus: &str| {
+            let Value::Rational(dms) = &field(tag)?.value else { panic!("not rational") };
+            assert!(dms[1].to_f64() < 60.0 && dms[2].to_f64() < 60.0, "{dms:?}");
+            let degrees = dms[0].to_f64() + dms[1].to_f64() / 60.0 + dms[2].to_f64() / 3600.0;
+            Some(if field(side)?.display_value().to_string() == minus { -degrees } else { degrees })
+        };
+        Some((angle(Tag::GPSLatitude, Tag::GPSLatitudeRef, "S")?, angle(Tag::GPSLongitude, Tag::GPSLongitudeRef, "W")?))
+    }
+
+    #[test]
+    fn a_position_comes_out_where_it_was() {
+        // The third rounds up into a new degree; the last two are the ends of the globe.
+        for (lat, lng) in [(62.472228, 6.149482), (-33.856784, -70.5), (59.999999999, 10.999999999), (0.0, 0.0), (90.0, -180.0)] {
+            let (a, b) = position((lat, lng)).unwrap();
+            assert!((a - lat).abs() < 1e-7 && (b - lng).abs() < 1e-7, "{lat},{lng} became {a},{b}");
+        }
+        for nowhere in [(91.0, 0.0), (0.0, 181.0), (f64::NAN, 0.0), (0.0, f64::INFINITY)] {
+            assert_eq!(position(nowhere), None, "{nowhere:?}");
         }
     }
 

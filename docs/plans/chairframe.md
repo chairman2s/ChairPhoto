@@ -32,8 +32,10 @@ with the shapes ticked last time.
   - Named `<title> (<W>x<H>).jpg`, unique in the album. Whole photo has no tag.
   - The title is editable. It defaults to the IPTC title, else the original's file name without its extension. A
     re-export keeps the name it was sent under.
-- **Metadata in the JPEG**: always the title and the date taken. The place and the people (face names) only behind
-  their own switches, which are off by default. GPS and keywords never. The fields are listed in the server spec's S5.
+- **Metadata in the JPEG**: always the title and the date taken. The GPS position is sent too, from the catalog, with a
+  switch that is on by default (the owner, 2026-12-24: for later versions of ChairFrame). The place names and the people
+  (face names) only behind their own switches, which are off by default. Keywords never. The fields are listed in the
+  server spec's S5; the position is EXIF's `GPSLatitude` and `GPSLongitude` with their `Ref`s, which S5 does not have yet.
 - **Sending** uses the upload API: `PUT /api/albums/{album}/photos/{name}?shape=…&title=…` with the key.
   - Re-sending replaces the file in place.
   - Before a replace or a delete, ChairPhoto compares the server's `sha256` with the one it sent. A file that changed
@@ -57,6 +59,8 @@ with the shapes ticked last time.
 | Server address | none | For example `http://192.168.1.13:8090`. Required |
 | Key | none | The server's `NOTIFY_KEY`, kept in the catalog `settings` like the other platforms' secrets |
 | Long edge | 3840 | 3840 or 1920 |
+| Include GPS position | on | In the file only. The server does not use it yet |
+| Include place, include people | off | Two switches |
 
 ## What ChairPhoto needs from ChairFrame-Server
 

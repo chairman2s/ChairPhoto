@@ -93,6 +93,16 @@ mod tests {
         assert_eq!(crop(conn, photo, Some(version), wide).unwrap(), None);
     }
 
+    /// SQLite may give a removed photo's id to the next one, as it does a version's.
+    #[test]
+    fn a_removed_photo_takes_its_crops_along() {
+        let (c, _dir, photo) = catalog_with_photo("removed");
+        let tall = Shape::new(9, 16).unwrap();
+        set_crop(c.conn(), photo, None, tall, drawn(0.1, 0)).unwrap();
+        c.conn().execute("DELETE FROM photos WHERE id = ?1", [photo]).unwrap();
+        assert_eq!(crop(c.conn(), photo, None, tall).unwrap(), None);
+    }
+
     #[test]
     fn a_new_version_does_not_inherit_a_deleted_ones_crop() {
         let (c, _dir, photo) = catalog_with_photo("reused");

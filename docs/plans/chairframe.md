@@ -97,6 +97,8 @@ Found in the review of step 1, for the later steps:
 
 - **Offers** (step 3): use `Device::screen`, not `size`. A frame whose reported screen contradicts the orientation set on
   the server plays no file of its own shape, so it is offered none; say so in the dialog.
+- **Refusals** (step 3): show the server's reason. It refuses a title or name with a character newer than its Python's
+  Unicode (15.0), such as the latest emoji, which ChairPhoto cannot tell beforehand.
 - **Sending** (step 3): one upload cannot be cancelled half-way, only between files.
 - **Records** (step 4): after an upload that timed out, look in `Client::photos` before calling it unsent. A `waiting`
   file lists no frames there, which does not mean that it plays nowhere.

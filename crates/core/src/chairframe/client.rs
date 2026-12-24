@@ -322,6 +322,7 @@ impl Client {
     }
 
     fn call<T: DeserializeOwned>(&self, request: RequestBuilder) -> Result<T, Error> {
+        let key = self.key.as_ref().and_then(|k| k.to_str().ok()?.strip_prefix("Bearer ")).unwrap_or_default().to_string();
         crate::app::runtime().block_on(async move {
             let response = request.send().await.map_err(unreachable)?;
             let status = response.status();
@@ -329,7 +330,7 @@ impl Client {
             if status.is_success() {
                 serde_json::from_slice(&body).map_err(|e| Error::Unexpected(e.to_string()))
             } else {
-                Err(failure(status, &body))
+                Err(failure(status, &body, &key))
             }
         })
     }
@@ -348,11 +349,13 @@ fn unreachable(e: reqwest::Error) -> Error {
     Error::Unreachable(cause.to_string())
 }
 
-fn failure(status: StatusCode, body: &[u8]) -> Error {
+/// The error of this answer, without the `key`, should the server have repeated it.
+fn failure(status: StatusCode, body: &[u8], key: &str) -> Error {
+    let without_key = |text: &str| if key.is_empty() { text.to_string() } else { text.replace(key, "***") };
     // `{"detail": "in words"}`; a list instead when the request itself was malformed.
     let detail = serde_json::from_slice::<serde_json::Value>(body)
         .ok()
-        .and_then(|v| Some(v.get("detail")?.as_str()?.chars().take(MAX_DETAIL).collect::<String>()))
+        .and_then(|v| Some(without_key(v.get("detail")?.as_str()?).chars().take(MAX_DETAIL).collect::<String>()))
         .unwrap_or_else(|| status.to_string());
     match status.as_u16() {
         401 => Error::Key,
@@ -564,6 +567,7 @@ mod tests {
         assert!(matches!(answered(503, "a proxy's page"), Error::Unexpected(_)));
         assert_eq!(answered(422, &format!(r#"{{"detail": "{}"}}"#, "é".repeat(5000))), Error::Refused("é".repeat(300)));
         assert_eq!(answered(507, "{}"), Error::Full);
+        assert_eq!(answered(422, &format!(r#"{{"detail": "got Bearer {KEY}"}}"#)), Error::Refused("got Bearer ***".into()));
         assert!(matches!(answered(200, "<html>"), Error::Unexpected(_)));
     }
 

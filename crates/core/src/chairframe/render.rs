@@ -20,6 +20,9 @@ pub const QUALITY: u8 = 90;
 /// Why a whole photo is not sent: the server refuses square pictures.
 pub const SQUARE: &str = "The frames cannot show a square picture. Pick a shape to crop it to.";
 
+/// Why a crop is not sent: so few pixels of a nearly square shape that it came out square.
+pub const TOO_SMALL: &str = "This crop is too small to send. Zoom out a little.";
+
 /// The most an APP segment of a JPEG holds.
 const MAX_SEGMENT: usize = 65533;
 
@@ -63,7 +66,7 @@ pub fn encode(picture: &DynamicImage, crop: Option<(Shape, CropRect)>, long_edge
     };
     let (w, h) = output_size(cw, ch, ratio, long_edge);
     if w == h {
-        return Err(SQUARE.into());
+        return Err(if crop.is_some() { TOO_SMALL } else { SQUARE }.into());
     }
     let rgb = if (w, h) == (cw, ch) {
         picture.crop_imm(x, y, cw, ch).to_rgb8()
@@ -113,6 +116,10 @@ pub(crate) fn exif_date(capture_time: Option<&str>) -> Option<(String, String)> 
     }
     let digits = |r: std::ops::Range<usize>| b[r].iter().all(u8::is_ascii_digit);
     if !(digits(0..4) && digits(5..7) && digits(8..10) && digits(11..13) && digits(14..16) && digits(17..19)) {
+        return None;
+    }
+    // A camera whose clock was never set writes zeros.
+    if &t[0..4] == "0000" || &t[5..7] == "00" || &t[8..10] == "00" {
         return None;
     }
     Some((format!("{}:{}:{}", &t[0..4], &t[5..7], &t[8..10]), t[11..19].to_string()))
@@ -304,6 +311,9 @@ mod tests {
         let squared = encode(&picture(3000, 2999), None, 1000, &Meta::default());
         assert_eq!(squared.err().as_deref(), Some(SQUARE), "square once it is scaled");
         assert!(encode(&picture(800, 800), cropped("9x16", 1.0), 1920, &Meta::default()).is_ok());
+        let speck = CropRect { x: 0.5, y: 0.5, w: 0.05, h: 0.05 };
+        let small = encode(&picture(640, 480), Some(("49x50".parse().unwrap(), speck)), 0, &Meta::default());
+        assert_eq!(small.err().as_deref(), Some(TOO_SMALL));
     }
 
     #[test]
@@ -366,6 +376,8 @@ mod tests {
         let meta = Meta { title: "a\u{0}b\u{ffff}".into(), capture_time: Some("no date".into()), ..Meta::default() };
         let packet = xmp(&encode(&picture(90, 60), None, 0, &meta).unwrap().bytes);
         assert!(packet.contains(">ab</rdf:li>") && !packet.contains("DateCreated"), "{packet}");
+        let unset = Meta { capture_time: Some("0000-00-00 00:00:00".into()), ..Meta::default() };
+        assert!(!xmp(&encode(&picture(90, 60), None, 0, &unset).unwrap().bytes).contains("DateCreated"));
         let crowd = Meta { people: vec!["x".repeat(100); 1000], ..Meta::default() };
         let out = encode(&picture(90, 60), None, 0, &crowd).unwrap();
         assert!(image::load_from_memory(&out.bytes).is_ok());

@@ -215,15 +215,15 @@ socket2 = { version = "0.6", optional = true }
 # the Runtime Notes in AGENTS.md do not allow.
 rcgen = { version = "0.14.9", default-features = false, features = ["pem", "ring"], optional = true }
 kamadak-exif = "0.6.1"
-# Only compiled when the `eo1` feature is on (see [features]). Pure Rust, no dependencies of
-# its own: the EO1 render's JPEG encoder (4:2:0 chroma, ICC and APP1 segments).
+# Only compiled when the `chairframe` feature is on (`eo1` turns it on) (see [features]). Pure Rust, no dependencies of
+# its own: the JPEG encoder of what is sent to the frames (4:2:0 chroma, ICC and APP1 segments).
 jpeg-encoder = { version = "0.7.1", optional = true }
 # Only compiled when the `chairframe` feature is on. Already in Cargo.lock through `url`'s
 # `idna`, so no new download: file names in the composed form (NFC) the server keeps them in, and without what does not print.
 icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"], optional = true }
 icu_properties = { version = "2", default-features = false, features = ["compiled_data"], optional = true }
-# Only compiled when the `eo1` feature is on. Already resolved in Cargo.lock at 0.8.1 as
-# `image`'s dependency, so no new download: the sRGB ICC profile the EO1 render embeds.
+# Only compiled when the `chairframe` feature is on (`eo1` turns it on). Already resolved in Cargo.lock at 0.8.1 as
+# `image`'s dependency, so no new download: the sRGB ICC profile that JPEG embeds.
 moxcms = { version = "0.8", default-features = false, optional = true }
 
 # Only compiled when the `localsend` feature is on, on unix (Linux/macOS). `getifaddrs(3)` for

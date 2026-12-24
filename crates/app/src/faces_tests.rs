@@ -951,6 +951,29 @@ fn the_reassign_picker_stays_inside_the_stage_for_a_box_at_the_bottom_edge(cx: &
     );
 }
 
+/// Typing a name in the loupe's person picker types it: the loupe's one-letter keys (P is
+/// Pick, which steps on; R, N, the digits…) bind in its context, which holds the picker, so
+/// "Test Person" picked the photo and moved to the next at the P (the owner, 2026-12-23).
+#[gpui_kit::test]
+fn a_name_typed_in_the_loupe_picker_runs_no_loupe_key(cx: &mut TestAppContext) {
+    let f = open_faces(2, true, "faces-picker-keys", cx);
+    let photo = f.ids[0];
+    let a = add_face(&f.app, photo, "[0.25,0.25,0.25,0.25]");
+    f.loupe(photo, 400, 300, cx);
+    f.click(&format!("faces-reassign-{a}"), cx);
+    let overlay: Entity<FaceOverlay> = f.slot_view(PanelSlot::Loupe, "faces-overlay", cx);
+    let input = overlay.read_with(cx, |o, _| o.picker().cloned()).expect("the picker opened").read_with(cx, |p, _| p.input.clone());
+    let marks = || f.ids.iter().map(|&id| with_cat(&f.app, |c| { let p = c.get_photo(id).unwrap(); (p.rating, p.pick_state, p.label) })).collect::<Vec<_>>();
+    let before = marks();
+    for key in ["shift-t", "e", "s", "t", "space", "shift-p", "e", "r", "s", "o", "n", "p", "x", "u", "y", "g", "b", "v", "c", "3"] {
+        f.press(key, cx);
+    }
+    assert_eq!(input.read_with(cx, |i, _| i.value().to_string()), "Test Personpxuygbvc3");
+    assert_eq!(marks(), before, "no rating, pick or label key ran");
+    assert_eq!(f.zoom(cx).read_with(cx, |z, _| z.drawn().map(|d| d.0)), Some(photo), "the loupe stayed on the photo");
+    assert!(f.present(&format!("faces-reassign-drop-{a}"), cx), "the picker is still open");
+}
+
 /// A Darkroom visit renders a strip photo's thumbnail again for its cover look, which moves
 /// the Thumb tier's version past the Preview's (#134). The boxes still show on that
 /// thumbnail while the loupe draws it as the placeholder before the preview lands (review
@@ -1603,6 +1626,39 @@ fn avatar_source_shows_a_fresh_render_once_catalog_switched_is_delivered(cx: &mu
             "B's own render, after the switch is fully delivered, is not wrongly withheld"
         );
     });
+}
+
+/// Typing a name goes into the naming dialog's field key by key, not to the Library behind
+/// it. The other tests set the value directly; this one presses the keys, as the loupe
+/// picker's test below does for the bug the owner hit there (2026-12-23).
+#[gpui_kit::test]
+fn a_name_typed_key_by_key_stays_in_the_naming_field(cx: &mut TestAppContext) {
+    let f = open_faces(2, true, "people-name-keys", cx);
+    let a = add_face(&f.app, f.ids[0], "[0.1,0.1,0.1,0.1]");
+    let b = add_face(&f.app, f.ids[1], "[0.1,0.1,0.1,0.1]");
+    cluster(&f.app, a, 20);
+    cluster(&f.app, b, 20);
+    let (view, _) = f.people(cx);
+    f.click("faces-tab-clusters", cx);
+    // The face sheet's "Name all…", as the owner did, and a click into the field first.
+    f.click("faces-cluster-faces-20", cx);
+    f.click("faces-sheet-name", cx);
+    assert!(f.present("faces-name-dialog", cx));
+    f.click("faces-name-input", cx);
+    let input = view.read_with(cx, |v, _| v.name_input.clone());
+    let picks = || f.ids.iter().map(|&id| with_cat(&f.app, |c| c.get_photo(id).unwrap().pick_state)).collect::<Vec<_>>();
+    let before = picks();
+    for key in ["shift-t", "e", "s", "t", "space", "shift-p", "e", "r", "s", "o", "n"] {
+        f.press(key, cx);
+    }
+    cx.update_window(f.window(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(input.read(cx).focus_handle(cx).is_focused(window), "the field kept the focus");
+    })
+    .unwrap();
+    assert_eq!(input.read_with(cx, |i, _| i.value().to_string()), "Test Person");
+    assert!(f.present("faces-name-dialog", cx), "the dialog is still open");
+    assert_eq!(picks(), before, "no Library key ran (p is Pick)");
 }
 
 /// Name a cluster from its card (Enter saves), merge two picked clusters into the same person

@@ -18,7 +18,7 @@ name = "chairphoto_core"
 
 [features]
 # The same names as the GPUI app's features (`crates/app/Cargo.toml`), which forward to these.
-default = ["ai", "edit", "raw", "instagram", "collage", "slideshow", "localsend", "map", "faces", "smarttags", "eo1", "chairframe"]
+default = ["ai", "edit", "raw", "instagram", "collage", "slideshow", "localsend", "map", "faces", "smarttags", "chairframe"]
 ai = ["dep:reqwest", "dep:base64"]
 # Send a photo to a device on the LAN over LocalSend's documented v2 HTTP protocol (UDP
 # multicast discovery + prepare-upload/upload). Send-only. Reuses `reqwest` (HTTP) and the
@@ -79,16 +79,11 @@ smarttags-cuda = ["smarttags", "ort/cuda"]
 # Rust deps — it shells out to the external `ffmpeg` binary (detected on PATH at runtime,
 # like exiftool/Chrome) — so this is purely a compile gate. See docs/slideshow.md.
 slideshow = []
-# The EO1 frame module's backend: keeps folders in an eo1bian-server library (a mounted share)
-# in step with linked albums, as exact 9:16 portrait JPEGs rendered through the Show-off path.
+# Publishing to the house's photo frames through ChairFrame-Server's upload API. `reqwest`
+# (already optional) talks only to the address the user set.
 # `jpeg-encoder` writes the 4:2:0 JPEG with its ICC profile and metadata segments (the `image`
 # crate's encoder writes 4:4:4 only); `moxcms`, already in the tree as `image`'s colour
-# dependency, supplies the sRGB ICC profile; `reqwest` (already optional) makes the one network
-# call, the server's rescan POST, and only when the user set a server address. See docs/eo1.md.
-eo1 = ["chairframe", "dep:reqwest", "dep:jpeg-encoder", "dep:moxcms"]
-# Publishing to the house's photo frames through ChairFrame-Server's upload API. `reqwest`
-# (already optional) talks only to the address the user set. Replaces `eo1` when it is done.
-# The EO1 module shares its JPEG writer, so `eo1` turns it on. See docs/plans/chairframe.md.
+# dependency, supplies the sRGB ICC profile. See docs/chairframe.md.
 chairframe = ["dep:reqwest", "dep:jpeg-encoder", "dep:moxcms", "dep:icu_normalizer", "dep:icu_properties"]
 # Full RAW decode via LibRaw (FFI): full-resolution edited export today, and the Develop
 # working image (docs/plans/raw-foundation). LibRaw is **vendored** — a pinned git submodule
@@ -215,14 +210,14 @@ socket2 = { version = "0.6", optional = true }
 # the Runtime Notes in AGENTS.md do not allow.
 rcgen = { version = "0.14.9", default-features = false, features = ["pem", "ring"], optional = true }
 kamadak-exif = "0.6.1"
-# Only compiled when the `chairframe` feature is on (`eo1` turns it on) (see [features]). Pure Rust, no dependencies of
+# Only compiled when the `chairframe` feature is on (see [features]). Pure Rust, no dependencies of
 # its own: the JPEG encoder of what is sent to the frames (4:2:0 chroma, ICC and APP1 segments).
 jpeg-encoder = { version = "0.7.1", optional = true }
 # Only compiled when the `chairframe` feature is on. Already in Cargo.lock through `url`'s
 # `idna`, so no new download: file names in the composed form (NFC) the server keeps them in, and without what does not print.
 icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"], optional = true }
 icu_properties = { version = "2", default-features = false, features = ["compiled_data"], optional = true }
-# Only compiled when the `chairframe` feature is on (`eo1` turns it on). Already resolved in Cargo.lock at 0.8.1 as
+# Only compiled when the `chairframe` feature is on. Already resolved in Cargo.lock at 0.8.1 as
 # `image`'s dependency, so no new download: the sRGB ICC profile that JPEG embeds.
 moxcms = { version = "0.8", default-features = false, optional = true }
 

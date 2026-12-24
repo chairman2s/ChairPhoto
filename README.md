@@ -184,10 +184,10 @@ cargo build -p chairphoto-app --no-default-features --features edit,collage,slid
 | `instagram` | Posts an export by driving Chrome | Chrome/Chromium at runtime |
 | `localsend` | Send to a LAN device | — |
 | `collage`, `slideshow` | Mosaic render; slideshow video | ffmpeg for slideshow |
-| `eo1` | Sync albums to an EO1 frame's eo1bian-server share | the share mounted; network only for the optional rescan call |
+| `chairframe` | Publish photos to the house's photo frames (ChairFrame-Server) | network, only to the server you set |
 
 `raw`, `edit`, `ai`, `instagram`, `collage`, `slideshow`, `localsend`, `map`, `faces`,
-`smarttags`, `eo1` and `tag-graph` are on by default; `flickr` and `smugmug` are opt-in.
+`smarttags`, `chairframe` and `tag-graph` are on by default; `flickr` and `smugmug` are opt-in.
 
 `faces-cuda` and `smarttags-cuda` additionally run inference on an NVIDIA GPU; both fall
 back to CPU rather than failing.

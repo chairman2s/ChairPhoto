@@ -1,5 +1,5 @@
 //! The file that is sent: a photo version cropped to a frame's shape, or whole, as an upright
-//! sRGB JPEG. See docs/plans/chairframe.md ("Rules").
+//! sRGB JPEG. See docs/chairframe.md ("Rules").
 //!
 //! The pixels come from the Show-off export path (`export::render_export_image`), upright and
 //! with the version's edits. This crops them, scales them down to the long edge (never up),

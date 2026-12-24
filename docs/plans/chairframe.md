@@ -1,7 +1,7 @@
 # ChairFrame: publish to the house's photo frames
 
-Status: **active**. Agreed with the owner on 2026-12-21; building started on 2026-12-24. It replaces the EO1 module (`docs/eo1.md`),
-which syncs ChairPhoto albums to an SMB share and was not what the owner wanted. The server side's changes were
+Status: **done**. Agreed with the owner on 2026-12-21 and built on 2026-12-24; `docs/chairframe.md` describes it as it is.
+It replaced the EO1 module, which synced ChairPhoto albums to an SMB share and was not what the owner wanted. The server side's changes were
 requested in ChairFrame-Server's `docs/chairphoto.md` (S1–S5 below). S1–S4 are built there (its #19, merged
 2026-12-22); its `docs/uploads.md` and `docs/web-api.md` describe the API as it is.
 
@@ -79,17 +79,17 @@ ChairPhoto asks `GET /api/ui/info` (S4) and falls back on an older server. `feat
 ## What happens to the EO1 module
 
 - **Removed**: album links and Sync, Send selection, the SMB share setting, the share marker, writer stamps, the rescan
-  call, and their menu actions. Their module tables are dropped. The owner's real catalog has none of them
+  call, and their menu actions. Their module tables are no longer read. The owner's real catalog has none of them
   (checked 2026-12-21), so nothing needs converting.
 - **Kept and reused**: the crop maths (`crates/core/src/eo1/crop.rs`: `default_crop`, `fit`, `zoom`, `pan`,
   `pixel_rect`), generalised from 9:16 to any shape, plus the exact-size render and the crop dialog's drag and zoom.
-- `docs/eo1.md` becomes `docs/chairframe.md` when this is built, and AGENTS.md's routing row moves with it.
+- `docs/eo1.md` became `docs/chairframe.md`, and AGENTS.md's routing row moved with it.
 
 ## Order of work
 
 1. Core client for the server (devices, albums, upload, list, delete, info), tested against a mock server. **Built.**
 2. Crops per shape, and the render with JPEG metadata. **Built** (`crates/core/src/chairframe/`: `crop`, `store`,
-   `render`, `naming`). The EO1 module already uses this crop maths and JPEG writer.
+   `render`, `naming`).
 3. The Publish target with the preview, shapes and crops, and the preferences. **Built**
    (`crates/core/src/app/chairframe.rs`, `crates/app/src/modules/chairframe/`). It already records every file it sends
    (`chairframe__sent`), since re-sending needs that. Crops drawn in the form are kept when Send is pressed.
@@ -98,7 +98,7 @@ ChairPhoto asks `GET /api/ui/info` (S4) and falls back on an older server. `feat
    stops counting it as its own. A file sent to another address stays recorded until it is removed there or forgotten;
    after a change of address Preferences asks whether it is the same server, moved.
    Files of photos that left the catalog are listed in Preferences → ChairFrame, with Remove.
-5. Remove the EO1 module.
+5. Remove the EO1 module. **Built.** No code drops its tables: the owner's catalog has none (checked again 2026-12-24).
 
 Found in the review of step 1, for the later steps:
 

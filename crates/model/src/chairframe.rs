@@ -1,4 +1,4 @@
-//! The ChairFrame publish form's logic with no I/O (docs/plans/chairframe.md): the crop box on
+//! The ChairFrame publish form's logic with no I/O (docs/chairframe.md): the crop box on
 //! the stage, which shapes a photo starts with, which frames play a file, and the lines the
 //! form shows. The crop arithmetic is core's (`chairphoto_core::chairframe::crop`), shared
 //! with the render, so the box shows what is sent.

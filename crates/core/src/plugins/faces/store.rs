@@ -499,8 +499,8 @@ pub fn face_boxes_for_photo(
 }
 
 /// The normalized `(x, y, w, h)` boxes, in the display frame, of the photo's *tagged* faces:
-/// those named with a person (not ignored). The EO1 module centres its default 9:16 crop on
-/// them (docs/eo1.md). Empty when the photo has none, or when nothing has been indexed yet
+/// those named with a person (not ignored). ChairFrame centres its default crops on
+/// them (docs/chairframe.md). Empty when the photo has none, or when nothing has been indexed yet
 /// (no `faces__faces` table): reading never creates the plugin's tables.
 pub fn tagged_face_boxes(conn: &Connection, photo_id: i64) -> rusqlite::Result<Vec<(f64, f64, f64, f64)>> {
     if !table_exists(conn, "faces__faces")? {

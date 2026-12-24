@@ -1,5 +1,5 @@
 //! Crops of a photo version to a frame's shape, and the geometry around them. Pure
-//! arithmetic, no I/O, compiled in every build. See docs/plans/chairframe.md ("Rules").
+//! arithmetic, no I/O, compiled in every build. See docs/chairframe.md ("Rules").
 //!
 //! **The frame** (here: the picture that is cropped, not the thing on the wall). A crop is
 //! normalized (0–1) against the photo's chosen version as the Show-off export renders it:

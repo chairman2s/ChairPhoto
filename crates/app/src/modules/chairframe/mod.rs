@@ -1,4 +1,4 @@
-//! The ChairFrame module (docs/plans/chairframe.md): publishes photos to the house's photo
+//! The ChairFrame module (docs/chairframe.md): publishes photos to the house's photo
 //! frames through ChairFrame-Server. It contributes a publish target ([`form::SendForm`]), the
 //! inspector's list of where a photo is ([`published::PublishedPanel`]) and a preferences tab
 //! ([`settings::ChairframeSettings`]). Core does the work

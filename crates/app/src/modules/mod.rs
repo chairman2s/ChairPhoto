@@ -55,8 +55,6 @@ pub mod dev_module;
 pub mod collage;
 #[cfg(feature = "chairframe")]
 pub mod chairframe;
-#[cfg(feature = "eo1")]
-pub mod eo1;
 #[cfg(feature = "localsend")]
 pub mod localsend;
 #[cfg(feature = "faces")]
@@ -499,8 +497,6 @@ pub fn bundled() -> Vec<Rc<dyn Module>> {
     #[cfg(feature = "smarttags")]
     modules.push(Rc::new(smart_tagging::SmartTaggingModule));
     // Modules new since the port, after React's list, in the order they were added.
-    #[cfg(feature = "eo1")]
-    modules.push(Rc::new(eo1::Eo1Module::default()));
     #[cfg(feature = "chairframe")]
     modules.push(Rc::new(chairframe::ChairframeModule::default()));
     modules
@@ -527,8 +523,6 @@ pub fn compiled_features() -> Vec<SharedString> {
     features.push("collage".into());
     #[cfg(feature = "slideshow")]
     features.push("slideshow".into());
-    #[cfg(feature = "eo1")]
-    features.push("eo1".into());
     #[cfg(feature = "chairframe")]
     features.push("chairframe".into());
     #[cfg(feature = "map")]

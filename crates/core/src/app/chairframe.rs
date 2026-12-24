@@ -1,5 +1,5 @@
 //! Publishing photos to ChairFrame-Server, for the house's photo frames: what the module's
-//! Publish form and preferences run (docs/plans/chairframe.md). The pieces are in
+//! Publish form and preferences run (docs/chairframe.md). The pieces are in
 //! [`crate::chairframe`]; this ties them to the open catalog.
 //!
 //! - [`read_settings`] / [`save_settings`]: the catalog's `chairframe.*` settings.

@@ -1,5 +1,5 @@
 //! ChairFrame: publishing photos to the house's photo frames through ChairFrame-Server's
-//! upload API. See docs/plans/chairframe.md for the plan and its order of work; the server's
+//! upload API. See docs/chairframe.md; the server's
 //! own `docs/uploads.md` and `docs/web-api.md` describe the API.
 //!
 //! - [`shape`] and [`crop`] are pure and compiled in every build: which shape a frame has and

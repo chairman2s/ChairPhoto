@@ -10,7 +10,8 @@
 //!   makes one JPEG per shape, sends it, and records it (`chairframe__sent`).
 //!
 //! **Sending never overwrites what someone else changed.** A file ChairPhoto sent before is
-//! replaced only while the server still has the bytes it sent ([`Standing::There`]). One that
+//! replaced only while the server still has the bytes it sent ([`Standing::There`]), asked right
+//! before each upload. (The API has no conditional `PUT`, so a change within that moment is lost.) One that
 //! was changed there is left alone and reported. One that was deleted there is sent as a new
 //! file, but only when the user ticks its shape again: the form opens with it unticked.
 //!
@@ -26,7 +27,7 @@ use crate::catalog::{Catalog, PhotoVersion};
 use crate::chairframe::client::{Client, Device, Error, Features, Photo};
 use crate::chairframe::crop::{self, CropRect, DrawnCrop};
 use crate::chairframe::render::{self, Meta, Place};
-use crate::chairframe::shape::Shape;
+use crate::chairframe::shape::{Cut, Shape};
 use crate::chairframe::store::{self, Sent};
 use crate::chairframe::naming;
 use crate::export::ResolvedItem;
@@ -226,14 +227,13 @@ pub fn standing(sent: &Sent, there: &[Photo]) -> Standing {
 
 // ── What the form opens with ──────────────────────────────────────────────────
 
-/// What one file is for: a frame shape, or (`None`) the whole photo.
-pub type Cut = Option<Shape>;
-
 /// The form's start: the album and shapes sent to last, and the photos.
 #[derive(Debug, Clone, Default)]
 pub struct Opening {
     pub last_album: Option<String>,
     pub last_cuts: Vec<Cut>,
+    /// The long edge files are scaled down to.
+    pub long_edge: u32,
     pub photos: Vec<OpenPhoto>,
 }
 
@@ -295,6 +295,7 @@ pub fn open(state: &AppState, expected: CatalogIdentity, photo_ids: &[i64]) -> R
         Ok(Opening {
             last_album: c.get_setting(LAST_ALBUM)?.filter(|a| !a.is_empty()),
             last_cuts: cuts_from(&c.get_setting(LAST_SHAPES)?.unwrap_or_default()),
+            long_edge: settings_of(c)?.long_edge,
             photos,
         })
     })
@@ -568,11 +569,6 @@ fn position(c: &Catalog, photo_id: i64) -> crate::catalog::Result<Option<(f64, f
     Ok(lat.zip(lng))
 }
 
-/// How a file is called in a message: "9:16", or "whole photo".
-fn cut_label(cut: Cut) -> String {
-    cut.map_or_else(|| "whole photo".into(), Shape::label)
-}
-
 impl SendJob {
     /// This send's own cancel flag: tripping it stops this send and no other. The file being
     /// sent is finished first.
@@ -609,7 +605,8 @@ impl SendJob {
         let words = |e: Error| e.to_string();
         let server = connect(&self.settings.address, &self.settings.key).map_err(words)?;
         let features = server.features().map_err(words)?;
-        let mut there = server.photos(&self.album).map_err(words)?;
+        // Before the slow part: a wrong key or a missing album.
+        server.photos(&self.album).map_err(words)?;
         let total = self.files();
         let mut done = 0;
         for photo in &self.photos {
@@ -642,7 +639,7 @@ impl SendJob {
                     return Err(why);
                 }
                 done += 1;
-                let problem = |why: String| format!("{}, {}: {why}", photo.name, cut_label(cut));
+                let problem = |why: String| format!("{}, {}: {why}", photo.name, cut.map_or_else(|| "whole photo".into(), Shape::label));
                 let crop = cut.map(|shape| (shape, crops.rect(shape, aspect).0));
                 let file = match render::encode(&picture, crop, self.settings.long_edge, meta) {
                     Ok(file) => file,
@@ -654,6 +651,9 @@ impl SendJob {
                 let before = super::with_catalog_as(&self.state, self.read, |c| {
                     Ok(store::sent_as(c.conn(), photo.photo_id, photo.version, &self.album, cut)?)
                 })?;
+                // Asked now, not when the send began: rendering takes a while, and others use
+                // the album too.
+                let there = server.photos(&self.album).map_err(words)?;
                 let name = match before.map(|b| (standing(&b, &there), b.name)) {
                     Some((Standing::There, name)) => name,
                     Some((Standing::Changed, name)) => {
@@ -679,7 +679,6 @@ impl SendJob {
                     out.photos += 1;
                 }
                 sent += 1;
-                there.retain(|p| p.name != answer.name);
                 super::with_catalog_as(&self.state, self.read, |c| {
                     let sent = Sent {
                         photo_id: photo.photo_id,
@@ -697,10 +696,9 @@ impl SendJob {
                 })
                 .map_err(|e| format!("\"{}\" was sent but not recorded: {e}", answer.name))?;
                 if answer.status == "rejected" {
-                    let why = answer.detail.clone().unwrap_or_else(|| "no reason given".into());
+                    let why = answer.detail.unwrap_or_else(|| "no reason given".into());
                     out.problems.push(problem(format!("the server cannot show it: {why}")));
                 }
-                there.push(answer);
             }
         }
         self.progress(total, total);

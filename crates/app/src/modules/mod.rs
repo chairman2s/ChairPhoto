@@ -53,6 +53,8 @@ pub mod ai_tagging;
 pub mod dev_module;
 #[cfg(feature = "collage")]
 pub mod collage;
+#[cfg(feature = "chairframe")]
+pub mod chairframe;
 #[cfg(feature = "eo1")]
 pub mod eo1;
 #[cfg(feature = "localsend")]
@@ -240,6 +242,8 @@ pub struct PublishTarget {
     pub id: SharedString,
     pub label: SharedString,
     pub view: ViewFactory,
+    /// How wide the dialog is while this target is chosen; `None` = the usual width.
+    pub width: Option<f32>,
 }
 
 /// A module's settings section (`SettingsPanel`), shown on the module's Preferences tab
@@ -492,6 +496,8 @@ pub fn bundled() -> Vec<Rc<dyn Module>> {
     // Modules new since the port, after React's list, in the order they were added.
     #[cfg(feature = "eo1")]
     modules.push(Rc::new(eo1::Eo1Module::default()));
+    #[cfg(feature = "chairframe")]
+    modules.push(Rc::new(chairframe::ChairframeModule::default()));
     modules
 }
 
@@ -518,6 +524,8 @@ pub fn compiled_features() -> Vec<SharedString> {
     features.push("slideshow".into());
     #[cfg(feature = "eo1")]
     features.push("eo1".into());
+    #[cfg(feature = "chairframe")]
+    features.push("chairframe".into());
     #[cfg(feature = "map")]
     features.push("map".into());
     #[cfg(feature = "faces")]

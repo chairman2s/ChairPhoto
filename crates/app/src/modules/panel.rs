@@ -27,7 +27,10 @@ pub fn open_publish_dialog(registry: &Entity<ModuleRegistry>, window: &mut Windo
     let targets = registry.read(cx).publish_targets().into_iter().map(|(_, t)| t).collect();
     let dialog_view = cx.new(|_| PublishDialog { targets, built: HashMap::new(), selected: 0 });
     let shown = dialog_view.clone();
-    window.open_dialog(cx, move |dialog, _, _| dialog.title("Publish").w(px(PANEL_W)).child(shown.clone()));
+    window.open_dialog(cx, move |dialog, window, cx| {
+        let width = px(shown.read(cx).width()).min(window.viewport_size().width - px(40.));
+        dialog.title("Publish").w(width).child(shown.clone())
+    });
     dialog_view
 }
 
@@ -136,6 +139,11 @@ impl PublishDialog {
         }
     }
 
+    /// The dialog's width: what the chosen target asks for.
+    pub fn width(&self) -> f32 {
+        self.targets.get(self.selected).and_then(|t| t.width).unwrap_or(PANEL_W)
+    }
+
     /// Whether target `id`'s form has been built.
     pub fn is_built(&self, id: &str) -> bool {
         self.targets.iter().position(|t| t.id.as_ref() == id).is_some_and(|i| self.built.contains_key(&i))
@@ -151,7 +159,7 @@ impl Render for PublishDialog {
                 .child(
                     div()
                         .text_color(colors.mute)
-                        .child("Enable a publishing module (LocalSend, Snapchat, Instagram, Flickr, SmugMug) in Preferences → Modules first."),
+                        .child("Enable a publishing module (ChairFrame, LocalSend, Snapchat, Instagram, Flickr, SmugMug) in Preferences → Modules first."),
                 )
                 .into_any_element();
         }

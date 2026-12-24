@@ -237,6 +237,26 @@ fn a_file_changed_on_the_server_is_left_alone_and_a_deleted_one_is_sent_anew() {
     assert_eq!(rig.send(&[whole(photo, "Jul")]), all_sent(1, 1));
 }
 
+/// Rendering takes a while: what counts is what the server has when the file is sent.
+#[test]
+fn a_change_on_the_server_during_the_send_is_seen() {
+    let rig = Rig::new("meanwhile");
+    let (a, b) = (rig.photo("a.jpg"), rig.photo("b.jpg"));
+    rig.send(&[whole(a, "Jul")]);
+    let (address, frames) = (rig.server.address(), rig.frames());
+    let meddles: FrameRenderer = Arc::new(move |item| {
+        let client = Client::new(&address, TEST_KEY).unwrap();
+        for name in ["Jul.jpg", "New.jpg"] {
+            client.put_photo("Cabin", name, b"someone else's".to_vec(), None, None).unwrap();
+        }
+        frames(item)
+    });
+    let out = rig.claim(&[whole(a, "Jul"), whole(b, "New")]).unwrap().run(&over_the_network(), &meddles);
+    assert_eq!((out.files, out.problems.len()), (1, 1));
+    assert_eq!((rig.file("Jul.jpg"), rig.file("New.jpg")), (b"someone else's".to_vec(), b"someone else's".to_vec()));
+    assert_eq!(rig.sent(b), ["New 2.jpg"]);
+}
+
 #[test]
 fn what_cannot_be_sent_is_reported_and_the_rest_goes() {
     let mut rig = Rig::new("problems");

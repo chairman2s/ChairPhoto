@@ -57,7 +57,7 @@ slideshow = ["chairphoto-core/slideshow"]
 raw = ["chairphoto-core/raw"]
 # The EO1 frame module (`modules::eo1`): sync linked albums into an eo1bian-server library.
 eo1 = ["chairphoto-core/eo1"]
-# ChairFrame publishing, which replaces `eo1` (docs/plans/chairframe.md). Core only so far.
+# ChairFrame publishing (`modules::chairframe`), which replaces `eo1` (docs/plans/chairframe.md).
 chairframe = ["chairphoto-core/chairframe"]
 # The module registry's dev module (`modules::dev_module`), which contributes to every slot:
 # for looking at the slots in the running app. Never in `default`; tests get it anyway.

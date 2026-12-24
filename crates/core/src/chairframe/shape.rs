@@ -119,6 +119,9 @@ impl FromStr for Shape {
     }
 }
 
+/// What one file is for: a frame shape, or (`None`) the whole photo.
+pub type Cut = Option<Shape>;
+
 /// One shape to offer, with the frames (indices into the list given to [`offered`]) that play
 /// a file sent for it.
 #[derive(Debug, Clone, PartialEq, Eq)]

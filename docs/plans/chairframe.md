@@ -1,8 +1,9 @@
 # ChairFrame: publish to the house's photo frames
 
-Status: **active**. Nothing is built yet. Agreed with the owner on 2026-12-21. It replaces the EO1 module (`docs/eo1.md`),
-which syncs ChairPhoto albums to an SMB share and was not what the owner wanted. The server side's changes are
-requested in ChairFrame-Server's `docs/chairphoto.md` (S1–S5 below).
+Status: **active**. Agreed with the owner on 2026-12-21; building started on 2026-12-24. It replaces the EO1 module (`docs/eo1.md`),
+which syncs ChairPhoto albums to an SMB share and was not what the owner wanted. The server side's changes were
+requested in ChairFrame-Server's `docs/chairphoto.md` (S1–S5 below). S1–S4 are built there (its #19, merged
+2026-12-22); its `docs/uploads.md` and `docs/web-api.md` describe the API as it is.
 
 ## What the user does
 
@@ -59,13 +60,14 @@ with the shapes ticked last time.
 
 ## What ChairPhoto needs from ChairFrame-Server
 
-ChairPhoto asks `GET /api/ui/info` (S4) and falls back on an older server:
+ChairPhoto asks `GET /api/ui/info` (S4) and falls back on an older server. `features` names them: `sizes` (S1),
+`shape` (S2), `title` (S3).
 
 | | Request | Without it |
 |---|---|---|
 | S1 | Every device reports `width`, `height` and `display` | Use `screen`, else the device type's usual size |
 | S2 | `shape=WxH` on an upload; such a file plays only on frames of that shape (±2%) | A warning when two ticked shapes have the same orientation, since each frame would play both |
-| S3 | `title=` on an upload, shown instead of the file name | The file name, tag included, is the title |
+| S3 | `title=` on an upload, shown instead of the file name. The answer's `own_title` is the one sent; its `title` is what the frames show | The file name, tag included, is the title |
 | S4 | `GET /api/ui/info` with the version and feature names | Treat a 404 as "none of S1–S3" |
 | S5 | Later: a caption from the JPEG's metadata | Nothing; the metadata waits in the file |
 

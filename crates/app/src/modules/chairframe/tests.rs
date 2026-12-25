@@ -230,11 +230,13 @@ fn the_form_offers_the_frames_shapes_and_sends_nothing_by_itself(cx: &mut TestAp
     let rig = Rig::new("cf-open", 1, cx);
     let form = rig.form(cx);
     form.read_with(cx, |f, cx| {
-        assert_eq!(f.cuts, [cut("9x16"), cut("16x10"), None]);
-        assert_eq!((f.shown, &f.album, f.photos[0].title.as_str()), (cut("9x16"), &None, "p0"));
-        assert!(f.photos[0].ticks.is_empty() && f.photos[0].view.is_some());
+        assert_eq!(f.cuts, [cut("9x16"), cut("16x10"), cut("16x9"), None]);
+        assert_eq!((f.shown(), &f.album, f.photos[0].title.as_str()), (None, &None, "p0"));
+        assert!(f.photos[0].pick.is_none() && f.photos[0].view.is_some());
         assert!(!f.can_send(cx));
     });
+    assert!(!rig.shows("chairframe-crop", cx), "nothing is chosen, so no crop shows");
+    rig.click("chairframe-cut-9x16", cx);
     assert!(rig.shows("chairframe-crop", cx));
     rig.click("chairframe-cut-whole", cx);
     assert!(!rig.shows("chairframe-crop", cx), "the whole photo has no crop");
@@ -243,23 +245,49 @@ fn the_form_offers_the_frames_shapes_and_sends_nothing_by_itself(cx: &mut TestAp
     assert!(rig.files().is_empty());
 }
 
+/// 16:9 can be cut though no frame has that shape, and each frame says what it plays.
 #[gpui_kit::test]
-fn one_photo_gets_a_portrait_and_a_landscape_crop(cx: &mut TestAppContext) {
+fn a_landscape_shape_no_frame_has_can_be_sent(cx: &mut TestAppContext) {
+    let rig = Rig::new("cf-landscape", 1, cx);
+    rig.house.lock().unwrap().unplugged.push("Exibel".into());
+    let form = rig.form(cx);
+    form.read_with(cx, |f, _| assert_eq!(f.cuts, [cut("9x16"), cut("16x9"), cut("16x10"), None]));
+    assert!(rig.shows("chairframe-frame-0", cx) && !rig.shows("chairframe-frame-1", cx));
+    form.update(cx, |f, cx| f.pick_album("Cabin".into(), cx));
+    work(cx);
+    rig.click("chairframe-cut-16x9", cx);
+    rig.click("chairframe-send", cx);
+    work(cx);
+    assert_eq!(rig.files(), [("Cabin".to_string(), "p0 (16x9).jpg".to_string())]);
+    assert_eq!(rig.house.lock().unwrap().sizes, [(1500, 844)]);
+}
+
+/// One shape at a time: what the stage shows is what is sent. The other is a second send, and
+/// both stay in the album.
+#[gpui_kit::test]
+fn one_photo_gets_a_portrait_and_then_a_landscape_crop(cx: &mut TestAppContext) {
     let rig = Rig::new("cf-send", 1, cx);
     let form = rig.form(cx);
     form.update(cx, |f, cx| f.pick_album("Cabin".into(), cx));
     work(cx);
-    rig.click("chairframe-tick-9x16", cx);
+    rig.click("chairframe-cut-16x10", cx);
+    rig.click("chairframe-cut-9x16", cx);
+    form.read_with(cx, |f, _| assert_eq!((f.shown(), f.photos[0].ready()), (cut("9x16"), Some(cut("9x16"))), "not both"));
     form.update(cx, |f, cx| f.drag_by(-9999., 0., cx));
-    rig.click("chairframe-tick-16x10", cx);
-    form.read_with(cx, |f, _| assert_eq!((f.shown, f.photos[0].cuts()), (cut("16x10"), vec![cut("9x16"), cut("16x10")])));
-    rig.click("chairframe-zoom-in", cx);
     rig.click("chairframe-send", cx);
     assert!(rig.shows("chairframe-cancel", cx));
     work(cx);
+    assert_eq!(rig.files(), [("Cabin".to_string(), "p0 (9x16).jpg".to_string())]);
+    assert_eq!(rig.status(cx), "Sent 1 file of 1 photo to Cabin.");
+    rig.click("chairframe-cut-16x10", cx);
+    rig.click("chairframe-zoom-in", cx);
+    assert!(!rig.shows("chairframe-twice", cx), "no frame plays both");
+    rig.click("chairframe-send", cx);
+    work(cx);
     assert_eq!(rig.files(), [("Cabin".into(), "p0 (9x16).jpg".into()), ("Cabin".to_string(), "p0 (16x10).jpg".to_string())]);
     assert_eq!(rig.house.lock().unwrap().sizes, [(563, 1000), (1363, 852)], "the second is zoomed in");
-    assert_eq!(rig.status(cx), "Sent 2 files of 1 photo to Cabin.");
+    rig.click("chairframe-cut-whole", cx);
+    assert!(rig.shows("chairframe-twice", cx), "Exibel would show the landscape photo and its 16:10");
     let (tall, wide) = {
         let catalog = rig.app.state.catalog.lock().unwrap();
         let crop = |c: Cut| store::crop(catalog.as_ref().unwrap().conn(), rig.ids[0], None, c.unwrap()).unwrap().unwrap().rect;
@@ -267,10 +295,10 @@ fn one_photo_gets_a_portrait_and_a_landscape_crop(cx: &mut TestAppContext) {
     };
     assert!(tall.x == 0.0 && wide.w < 1.0, "each is kept as it was drawn");
 
-    // The next time, it opens on that album with those shapes ticked and those crops.
+    // The next time, it opens on that album with the last shape and the crops.
     let again = rig.form(cx);
     again.read_with(cx, |f, cx| {
-        assert_eq!((f.album.as_deref(), f.photos[0].ticks.len()), (Some("Cabin"), 2));
+        assert_eq!((f.album.as_deref(), f.photos[0].pick), (Some("Cabin"), Some(cut("16x10"))));
         assert_eq!(f.photos[0].view.as_ref().unwrap().boxes[0].rect, tall);
         assert!(f.can_send(cx));
     });
@@ -282,10 +310,10 @@ fn each_photo_has_its_own_title_and_shapes(cx: &mut TestAppContext) {
     let form = rig.form(cx);
     form.update(cx, |f, cx| f.pick_album("Home".into(), cx));
     work(cx);
-    rig.click("chairframe-tick-9x16", cx);
+    rig.click("chairframe-cut-9x16", cx);
     rig.click("chairframe-next", cx);
     work(cx);
-    form.read_with(cx, |f, _| assert_eq!((f.at, f.photos[1].ticks.len(), f.photos[1].view.is_some()), (1, 0, true)));
+    form.read_with(cx, |f, _| assert_eq!((f.at, f.photos[1].pick, f.photos[1].view.is_some()), (1, None, true)));
     let first = form.read_with(cx, |f, _| f.photos[0].title.clone());
     cx.update_window(rig.app.window(), |_, window, cx| {
         window.render_frame(cx);
@@ -297,11 +325,12 @@ fn each_photo_has_its_own_title_and_shapes(cx: &mut TestAppContext) {
     })
     .unwrap();
     cx.run_until_parked();
-    rig.click("chairframe-tick-whole", cx);
+    rig.click("chairframe-cut-whole", cx);
     form.read_with(cx, |f, _| {
         assert_eq!((f.photos[0].title.as_str(), f.photos[1].title.as_str()), (first.as_str(), "Fjord"));
-        assert_eq!(f.ready_photos(), 2, "the third has nothing ticked");
+        assert_eq!(f.ready_photos(), 2, "nothing is chosen for the third");
     });
+    form.read_with(cx, |f, _| assert_eq!(f.summary(), "1 as 9:16, 1 as Whole photo"));
     rig.click("chairframe-previous", cx);
     form.read_with(cx, |f, cx| assert_eq!(f.title.read(cx).value().to_string(), first));
     rig.click("chairframe-send", cx);
@@ -311,12 +340,28 @@ fn each_photo_has_its_own_title_and_shapes(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn a_file_deleted_on_the_server_starts_unticked(cx: &mut TestAppContext) {
+fn one_of_several_photos_can_be_left_out(cx: &mut TestAppContext) {
+    let rig = Rig::new("cf-skip", 2, cx);
+    let form = rig.form(cx);
+    form.update(cx, |f, cx| f.pick_album("Home".into(), cx));
+    work(cx);
+    rig.click("chairframe-cut-9x16", cx);
+    rig.click("chairframe-next", cx);
+    rig.click("chairframe-cut-9x16", cx);
+    rig.click("chairframe-cut-none", cx);
+    form.read_with(cx, |f, _| assert_eq!(f.ready_photos(), 1));
+    rig.click("chairframe-send", cx);
+    work(cx);
+    assert_eq!(rig.files().len(), 1);
+}
+
+#[gpui_kit::test]
+fn a_file_deleted_on_the_server_is_not_chosen_again(cx: &mut TestAppContext) {
     let rig = Rig::new("cf-deleted", 1, cx);
     let form = rig.form(cx);
     form.update(cx, |f, cx| {
         f.pick_album("Cabin".into(), cx);
-        f.toggle(cut("9x16"), true, cx);
+        f.choose(Some(cut("9x16")), cx);
     });
     work(cx);
     rig.click("chairframe-send", cx);
@@ -324,13 +369,13 @@ fn a_file_deleted_on_the_server_starts_unticked(cx: &mut TestAppContext) {
     rig.house.lock().unwrap().files.clear();
     let form = rig.form(cx);
     form.read_with(cx, |f, cx| {
-        assert_eq!((f.album.as_deref(), f.photos[0].ticks.len()), (Some("Cabin"), 0));
+        assert_eq!((f.album.as_deref(), f.photos[0].pick), (Some("Cabin"), None));
         assert!(!f.can_send(cx));
     });
-    // Ticked last time, so a photo that was not sent there starts with it.
+    // Chosen last time, so a photo that was not sent there starts with it.
     form.update(cx, |f, cx| f.pick_album("Home".into(), cx));
     work(cx);
-    form.read_with(cx, |f, _| assert_eq!(f.photos[0].ticks, [cut("9x16")]));
+    form.read_with(cx, |f, _| assert_eq!(f.photos[0].pick, Some(cut("9x16"))));
 }
 
 #[gpui_kit::test]
@@ -346,8 +391,8 @@ fn without_the_server_nothing_can_be_sent_until_it_answers(cx: &mut TestAppConte
     rig.click("chairframe-try-again", cx);
     work(cx);
     form.read_with(cx, |f, _| {
-        assert_eq!((&f.error, f.cuts.len()), (&None, 3));
-        assert_eq!(f.photos[0].view.as_ref().unwrap().boxes.len(), 2, "with the crops of its shapes");
+        assert_eq!((&f.error, f.cuts.len()), (&None, 4));
+        assert_eq!(f.photos[0].view.as_ref().unwrap().boxes.len(), 3, "with the crops of its shapes");
     });
 }
 
@@ -374,7 +419,7 @@ fn an_older_albums_answer_is_dropped(cx: &mut TestAppContext) {
     let form = rig.form(cx);
     form.update(cx, |f, cx| {
         f.pick_album("Cabin".into(), cx);
-        f.toggle(cut("9x16"), true, cx);
+        f.choose(Some(cut("9x16")), cx);
     });
     let slow = cx.update(|cx| Runner::get(cx).hold_pending());
     form.update(cx, |f, cx| f.pick_album("Home".into(), cx));
@@ -399,7 +444,10 @@ fn another_version_has_its_own_picture_and_crops(cx: &mut TestAppContext) {
         f.pick_version(Some(mono), cx);
     });
     work(cx);
-    form.update(cx, |f, cx| f.drag_by(-9999., 0., cx));
+    form.update(cx, |f, cx| {
+        f.choose(Some(cut("9x16")), cx);
+        f.drag_by(-9999., 0., cx);
+    });
     let x = |cx: &mut TestAppContext| form.read_with(cx, |f, _| f.photos[0].view.as_ref().unwrap().boxes[0].rect.x);
     assert_eq!(x(cx), 0.0);
     form.update(cx, |f, cx| f.pick_version(None, cx));
@@ -430,10 +478,10 @@ fn from_the_grid_a_photo_goes_out_as_the_grid_shows_it(cx: &mut TestAppContext) 
     assert_eq!(version(cx), Some(mono.id));
 }
 
-/// Its tick was set in another album, or before the file was deleted: neither says that the
+/// It was chosen in another album, or before the file was deleted: neither says that the
 /// user wants it back.
 #[gpui_kit::test]
-fn a_deleted_file_needs_a_new_tick(cx: &mut TestAppContext) {
+fn a_deleted_file_is_to_be_chosen_again(cx: &mut TestAppContext) {
     let rig = Rig::new("cf-again", 1, cx);
     let form = start_a_send(&rig, cx);
     work(cx);
@@ -444,16 +492,16 @@ fn a_deleted_file_needs_a_new_tick(cx: &mut TestAppContext) {
     work(cx);
     assert!(rig.files().is_empty());
     assert!(rig.status(cx).contains("was deleted on the server"), "{}", rig.status(cx));
-    form.read_with(cx, |f, _| assert!(f.photos[0].ticks.is_empty(), "read again after the send"));
+    form.read_with(cx, |f, _| assert!(f.photos[0].pick.is_none(), "read again after the send"));
     form.update(cx, |f, cx| {
         f.pick_album("Home".into(), cx);
-        f.toggle(cut("9x16"), true, cx);
+        f.choose(Some(cut("9x16")), cx);
     });
     work(cx);
     form.update(cx, |f, cx| f.pick_album("Cabin".into(), cx));
     work(cx);
-    form.read_with(cx, |f, _| assert!(f.photos[0].ticks.is_empty(), "ticked for Home"));
-    rig.click("chairframe-tick-9x16", cx);
+    form.read_with(cx, |f, _| assert!(f.photos[0].pick.is_none(), "chosen for Home"));
+    rig.click("chairframe-cut-9x16", cx);
     rig.click("chairframe-send", cx);
     work(cx);
     assert_eq!(rig.files().len(), 1);
@@ -486,7 +534,7 @@ fn try_again_reads_the_photos_too(cx: &mut TestAppContext) {
     *rig.app.state.catalog.lock().unwrap() = catalog;
     rig.click("chairframe-try-again", cx);
     work(cx);
-    form.read_with(cx, |f, _| assert!(f.error.is_none() && f.photos[0].view.is_some() && f.cuts.len() == 3));
+    form.read_with(cx, |f, _| assert!(f.error.is_none() && f.photos[0].view.is_some() && f.cuts.len() == 4));
 }
 
 #[gpui_kit::test]
@@ -495,10 +543,14 @@ fn a_square_photo_is_not_sent_whole(cx: &mut TestAppContext) {
     rig.backend.frames = Arc::new(|_| Ok(image::DynamicImage::new_rgb8(900, 900)));
     let form = rig.form(cx);
     form.update(cx, |f, cx| {
-        f.toggle(None, true, cx);
-        f.toggle(cut("9x16"), true, cx);
+        f.pick_album("Cabin".into(), cx);
+        f.choose(Some(None), cx);
     });
-    form.read_with(cx, |f, _| assert_eq!(f.photos[0].cuts(), [cut("9x16")]));
+    work(cx);
+    form.read_with(cx, |f, cx| assert!(f.photos[0].ready().is_none() && !f.can_send(cx)));
+    rig.click("chairframe-cut-9x16", cx);
+    rig.click("chairframe-cut-whole", cx);
+    form.read_with(cx, |f, cx| assert!(f.photos[0].ready() == Some(cut("9x16")) && f.can_send(cx), "its row does nothing"));
 }
 
 #[gpui_kit::test]
@@ -518,7 +570,7 @@ fn start_a_send(rig: &Rig, cx: &mut TestAppContext) -> Entity<SendForm> {
     let form = rig.form(cx);
     form.update(cx, |f, cx| {
         f.pick_album("Cabin".into(), cx);
-        f.toggle(cut("9x16"), true, cx);
+        f.choose(Some(cut("9x16")), cx);
     });
     work(cx);
     rig.click("chairframe-send", cx);
@@ -709,14 +761,13 @@ fn publish_tab(rig: &Rig, cx: &mut TestAppContext) -> Entity<PublishedPanel> {
 
 fn send_both_shapes(rig: &Rig, cx: &mut TestAppContext) {
     let form = rig.form(cx);
-    form.update(cx, |f, cx| {
-        f.pick_album("Cabin".into(), cx);
-        f.toggle(cut("9x16"), true, cx);
-        f.toggle(cut("16x10"), true, cx);
-    });
+    form.update(cx, |f, cx| f.pick_album("Cabin".into(), cx));
     work(cx);
-    rig.click("chairframe-send", cx);
-    work(cx);
+    for shape in ["chairframe-cut-9x16", "chairframe-cut-16x10"] {
+        rig.click(shape, cx);
+        rig.click("chairframe-send", cx);
+        work(cx);
+    }
     cx.update_window(rig.app.window(), |_, window, cx| window.close_all_dialogs(cx)).unwrap();
     assert_eq!(rig.files().len(), 2);
 }

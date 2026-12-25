@@ -16,7 +16,7 @@
 //! before each upload and each delete. (The API has neither a conditional `PUT` nor a conditional
 //! `DELETE`, so a change within that moment is lost.) One that
 //! was changed there is left alone and reported. One that was deleted there is sent as a new
-//! file only when the user, who saw that it was deleted, ticked its shape again
+//! file only when the user, who saw that it was deleted, chose its shape again
 //! ([`SendPhoto::again`]). Every upload is recorded before it starts, so a file whose arrival
 //! was never confirmed is still known as ChairPhoto's own.
 //!
@@ -560,7 +560,7 @@ pub fn claim_send(
         return Err("Pick an album first.".into());
     }
     if photos.iter().all(|p| p.cuts.is_empty()) {
-        return Err("Tick at least one shape.".into());
+        return Err("Choose what to send.".into());
     }
     let (settings, planned, (switched, job)) = super::with_catalog_as(state, expected, |c| {
         store::ensure_schema(c.conn())?;

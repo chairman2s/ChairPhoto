@@ -4,7 +4,7 @@
 //! with the render, so the box shows what is sent.
 
 use chairphoto_core::chairframe::crop::{self, CropRect};
-use chairphoto_core::chairframe::shape::{Cut, Shape};
+use chairphoto_core::chairframe::shape::{offered, Cut, Shape};
 
 /// A frame, as far as the form cares.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,6 +40,35 @@ impl Frame {
             _ => None,
         }
     }
+
+    /// What it plays, for the user: "EO1 (1080 × 1920) shows 9:16 and whole portrait photos."
+    pub fn accepts(&self, cuts: &[Cut]) -> String {
+        let whole = self.hangs_portrait().map(|p| if p { "whole portrait photos" } else { "whole landscape photos" });
+        if let Some(trouble) = self.trouble() {
+            return whole.map_or(trouble.clone(), |w| format!("{trouble} For now it shows only {w}."));
+        }
+        let (w, h) = self.size.unwrap_or_default();
+        let shapes = cuts.iter().flatten().filter(|s| s.plays_on(w, h)).map(|s| s.label());
+        let shows: Vec<String> = shapes.chain(whole.map(Into::into)).collect();
+        format!("{} ({w} × {h}) shows {}.", self.name, shows.join(" and "))
+    }
+}
+
+/// The landscape shapes that can always be cut, whatever frames there are (the owner,
+/// 2026-12-25).
+const ALWAYS: [(u32, u32); 2] = [(16, 9), (16, 10)];
+
+/// The files that can be made: one for each shape of the frames, the [`ALWAYS`] ones, and the
+/// whole photo.
+pub fn all_cuts(frames: &[Frame]) -> Vec<Cut> {
+    let screens: Vec<_> = frames.iter().map(Frame::screen).collect();
+    let mut shapes: Vec<Shape> = offered(&screens).into_iter().map(|o| o.shape).collect();
+    for shape in ALWAYS.into_iter().filter_map(|(w, h)| Shape::new(w, h)) {
+        if !shapes.contains(&shape) {
+            shapes.push(shape);
+        }
+    }
+    shapes.into_iter().map(Some).chain([None]).collect()
 }
 
 /// How the user reads a cut: "9:16", or "Whole photo".
@@ -66,20 +95,31 @@ pub fn soft_on<'a>(rect: CropRect, shape: Shape, photo: (u32, u32), long_edge: u
     frames.iter().filter(soft).map(|f| f.name.as_str()).collect()
 }
 
-/// The shapes a photo starts with: those that are in the album now, else the ones ticked last
-/// time. One that was sent there but was changed or deleted on the server (`lost`) starts
-/// unticked: sending it again is for the user to say.
-pub fn starting_cuts(offered: &[Cut], there: &[Cut], lost: &[Cut], last: &[Cut]) -> Vec<Cut> {
+/// The one file a photo starts with: the one that is in the album now (`there`), else the one
+/// chosen last time. With several there, the last choice wins. One that was sent there but was
+/// changed or deleted on the server (`lost`) is not started with: sending it again is for the
+/// user to say. `None`: nothing is chosen.
+pub fn starting_cut(offered: &[Cut], there: &[Cut], lost: &[Cut], last: &[Cut]) -> Option<Cut> {
     let from = if there.is_empty() { last } else { there };
-    offered.iter().copied().filter(|c| from.contains(c) && !lost.contains(c)).collect()
+    let can = |c: &&Cut| from.contains(c) && !lost.contains(c);
+    offered.iter().filter(can).find(|c| last.contains(c)).or_else(|| offered.iter().find(can)).copied()
 }
 
-/// On a server that does not know shapes, each frame plays every file of its orientation: two
-/// ticked shapes of one orientation would both play on it.
-pub fn plays_twice(cuts: &[Cut]) -> bool {
-    let portraits = cuts.iter().flatten().filter(|s| s.is_portrait()).count();
-    let landscapes = cuts.iter().flatten().filter(|s| !s.is_portrait()).count();
-    portraits > 1 || landscapes > 1
+/// The frames that would show this photo twice: they play `cut`, and one of the `others` that
+/// are in the album already. A server that does not know shapes (`knows_shapes`) plays every
+/// file on each frame that hangs its way.
+pub fn shown_twice<'a>(cut: Cut, others: &[Cut], photo: Option<(u32, u32)>, frames: &'a [Frame], knows_shapes: bool) -> Vec<&'a str> {
+    let plays = |c: Cut| -> Vec<&'a str> {
+        match c {
+            Some(shape) if !knows_shapes => {
+                let hangs = |f: &&Frame| f.hangs_portrait().is_none_or(|p| p == shape.is_portrait());
+                frames.iter().filter(hangs).map(|f| f.name.as_str()).collect()
+            }
+            _ => plays_on(c, photo, frames),
+        }
+    };
+    let other: Vec<&str> = others.iter().filter(|c| **c != cut).flat_map(|c| plays(*c)).collect();
+    plays(cut).into_iter().filter(|name| other.contains(name)).collect()
 }
 
 /// The size the stage shows a picture of `aspect` at, inside `max`.
@@ -209,6 +249,30 @@ mod tests {
     }
 
     #[test]
+    fn the_landscape_shapes_are_always_there_once() {
+        let labels = |frames: &[Frame]| all_cuts(frames).into_iter().map(cut_label).collect::<Vec<_>>();
+        assert_eq!(labels(&house()), ["9:16", "3:4", "16:10", "16:9", "Whole photo"], "the frames' own first");
+        assert_eq!(labels(&[]), ["16:9", "16:10", "Whole photo"]);
+        assert_eq!(labels(&[frame("TV", (1920, 1080), None)]), ["16:9", "16:10", "Whole photo"]);
+    }
+
+    #[test]
+    fn a_frame_says_what_it_plays() {
+        let frames = house();
+        let says = |f: &Frame| f.accepts(&all_cuts(&frames));
+        assert_eq!(says(&frames[0]), "EO1 (1080 × 1920) shows 9:16 and whole portrait photos.");
+        assert_eq!(says(&frames[2]), "Exibel (1280 × 800) shows 16:10 and whole landscape photos.");
+        let unknown = Frame { name: "Hall".into(), size: None, portrait: Some(false) };
+        assert_eq!(
+            says(&unknown),
+            "Hall: the server does not know the size of its screen yet. For now it shows only whole landscape photos."
+        );
+        assert_eq!(says(&Frame { portrait: None, ..unknown }), "Hall: the server does not know the size of its screen yet.");
+        let turned = frame("Den", (1080, 1920), Some(false));
+        assert!(says(&turned).ends_with("Correct it there first. For now it shows only whole landscape photos."));
+    }
+
+    #[test]
     fn a_shape_no_frame_has_any_more_is_marked() {
         let cuts = [(None, None), (cut("3x4"), None), (cut("1x2"), None), (cut("9x16"), None)];
         assert_eq!(cuts_line(&cuts, None), "1:2, 9:16, 3:4, Whole photo");
@@ -250,12 +314,25 @@ mod tests {
     }
 
     #[test]
-    fn a_photo_starts_with_what_is_in_the_album_else_the_last_ticks() {
+    fn a_photo_starts_with_what_is_in_the_album_else_the_last_choice() {
         let offered = [cut("9x16"), cut("3x4"), None];
-        let start = |there: &[Cut], lost: &[Cut]| starting_cuts(&offered, there, lost, &[None, cut("9x16"), cut("16x9")]);
-        assert_eq!(start(&[], &[]), [cut("9x16"), None], "as offered, without a shape no frame has now");
-        assert_eq!(start(&[cut("3x4")], &[]), [cut("3x4")]);
-        assert_eq!(start(&[], &[None]), [cut("9x16")], "deleted on the server: not again by itself");
+        let start = |there: &[Cut], lost: &[Cut], last: Cut| starting_cut(&offered, there, lost, &[last]);
+        assert_eq!(start(&[], &[], None), Some(None), "the whole photo is a choice");
+        assert_eq!(start(&[], &[], cut("16x9")), None, "a shape that is not offered any more");
+        assert_eq!(start(&[cut("3x4")], &[], None), Some(cut("3x4")));
+        assert_eq!(start(&[cut("9x16"), cut("3x4")], &[], cut("3x4")), Some(cut("3x4")), "the last choice of the two");
+        assert_eq!(start(&[], &[None], None), None, "deleted on the server: not again by itself");
+    }
+
+    #[test]
+    fn a_frame_that_would_show_the_photo_twice_is_named() {
+        let frames = house();
+        let twice = |c: Cut, others: &[Cut], size, knows| shown_twice(c, others, Some(size), &frames, knows);
+        assert_eq!(twice(None, &[cut("9x16")], (2000, 3000), true), ["EO1"], "a whole portrait photo and its 9:16");
+        assert!(twice(None, &[cut("9x16")], (3000, 2000), true).is_empty());
+        assert!(twice(cut("9x16"), &[cut("9x16"), cut("16x10")], (2000, 3000), true).is_empty(), "replaced, not added");
+        assert!(twice(cut("9x16"), &[cut("3x4")], (2000, 3000), true).is_empty());
+        assert_eq!(twice(cut("9x16"), &[cut("3x4")], (2000, 3000), false), ["EO1", "Ink"], "it plays both on both");
     }
 
     #[test]
@@ -282,6 +359,5 @@ mod tests {
         assert_eq!(line(0, &["a.jpg: offline"], None), "Nothing was sent to Cabin. Not sent: a.jpg: offline");
         assert_eq!(line(2, &["a", "b"], Some("Cancelled")), "Sent 2 files of 1 photo to Cabin. 2 files were not sent. Stopped: Cancelled");
         assert_eq!((progress_line(0, 3), progress_line(3, 3)), ("ChairFrame: sending 1 of 3…".into(), "ChairFrame: sending 3 of 3…".into()));
-        assert!(plays_twice(&[cut("9x16"), cut("3x4")]) && !plays_twice(&[cut("9x16"), cut("16x9"), None]));
     }
 }

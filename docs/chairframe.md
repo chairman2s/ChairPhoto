@@ -20,8 +20,11 @@ Why it is the way it is: `docs/plans/chairframe.md`. The server's API: `docs/upl
 ## What the user sees
 
 **Publish → ChairFrame.** Pick an album on the server (or make one), a version, a title, and
-one or more shapes. The shapes are those of the frames the server has now, plus **Whole
-photo**, which is off for a square picture because the server refuses those. Each shape has
+one shape per photo: the stage shows what is sent, and Send names it. Another shape of the same
+photo is a second send, and both stay in the album. The shapes are those of the frames the server has now, 16:9 and 16:10
+(always, even when no frame has them: such a file waits in the album), plus **Whole photo**,
+which is off for a square picture because the server refuses those. Under them, each frame
+says what it plays. Each shape has
 its own crop box to drag and zoom. The form says which frames play it, when a crop is *soft*
 (the frame has to enlarge it), when the photo is in the album already, when a file was changed
 or deleted on the server, and when the photo was sent to another address. With several photos
@@ -64,7 +67,7 @@ asked what the album holds. A file is ChairPhoto's while it has the name and the
 ChairPhoto recorded, or that of an upload whose end was never seen (`standing`). One that
 changed is left alone and reported; Remove also drops its record, so ChairPhoto no longer
 counts it as its own. One that was
-deleted there is sent again only when the user ticks its shape again. The API has no
+deleted there is sent again only when the user chooses its shape again. The API has no
 conditional `PUT` or `DELETE`, so a change in the moment between the two is lost.
 
 **Every upload is recorded before it starts** (`store::record_new`, `record_replacing`), so

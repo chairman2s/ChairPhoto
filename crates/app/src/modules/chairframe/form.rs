@@ -3,12 +3,12 @@
 //! album; and Send for all of them.
 //!
 //! - **The server** is asked for its frames and albums each time the form opens. There is one
-//!   row per shape its frames have, and Whole photo. A row's checkbox says whether that file is
-//!   sent; clicking the row puts its crop on the stage. Without an answer Send stays off, the
-//!   reason shows, and Try again asks again.
-//! - **What is ticked** at first: the shapes this version has in the chosen album now, else
-//!   the ones ticked last time (`chairphoto_model::chairframe::starting_cuts`). Once the user
-//!   ticks something for a photo, its ticks are theirs.
+//!   row per shape that can be made, and Whole photo. One of them is chosen for each photo: what
+//!   the stage shows is what is sent, and the Send button names it. Without an answer Send
+//!   stays off, the reason shows, and Try again asks again.
+//! - **What is chosen** at first: the shape this version has in the chosen album now, else the
+//!   one chosen last time (`chairphoto_model::chairframe::starting_cut`). Once the user chooses
+//!   for a photo, the choice is theirs. A second shape is a second send; both stay there.
 //! - **Pictures** are rendered on a worker, one at a time: the photo shown first, then the
 //!   next one. Those far from the one shown are let go, with their textures; the crops drawn
 //!   on them stay.
@@ -26,9 +26,9 @@ use chairphoto_core::app::CatalogIdentity;
 use chairphoto_core::catalog::PhotoVersion;
 use chairphoto_core::chairframe::client::Photo;
 use chairphoto_core::chairframe::crop::DrawnCrop;
-use chairphoto_core::chairframe::shape::{offered, Cut, Shape};
+use chairphoto_core::chairframe::shape::{Cut, Shape};
 use chairphoto_core::chairframe::store::Sent;
-use chairphoto_model::chairframe::{cut_label, plays_on, plays_twice, soft_on, stage_size, starting_cuts, CropBox, Frame};
+use chairphoto_model::chairframe::{all_cuts, cut_label, plays_on, shown_twice, soft_on, stage_size, starting_cut, CropBox, Frame};
 use gpui_kit::component::button::Button;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
@@ -69,11 +69,12 @@ pub struct Entry {
     versions: Vec<PhotoVersion>,
     pub version: Option<i64>,
     sent: Vec<Sent>,
-    pub ticks: Vec<Cut>,
-    /// The user ticked or unticked something: the ticks are theirs.
+    /// The one file that is sent of it, and that the stage shows. `None`: none.
+    pub pick: Option<Cut>,
+    /// The user chose: `pick` is theirs.
     touched: bool,
     /// The files (album, version, cut) that were deleted on the server and that the user
-    /// ticked again, seeing that.
+    /// chose again, seeing that.
     again: Vec<(String, Option<i64>, Cut)>,
     /// The crops drawn here, each on the version it was drawn on.
     drawn: Vec<(Option<i64>, Shape, DrawnCrop)>,
@@ -91,7 +92,7 @@ impl Entry {
             versions: p.versions,
             version: p.version,
             sent: p.sent,
-            ticks: Vec::new(),
+            pick: None,
             touched: false,
             again: Vec::new(),
             drawn: Vec::new(),
@@ -129,9 +130,9 @@ impl Entry {
         self.view.as_ref().is_some_and(|v| v.size.0 == v.size.1)
     }
 
-    /// What is ticked and can be sent.
-    pub fn cuts(&self) -> Vec<Cut> {
-        self.ticks.iter().copied().filter(|c| c.is_some() || !self.square()).collect()
+    /// What is chosen, when it can be sent.
+    pub fn ready(&self) -> Option<Cut> {
+        self.pick.filter(|c| c.is_some() || !self.square())
     }
 
     fn draw(&mut self, shape: Shape, change: impl FnOnce(&mut CropBox)) {
@@ -174,8 +175,6 @@ pub struct SendForm {
     asking: bool,
     /// The files that can be made: one per shape of the frames, and the whole photo.
     pub cuts: Vec<Cut>,
-    /// The cut on the stage.
-    pub shown: Cut,
     pub album: Option<String>,
     /// What is in the album; `None` until the server has said.
     there: Option<Vec<Photo>>,
@@ -254,7 +253,6 @@ impl SendForm {
             server: None,
             asking: false,
             cuts: vec![None],
-            shown: None,
             album: None,
             there: None,
             album_attempt: 0,
@@ -369,12 +367,11 @@ impl SendForm {
     fn answered(&mut self, house: House) {
         let frames: Vec<Frame> =
             house.frames.into_iter().map(|d| Frame { name: d.name, size: d.size, portrait: d.portrait }).collect();
-        let screens: Vec<_> = frames.iter().map(Frame::screen).collect();
-        self.cuts = offered(&screens).into_iter().map(|o| Some(o.shape)).chain([None]).collect();
+        self.cuts = all_cuts(&frames);
         self.server = Some(Seen { frames, albums: house.albums, knows_shapes: house.features.shape });
     }
 
-    /// The photos or the server's answer landed: with both, pick the album and the ticks.
+    /// The photos or the server's answer landed: with both, pick the album and what to send.
     fn settle(&mut self, cx: &mut Context<Self>) {
         if !self.opened || self.asking {
             return;
@@ -387,22 +384,20 @@ impl SendForm {
             if self.album.is_none() {
                 self.album = self.last_album.clone().filter(listed);
             }
-            self.tick();
-            self.shown = self.first_cut();
+            self.preselect();
             self.read_album(cx);
         }
         self.render_next(cx);
     }
 
-    /// What the stage starts on: the first shape ticked, else the first there is.
-    fn first_cut(&self) -> Cut {
-        let ticked = self.photos.get(self.at).and_then(|p| p.ticks.first().copied());
-        ticked.or_else(|| self.cuts.first().copied()).flatten()
+    /// The shape whose crop is on the stage: the chosen one's.
+    pub fn shown(&self) -> Cut {
+        self.photos.get(self.at).and_then(|p| p.pick).flatten()
     }
 
-    /// Set the ticks of every photo the user has not ticked themselves. No tick, theirs or
-    /// not, stays on a file that was changed or deleted on the server before they saw that.
-    fn tick(&mut self) {
+    /// Choose for every photo the user has not chosen for. No choice, theirs or not, stays on
+    /// a file that was changed or deleted on the server before they saw that.
+    fn preselect(&mut self) {
         let there = self.there.as_deref().unwrap_or_default();
         let album = self.album.as_deref().unwrap_or_default();
         for p in &mut self.photos {
@@ -418,9 +413,9 @@ impl SendForm {
             }
             if p.touched {
                 let known = |c: &Cut| p.again.contains(&(album.to_string(), p.version, *c));
-                p.ticks.retain(|c| !lost.contains(c) || known(c));
+                p.pick = p.pick.filter(|c| !lost.contains(c) || known(c));
             } else {
-                p.ticks = starting_cuts(&self.cuts, &kept, &lost, &self.last_cuts);
+                p.pick = starting_cut(&self.cuts, &kept, &lost, &self.last_cuts);
             }
         }
     }
@@ -444,7 +439,7 @@ impl SendForm {
                 Ok(there) => {
                     form.there = Some(there);
                     form.error = None;
-                    form.tick();
+                    form.preselect();
                 }
                 Err(e) => form.error = Some(e),
             }
@@ -493,36 +488,30 @@ impl SendForm {
             p.version = version;
             let at = self.at;
             self.drop_views(|i| i == at, cx);
-            self.tick();
+            self.preselect();
             self.render_next(cx);
         }
     }
 
-    pub fn toggle(&mut self, cut: Cut, on: bool, cx: &mut Context<Self>) {
-        let order = &self.cuts;
+    /// Send this photo as `cut`, and put its crop on the stage. `None`: do not send it.
+    pub fn choose(&mut self, pick: Option<Cut>, cx: &mut Context<Self>) {
         let Some(p) = self.photos.get_mut(self.at) else { return };
         p.touched = true;
-        if let (Some(album), Some(there)) = (&self.album, &self.there) {
+        if let (Some(cut), Some(album), Some(there)) = (pick, &self.album, &self.there) {
             let file = (album.clone(), p.version, cut);
             p.again.retain(|f| *f != file);
-            if on && p.standing(cut, &self.address, album, there) == Some(Standing::Gone) {
+            if p.standing(cut, &self.address, album, there) == Some(Standing::Gone) {
                 p.again.push(file);
             }
         }
-        p.ticks = order.iter().copied().filter(|c| if *c == cut { on } else { p.ticks.contains(c) }).collect();
-        self.show(cut, cx);
-    }
-
-    /// Put the crop for `cut` on the stage.
-    pub fn show(&mut self, cut: Cut, cx: &mut Context<Self>) {
-        self.shown = cut;
+        p.pick = pick;
         self.drag = None;
         cx.notify();
     }
 
     /// Change the crop on the stage.
     pub fn draw(&mut self, change: impl FnOnce(&mut CropBox), cx: &mut Context<Self>) {
-        if let (Some(shape), Some(p)) = (self.shown, self.photos.get_mut(self.at)) {
+        if let (Some(shape), Some(p)) = (self.shown(), self.photos.get_mut(self.at)) {
             p.draw(shape, change);
             cx.notify();
         }
@@ -591,9 +580,9 @@ impl SendForm {
 
     // ── Sending ───────────────────────────────────────────────────────────────
 
-    /// How many photos have something ticked.
+    /// How many photos have a file to send.
     pub fn ready_photos(&self) -> usize {
-        self.photos.iter().filter(|p| !p.cuts().is_empty()).count()
+        self.photos.iter().filter(|p| p.ready().is_some()).count()
     }
 
     pub fn can_send(&self, cx: &App) -> bool {
@@ -602,8 +591,8 @@ impl SendForm {
 
     pub fn send(&mut self, cx: &mut Context<Self>) {
         let (Some(from), Some(album), true) = (self.from, self.album.clone(), self.can_send(cx)) else { return };
-        let ticked = self.photos.get(self.at).map(Entry::cuts).filter(|c| !c.is_empty());
-        let ticked = ticked.or_else(|| self.photos.iter().map(Entry::cuts).find(|c| !c.is_empty())).unwrap_or_default();
+        // What the next photo starts with: the choice on the stage, else another photo's.
+        let chosen = self.photos.get(self.at).and_then(Entry::ready).or_else(|| self.photos.iter().find_map(Entry::ready));
         let photos = self
             .photos
             .iter()
@@ -611,12 +600,12 @@ impl SendForm {
                 photo_id: p.id,
                 version: p.version,
                 title: p.title.clone(),
-                cuts: p.cuts(),
+                cuts: p.ready().into_iter().collect(),
                 again: p.again.iter().filter(|(a, v, _)| *a == album && *v == p.version).map(|f| f.2).collect(),
                 drawn: p.drawn.iter().filter(|(v, ..)| *v == p.version).map(|&(_, s, d)| (s, d)).collect(),
             })
             .collect();
-        self.sender.update(cx, |s, cx| s.send(from, album, ticked, photos, cx));
+        self.sender.update(cx, |s, cx| s.send(from, album, chosen.into_iter().collect(), photos, cx));
     }
 
     // ── What it looks like ────────────────────────────────────────────────────
@@ -639,7 +628,7 @@ impl SendForm {
             .h(px(h as f32))
             .overflow_hidden()
             .child(img(view.image.clone()).absolute().left(px(0.)).top(px(0.)).w(px(w as f32)).h(px(h as f32)).object_fit(ObjectFit::Fill));
-        if let Some(b) = self.shown.and_then(|shape| view.boxes.iter().find(|b| b.shape == shape)) {
+        if let Some(b) = self.shown().and_then(|shape| view.boxes.iter().find(|b| b.shape == shape)) {
             let (x, y, bw, bh) = (b.rect.x * w, b.rect.y * h, b.rect.w * w, b.rect.h * h);
             let shade = |l, t, w: f64, h: f64| at(l, t, w.max(0.), h.max(0.)).bg(gpui_kit::black().opacity(0.6));
             stage = stage
@@ -715,7 +704,7 @@ impl SendForm {
                 .child(ui::clickable(ui::chip("chairframe-next", "Next", on, colors), on, cx.listener(|f, _, _, cx| f.go(f.at + 1, cx))))
                 .child(div().id("chairframe-place").child(ui::sub(format!("{} of {n}", at + 1), colors)).test_support());
         }
-        if self.shown.is_some() && self.photos.get(at).is_some_and(|p| p.view.is_some()) {
+        if self.shown().is_some() && self.photos.get(at).is_some_and(|p| p.view.is_some()) {
             let button = |id: &'static str, label: &'static str, change: fn(&mut CropBox)| {
                 ui::clickable(ui::chip(id, label, true, colors), true, cx.listener(move |f, _, _, cx| f.draw(change, cx)))
             };
@@ -766,22 +755,28 @@ impl SendForm {
         col
     }
 
-    /// One row per file that can be made: its checkbox, the frames it plays on, and what
-    /// there is to know about it.
+    /// One row per file that can be made, of which one is chosen: the frames it plays on, and
+    /// what there is to know about it. Then what each frame plays.
     fn shapes(&self, colors: Colors, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut col = div().flex().flex_col().gap(px(2.)).child(ui::label("Shapes", colors));
+        let mut col = div().flex().flex_col().gap(px(2.)).child(ui::label("Send as", colors));
         let (Some(server), Some(p)) = (&self.server, self.photos.get(self.at)) else { return col };
         let size = p.view.as_ref().map(|v| v.size);
         for &cut in &self.cuts {
             let id = cut.map_or_else(|| "whole".into(), |s| s.to_string());
             let square = cut.is_none() && p.square();
-            let on = !square && p.ticks.contains(&cut);
+            let on = !square && p.pick == Some(cut);
             let mut notes = Vec::new();
             let frames = plays_on(cut, size, &server.frames);
             if square {
                 notes.push("The frames cannot show a square photo whole".into());
             } else if !frames.is_empty() {
-                notes.push(frames.join(", "));
+                notes.push(format!("Plays on {}", frames.join(", ")));
+            } else if cut.is_some() {
+                notes.push(if server.knows_shapes {
+                    "No frame has this shape: the file waits in the album until one does".into()
+                } else {
+                    "No frame has this shape".into()
+                });
             } else if size.is_some() {
                 notes.push("No frame hangs this way".into());
             }
@@ -800,29 +795,23 @@ impl SendForm {
                     None => {}
                 }
             }
-            let this = cx.entity().downgrade();
-            let check = ui::checkbox(SharedString::from(format!("chairframe-tick-{id}")), cut_label(cut)).checked(on).disabled(square).on_change(
-                move |on, _, cx| {
-                    this.update(cx, |form, cx| form.toggle(cut, *on, cx)).ok();
-                },
-            );
-            col = col.child(
-                div()
-                    .id(SharedString::from(format!("chairframe-cut-{id}")))
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.))
-                    .px(px(8.))
-                    .py(px(6.))
-                    .rounded(px(4.))
-                    .border_1()
-                    .border_color(if self.shown == cut { colors.accent } else { gpui_kit::transparent_black() })
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |form, _, _, cx| form.show(cut, cx)))
-                    .child(check)
-                    .child(div().pl(px(22.)).child(ui::sub(notes.join(". "), colors)))
-                    .test_support(),
-            );
+            col = col.child(choice(format!("chairframe-cut-{id}"), cut_label(cut), notes.join(". "), on, !square, colors, cx.listener(move |form, _, _, cx| form.choose(Some(cut), cx))));
+        }
+        if self.photos.len() > 1 {
+            let skip = cx.listener(|form: &mut Self, _: &ClickEvent, _, cx| form.choose(None, cx));
+            col = col.child(choice("chairframe-cut-none".into(), "Do not send this photo".into(), String::new(), p.pick.is_none(), true, colors, skip));
+        }
+        if let (Some(cut), Some(album), Some(there)) = (p.ready(), &self.album, &self.there) {
+            let is_there = |c: &Cut| p.standing(*c, &self.address, album, there) == Some(Standing::There);
+            let others: Vec<Cut> = self.cuts.iter().copied().filter(|c| *c != cut && is_there(c)).collect();
+            let twice = shown_twice(cut, &others, size, &server.frames, server.knows_shapes);
+            if !twice.is_empty() {
+                let text = format!(
+                    "{} will show this photo twice: {album} has another shape of it. To show only this one, remove the photo in the inspector's Publish tab first.",
+                    twice.join(", ")
+                );
+                col = col.child(div().id("chairframe-twice").child(ui::sub(text, colors)).test_support());
+            }
         }
         if let (Some(album), Some(there)) = (&self.album, &self.there) {
             let others = p.others_there(&self.address, album, there);
@@ -839,24 +828,31 @@ impl SendForm {
             );
             col = col.child(div().id("chairframe-sent-elsewhere").child(ui::sub(text, colors)).test_support());
         }
-        if !server.knows_shapes && plays_twice(&p.ticks) {
-            col = col.child(ui::error(
-                "chairframe-old-server",
-                "This server is too old to tell shapes apart: a frame will play every ticked shape that hangs its way.",
-                colors,
-            ));
+        if !server.frames.is_empty() {
+            col = col.child(div().pt(px(8.)).child(ui::label("Frames", colors)));
         }
-        for trouble in server.frames.iter().filter_map(Frame::trouble) {
-            col = col.child(ui::sub(trouble, colors));
+        for (i, frame) in server.frames.iter().enumerate() {
+            let line = ui::sub(frame.accepts(&self.cuts), colors);
+            col = col.child(div().id(SharedString::from(format!("chairframe-frame-{i}"))).child(line).test_support());
         }
         col
+    }
+
+    /// What Send sends of several photos: "2 as 9:16, 1 as Whole photo".
+    pub fn summary(&self) -> String {
+        let count = |cut: Cut| self.photos.iter().filter(|p| p.ready() == Some(cut)).count();
+        let parts = self.cuts.iter().map(|&c| (count(c), c)).filter(|(n, _)| *n > 0);
+        parts.map(|(n, c)| format!("{n} as {}", cut_label(c))).collect::<Vec<_>>().join(", ")
     }
 
     fn footer(&self, colors: Colors, cx: &mut Context<Self>) -> impl IntoElement {
         let sender = self.sender.read(cx);
         let (busy, cancelling, progress, last) = (sender.busy(), sender.cancelling(), sender.progress(), sender.last.clone());
         let (can, n) = (self.can_send(cx), self.ready_photos());
-        let label = if self.photos.len() > 1 { format!("Send {}", ui::plural(n, "photo", "photos")) } else { "Send".into() };
+        let label = match self.photos.as_slice() {
+            [one] => one.ready().map_or("Send".into(), |cut| cut.map_or("Send whole photo".into(), |s| format!("Send {}", s.label()))),
+            _ => format!("Send {}", ui::plural(n, "photo", "photos")),
+        };
         let mut row = ui::row().child(ui::clickable(ui::primary("chairframe-send", label, can, colors), can, cx.listener(|f, _, _, cx| f.send(cx))));
         let status = if cancelling {
             "Stopping after this file…".into()
@@ -871,7 +867,9 @@ impl SendForm {
         } else if self.server.is_some() && self.album.is_none() {
             "Choose an album.".into()
         } else if self.there.is_some() && n == 0 {
-            "Tick at least one shape.".into()
+            "Choose what to send.".into()
+        } else if self.there.is_some() && self.photos.len() > 1 {
+            self.summary()
         } else {
             String::new()
         };
@@ -888,6 +886,34 @@ impl SendForm {
         }
         col
     }
+}
+
+/// One of the things to choose from, with a line about it.
+fn choice(
+    id: String,
+    label: String,
+    note: String,
+    on: bool,
+    can: bool,
+    colors: Colors,
+    choose: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let dot = div().size(px(6.)).rounded_full().when(on, |d| d.bg(colors.accent));
+    let ring = div().size(px(14.)).flex().items_center().justify_center().rounded_full().border_1();
+    let ring = ring.border_color(if on { colors.accent } else { colors.dim }).child(dot);
+    let row = div()
+        .id(SharedString::from(id))
+        .flex()
+        .flex_col()
+        .gap(px(2.))
+        .px(px(8.))
+        .py(px(6.))
+        .rounded(px(4.))
+        .border_1()
+        .border_color(if on { colors.accent } else { gpui_kit::transparent_black() })
+        .child(div().flex().items_center().gap(px(8.)).child(ring).child(div().text_color(if can { colors.txt } else { colors.dim }).child(label)))
+        .when(!note.is_empty(), |r| r.child(div().pl(px(22.)).child(ui::sub(note, colors))));
+    ui::clickable(row.when(can, |r| r.cursor_pointer()), can, choose)
 }
 
 impl Render for SendForm {

@@ -217,6 +217,19 @@ impl Catalog {
     }
 }
 
+/// A platform's name for the user. One the user typed gets a capital first letter.
+pub fn platform_name(platform: &str) -> String {
+    match platform {
+        "chairframe" => "ChairFrame".into(),
+        "localsend" => "LocalSend".into(),
+        "smugmug" => "SmugMug".into(),
+        other => {
+            let mut chars = other.chars();
+            chars.next().map(|first| first.to_uppercase().collect::<String>() + chars.as_str()).unwrap_or_default()
+        }
+    }
+}
+
 fn row_to_publication(r: &rusqlite::Row) -> rusqlite::Result<Publication> {
     Ok(Publication {
         id: r.get(0)?,

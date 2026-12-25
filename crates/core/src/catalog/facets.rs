@@ -126,7 +126,7 @@ impl Catalog {
             for p in platforms {
                 out.push(Facet {
                     key: format!("published:{p}"),
-                    label: format!("Published: {}", titlecase(&p)),
+                    label: format!("Published: {}", super::platform_name(&p)),
                 });
             }
         }
@@ -164,14 +164,5 @@ impl Catalog {
             .find(|(k, _, _)| *k == key)
             .map(|(_, _, pred)| (*pred).to_string())
             .ok_or_else(|| CatalogError::Validation(format!("unknown facet: {key}")))
-    }
-}
-
-/// Capitalize the first letter for a display label ("instagram" → "Instagram").
-fn titlecase(s: &str) -> String {
-    let mut chars = s.chars();
-    match chars.next() {
-        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
-        None => String::new(),
     }
 }

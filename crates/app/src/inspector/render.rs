@@ -663,7 +663,7 @@ impl PhotoInspector {
             let id = p.id;
             let line = format!(
                 "{} · {}",
-                titlecase(&p.platform),
+                chairphoto_core::catalog::platform_name(&p.platform),
                 p.version_name.clone().unwrap_or_else(|| "Original".into())
             );
             list = list.child(
@@ -740,15 +740,6 @@ impl PhotoInspector {
                 )),
             )
             .into_any_element()
-    }
-}
-
-/// `titlecase` in PublishedPanel: the platform's first letter upper-cased.
-pub fn titlecase(s: &str) -> String {
-    let mut c = s.chars();
-    match c.next() {
-        Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
-        None => String::new(),
     }
 }
 

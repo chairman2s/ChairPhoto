@@ -123,7 +123,6 @@ fn publication_dates_and_metadata_groups() {
     let entries = [e("EXIF", "Make"), e("MakerNotes", "X"), e("EXIF", "Model")];
     let groups = metadata_groups(&entries);
     assert_eq!(groups.iter().map(|(g, i)| (g.as_str(), i.len())).collect::<Vec<_>>(), [("EXIF", 2), ("MakerNotes", 1)]);
-    assert_eq!(render::titlecase("flickr"), "Flickr");
 }
 
 /// A stale stored flag and a truncated burst are said, never smoothed over.

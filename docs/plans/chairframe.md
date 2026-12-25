@@ -10,20 +10,21 @@ requested in ChairFrame-Server's `docs/chairphoto.md` (S1–S5 below). S1–S4 a
 1. Select one or more photos and open **Publish**. **ChairFrame** is a target next to Instagram, Flickr, SmugMug,
    LocalSend and Snapchat (`PublishTarget`, `crates/app/src/modules/mod.rs`).
 2. Pick a version (the dialog's existing version picker) and an **album**: the server's albums, plus "New album…".
-3. Tick one or more **shapes**. There is one checkbox per frame shape, made from the server's device list each time
-   the dialog opens, for example "9:16 · EO1", "3:4 · einkframe", "16:10 · Exibel". There is also **Whole photo**. A
-   new frame or shape on the server shows up without a ChairPhoto update. 16:9 and 16:10 are always offered (the owner,
+3. Choose one **shape** per send (the owner, 2026-12-25: with several ticked it was not clear what was sent; the first
+   version had checkboxes). Another shape is a second send, and both stay. There is one row per frame shape,
+   made from the server's device list each time the dialog opens, for example 9:16 with "Plays on EO1". There is also
+   **Whole photo**. A new frame or shape on the server shows up without a ChairPhoto update. 16:9 and 16:10 are always offered (the owner,
    2026-12-25), and the form lists what each frame plays. A square shape is never offered, and Whole
    photo is off for a square photo: the server refuses square pictures.
-4. Each ticked shape has its own crop box, which you drag and zoom on a large preview, with a strip to switch shapes.
+4. Each shape has its own crop box, which you drag and zoom on a large preview.
    The preview shows how each frame of that shape will show it, and "Plays on: …".
    - Every shape is offered for every photo: a landscape photo can get a 9:16 crop.
    - A crop too small for a frame that will play it gets "soft on <frame>".
 5. With several photos, Previous and Next step through them, each with its own shapes and crops. **Send** uploads them
    all as one cancellable job, with progress on the status line.
 
-The dialog opens with the shapes the photo already has in that album. For a photo not sent there before, it opens
-with the shapes ticked last time.
+The dialog opens with the shape the photo already has in that album. For a photo not sent there before, it opens
+with the shape chosen last time.
 
 ## Rules
 
@@ -74,7 +75,7 @@ ChairPhoto asks `GET /api/ui/info` (S4) and falls back on an older server. `feat
 | | Request | Without it |
 |---|---|---|
 | S1 | Every device reports `width`, `height` and `display` | Use `screen`, else the device type's usual size |
-| S2 | `shape=WxH` on an upload; such a file plays only on frames of that shape (±2%) | A warning when two ticked shapes have the same orientation, since each frame would play both |
+| S2 | `shape=WxH` on an upload; such a file plays only on frames of that shape (±2%) | A warning when the album already has another shape that hangs the same way, since each frame would play both |
 | S3 | `title=` on an upload, shown instead of the file name. The answer's `own_title` is the one sent; its `title` is what the frames show | The file name, tag included, is the title |
 | S4 | `GET /api/ui/info` with the version and feature names | Treat a 404 as "none of S1–S3" |
 | S5 | Later: a caption from the JPEG's metadata | Nothing; the metadata waits in the file |

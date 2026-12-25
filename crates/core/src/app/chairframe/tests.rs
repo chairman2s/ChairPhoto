@@ -349,7 +349,7 @@ fn a_send_needs_an_album_a_shape_and_its_own_catalog() {
     let photo = rig.photo("a.jpg");
     let claim = |album: &str, p: SendPhoto| claim_send(&rig.state, rig.id(), album, &[], &[p]).err().unwrap();
     assert_eq!(claim(" ", whole(photo, "")), "Pick an album first.");
-    assert_eq!(claim("Cabin", SendPhoto { cuts: vec![], ..whole(photo, "") }), "Tick at least one shape.");
+    assert_eq!(claim("Cabin", SendPhoto { cuts: vec![], ..whole(photo, "") }), "Choose what to send.");
     let before = rig.id();
     let other = Catalog::open(&rig.dir.join("other.chairphoto"), &rig.dir.join("photos")).unwrap();
     *rig.state.catalog.lock().unwrap() = Some(other);

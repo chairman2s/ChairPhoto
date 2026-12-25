@@ -3855,6 +3855,11 @@ fn published_facet_filters_photos() {
         .available_facets()
         .iter()
         .any(|f| f.key == "published:instagram"));
+    catalog.record_publication(other, None, "chairframe", None).unwrap();
+    catalog.record_publication(other, None, "my blog", None).unwrap();
+    let labels: Vec<String> =
+        catalog.available_facets().into_iter().filter(|f| f.key.starts_with("published:")).map(|f| f.label).collect();
+    assert_eq!(labels, ["Published: ChairFrame", "Published: Instagram", "Published: My blog"]);
 
     let filtered = catalog
         .list_photos(&PhotoQuery { facets: vec!["published:instagram".to_string()], ..Default::default() })

@@ -10,7 +10,7 @@
 use crate::shell::style::{dot_ring, COLOR_LABELS, Colors, TEXT_BODY};
 use crate::shell::state::{snap_thumb, ShellState, THUMB_MAX, THUMB_MIN, THUMB_STEP};
 use crate::view::RootView;
-use chairphoto_core::catalog::{CullingFilter, PhotoSort, StorageTier};
+use chairphoto_core::catalog::{CullingFilter, Facet, PhotoSort, StorageTier};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
@@ -238,7 +238,7 @@ impl RootView {
                     }
                 };
                 let mut menu = menu.min_w(px(200.)).label("Facets");
-                for facet in &lists.facets {
+                for facet in lists.facets.iter().filter(|f| published_on(f).is_none()) {
                     let key = facet.key.clone();
                     menu = menu.item(
                         PopupMenuItem::new(facet.label.clone())
@@ -249,8 +249,13 @@ impl RootView {
                 let cameras = lists.cameras.clone();
                 let lenses = lists.lenses.clone();
                 let (h1, h2) = (handle.clone(), handle.clone());
+                let published: Vec<Facet> = lists.facets.iter().filter(|f| published_on(f).is_some()).cloned().collect();
+                menu = menu.separator();
+                if !published.is_empty() {
+                    let (shell, on) = (handle.clone(), scope.facets.clone());
+                    menu = menu.submenu("Published", window, cx, move |sub, _, _| published_submenu(sub, &published, &on, shell.clone()));
+                }
                 menu = menu
-                    .separator()
                     .submenu("Camera", window, cx, move |sub, _, _| {
                         value_submenu(sub, "Any camera", &cameras, h1.clone(), |l, v| l.set_camera(v))
                     })
@@ -277,6 +282,27 @@ impl RootView {
                 menu
             })
     }
+}
+
+/// The platform's name, for a "Published: …" facet.
+fn published_on(facet: &Facet) -> Option<&str> {
+    facet.key.starts_with("published:").then(|| facet.label.strip_prefix("Published: ").unwrap_or(&facet.label))
+}
+
+/// The Published submenu: every platform something was published to. Several can be on: the
+/// photos are then on all of them.
+fn published_submenu(
+    sub: gpui_kit::component::menu::PopupMenu,
+    facets: &[Facet],
+    on: &[String],
+    shell: Entity<ShellState>,
+) -> gpui_kit::component::menu::PopupMenu {
+    facets.iter().filter_map(|f| Some((f, published_on(f)?))).fold(sub, |sub, (facet, name)| {
+        let (shell, key) = (shell.clone(), facet.key.clone());
+        sub.item(PopupMenuItem::new(name.to_string()).checked(on.contains(&facet.key)).on_click(move |_, _, cx| {
+            shell.update(cx, |s, cx| s.update_scope(cx, |l| l.toggle_facet(&key)))
+        }))
+    })
 }
 
 /// The Camera / Lens submenus: "Any …", then every distinct value in the catalog.
@@ -343,6 +369,13 @@ fn separator(colors: Colors) -> impl IntoElement {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_published_facets_go_in_their_own_submenu_by_name() {
+        let facet = |key: &str, label: &str| Facet { key: key.into(), label: label.into() };
+        assert_eq!(published_on(&facet("published:chairframe", "Published: ChairFrame")), Some("ChairFrame"));
+        assert_eq!(published_on(&facet("has-gps", "Has GPS")), None);
+    }
 
     #[test]
     fn only_non_default_storage_tiers_show_a_chip() {

@@ -204,7 +204,7 @@ impl Sender {
     fn land(&mut self, outcome: Outcome, cx: &mut Context<Self>) {
         self.running = None;
         self.ended += 1;
-        // "Published: Chairframe" may be new among the filters, or hold other photos: also when
+        // Published ▸ ChairFrame may be new among the filters, or hold other photos: also when
         // nothing was sent, since a file that is gone is no longer counted.
         self.host.model.update(cx, |m, cx| m.refresh(cx));
         self.host.status(line_of(&outcome), cx);

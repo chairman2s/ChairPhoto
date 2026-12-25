@@ -81,7 +81,8 @@ post), each via its publish target in the unified Publish dialog.
   (`crates/app/src/modules/chairframe/published.rs`): it knows the album and shape of each file,
   and can remove them from the server.
 - **Filtering:** dynamic facets keyed `published:<platform>` are appended by
-  `available_facets()` and reuse the existing command pill chips — no dedicated filter UI.
+  `available_facets()`; the command pill offers them under **＋ Filter → Published**
+  (`crates/app/src/shell/command_pill.rs`) and shows an active one as a chip.
 
 ## Progress and cancellation
 

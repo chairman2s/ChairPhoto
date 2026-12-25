@@ -83,9 +83,9 @@ pub const RESERVED_NAMESPACES: &[&str] =
 /// Namespaces a module shares with its own backend, deliberately, as in React: the module
 /// whose id this is reads and writes the keys its core backend reads (`ai.*` burst settings,
 /// `faces.*`, `smarttags.*`, the Flickr/SmugMug keys and OAuth tokens read as
-/// `flickr.*` / `smugmug.*`, and the EO1 frame's `eo1.*` settings its sync reads). Only that
-/// module may take the id.
-pub const BACKEND_NAMESPACES: &[&str] = &["ai", "faces", "smarttags", "flickr", "smugmug", "eo1"];
+/// `flickr.*` / `smugmug.*`, and
+/// `chairframe.*`). Only that module may take the id.
+pub const BACKEND_NAMESPACES: &[&str] = &["ai", "faces", "smarttags", "flickr", "smugmug", "chairframe"];
 
 /// Why `id` cannot be a module id, or `Ok`. Ids are settings namespaces (`<id>.<key>`) and
 /// entries in a comma-separated list: a `.` would let `a` + `b.c` and `a.b` + `c` name the
@@ -392,6 +392,15 @@ impl ModuleRegistry {
     pub fn panels(&self, slot: PanelSlot) -> Vec<(SharedString, Panel)> {
         self.live()
             .flat_map(|(meta, c)| c.panels.iter().filter(|p| p.slot == slot).map(|p| (meta.id.clone(), p.clone())))
+            .collect()
+    }
+
+    /// The publication markers of the enabled modules that show their publications themselves
+    /// ([`PanelSlot::Publish`]).
+    pub fn markers_with_a_panel(&self) -> Vec<SharedString> {
+        self.live()
+            .filter(|(_, c)| c.panels.iter().any(|p| p.slot == PanelSlot::Publish))
+            .map(|(meta, _)| meta.marker().to_string().into())
             .collect()
     }
 

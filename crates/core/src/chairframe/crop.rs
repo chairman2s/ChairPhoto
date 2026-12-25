@@ -1,56 +1,23 @@
-//! The EO1 crop: one 9:16 portrait rectangle per photo version, and the geometry around it.
-//! Pure arithmetic, no I/O, compiled in every build: the sync (`app::eo1`), the Set EO1 crop
-//! modal (`crates/app/src/modules/eo1/`) and Snapchat's 9:16 pre-flight
-//! (`chairphoto_model::publishing`) share it. See docs/eo1.md.
+//! Crops of a photo version to a frame's shape, and the geometry around them. Pure
+//! arithmetic, no I/O, compiled in every build. See docs/chairframe.md ("Rules").
 //!
-//! **The frame.** A crop is normalized (0–1) against the *frame*: the photo's chosen version
-//! as the Show-off export renders it — upright, after the version's own crop. `x`/`w` are
-//! fractions of the frame's width, `y`/`h` of its height, so a rectangle is 9:16 in pixels
-//! when `w / h × frame aspect = 9 / 16`. Every function that makes or moves a rectangle keeps
-//! that true and keeps the rectangle inside the frame.
+//! **The frame** (here: the picture that is cropped, not the thing on the wall). A crop is
+//! normalized (0–1) against the photo's chosen version as the Show-off export renders it:
+//! upright, after the version's own crop. `x`/`w` are fractions of its width, `y`/`h` of its
+//! height, so a rectangle has the target shape in pixels when `w / h × aspect = ratio`.
+//!
+//! `aspect` is the picture's width over height, `ratio` the target's ([`super::shape::Shape::aspect`]).
+//! Every function that makes or moves a rectangle keeps the ratio and keeps it inside.
 
 use serde::{Deserialize, Serialize};
 
-/// Width over height of a 9:16 portrait (1080×1920, 2160×3840).
-pub const PORTRAIT_9_16: f64 = 9.0 / 16.0;
-
-/// How close to 9:16 a frame must be to go out with no crop of its own (±1 %).
-pub const EO1_TOLERANCE: f64 = 0.01;
-
-/// A frame at least this wide for its height is square or landscape: the server rejects it
-/// uncropped, so it waits for someone to confirm a crop ("needs a look").
-pub const SQUARE_FROM: f64 = 0.99;
-
-/// The smallest crop, as a fraction of the frame's height: zooming stops here.
+/// The smallest crop, as a fraction of the picture's height: zooming stops here.
 pub const MIN_HEIGHT: f64 = 0.05;
 
 /// Whether `aspect` (width / height) is within ±`tolerance` (a fraction of `target`) of
 /// `target`. Unknown, non-finite or non-positive aspects are never near anything.
 pub fn within_aspect(aspect: f64, target: f64, tolerance: f64) -> bool {
     aspect.is_finite() && aspect > 0.0 && (aspect - target).abs() <= target * tolerance
-}
-
-/// What a frame's shape asks of the EO1 crop.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum Shape {
-    /// 9:16 within 1 %: sent whole (trimmed by at most a pixel or two to exactly 9:16).
-    NineBySixteen,
-    /// Taller than wide but not 9:16: the default crop is a 9:16 slice, sent without asking.
-    Portrait,
-    /// Square or landscape: not sent until someone confirms a crop.
-    NeedsLook,
-}
-
-/// The shape of a frame of `aspect` (width / height).
-pub fn shape(aspect: f64) -> Shape {
-    if within_aspect(aspect, PORTRAIT_9_16, EO1_TOLERANCE) {
-        Shape::NineBySixteen
-    } else if aspect.is_finite() && aspect > 0.0 && aspect < SQUARE_FROM {
-        Shape::Portrait
-    } else {
-        Shape::NeedsLook
-    }
 }
 
 /// A normalized rectangle on the frame (see the module docs).
@@ -74,88 +41,120 @@ impl CropRect {
     }
 }
 
-/// A 9:16 rectangle of normalized height `h` on a frame of `aspect`, centred on `centre` and
-/// moved (not shrunk) to lie inside the frame. `h` is first limited to what fits.
-fn placed(aspect: f64, h: f64, centre: (f64, f64)) -> CropRect {
-    let max_h = largest_height(aspect);
+/// A rectangle of `ratio` and normalized height `h` on a picture of `aspect`, centred on
+/// `centre` and moved (not shrunk) to lie inside it. `h` is first limited to what fits.
+fn placed(aspect: f64, ratio: f64, h: f64, centre: (f64, f64)) -> CropRect {
+    let max_h = largest_height(aspect, ratio);
     let h = h.clamp(MIN_HEIGHT.min(max_h), max_h);
-    let w = (h * PORTRAIT_9_16 / aspect).min(1.0);
+    let w = (h * ratio / aspect).min(1.0);
     let x = (centre.0 - w / 2.0).clamp(0.0, 1.0 - w);
     let y = (centre.1 - h / 2.0).clamp(0.0, 1.0 - h);
     CropRect { x, y, w, h }
 }
 
-/// The height of the largest 9:16 rectangle a frame of `aspect` holds: the full height when
-/// the frame is wider than 9:16, else as much as its width allows.
-fn largest_height(aspect: f64) -> f64 {
-    if !(aspect.is_finite() && aspect > 0.0) {
-        return 1.0;
-    }
-    if aspect >= PORTRAIT_9_16 {
+/// The height of the largest rectangle of `ratio` a picture of `aspect` holds: the full
+/// height when the picture is wider than it, else as much as the picture's width allows.
+fn largest_height(aspect: f64, ratio: f64) -> f64 {
+    if !(aspect.is_finite() && aspect > 0.0) || aspect >= ratio {
         1.0
     } else {
-        aspect / PORTRAIT_9_16
+        aspect / ratio
     }
 }
 
-/// The default crop: the largest 9:16 rectangle on the frame, centred on `faces` (the
-/// photo's tagged faces, in frame coordinates) when known, else on the frame.
-pub fn default_crop(aspect: f64, faces: Option<(f64, f64)>) -> CropRect {
-    placed(aspect, 1.0, faces.unwrap_or((0.5, 0.5)))
+/// The default crop: the largest rectangle of `ratio`, centred on `faces` (the photo's tagged
+/// faces, in the picture's coordinates) when known, else on the picture.
+pub fn default_crop(aspect: f64, ratio: f64, faces: Option<(f64, f64)>) -> CropRect {
+    placed(aspect, ratio, 1.0, faces.unwrap_or((0.5, 0.5)))
 }
 
-/// `rect` made 9:16 again on a frame of `aspect` (which may have changed since the crop was
-/// confirmed: a new version crop), keeping its centre and height where they fit.
-pub fn fit(rect: CropRect, aspect: f64) -> CropRect {
+/// `rect` given `ratio` again on a picture of `aspect` (which may have changed since: a new
+/// version crop), keeping its centre and height where they fit.
+pub fn fit(rect: CropRect, aspect: f64, ratio: f64) -> CropRect {
     if !rect.is_valid() {
-        return default_crop(aspect, None);
+        return default_crop(aspect, ratio, None);
     }
-    placed(aspect, rect.h, rect.centre())
+    placed(aspect, ratio, rect.h, rect.centre())
 }
 
-/// `rect` zoomed by `factor` (above 1 = in, a smaller rectangle) about its centre, kept 9:16
-/// and inside the frame. Zoom stops at the largest rectangle and at [`MIN_HEIGHT`].
-pub fn zoom(rect: CropRect, aspect: f64, factor: f64) -> CropRect {
+/// `rect` zoomed by `factor` (above 1 = in, a smaller rectangle) about its centre. Zoom stops
+/// at the largest rectangle and at [`MIN_HEIGHT`].
+pub fn zoom(rect: CropRect, aspect: f64, ratio: f64, factor: f64) -> CropRect {
     if !(factor.is_finite() && factor > 0.0) {
-        return fit(rect, aspect);
+        return fit(rect, aspect, ratio);
     }
-    placed(aspect, rect.h / factor, rect.centre())
+    placed(aspect, ratio, rect.h / factor, rect.centre())
 }
 
-/// `rect` moved by (`dx`, `dy`) in normalized frame units, stopping at the frame's edges.
-pub fn pan(rect: CropRect, aspect: f64, dx: f64, dy: f64) -> CropRect {
+/// `rect` moved by (`dx`, `dy`) in normalized units, stopping at the picture's edges.
+pub fn pan(rect: CropRect, aspect: f64, ratio: f64, dx: f64, dy: f64) -> CropRect {
     let (cx, cy) = rect.centre();
     let dx = if dx.is_finite() { dx } else { 0.0 };
     let dy = if dy.is_finite() { dy } else { 0.0 };
-    placed(aspect, rect.h, (cx + dx, cy + dy))
+    placed(aspect, ratio, rect.h, (cx + dx, cy + dy))
 }
 
 /// The pixel rectangle (`x`, `y`, `width`, `height`) `rect` covers on a `width`×`height`
-/// frame, exactly 9:16 to the pixel: the height is rounded, the width derived from it, and
-/// the whole moved inside the frame.
-pub fn pixel_rect(rect: CropRect, width: u32, height: u32) -> (u32, u32, u32, u32) {
+/// picture, of `ratio` to the pixel: the height is rounded, the width derived from it, and
+/// the whole moved inside.
+pub fn pixel_rect(rect: CropRect, ratio: f64, width: u32, height: u32) -> (u32, u32, u32, u32) {
     let (fw, fh) = (width.max(1) as f64, height.max(1) as f64);
     let mut ch = (rect.h * fh).round().clamp(1.0, fh);
-    let mut cw = (ch * PORTRAIT_9_16).round().max(1.0);
+    let mut cw = (ch * ratio).round().max(1.0);
     if cw > fw {
         cw = fw;
-        ch = (cw / PORTRAIT_9_16).round().clamp(1.0, fh);
+        ch = (cw / ratio).round().clamp(1.0, fh);
     }
     let x = (rect.x * fw).round().clamp(0.0, fw - cw);
     let y = (rect.y * fh).round().clamp(0.0, fh - ch);
     (x as u32, y as u32, cw as u32, ch as u32)
 }
 
-/// The output size of a crop `crop_height` pixels tall: its own height, or `long_edge` when
-/// that is smaller (never upscaled), and the width that makes it 9:16 (±½ px).
-pub fn output_size(crop_height: u32, long_edge: u32) -> (u32, u32) {
-    let h = if long_edge == 0 { crop_height } else { crop_height.min(long_edge) }.max(1);
-    let w = ((h as f64 * PORTRAIT_9_16).round() as u32).max(1);
-    (w, h)
+/// The output size of a crop of `ratio` that is `width`×`height` pixels: its long edge, or
+/// `long_edge` when that is smaller (never upscaled; 0 = no limit), and the short edge that
+/// gives it the ratio (±½ px).
+pub fn output_size(width: u32, height: u32, ratio: f64, long_edge: u32) -> (u32, u32) {
+    let limited = |side: u32| if long_edge == 0 { side } else { side.min(long_edge) }.max(1);
+    let short = |side: f64| (side.round() as u32).max(1);
+    if ratio > 1.0 {
+        let w = limited(width);
+        (w, short(f64::from(w) / ratio))
+    } else {
+        let h = limited(height);
+        (short(f64::from(h) * ratio), h)
+    }
 }
 
-/// Below this output height (1920, the frame's own) the frame upscales: "soft on the frame".
-pub const FRAME_HEIGHT: u32 = 1920;
+/// Whether a picture of `size` pixels looks soft on a `screen` of that many: the frame has to
+/// enlarge it, since both its sides are smaller.
+pub fn soft_on(size: (u32, u32), screen: (u32, u32)) -> bool {
+    size.0 < screen.0 && size.1 < screen.1
+}
+
+/// A crop as someone left it: the rectangle, and the photo's user rotation (degrees
+/// clockwise) when it was drawn.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DrawnCrop {
+    pub rect: CropRect,
+    pub rotation: i64,
+}
+
+impl DrawnCrop {
+    /// This crop on the picture as it is now: of `aspect`, turned by `rotation`. One drawn
+    /// before the photo was turned is carried through the turn, and holds only if it still
+    /// has the shape there (at 180° it does; at 90° a 9:16 becomes a 16:9). `None` then: open
+    /// with the default rather than silently show another part of the picture.
+    pub fn on(self, aspect: f64, ratio: f64, rotation: i64) -> Option<CropRect> {
+        let turn = (rotation - self.rotation).rem_euclid(360);
+        if turn == 0 {
+            return Some(fit(self.rect, aspect, ratio));
+        }
+        let r = turned_rect(self.rect, turn);
+        let fitted = fit(r, aspect, ratio);
+        let same = [(fitted.x, r.x), (fitted.y, r.y), (fitted.w, r.w), (fitted.h, r.h)].iter().all(|(a, b)| (a - b).abs() < 1e-4);
+        same.then_some(fitted)
+    }
+}
 
 /// Where tagged faces centre, from their normalized boxes (`x`, `y`, `w`, `h`): the centre of
 /// the box that holds them all, so a crop that can show them all does. `None` for no boxes.
@@ -230,81 +229,75 @@ pub fn through_version_crop(point: (f64, f64), edit_json: Option<&str>) -> Optio
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::chairframe::shape::Shape;
 
-    fn pixel_aspect(r: CropRect, aspect: f64) -> f64 {
-        r.w / r.h * aspect
+    /// Portrait and landscape, near square and long.
+    const SHAPES: [&str; 7] = ["9x16", "16x9", "16x10", "3x4", "4x3", "5x4", "21x9"];
+
+    fn ratio(shape: &str) -> f64 {
+        shape.parse::<Shape>().unwrap().aspect()
     }
 
-    fn inside(r: CropRect) -> bool {
-        r.x >= -1e-12 && r.y >= -1e-12 && r.x + r.w <= 1.0 + 1e-12 && r.y + r.h <= 1.0 + 1e-12
-    }
-
-    #[test]
-    fn shapes_follow_the_one_percent_rule_and_square_counts_as_landscape() {
-        assert_eq!(shape(9.0 / 16.0), Shape::NineBySixteen);
-        assert_eq!(shape(0.5625 * 1.0099), Shape::NineBySixteen);
-        assert_eq!(shape(0.5625 * 1.0101), Shape::Portrait, "just past 1 %");
-        assert_eq!(shape(2.0 / 3.0), Shape::Portrait);
-        assert_eq!(shape(1.0), Shape::NeedsLook, "square");
-        assert_eq!(shape(1.5), Shape::NeedsLook, "landscape");
-        assert_eq!(shape(f64::NAN), Shape::NeedsLook);
+    fn assert_holds(r: CropRect, aspect: f64, ratio: f64) {
+        assert!((r.w / r.h * aspect - ratio).abs() < 1e-9, "ratio {ratio} on {aspect}: {r:?}");
+        assert!(r.x >= -1e-12 && r.y >= -1e-12 && r.x + r.w <= 1.0 + 1e-12 && r.y + r.h <= 1.0 + 1e-12, "inside: {r:?}");
     }
 
     #[test]
-    fn the_default_crop_is_the_largest_9_16_inside_the_frame() {
-        for aspect in [1.5, 1.0, 0.75, 2.0 / 3.0, 0.5625, 0.4] {
-            let r = default_crop(aspect, None);
-            assert!((pixel_aspect(r, aspect) - PORTRAIT_9_16).abs() < 1e-9, "{aspect}: {r:?}");
-            assert!(inside(r), "{aspect}: {r:?}");
-            assert!((r.h - 1.0).abs() < 1e-9 || (r.w - 1.0).abs() < 1e-9, "largest: {r:?}");
-            let (cx, cy) = r.centre();
-            assert!((cx - 0.5).abs() < 1e-9 && (cy - 0.5).abs() < 1e-9, "centred: {r:?}");
-        }
-    }
-
-    #[test]
-    fn the_default_crop_centres_on_faces_but_stays_inside() {
-        let r = default_crop(1.5, Some((0.8, 0.5)));
-        assert!((r.centre().0 - 0.8).abs() < 1e-9, "{r:?}");
-        let edge = default_crop(1.5, Some((0.99, 0.5)));
-        assert!((edge.x + edge.w - 1.0).abs() < 1e-9, "pushed against the right edge: {edge:?}");
-    }
-
-    #[test]
-    fn zoom_and_pan_keep_9_16_and_stay_inside() {
-        let aspect = 1.5;
-        let r = zoom(default_crop(aspect, None), aspect, 2.0);
-        assert!((r.h - 0.5).abs() < 1e-9 && (pixel_aspect(r, aspect) - PORTRAIT_9_16).abs() < 1e-9);
-        let moved = pan(r, aspect, 10.0, -10.0);
-        assert!(inside(moved) && (moved.x + moved.w - 1.0).abs() < 1e-9 && moved.y.abs() < 1e-9, "{moved:?}");
-        let out = zoom(r, aspect, 0.01);
-        assert!((out.h - 1.0).abs() < 1e-9, "zoom out stops at the largest: {out:?}");
-        let tiny = zoom(r, aspect, 1000.0);
-        assert!((tiny.h - MIN_HEIGHT).abs() < 1e-9, "{tiny:?}");
-    }
-
-    #[test]
-    fn a_confirmed_crop_refits_a_frame_that_changed_shape() {
-        let r = CropRect { x: 0.2, y: 0.0, w: 0.375, h: 1.0 };
-        let refit = fit(r, 1.0);
-        assert!((pixel_aspect(refit, 1.0) - PORTRAIT_9_16).abs() < 1e-9 && inside(refit), "{refit:?}");
-    }
-
-    #[test]
-    fn pixel_rects_and_output_sizes_are_9_16_within_a_pixel_and_never_upscale() {
-        for (w, h) in [(6000u32, 4000u32), (4000, 6000), (1080, 1920), (1081, 1920), (3001, 3001), (500, 300)] {
-            let aspect = w as f64 / h as f64;
-            let (x, y, cw, ch) = pixel_rect(default_crop(aspect, None), w, h);
-            assert!(x + cw <= w && y + ch <= h, "{w}x{h}: {x},{y} {cw}x{ch}");
-            assert!((ch as f64 * PORTRAIT_9_16 - cw as f64).abs() <= 1.0, "{w}x{h}: {cw}x{ch}");
-            for long in [3840, 1920] {
-                let (ow, oh) = output_size(ch, long);
-                assert!(oh <= ch && oh <= long, "never upscaled");
-                assert!((ow as f64 * 16.0 / 9.0 - oh as f64).abs() <= 1.0, "{ow}x{oh}");
+    fn every_shape_has_a_crop_on_every_picture_however_it_is_moved() {
+        for s in SHAPES {
+            let ratio = ratio(s);
+            for aspect in [0.4, 0.5625, 2.0 / 3.0, 1.0, 1.5, 16.0 / 9.0, 3.0] {
+                let r = default_crop(aspect, ratio, None);
+                assert_holds(r, aspect, ratio);
+                assert!((r.h - 1.0).abs() < 1e-9 || (r.w - 1.0).abs() < 1e-9, "the largest: {r:?}");
+                let near = zoom(r, aspect, ratio, 2.0);
+                assert_holds(near, aspect, ratio);
+                assert_holds(pan(near, aspect, ratio, 10.0, -10.0), aspect, ratio);
+                assert_holds(zoom(near, aspect, ratio, 1e6), aspect, ratio);
+                assert_eq!(zoom(near, aspect, ratio, 1e-6), r, "zoomed out to the largest");
+                assert_holds(fit(near, 1.1, ratio), 1.1, ratio);
             }
         }
-        assert_eq!(output_size(4000, 3840), (2160, 3840));
-        assert_eq!(output_size(4000, 1920), (1080, 1920));
+    }
+
+    #[test]
+    fn pixels_have_the_shape_and_are_never_scaled_up() {
+        for s in SHAPES {
+            let ratio = ratio(s);
+            for (w, h) in [(6000u32, 4000u32), (4000, 6000), (1081, 1920), (3001, 3001), (500, 300)] {
+                let r = default_crop(f64::from(w) / f64::from(h), ratio, None);
+                let (x, y, cw, ch) = pixel_rect(r, ratio, w, h);
+                assert!(x + cw <= w && y + ch <= h, "{s} on {w}x{h}: {x},{y} {cw}x{ch}");
+                for long_edge in [0, 1920, 3840] {
+                    let (ow, oh) = output_size(cw, ch, ratio, long_edge);
+                    let off = if ratio > 1.0 { f64::from(ow) / ratio - f64::from(oh) } else { f64::from(oh) * ratio - f64::from(ow) };
+                    assert!(off.abs() <= 0.5, "{s}: {ow}x{oh}");
+                    assert!(ow <= cw + 1 && oh <= ch + 1, "{s}: {cw}x{ch} became {ow}x{oh}");
+                    assert!(long_edge == 0 || ow.max(oh) <= long_edge);
+                }
+            }
+        }
+        assert_eq!(output_size(6000, 3750, 1.6, 1920), (1920, 1200));
+    }
+
+    #[test]
+    fn soft_is_what_the_frame_has_to_enlarge() {
+        assert!(soft_on((900, 1600), (1080, 1920)));
+        assert!(!soft_on((1080, 1920), (1080, 1920)));
+        assert!(!soft_on((1200, 800), (1280, 800)), "a whole photo that fills one side");
+    }
+
+    #[test]
+    fn a_drawn_crop_survives_a_half_turn_and_not_a_quarter() {
+        let nine = 9.0 / 16.0;
+        let rect = pan(zoom(default_crop(1.5, nine, None), 1.5, nine, 2.0), 1.5, nine, 0.2, 0.1);
+        let drawn = DrawnCrop { rect, rotation: 90 };
+        assert_eq!(drawn.on(1.5, nine, 90), Some(rect));
+        let half = drawn.on(1.5, nine, 270).unwrap();
+        let want = turned_rect(rect, 180);
+        assert!((half.x - want.x).abs() < 1e-9 && (half.y - want.y).abs() < 1e-9, "{half:?}");
+        assert_eq!(drawn.on(1.0 / 1.5, nine, 180), None);
     }
 
     #[test]

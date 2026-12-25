@@ -19,8 +19,8 @@ pub mod ai;
 mod boot;
 pub mod catalogs;
 pub mod editing;
-#[cfg(feature = "eo1")]
-pub mod eo1;
+#[cfg(feature = "chairframe")]
+pub mod chairframe;
 #[cfg(feature = "flickr")]
 pub mod flickr;
 pub mod bundles;

@@ -116,6 +116,7 @@ impl ModuleInstance for DevInstance {
                 id: "dev-target".into(),
                 label: "Dev target".into(),
                 view: dev_view("publish", "Dev publish form", s),
+                width: None,
             }],
             settings: vec![SettingsPanel { id: "dev-settings".into(), view: dev_view("settings", "Dev settings", s) }],
             main_views: vec![MainView {

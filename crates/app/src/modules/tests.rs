@@ -191,7 +191,7 @@ fn bundled_modules_register_in_reacts_order() {
         "faces",
         "smarttags",
     ];
-    const AFTER_PORT: [&str; 1] = ["eo1"];
+    const AFTER_PORT: [&str; 1] = ["chairframe"];
     let order: Vec<&str> = REACT.iter().chain(AFTER_PORT.iter()).copied().collect();
     let ids: Vec<String> = bundled().iter().map(|m| m.meta().id.to_string()).filter(|id| id != "dev").collect();
     let at: Vec<usize> = ids

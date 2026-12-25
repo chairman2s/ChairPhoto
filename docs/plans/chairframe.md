@@ -1,7 +1,7 @@
 # ChairFrame: publish to the house's photo frames
 
-Status: **active**. Agreed with the owner on 2026-12-21; building started on 2026-12-24. It replaces the EO1 module (`docs/eo1.md`),
-which syncs ChairPhoto albums to an SMB share and was not what the owner wanted. The server side's changes were
+Status: **done**. Agreed with the owner on 2026-12-21 and built on 2026-12-24; `docs/chairframe.md` describes it as it is.
+It replaced the EO1 module, which synced ChairPhoto albums to an SMB share and was not what the owner wanted. The server side's changes were
 requested in ChairFrame-Server's `docs/chairphoto.md` (S1–S5 below). S1–S4 are built there (its #19, merged
 2026-12-22); its `docs/uploads.md` and `docs/web-api.md` describe the API as it is.
 
@@ -32,15 +32,19 @@ with the shapes ticked last time.
   - Named `<title> (<W>x<H>).jpg`, unique in the album. Whole photo has no tag.
   - The title is editable. It defaults to the IPTC title, else the original's file name without its extension. A
     re-export keeps the name it was sent under.
-- **Metadata in the JPEG**: always the title and the date taken. The place and the people (face names) only behind
-  their own switches, which are off by default. GPS and keywords never. The fields are listed in the server spec's S5.
+- **Metadata in the JPEG**: always the title and the date taken. The GPS position is sent too, from the catalog, with a
+  switch that is on by default (the owner, 2026-12-24: for later versions of ChairFrame). City and
+  country have their own switch, also on by default (the owner, 2026-12-24). The people (face names) are sent only behind
+  a switch that is off by default. Keywords never. The fields are listed in the
+  server spec's S5; the position is EXIF's `GPSLatitude` and `GPSLongitude` with their `Ref`s, which S5 does not have yet.
 - **Sending** uses the upload API: `PUT /api/albums/{album}/photos/{name}?shape=…&title=…` with the key.
   - Re-sending replaces the file in place.
   - Before a replace or a delete, ChairPhoto compares the server's `sha256` with the one it sent. A file that changed
     or went is left alone, and the user is told.
   - No rescan call: the server takes an upload at once.
-- **Records**: a `publications` row per photo, version, album and shape, with platform `chairframe`
-  (`docs/publications.md`). "Published to" groups them by album, for example "ChairFrame · Cabin · 9:16, 3:4 · 21 Dec",
+- **Records**: every file in `chairframe__sent` (server address, album, name, version, shape), written before the upload
+  starts, and one `publications` row per photo and
+  version with platform `chairframe` (`docs/publications.md`), there while any of its files is in any album. "Published to" groups them by album, for example "ChairFrame · Cabin · 9:16, 3:4 · 21 Dec",
   and the filter facet is `published:chairframe`.
   - "Remove from Cabin" deletes that album's files on the server and their records.
   - A shape no frame has any more is marked "no frame of this shape now".
@@ -57,6 +61,9 @@ with the shapes ticked last time.
 | Server address | none | For example `http://192.168.1.13:8090`. Required |
 | Key | none | The server's `NOTIFY_KEY`, kept in the catalog `settings` like the other platforms' secrets |
 | Long edge | 3840 | 3840 or 1920 |
+| Include GPS position | on | In the file only. The server does not use it yet |
+| Include place | on | City and country, in the file only |
+| Include people | off | |
 
 ## What ChairPhoto needs from ChairFrame-Server
 
@@ -74,18 +81,36 @@ ChairPhoto asks `GET /api/ui/info` (S4) and falls back on an older server. `feat
 ## What happens to the EO1 module
 
 - **Removed**: album links and Sync, Send selection, the SMB share setting, the share marker, writer stamps, the rescan
-  call, and their menu actions. Their module tables are dropped. The owner's real catalog has none of them
+  call, and their menu actions. Their module tables are no longer read. The owner's real catalog has none of them
   (checked 2026-12-21), so nothing needs converting.
-- **Kept and reused**: the crop maths (`crates/core/src/eo1/crop.rs`: `default_crop`, `fit`, `zoom`, `pan`,
+- **Kept and reused**: the crop maths (`crates/core/src/chairframe/crop.rs`: `default_crop`, `fit`, `zoom`, `pan`,
   `pixel_rect`), generalised from 9:16 to any shape, plus the exact-size render and the crop dialog's drag and zoom.
-- `docs/eo1.md` becomes `docs/chairframe.md` when this is built, and AGENTS.md's routing row moves with it.
+- `docs/eo1.md` became `docs/chairframe.md`, and AGENTS.md's routing row moved with it.
 
 ## Order of work
 
-1. Core client for the server (devices, albums, upload, list, delete, info), tested against a mock server.
-2. Crops per shape, and the render with JPEG metadata.
-3. The Publish target with the preview, shapes and crops.
-4. Records, "Published to", Remove.
-5. Remove the EO1 module.
+1. Core client for the server (devices, albums, upload, list, delete, info), tested against a mock server. **Built.**
+2. Crops per shape, and the render with JPEG metadata. **Built** (`crates/core/src/chairframe/`: `crop`, `store`,
+   `render`, `naming`).
+3. The Publish target with the preview, shapes and crops, and the preferences. **Built**
+   (`crates/core/src/app/chairframe.rs`, `crates/app/src/modules/chairframe/`). It already records every file it sends
+   (`chairframe__sent`), since re-sending needs that. Crops drawn in the form are kept when Send is pressed.
+4. Records, "Published to", Remove. **Built** (`published` and `remove` in `crates/core/src/app/chairframe.rs`,
+   `crates/app/src/modules/chairframe/published.rs`). A file changed on the server stays there on Remove, and ChairPhoto
+   stops counting it as its own. A file sent to another address stays recorded until it is removed there or forgotten;
+   after a change of address Preferences asks whether it is the same server, moved.
+   Files of photos that left the catalog are listed in Preferences → ChairFrame, with Remove.
+5. Remove the EO1 module. **Built.** No code drops its tables: the owner's catalog has none (checked again 2026-12-24).
+
+Found in the review of step 1, for the later steps:
+
+- **Offers** (step 3): use `Device::screen`, not `size`. A frame whose reported screen contradicts the orientation set on
+  the server plays no file of its own shape, so it is offered none; say so in the dialog.
+- **Refusals** (step 3): show the server's reason. It refuses a title or name with a character newer than its Python's
+  Unicode (15.0), such as the latest emoji, which ChairPhoto cannot tell beforehand.
+- **Sending** (step 3): one upload cannot be cancelled half-way, only between files.
+- **Records** (step 4): after an upload that timed out, look in `Client::photos` before calling it unsent. A `waiting`
+  file lists no frames there, which does not mean that it plays nowhere.
+- **Records** (step 4): a file that is not known to have arrived has no publication, and is listed as "may have arrived".
 
 Each step is a branch through the full suite and a separate review (AGENTS.md "Build and test").

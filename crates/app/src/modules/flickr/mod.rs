@@ -153,7 +153,7 @@ impl ModuleInstance for Instance {
                 SettingsPanel { id: "flickr-connect".into(), view: connect },
                 SettingsPanel { id: "flickr-import".into(), view: import },
             ],
-            publish_targets: vec![PublishTarget { id: FLICKR_ID.into(), label: "Flickr".into(), view: publish }],
+            publish_targets: vec![PublishTarget { id: FLICKR_ID.into(), label: "Flickr".into(), view: publish, width: None }],
             ..Default::default()
         }
     }

@@ -623,8 +623,8 @@ fn render_export_jpeg(item: &ResolvedItem, fit: Fit) -> Result<Vec<u8>, String> 
     encode_jpeg(&img, 92)
 }
 
-/// The pixels every JPEG export is made from, and the EO1 frame's
-/// (`app::eo1::show_off_frame`): `item`'s version rendered on the photo's EXIF-oriented
+/// The pixels every JPEG export is made from, and ChairFrame's
+/// (`app::chairframe::show_off_frame`): `item`'s version rendered on the photo's EXIF-oriented
 /// frame ([`decode_export_source`]), then turned by the user rotation — the photo as the
 /// loupe and grid draw it, display-oriented, so a file made from it is tagged Orientation 1.
 pub(crate) fn render_export_image(item: &ResolvedItem) -> Result<image::DynamicImage, String> {

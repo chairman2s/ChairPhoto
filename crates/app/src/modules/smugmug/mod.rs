@@ -151,7 +151,7 @@ impl ModuleInstance for Instance {
         });
         Contributions {
             settings: vec![SettingsPanel { id: "smugmug-connect".into(), view: connect }],
-            publish_targets: vec![PublishTarget { id: SMUGMUG_ID.into(), label: "SmugMug".into(), view: publish }],
+            publish_targets: vec![PublishTarget { id: SMUGMUG_ID.into(), label: "SmugMug".into(), view: publish, width: None }],
             ..Default::default()
         }
     }

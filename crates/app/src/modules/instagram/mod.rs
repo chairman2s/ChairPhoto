@@ -89,7 +89,7 @@ impl ModuleInstance for Instance {
             InstagramPanel::new(dialog, driver.clone(), host.meta().marker().to_string(), window, cx)
         });
         Contributions {
-            publish_targets: vec![PublishTarget { id: INSTAGRAM_ID.into(), label: "Instagram".into(), view: form }],
+            publish_targets: vec![PublishTarget { id: INSTAGRAM_ID.into(), label: "Instagram".into(), view: form, width: None }],
             ..Default::default()
         }
     }

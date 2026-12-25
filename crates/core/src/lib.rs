@@ -11,6 +11,7 @@ pub mod bundle;
 pub mod burst;
 pub mod burst_analysis;
 pub mod catalog;
+pub mod chairframe;
 #[cfg(feature = "collage")]
 pub mod collage;
 pub mod companions;
@@ -18,7 +19,6 @@ pub mod crash_marker;
 #[cfg(all(feature = "raw", feature = "edit"))]
 pub mod develop;
 pub mod develop_source;
-pub mod eo1;
 pub mod export;
 pub mod external_edit;
 #[cfg(feature = "flickr")]

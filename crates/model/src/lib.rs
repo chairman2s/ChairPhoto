@@ -10,7 +10,7 @@ pub mod compare_duel;
 pub mod darkroom;
 pub mod deep_link;
 pub mod editing;
-pub mod eo1;
+pub mod chairframe;
 pub mod js_compat;
 pub mod library;
 pub mod obsidian;

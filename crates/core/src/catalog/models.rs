@@ -233,7 +233,7 @@ pub struct VersionHistory {
 /// is the marker declared by the publishing module (e.g. "instagram"); `version_id` is
 /// `None` for the Original, and `version_name` is a snapshot kept so the record survives
 /// the version being deleted. See docs/publications.md.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct Publication {
     pub id: i64,

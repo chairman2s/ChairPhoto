@@ -9,7 +9,7 @@
 //!   is enabled. Nothing assumes the implementor is compiled in, so a future extension host
 //!   (after parity, sandboxed) can implement the same trait.
 //! - **Contributions are data plus view factories** ([`Contributions`]): panels at the four
-//!   slots ([`PanelSlot`]: inspector, sidebar, loupe, tag editor), actions, publish targets,
+//!   slots ([`PanelSlot`]: inspector, sidebar, loupe, tag editor, publish), actions, publish targets,
 //!   settings panels and main views. The shell renders them; a module never reaches into the
 //!   shell's views.
 //! - **Services.** Every [`CoreEvent`] reaches each *enabled* module's
@@ -53,8 +53,8 @@ pub mod ai_tagging;
 pub mod dev_module;
 #[cfg(feature = "collage")]
 pub mod collage;
-#[cfg(feature = "eo1")]
-pub mod eo1;
+#[cfg(feature = "chairframe")]
+pub mod chairframe;
 #[cfg(feature = "localsend")]
 pub mod localsend;
 #[cfg(feature = "faces")]
@@ -191,10 +191,14 @@ pub enum PanelSlot {
     Loupe,
     /// Inside the tag editor (the tag being edited is the editor's). Mounted by #107.
     TagEditor,
+    /// The inspector's publish tab, under "Published to". That list leaves the publications
+    /// with the module's marker to this panel.
+    Publish,
 }
 
 impl PanelSlot {
-    pub const ALL: [PanelSlot; 4] = [PanelSlot::Inspector, PanelSlot::Sidebar, PanelSlot::Loupe, PanelSlot::TagEditor];
+    pub const ALL: [PanelSlot; 5] =
+        [PanelSlot::Inspector, PanelSlot::Sidebar, PanelSlot::Loupe, PanelSlot::TagEditor, PanelSlot::Publish];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -202,11 +206,12 @@ impl PanelSlot {
             PanelSlot::Sidebar => "sidebar",
             PanelSlot::Loupe => "loupe",
             PanelSlot::TagEditor => "tag-editor",
+            PanelSlot::Publish => "publish",
         }
     }
 }
 
-/// A panel at one of the four slots.
+/// A panel at one of the slots.
 #[derive(Clone)]
 pub struct Panel {
     pub id: SharedString,
@@ -240,6 +245,8 @@ pub struct PublishTarget {
     pub id: SharedString,
     pub label: SharedString,
     pub view: ViewFactory,
+    /// How wide the dialog is while this target is chosen; `None` = the usual width.
+    pub width: Option<f32>,
 }
 
 /// A module's settings section (`SettingsPanel`), shown on the module's Preferences tab
@@ -490,8 +497,8 @@ pub fn bundled() -> Vec<Rc<dyn Module>> {
     #[cfg(feature = "smarttags")]
     modules.push(Rc::new(smart_tagging::SmartTaggingModule));
     // Modules new since the port, after React's list, in the order they were added.
-    #[cfg(feature = "eo1")]
-    modules.push(Rc::new(eo1::Eo1Module::default()));
+    #[cfg(feature = "chairframe")]
+    modules.push(Rc::new(chairframe::ChairframeModule::default()));
     modules
 }
 
@@ -516,8 +523,8 @@ pub fn compiled_features() -> Vec<SharedString> {
     features.push("collage".into());
     #[cfg(feature = "slideshow")]
     features.push("slideshow".into());
-    #[cfg(feature = "eo1")]
-    features.push("eo1".into());
+    #[cfg(feature = "chairframe")]
+    features.push("chairframe".into());
     #[cfg(feature = "map")]
     features.push("map".into());
     #[cfg(feature = "faces")]

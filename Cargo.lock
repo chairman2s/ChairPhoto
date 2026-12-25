@@ -990,6 +990,8 @@ dependencies = [
  "chrono",
  "futures-util",
  "hmac",
+ "icu_normalizer",
+ "icu_properties",
  "image",
  "jpeg-encoder",
  "kamadak-exif",

@@ -655,7 +655,8 @@ impl PhotoInspector {
     // --- publish -----------------------------------------------------------------------
 
     fn render_publish(&self, colors: Colors, cx: &Context<Self>) -> AnyElement {
-        let pubs: Vec<Publication> = self.data.publications.load.ready().cloned().unwrap_or_default();
+        let mut pubs: Vec<Publication> = self.data.publications.load.ready().cloned().unwrap_or_default();
+        pubs.retain(|p| !self.left_to_panels.iter().any(|own| own.as_ref() == p.platform));
         let versions: Vec<PhotoVersion> = self.data.versions.load.ready().cloned().unwrap_or_default();
         let mut list = div().flex().flex_col().gap(px(2.));
         for p in &pubs {
@@ -683,7 +684,8 @@ impl PhotoInspector {
                     .test_support(),
             );
         }
-        if pubs.is_empty() {
+        // With a module's panel below, that would speak for the panel too.
+        if pubs.is_empty() && self.left_to_panels.is_empty() {
             list = list.child(empty("Not published yet", colors).id("publications-empty").test_support());
         }
 

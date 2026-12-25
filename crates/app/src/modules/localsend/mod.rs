@@ -128,7 +128,7 @@ impl ModuleInstance for Instance {
             send::SendToDevicePanel::new(dialog, backend.clone(), mode.clone(), window, cx)
         });
         Contributions {
-            publish_targets: vec![PublishTarget { id: self.target.0.into(), label: self.target.1.into(), view: form }],
+            publish_targets: vec![PublishTarget { id: self.target.0.into(), label: self.target.1.into(), view: form, width: None }],
             ..Default::default()
         }
     }

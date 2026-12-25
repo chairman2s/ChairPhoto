@@ -499,8 +499,8 @@ pub fn face_boxes_for_photo(
 }
 
 /// The normalized `(x, y, w, h)` boxes, in the display frame, of the photo's *tagged* faces:
-/// those named with a person (not ignored). The EO1 module centres its default 9:16 crop on
-/// them (docs/eo1.md). Empty when the photo has none, or when nothing has been indexed yet
+/// those named with a person (not ignored). ChairFrame centres its default crops on
+/// them (docs/chairframe.md). Empty when the photo has none, or when nothing has been indexed yet
 /// (no `faces__faces` table): reading never creates the plugin's tables.
 pub fn tagged_face_boxes(conn: &Connection, photo_id: i64) -> rusqlite::Result<Vec<(f64, f64, f64, f64)>> {
     if !table_exists(conn, "faces__faces")? {
@@ -517,6 +517,21 @@ pub fn tagged_face_boxes(conn: &Connection, photo_id: i64) -> rusqlite::Result<V
         }
     }
     Ok(out)
+}
+
+/// The names of the people this photo's faces were *confirmed* as, once each, in the order the
+/// faces were found. A suggested name is a guess, and stays out. Reading never creates the
+/// plugin's tables.
+pub fn confirmed_people(conn: &Connection, photo_id: i64) -> rusqlite::Result<Vec<String>> {
+    if !table_exists(conn, "faces__faces")? {
+        return Ok(Vec::new());
+    }
+    let mut stmt = conn.prepare(
+        "SELECT t.name FROM faces__faces f JOIN tags t ON t.id = f.person_tag_id
+          WHERE f.photo_id = ?1 AND f.state = 'confirmed' GROUP BY t.id ORDER BY MIN(f.id)",
+    )?;
+    let rows = stmt.query_map([photo_id], |r| r.get(0))?;
+    rows.collect()
 }
 
 // ── Build the initial queue from the catalog ──────────────────────────────────

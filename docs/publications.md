@@ -76,6 +76,10 @@ post), each via its publish target in the unified Publish dialog.
 - **Manual:** the inspector's **Published to** panel (`crates/app/src/modules/publishing/panel.rs`)
   lists publications and lets the user mark a Flickr/SmugMug/other post by picking a
   platform and which version (defaults to the inspector's active version).
+- **A module's own list:** a module with a panel at `PanelSlot::Publish` shows the publications
+  with its marker itself, and the inspector's list leaves them out. ChairFrame does
+  (`crates/app/src/modules/chairframe/published.rs`): it knows the album and shape of each file,
+  and can remove them from the server.
 - **Filtering:** dynamic facets keyed `published:<platform>` are appended by
   `available_facets()` and reuse the existing command pill chips — no dedicated filter UI.
 

@@ -230,7 +230,7 @@ fn the_form_offers_the_frames_shapes_and_sends_nothing_by_itself(cx: &mut TestAp
     let rig = Rig::new("cf-open", 1, cx);
     let form = rig.form(cx);
     form.read_with(cx, |f, cx| {
-        assert_eq!(f.cuts, [cut("9x16"), cut("16x10"), None]);
+        assert_eq!(f.cuts, [cut("9x16"), cut("16x10"), cut("16x9"), None]);
         assert_eq!((f.shown, &f.album, f.photos[0].title.as_str()), (cut("9x16"), &None, "p0"));
         assert!(f.photos[0].ticks.is_empty() && f.photos[0].view.is_some());
         assert!(!f.can_send(cx));
@@ -241,6 +241,23 @@ fn the_form_offers_the_frames_shapes_and_sends_nothing_by_itself(cx: &mut TestAp
     rig.click("chairframe-send", cx);
     work(cx);
     assert!(rig.files().is_empty());
+}
+
+/// 16:9 can be cut though no frame has that shape, and each frame says what it plays.
+#[gpui_kit::test]
+fn a_landscape_shape_no_frame_has_can_be_sent(cx: &mut TestAppContext) {
+    let rig = Rig::new("cf-landscape", 1, cx);
+    rig.house.lock().unwrap().unplugged.push("Exibel".into());
+    let form = rig.form(cx);
+    form.read_with(cx, |f, _| assert_eq!(f.cuts, [cut("9x16"), cut("16x9"), cut("16x10"), None]));
+    assert!(rig.shows("chairframe-frame-0", cx) && !rig.shows("chairframe-frame-1", cx));
+    form.update(cx, |f, cx| f.pick_album("Cabin".into(), cx));
+    work(cx);
+    rig.click("chairframe-tick-16x9", cx);
+    rig.click("chairframe-send", cx);
+    work(cx);
+    assert_eq!(rig.files(), [("Cabin".to_string(), "p0 (16x9).jpg".to_string())]);
+    assert_eq!(rig.house.lock().unwrap().sizes, [(1500, 844)]);
 }
 
 #[gpui_kit::test]
@@ -346,8 +363,8 @@ fn without_the_server_nothing_can_be_sent_until_it_answers(cx: &mut TestAppConte
     rig.click("chairframe-try-again", cx);
     work(cx);
     form.read_with(cx, |f, _| {
-        assert_eq!((&f.error, f.cuts.len()), (&None, 3));
-        assert_eq!(f.photos[0].view.as_ref().unwrap().boxes.len(), 2, "with the crops of its shapes");
+        assert_eq!((&f.error, f.cuts.len()), (&None, 4));
+        assert_eq!(f.photos[0].view.as_ref().unwrap().boxes.len(), 3, "with the crops of its shapes");
     });
 }
 
@@ -486,7 +503,7 @@ fn try_again_reads_the_photos_too(cx: &mut TestAppContext) {
     *rig.app.state.catalog.lock().unwrap() = catalog;
     rig.click("chairframe-try-again", cx);
     work(cx);
-    form.read_with(cx, |f, _| assert!(f.error.is_none() && f.photos[0].view.is_some() && f.cuts.len() == 3));
+    form.read_with(cx, |f, _| assert!(f.error.is_none() && f.photos[0].view.is_some() && f.cuts.len() == 4));
 }
 
 #[gpui_kit::test]

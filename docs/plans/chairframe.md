@@ -12,7 +12,8 @@ requested in ChairFrame-Server's `docs/chairphoto.md` (S1–S5 below). S1–S4 a
 2. Pick a version (the dialog's existing version picker) and an **album**: the server's albums, plus "New album…".
 3. Tick one or more **shapes**. There is one checkbox per frame shape, made from the server's device list each time
    the dialog opens, for example "9:16 · EO1", "3:4 · einkframe", "16:10 · Exibel". There is also **Whole photo**. A
-   new frame or shape on the server shows up without a ChairPhoto update. A square shape is never offered, and Whole
+   new frame or shape on the server shows up without a ChairPhoto update. 16:9 and 16:10 are always offered (the owner,
+   2026-12-25), and the form lists what each frame plays. A square shape is never offered, and Whole
    photo is off for a square photo: the server refuses square pictures.
 4. Each ticked shape has its own crop box, which you drag and zoom on a large preview, with a strip to switch shapes.
    The preview shows how each frame of that shape will show it, and "Plays on: …".

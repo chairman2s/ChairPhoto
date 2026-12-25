@@ -26,9 +26,9 @@ use chairphoto_core::app::CatalogIdentity;
 use chairphoto_core::catalog::PhotoVersion;
 use chairphoto_core::chairframe::client::Photo;
 use chairphoto_core::chairframe::crop::DrawnCrop;
-use chairphoto_core::chairframe::shape::{offered, Cut, Shape};
+use chairphoto_core::chairframe::shape::{Cut, Shape};
 use chairphoto_core::chairframe::store::Sent;
-use chairphoto_model::chairframe::{cut_label, plays_on, plays_twice, soft_on, stage_size, starting_cuts, CropBox, Frame};
+use chairphoto_model::chairframe::{all_cuts, cut_label, plays_on, plays_twice, soft_on, stage_size, starting_cuts, CropBox, Frame};
 use gpui_kit::component::button::Button;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
@@ -369,8 +369,7 @@ impl SendForm {
     fn answered(&mut self, house: House) {
         let frames: Vec<Frame> =
             house.frames.into_iter().map(|d| Frame { name: d.name, size: d.size, portrait: d.portrait }).collect();
-        let screens: Vec<_> = frames.iter().map(Frame::screen).collect();
-        self.cuts = offered(&screens).into_iter().map(|o| Some(o.shape)).chain([None]).collect();
+        self.cuts = all_cuts(&frames);
         self.server = Some(Seen { frames, albums: house.albums, knows_shapes: house.features.shape });
     }
 
@@ -781,7 +780,13 @@ impl SendForm {
             if square {
                 notes.push("The frames cannot show a square photo whole".into());
             } else if !frames.is_empty() {
-                notes.push(frames.join(", "));
+                notes.push(format!("Plays on {}", frames.join(", ")));
+            } else if cut.is_some() {
+                notes.push(if server.knows_shapes {
+                    "No frame has this shape: the file waits in the album until one does".into()
+                } else {
+                    "No frame has this shape".into()
+                });
             } else if size.is_some() {
                 notes.push("No frame hangs this way".into());
             }
@@ -846,8 +851,12 @@ impl SendForm {
                 colors,
             ));
         }
-        for trouble in server.frames.iter().filter_map(Frame::trouble) {
-            col = col.child(ui::sub(trouble, colors));
+        if !server.frames.is_empty() {
+            col = col.child(div().pt(px(8.)).child(ui::label("Frames", colors)));
+        }
+        for (i, frame) in server.frames.iter().enumerate() {
+            let line = ui::sub(frame.accepts(&self.cuts), colors);
+            col = col.child(div().id(SharedString::from(format!("chairframe-frame-{i}"))).child(line).test_support());
         }
         col
     }

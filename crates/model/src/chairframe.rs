@@ -4,7 +4,7 @@
 //! with the render, so the box shows what is sent.
 
 use chairphoto_core::chairframe::crop::{self, CropRect};
-use chairphoto_core::chairframe::shape::{Cut, Shape};
+use chairphoto_core::chairframe::shape::{offered, Cut, Shape};
 
 /// A frame, as far as the form cares.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,6 +40,35 @@ impl Frame {
             _ => None,
         }
     }
+
+    /// What it plays, for the user: "EO1 (1080 × 1920) shows 9:16 and whole portrait photos."
+    pub fn accepts(&self, cuts: &[Cut]) -> String {
+        let whole = self.hangs_portrait().map(|p| if p { "whole portrait photos" } else { "whole landscape photos" });
+        if let Some(trouble) = self.trouble() {
+            return whole.map_or(trouble.clone(), |w| format!("{trouble} For now it shows only {w}."));
+        }
+        let (w, h) = self.size.unwrap_or_default();
+        let shapes = cuts.iter().flatten().filter(|s| s.plays_on(w, h)).map(|s| s.label());
+        let shows: Vec<String> = shapes.chain(whole.map(Into::into)).collect();
+        format!("{} ({w} × {h}) shows {}.", self.name, shows.join(" and "))
+    }
+}
+
+/// The landscape shapes that can always be cut, whatever frames there are (the owner,
+/// 2026-12-25).
+const ALWAYS: [(u32, u32); 2] = [(16, 9), (16, 10)];
+
+/// The files that can be made: one for each shape of the frames, the [`ALWAYS`] ones, and the
+/// whole photo.
+pub fn all_cuts(frames: &[Frame]) -> Vec<Cut> {
+    let screens: Vec<_> = frames.iter().map(Frame::screen).collect();
+    let mut shapes: Vec<Shape> = offered(&screens).into_iter().map(|o| o.shape).collect();
+    for shape in ALWAYS.into_iter().filter_map(|(w, h)| Shape::new(w, h)) {
+        if !shapes.contains(&shape) {
+            shapes.push(shape);
+        }
+    }
+    shapes.into_iter().map(Some).chain([None]).collect()
 }
 
 /// How the user reads a cut: "9:16", or "Whole photo".
@@ -206,6 +235,30 @@ mod tests {
         assert_eq!(plays_on(None, Some((2000, 3000)), &frames), ["EO1", "Ink"]);
         assert!(plays_on(None, Some((2000, 2000)), &frames).is_empty());
         assert!(plays_on(None, None, &frames).is_empty());
+    }
+
+    #[test]
+    fn the_landscape_shapes_are_always_there_once() {
+        let labels = |frames: &[Frame]| all_cuts(frames).into_iter().map(cut_label).collect::<Vec<_>>();
+        assert_eq!(labels(&house()), ["9:16", "3:4", "16:10", "16:9", "Whole photo"], "the frames' own first");
+        assert_eq!(labels(&[]), ["16:9", "16:10", "Whole photo"]);
+        assert_eq!(labels(&[frame("TV", (1920, 1080), None)]), ["16:9", "16:10", "Whole photo"]);
+    }
+
+    #[test]
+    fn a_frame_says_what_it_plays() {
+        let frames = house();
+        let says = |f: &Frame| f.accepts(&all_cuts(&frames));
+        assert_eq!(says(&frames[0]), "EO1 (1080 × 1920) shows 9:16 and whole portrait photos.");
+        assert_eq!(says(&frames[2]), "Exibel (1280 × 800) shows 16:10 and whole landscape photos.");
+        let unknown = Frame { name: "Hall".into(), size: None, portrait: Some(false) };
+        assert_eq!(
+            says(&unknown),
+            "Hall: the server does not know the size of its screen yet. For now it shows only whole landscape photos."
+        );
+        assert_eq!(says(&Frame { portrait: None, ..unknown }), "Hall: the server does not know the size of its screen yet.");
+        let turned = frame("Den", (1080, 1920), Some(false));
+        assert!(says(&turned).ends_with("Correct it there first. For now it shows only whole landscape photos."));
     }
 
     #[test]

@@ -30,8 +30,9 @@ pub use types::{Cfa, Linear, Mosaic};
 /// and is never drawn by another, and the core's decode cache is keyed by it. So **every push
 /// that changes the pixels of an unchanged frame needs a new number**. While engine 3 is a
 /// test version the old revision's code goes; afterwards it must stay drawable.
-/// 2: calibrated denoising, the trained networks. 3: the faster denoiser.
-pub const REVISION: u32 = 3;
+/// 2: calibrated denoising, the trained networks. 3: the faster denoiser. 4: texture is no
+/// longer taken for noise.
+pub const REVISION: u32 = 4;
 
 /// What the caller may choose. `Default` is what a new photo gets.
 #[derive(Clone, Debug, PartialEq)]

@@ -1,7 +1,8 @@
 //! `burst OUT.cpm [--rgb OUT.cpl] [--variance OUT.cpm] [--ref N] IN.cpm...`: merge dumped frames, for scoring.
+//! The variance of OUT.cpl goes to OUT.cpl.variance.
 //! Prints seconds and peak memory of the merge (reading and writing excluded).
 
-use chairphoto_rawdev::{burst, dump, Linear, Mosaic};
+use chairphoto_rawdev::{burst, demosaic::Planes, dump, Mosaic};
 use std::fs::File;
 use std::io::{BufReader, BufWriter};
 
@@ -32,9 +33,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (m, full) = burst::merge_rgb(&frames, reference)?;
     println!("{:.2} s, frames {before}, peak {}, {:?}", t.elapsed().as_secs_f64(), status("VmHWM:"), m.report);
     dump::write_mosaic(&mut BufWriter::new(File::create(output)?), &m.mosaic)?;
+    let one = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
     if let Some(p) = rgb {
-        let l = Linear { width: full.width, height: full.height, rgb: full.rgb };
-        dump::write_linear(&mut BufWriter::new(File::create(p)?), &l)?;
+        dump::write_linear(&mut BufWriter::new(File::create(&p)?), &full.planes.to_linear(&one))?;
+        let v = Planes { rgb: full.variance, ..full.planes };
+        dump::write_linear(&mut BufWriter::new(File::create(p + ".variance")?), &v.to_linear(&one))?;
     }
     if let Some(p) = variance {
         let v = Mosaic { data: m.variance, ..m.mosaic };

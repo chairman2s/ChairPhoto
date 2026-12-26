@@ -10,7 +10,7 @@
 //! net works on a square-root scale, so exposure hardly matters to it and values above 1.0
 //! (rebuilt highlights) are ordinary input.
 
-use crate::conv::{conv, Weights, BLOCK};
+use crate::conv::{Pass, Weights, BLOCK};
 use crate::{Cfa, Linear, Mosaic};
 use rayon::prelude::*;
 use std::sync::OnceLock;
@@ -129,9 +129,11 @@ struct Net {
     last: Vec<Weights>,
 }
 
-/// Quads per tile, a multiple of 3: a tile's rows sit in the processor's second cache.
-const TILE_W: usize = 192;
+/// Quads per tile, multiples of 3. A tile's rows sit in the processor's near caches, and the
+/// width, with its margin, fills whole blocks of [`conv`] for both patterns.
+const TILE_W: usize = 564;
 const TILE_H: usize = 192;
+const STRIP: usize = 2 * BLOCK;
 
 impl Net {
     fn bayer() -> &'static Net {
@@ -248,44 +250,42 @@ impl Net {
             encode(dst);
         }
 
-        // Rows of features: a ring of three per layer, from quad `f0`, a whole pattern cell.
-        let fw = (qx1 + reach - f0) as usize;
-        let stride = fw.div_ceil(BLOCK) * BLOCK + 2 * BLOCK;
+        // Rows of features, split by column phase like the input: a ring of three rows per
+        // layer. Cell 0 of a row is quad `f0 - p`, so a 3-wide window never starts before it.
+        let cells = ((qx1 + reach - f0) as usize).div_ceil(self.phases);
+        let stride = (cells + 1).div_ceil(BLOCK) * BLOCK + 2 * BLOCK;
         let groups = c.div_ceil(8) * 8;
+        let row_len = self.phases * groups * stride;
         s.rings.resize_with(depth + 1, Vec::new);
         for r in &mut s.rings {
-            r.resize(3 * groups * stride, 0.0);
+            r.resize(3 * row_len, 0.0);
         }
-        let split = fw.div_ceil(self.phases).div_ceil(BLOCK) * BLOCK + 2 * BLOCK;
-        s.part.resize(groups.max(8) * split, 0.0);
-        s.apart.resize(3 * c * self.phases * split, 0.0);
-        s.out.resize(self.phases * 8 * split, 0.0);
+        let n_out = (qx1 - qx0) as usize / self.phases;
+        s.out.resize(self.phases * 8 * stride, 0.0);
         s.line.resize(2 * (qx1 - qx0) as usize, 0.0);
+
+        // Where each column of a window falls in the split rows: (part, offset), per phase.
+        // Worked out once; these divisions would cost more than the arithmetic.
+        let split_at = |x: isize, n: usize| (x as usize % n, x as usize / n);
+        s.at_first.clear();
+        s.at_skip.clear();
+        s.at_body.clear();
+        s.at_last.clear();
+        for f in 0..p {
+            s.at_first.extend((0..self.first_side as isize).map(|t| split_at(2 * (f0 + f) - c1 + t - left, step)));
+            s.at_skip.extend((0..self.skip_side as isize).map(|t| split_at(2 * (qx0 + f) - cs + t - left, step)));
+            s.at_body.extend((0..3).map(|t| split_at(p + f - 1 + t, self.phases)));
+            s.at_last.extend((0..3).map(|t| split_at(qx0 + f - 1 + t - (f0 - p), self.phases)));
+        }
 
         for y in qy0 - reach..qy1 + reach {
             // First layer, row y, one pass per column phase.
-            let ring = y.rem_euclid(3) as usize;
             for f in 0..self.phases {
                 let k = &self.first[y.rem_euclid(p) as usize * self.phases + f];
-                let rows: Vec<&[f32]> = (0..self.first_side * self.first_side)
-                    .map(|t| {
-                        let (ty, tx) = ((t / self.first_side) as isize, (t % self.first_side) as isize);
-                        self.row(&s.input, part, 2 * y - c1 + ty - top, 2 * (f0 + f as isize) - c1 + tx - left)
-                    })
-                    .collect();
-                let n = (fw - f).div_ceil(self.phases);
-                let dst = &mut s.rings[0][ring * groups * stride..(ring + 1) * groups * stride];
-                if self.phases == 1 {
-                    conv(k, &rows, n, true, None, dst, stride);
-                } else {
-                    conv(k, &rows, n, true, None, &mut s.part, split);
-                    for ch in 0..c {
-                        let from = &s.part[ch * split..][..n];
-                        for (o, v) in dst[ch * stride + f..].iter_mut().step_by(self.phases).zip(from) {
-                            *o = *v;
-                        }
-                    }
-                }
+                let mut rows = Rows::with_capacity(k.inputs);
+                self.window(&s.input, part, (2 * y - c1 - top) as usize, &s.at_first[f * self.first_side..][..self.first_side], &mut rows);
+                let to = &mut s.rings[0][y.rem_euclid(3) as usize * row_len + f * groups * stride + 1..];
+                Pass::new(k, &rows, cells, true, None).run(to, stride);
             }
             // The body: each layer lags one row behind the one before it.
             for (d, k) in self.body.iter().enumerate() {
@@ -295,57 +295,36 @@ impl Net {
                 }
                 let (from, to) = s.rings.split_at_mut(d + 1);
                 let from = &from[d];
-                let at = |r: isize, ch: usize| &from[(r.rem_euclid(3) as usize * groups + ch) * stride..][..stride];
-                let rows: Vec<&[f32]> = (0..c * 9)
-                    .map(|i| &at(yy - 1 + (i % 9 / 3) as isize, i / 9)[i % 3..])
+                let sets: Vec<(Rows, Rows)> = (0..self.phases)
+                    .map(|f| {
+                        let mut rows = Rows::with_capacity(k.inputs);
+                        features(from, (c, groups, stride, row_len), yy, &s.at_body[f * 3..][..3], &mut rows);
+                        let same = &from[yy.rem_euclid(3) as usize * row_len + f * groups * stride..];
+                        (rows, (0..c).map(|ch| &same[ch * stride + 1..][..stride - 1]).collect())
+                    })
                     .collect();
-                let keep: Vec<&[f32]> = (0..c).map(|ch| &at(yy, ch)[1..]).collect();
-                let to = &mut to[0][yy.rem_euclid(3) as usize * groups * stride..];
-                conv(k, &rows, fw - 2, true, Some(&keep), &mut to[1..], stride);
-            }
-            // The last body row that is ready, split by column phase for the last layer.
-            let ready = y - depth as isize;
-            if ready < qy0 - 1 {
-                continue;
-            }
-            let slot = ready.rem_euclid(3) as usize;
-            if self.phases > 1 {
-                for ch in 0..c {
-                    let from = &s.rings[depth][(slot * groups + ch) * stride..][..fw];
-                    for f in 0..self.phases {
-                        let to = &mut s.apart[((slot * c + ch) * self.phases + f) * split..][..split];
-                        for (o, v) in to.iter_mut().zip(from[f..].iter().step_by(self.phases)) {
-                            *o = *v;
-                        }
+                let passes: Vec<Pass> =
+                    sets.iter().map(|(rows, keep)| Pass::new(k, rows, cells, true, Some(keep))).collect();
+                // The phases read the same features: go through them together, a strip at a
+                // time, while those are in the nearest cache.
+                for x in (0..cells).step_by(STRIP) {
+                    for (f, pass) in passes.iter().enumerate() {
+                        let to = &mut to[0][yy.rem_euclid(3) as usize * row_len + f * groups * stride + 1..];
+                        pass.piece(x..x + STRIP, to, stride);
                     }
                 }
             }
-            let yy = ready - 1;
+            // The last layer, on the newest row whose neighbours are ready.
+            let yy = y - depth as isize - 1;
             if yy < qy0 {
                 continue;
             }
-            let n_all = (qx1 - qx0) as usize;
             for f in 0..self.phases {
                 let k = &self.last[yy.rem_euclid(p) as usize * self.phases + f];
-                let n = n_all.div_ceil(self.phases);
-                let q = qx0 + f as isize;
-                let mut rows: Vec<&[f32]> = (0..c * 9)
-                    .map(|i| {
-                        let slot = (yy - 1 + (i % 9 / 3) as isize).rem_euclid(3) as usize;
-                        let x = (q - 1 + (i % 3) as isize - f0) as usize;
-                        if self.phases == 1 {
-                            &s.rings[depth][(slot * groups + i / 9) * stride + x..][..stride - x]
-                        } else {
-                            let k = x / self.phases;
-                            &s.apart[((slot * c + i / 9) * self.phases + x % self.phases) * split + k..][..split - k]
-                        }
-                    })
-                    .collect();
-                rows.extend((0..self.skip_side * self.skip_side).map(|t| {
-                    let (ty, tx) = ((t / self.skip_side) as isize, (t % self.skip_side) as isize);
-                    self.row(&s.input, part, 2 * yy - cs + ty - top, 2 * q - cs + tx - left)
-                }));
-                conv(k, &rows, n, false, None, &mut s.out[f * 8 * split..], split);
+                let mut rows = Rows::with_capacity(k.inputs);
+                features(&s.rings[depth], (c, groups, stride, row_len), yy, &s.at_last[f * 3..][..3], &mut rows);
+                self.window(&s.input, part, (2 * yy - cs - top) as usize, &s.at_skip[f * self.skip_side..][..self.skip_side], &mut rows);
+                Pass::new(k, &rows, n_out, false, None).run(&mut s.out[f * 8 * stride..], stride);
             }
             decode(&mut s.out);
 
@@ -356,7 +335,6 @@ impl Net {
                 if home < out.y0 || home >= out.y1 {
                     continue;
                 }
-                let cells = n_all / self.phases;
                 for c in 0..3 {
                     let from: [&[f32]; 6] = std::array::from_fn(|i| {
                         let i = i % step;
@@ -365,12 +343,20 @@ impl Net {
                             return self.row(&s.measured, part, home as isize - top, 2 * qx0 + i as isize - left);
                         }
                         let o = (dy * 2 + i % 2) * 2 + (MISSING[own][1] == c) as usize;
-                        &s.out[(i / 2 * 8 + o) * split..][..split]
+                        &s.out[(i / 2 * 8 + o) * stride..][..stride]
                     });
-                    weave(&from[..step], cells, &mut s.line);
+                    weave(&from[..step], n_out, &mut s.line);
                     out.put(c, home, 2 * qx.0, &s.line);
                 }
             }
+        }
+    }
+
+    /// The rows of a square window over the split input, its first line at `line`.
+    fn window<'a>(&self, input: &'a [f32], part: usize, line: usize, at: &[(usize, usize)], rows: &mut Rows<'a>) {
+        let step = 2 * self.phases;
+        for l in line..line + at.len() {
+            rows.extend(at.iter().map(|&(j, k)| &input[(l * step + j) * part + k..][..part - k]));
         }
     }
 
@@ -383,6 +369,24 @@ impl Net {
     }
 }
 
+type Rows<'a> = Vec<&'a [f32]>;
+
+/// The rows of a 3×3 window over every channel of a ring of features, centred on row `y`.
+fn features<'a>(
+    ring: &'a [f32],
+    (channels, groups, stride, row_len): (usize, usize, usize, usize),
+    y: isize,
+    at: &[(usize, usize)],
+    rows: &mut Rows<'a>,
+) {
+    let slots = [y - 1, y, y + 1].map(|y| y.rem_euclid(3) as usize * row_len);
+    for ch in 0..channels {
+        for slot in slots {
+            rows.extend(at.iter().map(|&(j, k)| &ring[slot + (j * groups + ch) * stride + k..][..stride - k]));
+        }
+    }
+}
+
 /// Buffers one worker reuses from tile to tile.
 #[derive(Default)]
 struct Scratch {
@@ -390,9 +394,11 @@ struct Scratch {
     input: Vec<f32>,
     measured: Vec<f32>,
     columns: Vec<usize>,
+    at_first: Vec<(usize, usize)>,
+    at_skip: Vec<(usize, usize)>,
+    at_body: Vec<(usize, usize)>,
+    at_last: Vec<(usize, usize)>,
     rings: Vec<Vec<f32>>,
-    part: Vec<f32>,
-    apart: Vec<f32>,
     out: Vec<f32>,
     line: Vec<f32>,
 }

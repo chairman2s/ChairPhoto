@@ -152,6 +152,22 @@ impl RootView {
                                 .test_support(),
                         )
                     })
+                    .when(shell.jobs.shows_burst_merge(), |d| {
+                        d.child(
+                            div()
+                                .id("bench-cancel-merge")
+                                .mt(px(4.))
+                                .text_size(TEXT_META)
+                                .text_color(colors.dim)
+                                .cursor_pointer()
+                                .hover(|s| s.text_color(colors.txt))
+                                .child("Cancel merge")
+                                .on_click(|_, window, cx| {
+                                    window.dispatch_action(Box::new(crate::shell::actions::CancelMergeBurst), cx)
+                                })
+                                .test_support(),
+                        )
+                    })
                     .test_support()
                     .into_any_element()
             }
@@ -171,10 +187,13 @@ impl RootView {
                             .mt(px(3.))
                             .text_size(TEXT_META)
                             .text_color(colors.mute)
-                            .whitespace_nowrap()
-                            .overflow_hidden()
+                            .line_clamp(3)
                             .text_ellipsis()
                             .child(model.status.clone())
+                            .tooltip({
+                                let whole = model.status.clone();
+                                move |window, cx| gpui_kit::component::tooltip::Tooltip::new(whole.clone()).build(window, cx)
+                            })
                             .test_support(),
                     )
                 })
@@ -309,6 +328,8 @@ impl RootView {
             let can_export = !selection.targets.is_empty();
             let can_publish = selection.active_id.is_some();
             let can_back_up = ready;
+            let offer_merge = model.merges_bursts();
+            let can_merge = shell.burst_targets().is_some() && shell.jobs.burst_merge.is_none();
             let txt = |id: &'static str, label: &'static str, enabled: bool, action: Box<dyn Action>| {
                 div()
                     .id(id)
@@ -349,6 +370,7 @@ impl RootView {
                     .child(self.render_pile_strip(shell, &selection.photos, colors, cx))
                     .child(txt("bench-compare", "Compare", can_compare, Box::new(OpenCompare)))
                     .child(txt("bench-stack", "Stack", ready, Box::new(ProposeStacks)))
+                    .when(offer_merge, |d| d.child(txt("bench-merge", "Merge burst", can_merge, Box::new(MergeBurst))))
                     .child(txt("bench-cull", "Cull", ready, Box::new(StartCullSession)))
                     .child(txt("bench-analyse", "Analyse", ready, Box::new(AnalyseBurst)))
                     .child(txt("bench-export", "Export", can_export, Box::new(ExportSelection)))

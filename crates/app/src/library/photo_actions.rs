@@ -84,6 +84,7 @@ impl RootView {
             PhotoCommand::Reveal { id, from } => self.reveal_photo(id, from, cx),
             PhotoCommand::Relocate { id, from } => self.relocate_photo(id, from, cx),
             PhotoCommand::Retrieve { id, from } => self.retrieve_photo(id, from, cx),
+            PhotoCommand::MergeBurst { ids, from } => self.storage.update(cx, |s, cx| s.merge_burst(ids, from, cx)),
             PhotoCommand::Remove { id, name, from } => self.confirm_remove_photo(id, name, from, window, cx),
         }
     }

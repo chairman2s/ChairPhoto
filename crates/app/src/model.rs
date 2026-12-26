@@ -58,6 +58,9 @@ pub struct CatalogSummary {
     pub name: String,
     /// Every photo in the library view with no filter (`PhotoQuery::default()`).
     pub photo_count: usize,
+    /// The RAW engine of new edits, 2 or 3 (`develop_source::new_edit_engine`). Merging a burst
+    /// needs 3.
+    pub new_edit_engine: u32,
 }
 
 /// A `chairphoto://` link, resolved against the open catalog. The model holds the newest
@@ -476,9 +479,15 @@ impl AppModel {
         cx.notify();
     }
 
+    /// Whether "Merge burst" is offered: this build can, and new edits use engine 3.
+    pub fn merges_bursts(&self) -> bool {
+        cfg!(all(feature = "raw", feature = "edit")) && self.catalog.as_ref().is_some_and(|c| c.new_edit_engine == 3)
+    }
+
     /// The RAW engine of new edits was saved: say so ([`RawEngineChanged`]).
     pub fn raw_engine_changed(&mut self, cx: &mut Context<Self>) {
         cx.emit(RawEngineChanged);
+        self.refresh(cx); // the summary names the engine
     }
 
     /// An external editor's setting was saved: say so ([`EditorsChanged`]).
@@ -514,7 +523,9 @@ fn read_summary(state: &AppState) -> Result<(CatalogIdentity, CatalogSummary), S
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_else(|| path.to_string_lossy().to_string());
-        Ok(CatalogSummary { name, photo_count })
+        use chairphoto_core::develop_source::{new_edit_engine, NEW_EDIT_ENGINE_KEY};
+        let new_edit_engine = new_edit_engine(c.get_setting(NEW_EDIT_ENGINE_KEY)?.as_deref());
+        Ok(CatalogSummary { name, photo_count, new_edit_engine })
     })
 }
 

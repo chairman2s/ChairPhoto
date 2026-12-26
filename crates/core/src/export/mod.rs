@@ -66,6 +66,8 @@ pub struct ResolvedItem {
     pub keywords: ExportKeywords,
     /// The selected version's edit record (`None` = export the unedited original).
     pub edit_json: Option<String>,
+    /// Where the frames of a merged burst are, when `edit_json` is one's.
+    pub burst: Vec<crate::develop_source::FrameAt>,
     /// The selected version's name, used to disambiguate the output filename.
     pub version_name: Option<String>,
     /// Star rating (0–5); embedded into a Show-off JPEG when > 0.
@@ -156,6 +158,7 @@ pub fn resolve_originals(
                     catalog: crate::app::identity_of(catalog),
                     original,
                     keywords,
+                    burst: edit_json.as_deref().map(|j| crate::develop_source::burst_frames(catalog, j)).unwrap_or_default(),
                     edit_json,
                     version_name,
                     rating,
@@ -629,7 +632,7 @@ fn render_export_jpeg(item: &ResolvedItem, fit: Fit) -> Result<Vec<u8>, String> 
 /// loupe and grid draw it, display-oriented, so a file made from it is tagged Orientation 1.
 pub(crate) fn render_export_image(item: &ResolvedItem) -> Result<image::DynamicImage, String> {
     let (edit_json, has_edit) = item.edit();
-    let img = decode_export_source(&item.original, item.catalog, item.photo_id, edit_json, has_edit)?;
+    let img = decode_export_source(&item.original, item.catalog, item.photo_id, edit_json, has_edit, &item.burst)?;
     Ok(crate::thumbnails::rotate_image(img, item.rotation))
 }
 
@@ -643,6 +646,7 @@ fn decode_export_source(
     photo_id: i64,
     edit_json: &str,
     has_edit: bool,
+    burst: &[crate::develop_source::FrameAt],
 ) -> Result<image::DynamicImage, String> {
     #[cfg(feature = "edit")]
     if has_edit {
@@ -651,7 +655,7 @@ fn decode_export_source(
         if crate::plugins::edit::renders_from_raw(edit_json) {
             #[cfg(feature = "raw")]
             {
-                return export_from_raw(original, catalog, photo_id, edit_json);
+                return export_from_raw(original, catalog, photo_id, edit_json, burst);
             }
             #[cfg(not(feature = "raw"))]
             {
@@ -664,7 +668,7 @@ fn decode_export_source(
         let source = full_res_source(original)?;
         return crate::plugins::edit::render_image(source, edit_json, 0);
     }
-    let _ = (edit_json, has_edit, catalog, photo_id);
+    let _ = (edit_json, has_edit, catalog, photo_id, burst);
     let jpeg = crate::thumbnails::zoom_bytes(original)?;
     image::load_from_memory(&jpeg).map_err(|e| e.to_string())
 }
@@ -679,10 +683,11 @@ fn export_from_raw(
     catalog: CatalogIdentity,
     photo_id: i64,
     edit_json: &str,
+    burst: &[crate::develop_source::FrameAt],
 ) -> Result<image::DynamicImage, String> {
     use crate::plugins::edit::{parity, render_image_opts, RenderOpts, RenderSource};
     let budget = crate::develop::cache::DEFAULT_BUDGET_GB * 1024 * 1024 * 1024;
-    let want = crate::develop::Want::for_record(edit_json)?;
+    let want = crate::develop::Want::for_record(edit_json)?.with_frames(|| burst.to_vec());
     let (token, image) = crate::develop::offline::working_image_for(catalog, photo_id, original, &want, budget)?;
     let out = render_image_opts(
         RenderSource::Working { token: token.clone(), image: image.clone() },
@@ -1078,6 +1083,7 @@ mod tone_match_tests {
             original: path.to_path_buf(),
             keywords: Default::default(),
             edit_json: Some(edit_json.into()),
+            burst: Vec::new(),
             version_name: None,
             rating: 0,
             label: String::new(),
@@ -1345,7 +1351,7 @@ mod engine2_export_tests {
         let path = std::path::Path::new(&fixture);
         let json = r#"{"engine":2,"display":"camera.2","cameraEv":-0.3,"tone":{"contrast":0.2}}"#;
         let _ = crate::plugins::edit::parity::take();
-        let img = super::decode_export_source(path, crate::app::CatalogIdentity::unopened(1), 424242, json, true).unwrap();
+        let img = super::decode_export_source(path, crate::app::CatalogIdentity::unopened(1), 424242, json, true, &[]).unwrap();
         let (token, image) = crate::develop::offline::working_image_for(crate::app::CatalogIdentity::unopened(1), 424242, path, &crate::develop::Want::Engine2, 0).unwrap();
         let _ = token;
         assert_eq!((img.width(), img.height()), (image.width, image.height), "full size");
@@ -1653,6 +1659,7 @@ mod overlap_tests {
             original,
             keywords: ExportKeywords::default(),
             edit_json: None,
+            burst: Vec::new(),
             version_name: None,
             rating: 0,
             label: String::new(),

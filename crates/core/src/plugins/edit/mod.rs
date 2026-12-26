@@ -1345,7 +1345,7 @@ mod tests {
         for i in (0..img.width * img.height).filter(|i| at(i % img.width, i / img.width)) {
             bits[i as usize / 8] |= 0x80 >> (i % 8);
         }
-        let settings = RawSettings { rev: chairphoto_rawdev::REVISION, denoise: 1.0 };
+        let settings = crate::develop::engine3::new_settings();
         img.made_by = MadeBy::Engine3 { settings, clipped: std::sync::Arc::new(ClipMap { bits }) };
         std::sync::Arc::new(img)
     }

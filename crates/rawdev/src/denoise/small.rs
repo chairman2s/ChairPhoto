@@ -50,7 +50,7 @@ pub struct Small {
 }
 
 /// Weight files that ship with the engine, one per kind of sensor.
-const BUILT_IN: &[&[u8]] = &[];
+const BUILT_IN: &[&[u8]] = &[include_bytes!("../../denoise_bayer.bin")];
 
 /// The network that comes with the engine for this pattern.
 pub fn built_in(cfa: &Cfa) -> Option<&'static Small> {
@@ -132,7 +132,8 @@ impl Small {
         })
     }
 
-    /// The clean stabilised frame wherever `share` is above 0; `None` if it was trained for other sensors.
+    /// The clean stabilised frame wherever `share` is above 0; `None` if that is nowhere, or if
+    /// it was trained for other sensors.
     pub(crate) fn clean(&self, f: &Input) -> Option<Vec<f32>> {
         let (ox, oy) = self.origin(&f.cfa)?;
         let (w, h) = (f.width, f.height);
@@ -159,6 +160,9 @@ impl Small {
             cut(t.1, h).any(|y| f.share[y * w..][cut(t.0, w)].iter().any(|s| *s > 0.0))
         };
         let tiles: Vec<(isize, isize)> = tiles.into_iter().filter(wanted).collect();
+        if tiles.is_empty() {
+            return None;
+        }
         for some in tiles.chunks(rayon::current_num_threads().max(1)) {
             if (f.stop)() {
                 return None;

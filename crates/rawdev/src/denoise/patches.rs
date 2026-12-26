@@ -18,6 +18,8 @@ pub(crate) struct Grid<'a> {
     pub shared: f32,
     /// How strongly noise will be seen, per cell of [`CELL`] ([`super::seen`]).
     pub seen: Vec<f32>,
+    /// How far a network is let in, per cell; empty without one.
+    pub network: Vec<f32>,
     /// Read before each band; once it says so the answer is unusable.
     pub stop: crate::Stop<'a>,
 }
@@ -25,6 +27,8 @@ pub(crate) struct Grid<'a> {
 /// Estimates of a photosite after which more change nothing one can see. Every group cleans all
 /// its patches, so most places are covered many times over before their own turn comes.
 const ENOUGH: f32 = 6.0;
+/// The same where a network's answer is mixed in, which evens out what patches differ by.
+const HELPED: f32 = 3.0;
 
 /// 0 up to `from`, 1 from `to` on.
 pub(crate) fn ramp(v: f32, from: f32, to: f32) -> f32 {
@@ -40,6 +44,16 @@ impl Grid<'_> {
     /// shows.
     fn second(&self, x: usize, y: usize) -> f32 {
         ramp(self.seen(x, y), 1.4, 2.2)
+    }
+
+    pub(crate) fn network(&self, x: usize, y: usize) -> f32 {
+        self.network.get(y / CELL * self.width.div_ceil(CELL) + x / CELL).copied().unwrap_or(0.0)
+    }
+
+    /// Estimates that a photosite needs.
+    fn wanted(&self, x: usize, y: usize) -> f32 {
+        let most = ENOUGH + (HELPED - ENOUGH) * self.network(x, y);
+        1.0 + (most - 1.0) * ramp(self.seen(x, y), 1.0, 4.0)
     }
 
     /// Second least and second greatest value among the nearest photosites of the same colour:
@@ -233,11 +247,10 @@ impl Band<'_> {
                 continue;
             }
             for x in xs.iter().copied().skip(odd_x).step_by(2) {
-                let seen = g.seen(x + P / 2, y + P / 2);
                 let wanted = match task {
                     Task::Residual => f32::MAX,
                     Task::Again if (0..4).all(|k| g.second(x + k % 2 * (P - 1), y + k / 2 * (P - 1)) == 0.0) => continue,
-                    _ => 1.0 + (ENOUGH - 1.0) * ramp(seen, 1.0, 4.0),
+                    _ => g.wanted(x + P / 2, y + P / 2),
                 };
                 let there = |r: usize| (y - y0 + r) * w + x;
                 if (0..P).all(|r| done[there(r)..][..P].iter().all(|n| f32::from(*n) >= wanted)) {

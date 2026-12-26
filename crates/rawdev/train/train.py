@@ -384,7 +384,9 @@ class Curve:
     X = 1.5 * (np.arange(2049) / 2048.0) ** 2
 
     def __init__(self, m, c):
-        v = (m["read"][c] + m["gain"][c] * self.X + m["prnu"] * self.X ** 2) * (1 + np.clip(m["smoothed"] - 0.05, 0, 1))
+        read, gain = m["read"][c], m["gain"][c]
+        x = np.maximum(self.X, (gain + math.sqrt(gain * gain + 4 * read)) / 4)  # no steeper near black
+        v = (read + gain * x + m["prnu"] * x ** 2) * (1 + np.clip(m["smoothed"] - 0.05, 0, 1))
         g = 1 / np.sqrt(np.maximum(v, v[-1] * 1e-7))
         self.u = np.concatenate([[0], np.cumsum((g[1:] + g[:-1]) / 2 * np.diff(self.X))])
         self.first, self.last, self.white = g[0], g[-1], np.interp(1.0, self.X, self.u)

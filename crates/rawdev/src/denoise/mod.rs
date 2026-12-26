@@ -96,8 +96,7 @@ pub fn run_with(m: &Mosaic, noise: &Noise, strength: f32, guess: Guess) -> Mosai
         steps: lattice(&m.cfa),
         shared: 1.0 + 2.0 * (noise.model.smoothed - 0.05).clamp(0.0, 0.5),
     };
-    let seen = stable;
-    let stable = lift(&seen, &grid);
+    let stable = lift(&stable, &grid);
     let sigma = |i: usize, x: f32| {
         noise.model.variance(m.cfa.at(i % w, i / w), x.max(0.0)).sqrt() * unit.as_ref().map_or(1.0, |u| u[i])
     };
@@ -105,7 +104,8 @@ pub fn run_with(m: &Mosaic, noise: &Noise, strength: f32, guess: Guess) -> Mosai
         Guess::Given(e) if e.len() == m.data.len() => {
             let e = level(m, e, &sigma);
             let put = |(i, v): (usize, &f32)| {
-                let u = curves[m.cfa.at(i % w, i / w)].to(*v) / unit.as_ref().map_or(1.0, |u| u[i]);
+                let size = unit.as_ref().map_or(1.0, |u| u[i]);
+                let u = curves[m.cfa.at(i % w, i / w)].to_mean(*v, size / hard) / size;
                 if u.is_finite() {
                     u
                 } else {
@@ -124,31 +124,38 @@ pub fn run_with(m: &Mosaic, noise: &Noise, strength: f32, guess: Guess) -> Mosai
         }),
         _ => None,
     };
+    // The network answers with the clean value's place on the scale; averages over patches lie a
+    // little below theirs, where the curve bends.
+    let averaged = !matches!((&first, guess), (Some(_), Guess::Small(_)));
     let clean = match (first, guess) {
         // Trained on the sensor's own noise, it leaves too little behind to be worth the search.
         (Some(e), Guess::Small(_)) => e,
         (Some(e), _) => patches::recover(&stable, &e, &grid),
         (None, _) => patches::denoise(&stable, &grid),
     };
-    let clean = admit(&stable, clean, &grid);
+    let back = doubt(&stable, &clean, &grid);
     let mix = strength.min(1.0);
     let mut out = m.clone();
     out.data.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
         for (x, o) in row.iter_mut().enumerate() {
             let i = y * w + x;
             let u = unit.as_ref().map_or(1.0, |u| u[i]);
-            let mut moved = clean[i] - stable[i];
+            let curve = &curves[m.cfa.at(x, y)];
+            // How much of the way from the sensor's value to the estimate, in linear light, where
+            // a mixture of two unbiased values is unbiased.
+            let mut way = (1.0 - back[i]) * mix;
+            let moved = (clean[i] - stable[i]) * (1.0 - back[i]);
             // A photosite far off (hot, or hit by a cosmic ray) may go back to where its
             // neighbours are; a value none of them saw may not be made up.
             if moved.abs() > FREE {
                 let (lo, hi) = grid.around(&stable, x, y);
                 if clean[i] < lo - 2.0 || clean[i] > hi + 2.0 {
-                    moved = limit(moved);
+                    way *= limit(moved) / moved;
                 }
             }
-            moved = (stable[i] + moved - seen[i]) * mix;
-            if moved != 0.0 && moved.is_finite() {
-                *o = curves[m.cfa.at(x, y)].from((seen[i] + moved) * u);
+            let to = if averaged { curve.from_mean(clean[i] * u, u / hard) } else { curve.from(clean[i] * u) };
+            if way > 0.0 && to.is_finite() {
+                *o = if o.is_finite() { *o + (to - *o) * way } else { to };
             }
         }
     });
@@ -175,16 +182,16 @@ fn lift(d: &[f32], g: &patches::Grid) -> Vec<f32> {
 }
 
 /// Where an estimate still misses the sensor by more than noise does, it is wrong there, not the
-/// sensor: go back towards the measured values by as much as the miss proves.
-fn admit(noisy: &[f32], clean: Vec<f32>, g: &patches::Grid) -> Vec<f32> {
+/// sensor: how far to go back towards the measured values, by as much as the miss proves.
+fn doubt(noisy: &[f32], clean: &[f32], g: &patches::Grid) -> Vec<f32> {
     // Capped, so that a hot photosite says nothing about the ones around it.
-    let miss: Vec<f32> = noisy.par_iter().zip(&clean).map(|(n, c)| ((n - c) * (n - c)).min(16.0)).collect();
-    let miss = box_mean(&miss, g.width, g.height, 3);
+    let miss: Vec<f32> = noisy.par_iter().zip(clean).map(|(n, c)| ((n - c) * (n - c)).min(16.0)).collect();
     // Pure noise in 49 photosites stays below this all but once in ten thousand; a wrong alarm
     // brings noise back, so it is set high.
     let most = 2.0 * g.shared;
-    let back = |((c, n), e): ((&f32, &f32), &f32)| if *e > most { c + (n - c) * (1.0 - most / e) } else { *c };
-    clean.par_iter().zip(noisy).zip(&miss).map(back).collect()
+    let mut miss = box_mean(&miss, g.width, g.height, 3);
+    miss.par_iter_mut().for_each(|e| *e = if *e > most { 1.0 - most / *e } else { 0.0 });
+    miss
 }
 
 /// Give an estimate the sensor's own brightness and colour over areas so wide that noise has
@@ -404,6 +411,29 @@ mod tests {
         noisy.data[40 * 96 + 41] = -0.09;
         let out = run(&noisy, &Noise::frame(k), 1.0);
         assert!(out.data[40 * 96 + 41] > 0.02, "{}", out.data[40 * 96 + 41]);
+    }
+
+    #[test]
+    fn deep_shadows_keep_their_brightness() {
+        // A camera at its highest ISO, and areas whose signal is a fifth of the noise and up.
+        let k = NoiseModel { gain: [1.2e-2; 3], read: [1.7e-4; 3], ..NoiseModel::none() };
+        for cfa in [Cfa::Bayer([0, 1, 1, 2]), XTRANS] {
+            for clean in [0.003, 0.008, 0.02] {
+                let mut m = scene(cfa, 288, 288, &NoiseModel::none(), 1).0;
+                let z = crate::noise::tests::normals(288 * 288, 8);
+                m.data.iter_mut().zip(z).for_each(|(v, z)| *v = clean + z * k.variance(1, clean).sqrt());
+                for guess in [Guess::Patches, Guess::BuiltIn, Guess::Given(&vec![clean * 0.8; 288 * 288])] {
+                    let out = run_with(&m, &Noise::frame(k), 1.0, guess);
+                    for c in 0..3 {
+                        let sum = |d: &[f32]| -> f64 {
+                            d.iter().enumerate().filter(|(i, _)| cfa.at(i % 288, i / 288) == c).map(|(_, v)| *v as f64).sum()
+                        };
+                        let ratio = sum(&out.data) / sum(&m.data);
+                        assert!((ratio - 1.0).abs() < 0.01, "{cfa:?}, {clean}, colour {c}: {ratio}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]

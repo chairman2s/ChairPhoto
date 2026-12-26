@@ -50,7 +50,13 @@ impl NoiseModel {
     #[inline]
     pub fn variance(&self, c: usize, x: f32) -> f32 {
         let x = x.max(0.0);
-        self.read[c] + self.gain[c] * x + self.prnu * x * x
+        (self.read[c] + self.gain[c] * x + self.prnu * x * x) * self.spread()
+    }
+
+    /// Neighbours that share noise differ by less than each of them is off: what the second
+    /// difference misses on a camera that has smoothed its RAW.
+    fn spread(&self) -> f32 {
+        1.0 + (self.smoothed - 0.05).clamp(0.0, 1.0)
     }
 
     /// A frame known to be free of noise.
@@ -280,6 +286,9 @@ fn fit_points(points: &[(usize, f32, f32, f32)]) -> NoiseModel {
             break;
         }
     }
+    // `gain` is the value of one electron, and no sensor reads out more finely than about one:
+    // a frame with nothing dark in it must not claim noise-free blacks.
+    k[0] = k[0].max(k[1] * k[1]);
     NoiseModel {
         read: scale.map(|s| s * k[0]),
         gain: scale.map(|s| s * k[1]),

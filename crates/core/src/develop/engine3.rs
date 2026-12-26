@@ -148,6 +148,7 @@ fn image_from(d: FloatDecode, settings: &RawSettings) -> WorkingImage {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::develop::Want;
     use crate::raw::PictureInfo;
     use image::metadata::Orientation;
 
@@ -190,47 +191,101 @@ mod tests {
         assert!(crate::develop::Want::for_record(&json).is_err());
     }
 
-    /// With real RAWs (`CHAIRPHOTO_RAW_CORPUS`): a fresh develop and the cache hit after it
-    /// give the same pixels; a file engine 3 refuses falls back for a new edit, saying why,
-    /// and is an error for a saved engine-3 version.
-    #[test]
-    fn corpus_develops_or_falls_back_clearly() {
+    /// Real RAWs, one after another, with a decode cache of the test's own.
+    fn corpus(test: &str, mut f: impl FnMut(&Path, &str)) {
         let Ok(dir) = std::env::var("CHAIRPHOTO_RAW_CORPUS") else {
-            println!("SKIPPED: corpus_develops_or_falls_back_clearly — set CHAIRPHOTO_RAW_CORPUS");
+            println!("SKIPPED: {test} — set CHAIRPHOTO_RAW_CORPUS");
             return;
         };
         let _cache = crate::thumbnails::tests::test_lock();
-        let tmp = crate::test_support::TestTmpDir::new("engine3-corpus");
+        let tmp = crate::test_support::TestTmpDir::new(test);
         std::env::set_var("XDG_CACHE_HOME", tmp.join("cache"));
-        let idle = AtomicBool::new(false);
-        let budget = 1 << 30; // about two photos at a time
         let mut files: Vec<_> = std::fs::read_dir(dir).unwrap().flatten().map(|e| e.path()).collect();
         files.sort();
         for path in &files {
-            let name = path.file_name().unwrap().to_string_lossy().into_owned();
-            let load = |want: &crate::develop::Want| crate::develop::session::load_image(path, want, &idle, budget);
-            let t = std::time::Instant::now();
-            match load(&crate::develop::Want::New { engine3: true }) {
-                Err(e) => println!("{name}: neither engine — {e}"),
-                Ok((img, from)) => match &img.made_by {
-                    MadeBy::Engine2 { instead } => {
-                        println!("{name}: engine 2 ({from}) instead — {}", instead.as_deref().expect("a reason"));
-                        assert!(load(&crate::develop::Want::Engine3(new_settings())).is_err(), "{name}: a saved version falls back");
-                    }
-                    MadeBy::Engine3 { clipped, .. } => {
-                        let (fresh, n) = (t.elapsed(), clipped.bits.iter().map(|b| b.count_ones()).sum::<u32>());
-                        assert_eq!(from, "engine 3");
-                        let t = std::time::Instant::now();
-                        let (again, from) = load(&crate::develop::Want::Engine3(new_settings())).unwrap();
-                        assert_eq!(from, "cache", "{name}");
-                        assert!(again.linear == img.linear, "{name}: the cache gives other pixels");
-                        let MadeBy::Engine3 { clipped: again, .. } = &again.made_by else { panic!() };
-                        assert_eq!(clipped, again);
-                        let (lo, hi) = img.linear.iter().fold((0f32, 0f32), |(l, h), v| (l.min(*v), h.max(*v)));
-                        println!("{name}: {}x{} in {fresh:.2?}, cached {:.2?}; values {lo:.3}..{hi:.3}, {n} px clipped", img.width, img.height, t.elapsed());
-                    }
-                },
-            }
+            f(path, &path.file_name().unwrap().to_string_lossy());
         }
+    }
+
+    /// Without noise reduction: what these tests check does not depend on it.
+    fn plain() -> RawSettings {
+        RawSettings { denoise: 0.0, ..new_settings() }
+    }
+
+    /// A fresh develop and the cache hit after it give the same pixels; a file engine 3
+    /// refuses falls back for a new edit, saying why, and is an error for a saved engine-3
+    /// version.
+    #[test]
+    fn corpus_develops_or_falls_back_clearly() {
+        let idle = AtomicBool::new(false);
+        let load = |path: &Path, want: &Want| crate::develop::session::load_image(path, want, &idle, 1 << 30);
+        corpus("corpus_develops_or_falls_back_clearly", |path, name| {
+            let t = std::time::Instant::now();
+            let (img, from) = match load(path, &Want::Engine3(plain())) {
+                Ok(done) => done,
+                Err(why) => {
+                    match load(path, &Want::New { engine3: true }) {
+                        Err(e) => println!("{name}: neither engine — {e}"),
+                        Ok((img, _)) => {
+                            let MadeBy::Engine2 { instead } = &img.made_by else { panic!("{name}: refused, then taken") };
+                            assert_eq!(instead.as_deref(), Some(&*why), "{name}");
+                            println!("{name}: engine 2 instead — {why}");
+                        }
+                    }
+                    return;
+                }
+            };
+            let fresh = t.elapsed();
+            assert_eq!(from, "engine 3");
+            let t = std::time::Instant::now();
+            let (again, from) = load(path, &Want::Engine3(plain())).unwrap();
+            assert_eq!(from, "cache", "{name}");
+            assert!(again.linear == img.linear, "{name}: the cache gives other pixels");
+            let (MadeBy::Engine3 { clipped, .. }, MadeBy::Engine3 { clipped: b, .. }) = (&img.made_by, &again.made_by) else { panic!() };
+            assert_eq!(clipped, b);
+            let n = clipped.bits.iter().map(|b| b.count_ones()).sum::<u32>();
+            let (lo, hi) = img.linear.iter().fold((0f32, 0f32), |(l, h), v| (l.min(*v), h.max(*v)));
+            println!("{name}: {}x{} in {fresh:.2?}, cached {:.2?}; values {lo:.3}..{hi:.3}, {n} px clipped", img.width, img.height, t.elapsed());
+        });
+    }
+
+    /// What the display makes of rebuilt highlights: how the sensor-clipped area of each file
+    /// comes out as shot and two stops down. `CHAIRPHOTO_HIGHLIGHT_OUT=<folder>` keeps the
+    /// pictures, engine 2's beside them.
+    #[test]
+    fn corpus_highlights_come_back_two_stops_down() {
+        use crate::plugins::edit::{render_proxy, RenderOpts, RenderSource, SourceToken};
+        let idle = AtomicBool::new(false);
+        static RENDERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1 << 62);
+        let next = || RENDERS.fetch_add(1, Ordering::Relaxed);
+        corpus("corpus_highlights_come_back_two_stops_down", |path, name| {
+            let load = |want: &Want| crate::develop::session::load_image(path, want, &idle, 0).map(|(i, _)| Arc::new(i));
+            let Ok(three) = load(&Want::Engine3(plain())) else { return };
+            let MadeBy::Engine3 { clipped, .. } = &three.made_by else { panic!() };
+            let (w, h) = (three.width, three.height);
+            let map = crate::plugins::edit::linear::downscale_linear(&clipped.as_picture(w, h), 1600);
+            let area = map.pixels().filter(|p| p.0[0] >= 0.999).count();
+            if area < 2000 {
+                return println!("{name}: {area} px clipped at 1600 px, too few");
+            }
+            let two = std::env::var("CHAIRPHOTO_HIGHLIGHT_OUT").ok().map(|out| (out, load(&Want::Engine2).unwrap()));
+            for ev in [0.0, -2.0] {
+                let render = |image: &Arc<WorkingImage>, engine: &str| {
+                    let json = format!(r#"{{{engine}, "display": "camera.2", "tone": {{"ev": {ev}}}}}"#);
+                    let token = SourceToken::Working { photo_id: 1, generation: next() }; // never a cached base
+                    render_proxy(RenderSource::Working { token, image: image.clone() }, &json, 1600, RenderOpts::default()).unwrap().to_rgb8()
+                };
+                let out = render(&three, r#""engine": 3, "raw": {"rev": 1, "denoise": 0}"#);
+                let mut levels: Vec<u8> = map.pixels().zip(out.pixels()).filter(|(m, _)| m.0[0] >= 0.999).map(|(_, p)| p.0[1]).collect();
+                levels.sort_unstable();
+                let at = |q: f32| levels[((levels.len() - 1) as f32 * q) as usize];
+                let white = levels.iter().filter(|v| **v == 255).count() as f32 / levels.len() as f32;
+                println!("{name}: {ev:+} EV, {area} px clipped: green {} / {} / {} (5, 50, 95 %), {:.1} % at 255", at(0.05), at(0.5), at(0.95), white * 100.0);
+                if let Some((dir, two)) = &two {
+                    out.save(format!("{dir}/{name}.e3{ev:+}.png")).unwrap();
+                        render(two, r#""engine": 2"#).save(format!("{dir}/{name}.e2{ev:+}.png")).unwrap();
+                }
+            }
+        });
     }
 }

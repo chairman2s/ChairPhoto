@@ -121,7 +121,7 @@ fn check_header(lr: &ffi::libraw_data_t) -> Result<(), MosaicError> {
         return unsupported("Phase One's own sensor calibration is not read yet");
     }
     if color.as_shot_wb_applied != 0 {
-        return unsupported("white balance is already applied to this file's data");
+        return unsupported("white balance is already applied to this file's data (a multiple exposure made in the camera)");
     }
     if (lr.sizes.pixel_aspect - 1.0).abs() > 0.001 {
         return unsupported("the sensor's pixels are not square");

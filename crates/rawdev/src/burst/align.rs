@@ -69,6 +69,11 @@ impl Along {
         let (a, b) = (self.0[i], self.0[i + 1]);
         [a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f]
     }
+
+    /// The least and the most this row moves down.
+    pub fn down(&self) -> (f32, f32) {
+        self.0.iter().fold((f32::MAX, f32::MIN), |(lo, hi), d| (lo.min(d[1]), hi.max(d[1])))
+    }
 }
 
 impl Flow {
@@ -93,6 +98,17 @@ impl Flow {
     /// The displacement at pixel `(x, y)` of the flow's own level.
     pub fn at(&self, x: f32, y: f32) -> [f32; 2] {
         self.row(y).at(x)
+    }
+
+    /// The way back: where a pixel of the other frame lies in the reference.
+    pub fn turned(&self) -> Flow {
+        let c = |v: usize| v as f32 * STEP as f32 + STEP as f32 / 2.0 - 0.5;
+        let back = |p: usize| {
+            let (x, y) = (c(p % self.gw), c(p / self.gw));
+            // Movement changes slowly from place to place, so this settles at once.
+            (0..4).fold([0f32; 2], |d, _| self.at(x + d[0], y + d[1]).map(|v| -v))
+        };
+        Flow { gw: self.gw, gh: self.gh, d: (0..self.d.len()).map(back).collect() }
     }
 
     /// The same movement on a level twice as large.

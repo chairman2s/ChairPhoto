@@ -6,20 +6,27 @@
 //! not ghost and no place gets worse than the single frame.
 //!
 //! A shifted frame samples the scene between the reference's photosites, and in other colours.
-//! So each output point gathers the photosites that landed near it, from every frame, with a
-//! kernel that narrows where the picture changes faster than the noise (after Wronski et al.,
-//! "Handheld Multi-Frame Super-Resolution", SIGGRAPH 2019). That gives both a merged mosaic for
-//! the later stages and a full-colour picture in which little had to be interpolated.
+//! So each photosite of the merged mosaic gathers those of its colour that landed near it, from
+//! every frame, with a kernel that narrows where the picture changes faster than the noise
+//! (after Wronski et al., "Handheld Multi-Frame Super-Resolution", SIGGRAPH 2019). The other
+//! colours correct what a demosaic of the merged mosaic had to guess: see [`colour`].
+//!
+//! Repair bad pixels in every frame first: they stay put while the scene moves, and the frames
+//! would disagree about them.
 
 mod align;
+mod colour;
 mod eight;
+mod kernel;
 #[cfg(test)]
 mod tests;
 
+use crate::demosaic::{self, Planes};
 use crate::noise::NoiseModel;
 use crate::{Cfa, Mosaic};
 use align::{Flow, Plane};
-use eight::{Eight, Lanes, Plain};
+use eight::{Eight, Plain};
+use kernel::{Kernel, Rows};
 use rayon::prelude::*;
 
 /// What the merge did with one input frame.
@@ -49,29 +56,55 @@ pub struct Merged {
     pub report: Report,
 }
 
-/// The merged burst in full colour, straight from every frame's photosites: where hand shake
-/// moved other colours onto a point, nothing has to be guessed there.
+/// The merged burst in full colour, with the frames' other colours used where hand shake moved
+/// them onto a point.
 pub struct MergedRgb {
-    pub width: usize,
-    pub height: usize,
-    /// Interleaved camera RGB: white-balanced, before the colour matrix, 1.0 = sensor white on
-    /// green, not clamped.
-    pub rgb: Vec<f32>,
-    /// Variance of the noise left in each value of `rgb`.
-    pub variance: Vec<f32>,
-    /// 0..1 per pixel: how far `rgb` can be trusted over a demosaic of the merged mosaic. 0 where
-    /// the reference stands alone (something moved), 1 where three or more frames agree.
-    pub support: Vec<f32>,
+    pub planes: Planes,
+    /// Variance of the noise left in each value of `planes`.
+    pub variance: [Vec<f32>; 3],
+}
+
+/// A burst lined up and merged, kept so that a picture made from the merged mosaic can be held
+/// against the frames once more.
+pub struct Burst<'a> {
+    pub merged: Merged,
+    rf: &'a Mosaic,
+    noise: NoiseModel,
+    lined: Vec<Lined<'a>>,
+}
+
+impl<'a> Burst<'a> {
+    /// Merge `frames` onto `reference` (the sharpest frame when `None`).
+    pub fn new(frames: &'a [Mosaic], reference: Option<usize>) -> Result<Burst<'a>, String> {
+        merge_with(frames, reference, &Tuning::default(), &mut Lab::default())
+    }
+
+    /// Correct `guess`, a demosaic of the merged mosaic, by what every frame's own photosites
+    /// recorded.
+    pub fn full_colour(&self, guess: &Planes) -> Result<MergedRgb, String> {
+        self.full_colour_with(guess, &Tuning::default())
+    }
+
+    #[doc(hidden)]
+    pub fn full_colour_with(&self, guess: &Planes, t: &Tuning) -> Result<MergedRgb, String> {
+        let (w, h) = (self.rf.width, self.rf.height);
+        if (guess.width, guess.height) != (w, h) || guess.rgb.iter().any(|p| p.len() != w * h) {
+            return Err("the picture and the burst differ in size".into());
+        }
+        Ok(colour::refine(guess, self.rf, &self.noise, &self.lined, t))
+    }
 }
 
 /// Merge `frames` onto `reference` (the sharpest frame when `None`).
 pub fn merge(frames: &[Mosaic], reference: Option<usize>) -> Result<Merged, String> {
-    merge_with(frames, reference, &Tuning::default(), &mut Lab::default()).map(|m| m.0)
+    Burst::new(frames, reference).map(|b| b.merged)
 }
 
-/// [`merge`], and the same frames in full colour from the same pass.
+/// [`merge`], and the same frames in full colour.
 pub fn merge_rgb(frames: &[Mosaic], reference: Option<usize>) -> Result<(Merged, MergedRgb), String> {
-    merge_with(frames, reference, &Tuning::default(), &mut Lab::default())
+    let b = Burst::new(frames, reference)?;
+    let rgb = b.full_colour(&demosaic::interpolate(&b.merged.mosaic))?;
+    Ok((b.merged, rgb))
 }
 
 /// The colours at half size, each averaged with a small round window that the filter pattern
@@ -271,9 +304,14 @@ fn exposure_fine(r: &Small, m: &Small, flow: &Flow) -> f32 {
 /// What differs between experiments; the defaults are the engine.
 #[derive(Clone, Debug)]
 pub struct Tuning {
-    /// Kernel width in photosites: for the full-colour picture, for the mosaic.
-    pub sigma: f32,
+    /// Kernel width in photosites: for the mosaic, for the correction in full colour.
     pub site: f32,
+    pub back: f32,
+    /// Weight of the guess against the frames' corrections of it.
+    pub hold: f32,
+    /// How far past the noise the corrections near a point must be to count, and how near.
+    pub core: f32,
+    pub near: f32,
     pub slack: f32,
     pub t0: f32,
     pub t1: f32,
@@ -287,7 +325,7 @@ pub struct Tuning {
 
 impl Default for Tuning {
     fn default() -> Self {
-        Tuning { sigma: 0.8, site: 0.8, slack: 0.2, t0: 4.0, t1: 8.0, robust: true, across: 4.0, around: 0.4, fine: 2.0 }
+        Tuning { site: 0.8, back: 0.7, hold: 0.3, core: 1.0, near: 2.0, slack: 0.2, t0: 4.0, t1: 8.0, robust: true, across: 4.0, around: 0.4, fine: 2.0 }
     }
 }
 
@@ -310,12 +348,12 @@ pub struct Lab {
 }
 
 #[doc(hidden)]
-pub fn merge_with(
-    frames: &[Mosaic],
+pub fn merge_with<'a>(
+    frames: &'a [Mosaic],
     reference: Option<usize>,
     t: &Tuning,
     lab: &mut Lab,
-) -> Result<(Merged, MergedRgb), String> {
+) -> Result<Burst<'a>, String> {
     if frames.is_empty() {
         return Err("no frames to merge".into());
     }
@@ -384,7 +422,7 @@ pub fn merge_with(
         lined.push(Lined { m: f, gain, flow, same, noise: own });
     }
     let shapes = shapes(rf, &mean.finish(&rs), &noise, t);
-    let (mosaic, variance, rgb) = add(rf, &noise, &lined, &shapes, t);
+    let (mosaic, variance) = add(rf, &noise, &lined, &shapes, t);
     // Summed row by row, so the thread count can not change the last digits.
     let rows: Vec<f64> = (0..rf.height)
         .into_par_iter()
@@ -399,7 +437,8 @@ pub fn merge_with(
         .collect();
     let effective_frames = (rows.iter().sum::<f64>() / mosaic.len() as f64) as f32;
     let report = Report { reference: r, frames: used, effective_frames };
-    Ok((Merged { mosaic: Mosaic { data: mosaic, ..rf.clone() }, variance, report }, rgb))
+    let merged = Merged { mosaic: Mosaic { data: mosaic, ..rf.clone() }, variance, report };
+    Ok(Burst { merged, rf, noise, lined })
 }
 
 fn same_camera(a: &Mosaic, b: &Mosaic) -> bool {
@@ -651,117 +690,6 @@ fn bilinear(s: &[f32], w: usize, h: usize, x: f32, y: f32) -> f32 {
     (s[p] * (1.0 - u) + s[p + 1] * u) * (1.0 - v) + (s[p + w] * (1.0 - u) + s[p + w + 1] * u) * v
 }
 
-/// Photosites covered on each side of a point.
-const REACH: usize = 2;
-/// Kernel table entries per photosite: a position is rounded to 1/64 pixel.
-const FINE: f32 = 64.0;
-
-/// Two round Gaussians over the photosites near a point, tabulated: one for the full-colour
-/// picture, a narrower one for the mosaic.
-struct Kernel {
-    colour: Vec<Lanes>,
-    site: Vec<Lanes>,
-    period: usize,
-    /// Per filter phase, colour and row (padded to a register): 1 where the photosite has that colour.
-    mask: Vec<[[Lanes; 5]; 3]>,
-}
-
-/// What one frame says near one point. Per colour: Σ weight·value, Σ weight, Σ weight².
-#[derive(Default)]
-struct Near {
-    sum: [f32; 3],
-    weight: [f32; 3],
-    square: [f32; 3],
-    /// The same for the mosaic's own colour, and Σ weight had the detail not narrowed it.
-    site: [f32; 4],
-}
-
-impl Kernel {
-    fn new(cfa: &Cfa, t: &Tuning) -> Kernel {
-        let bell = |sigma: f32| -> Vec<Lanes> {
-            (0..=FINE as usize)
-                .map(|i| {
-                    let f = i as f32 / FINE - 0.5 + REACH as f32;
-                    let at = |j: usize| (-(j as f32 - f).powi(2) / (2.0 * sigma * sigma)).exp();
-                    std::array::from_fn(|j| if j < 5 { at(j) } else { 0.0 })
-                })
-                .collect()
-        };
-        let period = if matches!(cfa, Cfa::Bayer(_)) { 2 } else { 6 };
-        let mask = (0..period * period)
-            .map(|p| {
-                let is = |c: usize, i: usize, j: usize| i < 5 && cfa.at(p % period + i, p / period + j) == c;
-                std::array::from_fn(|c| std::array::from_fn(|j| std::array::from_fn(|i| is(c, i, j) as u8 as f32)))
-            })
-            .collect();
-        Kernel { colour: bell(t.sigma), site: bell(t.site), period, mask }
-    }
-
-    /// Gather `m`'s photosites round `(x, y)`. `shape` = (xx, xy, yy): one at distance d counts
-    /// 1/(1 + dᵀ·shape·d) of its Gaussian weight.
-    #[inline(always)]
-    fn gather<V: Eight>(&self, m: &Mosaic, x: f32, y: f32, own: usize, shape: [f32; 3]) -> Near {
-        // The nearest photosite; the detour keeps the cast rounding down below zero too.
-        let near = |v: f32| (v + 4096.5) as i32 - 4096;
-        let (cx, cy) = (near(x), near(y));
-        let (fx, fy) = (x - cx as f32, y - cy as f32);
-        let slot = |f: f32| (((f + 0.5) * FINE + 0.5) as usize).min(FINE as usize);
-        let (sx, sy) = (slot(fx), slot(fy));
-        let (ix, iy) = (cx - REACH as i32, cy - REACH as i32);
-        let n = self.period as i32;
-        let phase = (iy.rem_euclid(n) * n + ix.rem_euclid(n)) as usize;
-        let mask = &self.mask[phase];
-        if ix >= 0 && iy >= 0 && ix + 8 <= m.width as i32 && iy + 5 <= m.height as i32 {
-            let p = iy as usize * m.width + ix as usize;
-            let row = |j: usize| -> &Lanes { m.data[p + j * m.width..][..8].try_into().unwrap() };
-            return self.sum::<V>([row(0), row(1), row(2), row(3), row(4)], mask, own, fx, fy, sx, sy, shape);
-        }
-        let (mut v, mut mask) = ([[0f32; 8]; 5], *mask);
-        for (j, row) in v.iter_mut().enumerate() {
-            for (i, v) in row.iter_mut().enumerate().take(5) {
-                let (xx, yy) = (ix + i as i32, iy + j as i32);
-                if xx >= 0 && yy >= 0 && xx < m.width as i32 && yy < m.height as i32 {
-                    *v = m.data[yy as usize * m.width + xx as usize];
-                } else {
-                    mask.iter_mut().for_each(|m| m[j][i] = 0.0);
-                }
-            }
-        }
-        self.sum::<V>(v.each_ref(), &mask, own, fx, fy, sx, sy, shape)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    #[inline(always)]
-    fn sum<V: Eight>(&self, v: [&Lanes; 5], mask: &[[Lanes; 5]; 3], own: usize, fx: f32, fy: f32, sx: usize, sy: usize, shape: [f32; 3]) -> Near {
-        const STEPS: Lanes = [-2.0, -1.0, 0.0, 1.0, 2.0, 3.0, 4.0, 5.0];
-        let (bx, by) = (V::load(&self.colour[sx]), &self.colour[sy]);
-        let (tx, ty) = (V::load(&self.site[sx]), &self.site[sy]);
-        let dx = V::load(&STEPS).add(V::all(-fx));
-        let bend = V::all(shape[0]).mul(dx);
-        let zero = V::all(0.0);
-        let (mut s, mut n, mut q, mut o) = ([zero; 3], [zero; 3], [zero; 3], [zero; 4]);
-        for j in 0..5 {
-            let dy = j as f32 - REACH as f32 - fy;
-            let away = V::all(1.0 + shape[2] * dy * dy).add(dx.mul(V::all(shape[1] * dy).add(bend)));
-            let (v, narrow) = (V::load(v[j]), V::all(1.0).div(away));
-            let f = bx.mul(V::all(by[j])).mul(narrow);
-            for (c, mask) in mask.iter().enumerate() {
-                let f = f.mul(V::load(&mask[j]));
-                s[c] = s[c].add(f.mul(v));
-                n[c] = n[c].add(f);
-                q[c] = q[c].add(f.mul(f));
-            }
-            let k = tx.mul(V::all(ty[j])).mul(V::load(&mask[own][j]));
-            let g = k.mul(narrow);
-            o = [o[0].add(g.mul(v)), o[1].add(g), o[2].add(g.mul(g)), o[3].add(k)];
-        }
-        // Spelled out: `map` with a function value does not get inlined into vector code.
-        let three = |v: [V; 3]| [v[0].total(), v[1].total(), v[2].total()];
-        let site = [o[0].total(), o[1].total(), o[2].total(), o[3].total()];
-        Near { sum: three(s), weight: three(n), square: three(q), site }
-    }
-}
-
 /// How the picture changes round each half-size pixel, in units of one photosite's noise:
 /// the kernel narrows where a neighbour would differ by more than its own noise.
 fn shapes(rf: &Mosaic, mean: &Small, noise: &NoiseModel, t: &Tuning) -> Vec<[f32; 3]> {
@@ -799,37 +727,14 @@ fn shapes(rf: &Mosaic, mean: &Small, noise: &NoiseModel, t: &Tuning) -> Vec<[f32
     out
 }
 
-/// One row of every output.
-struct Row<'a> {
-    data: &'a mut [f32],
-    variance: &'a mut [f32],
-    rgb: &'a mut [f32],
-    rgb_variance: &'a mut [f32],
-    support: &'a mut [f32],
-}
-
-/// The sum itself, point by point: the reference's photosites with what the other frames say
-/// about them, and the full colours from every photosite near the point.
-fn add(rf: &Mosaic, noise: &NoiseModel, lined: &[Lined], shapes: &[[f32; 3]], t: &Tuning) -> (Vec<f32>, Vec<f32>, MergedRgb) {
+/// The reference's photosites with what the other frames say about them, and their variance.
+fn add(rf: &Mosaic, noise: &NoiseModel, lined: &[Lined], shapes: &[[f32; 3]], t: &Tuning) -> (Vec<f32>, Vec<f32>) {
     let (w, h) = (rf.width, rf.height);
-    let sum = Sum { rf, noise, lined, shapes, kernel: Kernel::new(&rf.cfa, t) };
+    let sum = Sum { rf, noise, lined, shapes, kernel: Kernel::new(&rf.cfa, t.site) };
     let (mut data, mut variance) = (vec![0f32; w * h], vec![0f32; w * h]);
-    let mut out = MergedRgb {
-        width: w,
-        height: h,
-        rgb: vec![0f32; w * h * 3],
-        variance: vec![0f32; w * h * 3],
-        support: vec![0f32; w * h],
-    };
-    let rows = data
-        .par_chunks_mut(w)
-        .zip(variance.par_chunks_mut(w))
-        .zip(out.rgb.par_chunks_mut(3 * w))
-        .zip(out.variance.par_chunks_mut(3 * w))
-        .zip(out.support.par_chunks_mut(w))
-        .map(|((((data, variance), rgb), rgb_variance), support)| Row { data, variance, rgb, rgb_variance, support });
-    rows.enumerate().for_each(|(y, row)| sum.row(y, row));
-    (data, variance, out)
+    let rows = data.par_chunks_mut(w).zip(variance.par_chunks_mut(w));
+    rows.enumerate().for_each(|(y, (data, variance))| sum.row(y, data, variance));
+    (data, variance)
 }
 
 /// Everything the sum reads.
@@ -842,24 +747,24 @@ struct Sum<'a> {
 }
 
 impl Sum<'_> {
-    fn row(&self, y: usize, row: Row) {
+    fn row(&self, y: usize, data: &mut [f32], variance: &mut [f32]) {
         #[cfg(target_arch = "x86_64")]
         if std::arch::is_x86_feature_detected!("avx2") {
             // SAFETY: the processor has just been asked. No fused multiply-add: every machine
             // must give the same bytes.
-            return unsafe { self.row_avx2(y, row) };
+            return unsafe { self.row_avx2(y, data, variance) };
         }
-        self.row_any::<Plain>(y, row)
+        self.row_any::<Plain>(y, data, variance)
     }
 
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2")]
-    fn row_avx2(&self, y: usize, row: Row) {
-        self.row_any::<eight::Avx>(y, row)
+    fn row_avx2(&self, y: usize, data: &mut [f32], variance: &mut [f32]) {
+        self.row_any::<eight::Avx>(y, data, variance)
     }
 
     #[inline(always)]
-    fn row_any<V: Eight>(&self, y: usize, row: Row) {
+    fn row_any<V: Eight>(&self, y: usize, data: &mut [f32], variance: &mut [f32]) {
         let Sum { rf, noise, lined, shapes, kernel } = self;
         let (w, h) = (rf.width, rf.height);
         let along: Vec<_> = lined.iter().map(|l| l.flow.row((y as f32 - 0.5) / 2.0)).collect();
@@ -867,44 +772,29 @@ impl Sum<'_> {
             let half = (y / 2).min(h / 2 - 1) * (w / 2) + (x / 2).min(w / 2 - 1);
             let shape = shapes[half];
             let own = rf.cfa.at(x, y);
-            let g = kernel.gather::<V>(rf, x as f32, y as f32, own, shape);
-            let (mut s, mut n, mut q) = (g.sum, g.weight.map(|v| v + 1e-12), g.square);
             // The photosite itself: its own value counts once, each frame's answer up to once.
-            let (mut a, mut b, mut left, mut frames) = (rf.data[y * w + x], 1f32, 1f32, 0f32);
+            let (mut a, mut b, mut left) = (rf.data[y * w + x], 1f32, 1f32);
             for (l, along) in lined.iter().zip(&along) {
                 let same = spread(&l.same, w / 2, h / 2, x, y);
                 if same <= 0.0 {
                     continue;
                 }
                 let [u, v] = along.at((x as f32 - 0.5) / 2.0);
-                // A frame counts by how little noise it has at this brightness.
-                let light = s[own] / n[own];
-                let worse = (l.noise.variance(own, light) / noise.variance(own, light)).max(1e-3);
-                let f = same / worse;
-                frames += same;
-                let g = kernel.gather::<V>(l.m, x as f32 + 2.0 * u, y as f32 + 2.0 * v, own, shape);
-                for c in 0..3 {
-                    s[c] += f * l.gain * g.sum[c];
-                    n[c] += f * g.weight[c];
-                    q[c] += f * f * worse * g.square[c];
-                }
-                let g = g.site;
+                let rows = Rows { data: &l.m.data, width: w, top: 0 };
+                let g = kernel.own::<V>(&rows, x as f32 + 2.0 * u, y as f32 + 2.0 * v, own, shape);
                 if g[1] > 1e-6 {
-                    // Less when the detail is finer than the distance to its photosites.
-                    let f = f * g[1] / g[3];
+                    // A frame counts by how little noise it has at this brightness, and less
+                    // when the detail is finer than the distance to its photosites.
+                    let light = a / b;
+                    let worse = (l.noise.variance(own, light) / noise.variance(own, light)).max(1e-3);
+                    let f = same / worse * g[1] / g[3];
                     a += f * l.gain * g[0] / g[1];
                     b += f;
                     left += f * f * worse * g[2] / (g[1] * g[1]);
                 }
             }
-            row.data[x] = a / b;
-            row.variance[x] = noise.variance(own, a / b) * left / (b * b);
-            for c in 0..3 {
-                let v = s[c] / n[c];
-                row.rgb[3 * x + c] = v * rf.wb[c];
-                row.rgb_variance[3 * x + c] = noise.variance(c, v) * q[c] / (n[c] * n[c]) * rf.wb[c] * rf.wb[c];
-            }
-            row.support[x] = ((frames - 0.5) / 2.0).clamp(0.0, 1.0);
+            data[x] = a / b;
+            variance[x] = noise.variance(own, a / b) * left / (b * b);
         }
     }
 }

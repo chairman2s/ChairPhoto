@@ -46,6 +46,13 @@ impl Planes {
 /// Interpolate a frame. Never fails: a filter pattern the nets do not know, or a sliver of a
 /// frame, is averaged from its neighbours instead.
 pub fn interpolate(m: &Mosaic) -> Planes {
+    let mut out = fill_in(m);
+    level::hold(m, &mut out);
+    out
+}
+
+/// [`interpolate`] without the correction for strong noise.
+pub(crate) fn fill_in(m: &Mosaic) -> Planes {
     let (net, side) = match m.cfa {
         Cfa::Bayer(_) => (Net::bayer(), 2),
         Cfa::XTrans(_) => (Net::xtrans(), 6),
@@ -55,11 +62,7 @@ pub fn interpolate(m: &Mosaic) -> Planes {
         (0..side * side).all(|i| m.cfa.at(i % side + ox, i / side + oy) as u8 == home(i % side, i / side))
     });
     match place {
-        Some((ox, oy)) if m.width >= 16 && m.height >= 16 => {
-            let mut out = net.run(m, (side - ox) % side, (side - oy) % side);
-            level::hold(m, &mut out);
-            out
-        }
+        Some((ox, oy)) if m.width >= 16 && m.height >= 16 => net.run(m, (side - ox) % side, (side - oy) % side),
         _ => average(m),
     }
 }

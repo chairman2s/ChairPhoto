@@ -917,7 +917,7 @@ fn the_shown_versions_engine_decides_the_raw_prepared(cx: &mut TestAppContext) {
         if let DevelopSource::Raw { token, engine, raw_settings, .. } = &mut source {
             *engine = named.map_or(3, |n| n as u32);
             *token = Some(format!("w:{photo_id}:{engine}"));
-            *raw_settings = (*engine == 3).then_some(RawSettings { rev: 1, denoise: 1.0 });
+            *raw_settings = (*engine == 3).then_some(RawSettings { rev: 1, denoise: 1.0, burst: Vec::new() });
         }
         Ok(source)
     };
@@ -958,6 +958,51 @@ fn the_shown_versions_engine_decides_the_raw_prepared(cx: &mut TestAppContext) {
     assert_eq!(asked.lock().unwrap()[before..], [Some(2.0)], "asked once");
     assert_eq!(d.read_with(cx, |d, _| d.open.as_ref().unwrap().source.engine), 2);
     paired(&rig.edit_jobs());
+}
+
+/// Leaving a merged burst for the Original prepares this photo alone: a new edit is never made on
+/// the merged picture unasked.
+#[gpui_kit::test]
+fn a_new_edit_beside_a_merged_burst_starts_from_one_frame(cx: &mut TestAppContext) {
+    use chairphoto_core::develop_source::{RawSettings, NEW_EDIT_ENGINE_KEY};
+    let rig = rig("dk-burst", 1, cx);
+    let photo = rig.ids[0];
+    let frame = |n: u32| json!({"uuid": format!("u{n}"), "sha256": "0", "name": format!("{n}.ARW")});
+    let merged = json!({"engine": 3, "raw": {"rev": 1, "burst": [frame(1), frame(2)]}, "display": "camera.2"}).to_string();
+    let version = rig.catalog(|c| {
+        c.set_setting(NEW_EDIT_ENGINE_KEY, "3").unwrap();
+        c.create_version_with(photo, "Merged burst (2 of 2)", &merged, chairphoto_core::catalog::NewVersion::Change).unwrap()
+    });
+    let open = |_: &_, _, _, photo_id: i64, record: Option<&str>, _: &[i64]| {
+        let named = parse_edit(record).raw.value().cloned();
+        let mut source = resident_raw(photo_id);
+        if let DevelopSource::Raw { token, engine, raw_settings, .. } = &mut source {
+            *engine = 3;
+            *token = Some(format!("w:{photo_id}:{}", if named.is_some() { 5 } else { 1 }));
+            *raw_settings = Some(RawSettings::from_record(named.as_ref()).unwrap());
+        }
+        Ok(source)
+    };
+    let calls = super::session::DevelopCalls { open: Arc::new(open), close: Arc::new(|_, _| Ok(())) };
+    rig.darkroom(cx).update(cx, |d, _| d.set_develop_calls(calls));
+    rig.app.wired.shell.update(cx, |s, cx| s.show_library(cx));
+    work(cx);
+    rig.app.wired.shell.update(cx, |s, cx| s.open_develop(cx));
+    work(cx);
+    let d = rig.darkroom(cx);
+    let burst = |cx: &mut TestAppContext| d.read_with(cx, |d, _| d.open.as_ref().unwrap().source.stamp().unwrap().is_burst());
+    d.update(cx, |d, cx| d.switch_version(Some(version), cx));
+    work(cx);
+    assert!(burst(cx));
+    d.update(cx, |d, cx| d.switch_version(None, cx));
+    work(cx);
+    assert!(!burst(cx));
+    rig.slide(Control::Tone(ToneKey::Ev), 1.0, cx);
+    advance(cx, AUTOSAVE_QUIET);
+    work(cx);
+    let versions = rig.catalog(|c| c.list_versions(photo).unwrap());
+    let new: Value = serde_json::from_str(&versions.iter().find(|v| v.id != version).expect("a version").edit_json).unwrap();
+    assert_eq!(new["raw"], json!({"rev": 1}));
 }
 
 /// A version made on the RAW while its image is prepared, which can take minutes: the stage

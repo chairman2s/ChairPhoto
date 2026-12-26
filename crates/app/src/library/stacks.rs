@@ -47,6 +47,12 @@ pub const INITIAL_GROUPS: usize = 4;
 /// Asks the root view to close the dialog.
 pub struct Closed;
 
+/// Asks the root view to merge a group's frames into one picture.
+pub struct MergeGroup {
+    pub photos: Vec<i64>,
+    pub from: CatalogIdentity,
+}
+
 /// What became of a group in this session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
@@ -75,6 +81,7 @@ pub struct StackDialog {
 }
 
 impl EventEmitter<Closed> for StackDialog {}
+impl EventEmitter<MergeGroup> for StackDialog {}
 
 /// "1m 12s" / "4s" — a burst's span reads better than a raw second count.
 pub fn span(secs: i64) -> String {
@@ -391,6 +398,10 @@ impl StackDialog {
                 .when(busy, |b| b.opacity(0.5))
                 .when(!busy, |b| b.cursor_pointer())
         };
+        // Only RAWs merge, and only one burst at a time; the bench shows it while it runs.
+        let raws: Vec<i64> = p.members.iter().filter(|m| chairphoto_core::scanner::is_raw(std::path::Path::new(&m.file_name))).map(|m| m.photo_id).collect();
+        let offer_merge = raws.len() >= 2 && self.shell.read(cx).merges_bursts(cx);
+        let merging = self.shell.read(cx).jobs.burst_merge.is_some();
         div()
             .id(SharedString::from(format!("group-{group}")))
             .flex()
@@ -416,6 +427,16 @@ impl StackDialog {
                         .on_click(cx.listener(move |d, _, _, cx| d.accept(group, cx)))
                         .test_support(),
                     )
+                    .when(offer_merge, |d| {
+                        let label = if merging { "Merging a burst…".to_string() } else { format!("Merge {} frames into one picture", raws.len()) };
+                        let from = self.from;
+                        d.child(
+                            button(format!("merge-{group}").into(), label, false)
+                                .when(merging, |b| b.opacity(0.5))
+                                .when(!merging, |b| b.on_click(cx.listener(move |_, _, _, cx| cx.emit(MergeGroup { photos: raws.clone(), from }))))
+                                .test_support(),
+                        )
+                    })
                     .child(
                         button(format!("skip-{group}").into(), "Skip".into(), false)
                             .on_click(cx.listener(move |d, _, _, cx| {

@@ -1,5 +1,5 @@
 //! The grid's right-click menu (App.tsx's `ctxMenu`): a header with the file name and its
-//! storage state, then **Move to trash**, **Reveal in Files**, **Relocate…**, **Retrieve from
+//! storage state, then **Move to trash**, **Merge burst** (while new edits use RAW engine 3), **Reveal in Files**, **Relocate…**, **Retrieve from
 //! NAS** and **Remove from catalog**.
 //!
 //! - **What it acts on.** Move to trash takes the selection when the clicked tile is part of
@@ -42,6 +42,9 @@ pub struct GridMenu {
     pub name: SharedString,
     /// What Move to trash takes: the selection when the clicked photo is in it, else the photo.
     pub trash: Vec<i64>,
+    /// Whether "Merge burst" is offered for the same photos: RAWs, or stacks of them, while new
+    /// edits use engine 3.
+    pub merge: bool,
     /// The catalog the rows (and so every id above) were read from.
     pub from: CatalogIdentity,
     /// Where the pointer was, in window coordinates.
@@ -55,6 +58,8 @@ pub enum PhotoCommand {
     Reveal { id: i64, from: CatalogIdentity },
     Relocate { id: i64, from: CatalogIdentity },
     Retrieve { id: i64, from: CatalogIdentity },
+    /// Merge these RAWs of one moment into a new version of the sharpest.
+    MergeBurst { ids: Vec<i64>, from: CatalogIdentity },
     Remove { id: i64, name: SharedString, from: CatalogIdentity },
 }
 
@@ -98,6 +103,8 @@ impl LibraryView {
         let selection = shell.library.selection();
         let visible: Vec<i64> = selection.photos.iter().map(|p| p.id).collect();
         let trash = if visible.contains(&id) { visible } else { vec![id] };
+        let clicked = shell.library.photos().iter().filter(|p| trash.contains(&p.id));
+        let merge = shell.merges_bursts(cx) && crate::shell::state::mergeable(clicked.map(|p| (p.path.as_str(), p.stack_count)));
         let name = shell
             .library
             .photos()
@@ -105,7 +112,7 @@ impl LibraryView {
             .find(|p| p.id == id)
             .map(|p| crate::loupe::view::file_name(&p.path))
             .unwrap_or_else(|| format!("photo {id}").into());
-        self.menu = Some(GridMenu { photo: id, name, trash, from, position });
+        self.menu = Some(GridMenu { photo: id, name, trash, merge, from, position });
         cx.notify();
     }
 
@@ -220,6 +227,19 @@ impl LibraryView {
                     .aria_label(trash_label)
                     .test_support(),
             )
+            .when(menu.merge, |d| {
+                let ids = menu.trash.clone();
+                d.child(
+                    item("grid-menu-merge", "Merge burst".into(), true, false)
+                        .tooltip(crate::shell::title_bar::tooltip(
+                            "Combine these RAWs of one moment into one cleaner picture, as a new version of the sharpest. The originals stay as they are.",
+                        ))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.choose(PhotoCommand::MergeBurst { ids: ids.clone(), from }, cx)
+                        }))
+                        .test_support(),
+                )
+            })
             .child(
                 item("grid-menu-reveal", "Reveal in Files".into(), true, false)
                     .on_click(cx.listener(move |this, _, _, cx| this.choose(PhotoCommand::Reveal { id, from }, cx)))

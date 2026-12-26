@@ -143,7 +143,7 @@ impl RootView {
                     })
                     .test_support(),
             )
-            .child(self.more_menu(shell, ready, colors));
+            .child(self.more_menu(shell, ready, model.merges_bursts(), colors));
 
         let children = [left.into_any_element(), div().flex_1().into_any_element(), right.into_any_element()];
 
@@ -205,13 +205,15 @@ impl RootView {
         })
     }
 
-    fn more_menu(&self, shell: &ShellState, ready: bool, colors: Colors) -> impl IntoElement {
+    fn more_menu(&self, shell: &ShellState, ready: bool, merges_bursts: bool, colors: Colors) -> impl IntoElement {
         let root = self.focus.clone();
         let selection = shell.library.selection();
         // React: `loupeEnabled = !!selected && activeView === null`, with an "On" badge while
         // the inline loupe shows.
         let loupe_enabled = selection.active.is_some();
         let loupe_on = shell.stage_view() == crate::shell::state::StageView::Loupe;
+        // Offered only while new edits use engine 3; `Some(false)` = not with this selection.
+        let merge = merges_bursts.then(|| shell.burst_targets().is_some() && shell.jobs.burst_merge.is_none());
         let debt = shell.counts.identity_debt.map_or("?".to_string(), |n| n.to_string());
         let pending = shell.counts.pending.to_string();
         let left_on = shell.panel_visible(Side::Left);
@@ -224,7 +226,7 @@ impl RootView {
             .text_color(colors.dim)
             .tooltip("More")
             .dropdown_menu_with_anchor(Anchor::TopRight, move |menu: PopupMenu, window, cx| {
-                let menu = more_menu_head(menu, root.clone(), ready, loupe_enabled, loupe_on);
+                let menu = more_menu_head(menu, root.clone(), ready, loupe_enabled, loupe_on, merge);
                 let menu = module_actions_submenu(menu, &modules, window, cx);
                 more_menu_tail(menu, &debt, &pending, left_on, right_on, colors)
             })
@@ -233,16 +235,20 @@ impl RootView {
 
 /// More ⋯, in React's order: [`more_menu_head`], the "Modules" submenu
 /// ([`module_actions_submenu`]), [`more_menu_tail`].
-fn more_menu_head(menu: PopupMenu, root: FocusHandle, ready: bool, loupe_enabled: bool, loupe_on: bool) -> PopupMenu {
-    menu.action_context(root)
+fn more_menu_head(menu: PopupMenu, root: FocusHandle, ready: bool, loupe_enabled: bool, loupe_on: bool, merge: Option<bool>) -> PopupMenu {
+    let menu = menu.action_context(root)
         .min_w(px(200.))
         .menu("Open loupe in a new window", Box::new(PopOutLoupe))
         .menu_with_check_and_disabled("Loupe", loupe_on, Box::new(ToggleLoupe), !loupe_enabled)
         .separator()
         .label("Whole view")
         .menu_with_disabled("Analyse burst sharpness", Box::new(AnalyseBurst), !ready)
-        .menu_with_disabled("Propose stacks…", Box::new(ProposeStacks), !ready)
-        .menu_with_disabled("Start cull session", Box::new(StartCullSession), !ready)
+        .menu_with_disabled("Propose stacks…", Box::new(ProposeStacks), !ready);
+    let menu = match merge {
+        Some(can) => menu.menu_with_disabled("Merge burst", Box::new(MergeBurst), !can),
+        None => menu,
+    };
+    menu.menu_with_disabled("Start cull session", Box::new(StartCullSession), !ready)
         .separator()
 }
 

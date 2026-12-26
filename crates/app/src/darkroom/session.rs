@@ -779,7 +779,9 @@ impl Darkroom {
         let fits = match (open.source.stamp(), &open.source.source) {
             (Some(stamp), _) if is_linear(&open.working) => stamp.fits(&open.working),
             // A record that will start on the RAW starts on the engine chosen for new edits —
-            // engine 2, where that one was tried and could not take the file.
+            // engine 2, where that one was tried and could not take the file — and on this photo
+            // alone, not on the burst the version left was merged from.
+            (Some(stamp), _) if stamp.is_burst() => false,
             (Some(_), Some(DevelopSource::Raw { engine_note: Some(_), .. })) => true,
             (Some(stamp), _) => self.new_edit_engine.is_none_or(|n| stamp.engine == f64::from(n)),
             // The other record's image could not be made; this one's may.

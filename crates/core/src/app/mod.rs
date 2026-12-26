@@ -24,6 +24,8 @@ pub mod chairframe;
 #[cfg(feature = "flickr")]
 pub mod flickr;
 pub mod bundles;
+#[cfg(all(feature = "raw", feature = "edit"))]
+pub mod burst_merge;
 pub mod cache;
 #[cfg(all(feature = "raw", feature = "edit"))]
 pub mod camera_looks;

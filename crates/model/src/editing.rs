@@ -703,6 +703,12 @@ impl RawStamp {
         record
     }
 
+    /// Whether the image is a merged burst's (`RawSettings::burst`), which only the version it was
+    /// merged for is drawn from.
+    pub fn is_burst(&self) -> bool {
+        self.raw.value().is_some_and(|r| r.get("burst").is_some())
+    }
+
     /// Whether `record` renders from the image this stamp describes: a record with no engine
     /// of its own yet does.
     pub fn fits(&self, record: &VersionEdit) -> bool {

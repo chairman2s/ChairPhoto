@@ -75,7 +75,17 @@ pub fn develop_burst(
     reference: Option<usize>,
     options: &Options,
 ) -> Result<(Linear, burst::Report), String> {
-    develop_burst_unless(frames.to_vec(), reference, options, &|| false)
+    develop_burst_unless(frames.to_vec(), reference, options, &|| false).map(|b| (b.picture, b.report))
+}
+
+/// A burst's picture, and how to get it again.
+pub struct Developed {
+    pub picture: Linear,
+    pub report: burst::Report,
+    /// The frames that give these same bytes once more, given alone, in this order and with the
+    /// first as reference. The ones left out are not among them, unless one of those helped to
+    /// judge the others' black level.
+    pub needed: Vec<usize>,
 }
 
 /// [`develop_burst`] without a copy of the frames, given up with [`STOPPED`] once `stop` says so.
@@ -84,13 +94,13 @@ pub fn develop_burst_unless(
     reference: Option<usize>,
     options: &Options,
     stop: Stop,
-) -> Result<(Linear, burst::Report), String> {
+) -> Result<Developed, String> {
     let go_on = || if stop() { Err(STOPPED.to_string()) } else { Ok(()) };
     frames.iter().try_for_each(Mosaic::check)?;
     frames.par_iter_mut().for_each(|f| {
         badpix::repair(f);
     });
-    black::settle(&mut frames);
+    let (seen, taken) = black::settle_seen(&mut frames);
     go_on()?;
     let b = burst::Burst::new(&frames, reference)?;
     go_on()?;
@@ -101,7 +111,14 @@ pub fn develop_burst_unless(
     });
     let planes = b.full_colour(&finish(&mut merged, noise, options, stop)?)?.planes;
     go_on()?;
-    Ok((planes.to_linear(&merged.cam_to_srgb), b.merged.report.clone()))
+    let report = b.merged.report.clone();
+    let first = std::iter::once(report.reference);
+    let needed = |used: &dyn Fn(usize) -> bool| first.clone().chain((0..frames.len()).filter(|i| *i != report.reference && used(*i))).collect::<Vec<_>>();
+    let merged_ones = needed(&|i| matches!(report.frames[i], burst::Used::Merged(_)));
+    let alone = black::offsets(&merged_ones.iter().map(|i| seen[*i]).collect::<Vec<_>>());
+    let same = merged_ones.iter().zip(&alone).all(|(i, a)| taken[*i] == *a);
+    let needed = if same { merged_ones } else { needed(&|_| true) };
+    Ok(Developed { picture: planes.to_linear(&merged.cam_to_srgb), report, needed })
 }
 
 /// The stages a single frame and a merged burst share: highlights, denoise, demosaic.
@@ -150,17 +167,15 @@ mod tests {
         for at in [0, 1, checks / 2, checks - 1] {
             let asked = AtomicUsize::new(0);
             let got = develop_unless(&m, &Options::default(), &|| asked.fetch_add(1, Ordering::Relaxed) >= at);
-            assert_eq!(got.unwrap_err(), STOPPED);
+            assert_eq!(got.err().as_deref(), Some(STOPPED));
             let more = asked.load(Ordering::Relaxed) - at;
             assert!(more < 25, "{more} checks after it was told");
         }
     }
 
-    /// So does a burst; stopped or not it equals the one that takes the frames by reference.
-    #[test]
-    fn a_burst_stops_too() {
+    fn frame(seed: usize) -> Mosaic {
         let (w, h) = (240, 216);
-        let frame = |seed: usize| Mosaic {
+        Mosaic {
             width: w,
             height: h,
             data: (0..w * h).map(|i| 0.1 + 0.1 * (i / w / 8 % 2) as f32 + 0.02 * ((i * 7919 + seed * 31) % 101) as f32 / 101.0).collect(),
@@ -169,15 +184,34 @@ mod tests {
             cam_to_srgb: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
             iso: None,
             camera: String::new(),
-        };
+        }
+    }
+
+    /// So does a burst; stopped or not it equals the one that takes the frames by reference.
+    #[test]
+    fn a_burst_stops_too() {
         let frames: Vec<Mosaic> = (0..3).map(frame).collect();
         let o = Options::default();
-        let (whole, _) = develop_burst_unless(frames.clone(), Some(0), &o, &|| false).unwrap();
-        assert_eq!(whole, develop_burst(&frames, Some(0), &o).unwrap().0);
+        let whole = develop_burst_unless(frames.clone(), Some(0), &o, &|| false).unwrap();
+        assert_eq!(whole.picture, develop_burst(&frames, Some(0), &o).unwrap().0);
         for at in [0, 1, 5] {
             let asked = AtomicUsize::new(0);
             let got = develop_burst_unless(frames.clone(), Some(0), &o, &|| asked.fetch_add(1, Ordering::Relaxed) >= at);
-            assert_eq!(got.unwrap_err(), STOPPED);
+            assert_eq!(got.err().as_deref(), Some(STOPPED));
         }
+    }
+
+    /// The frames a burst says it needed give the same picture alone; one of another camera is
+    /// not among them.
+    #[test]
+    fn a_burst_is_made_again_from_the_frames_it_needed() {
+        let mut frames: Vec<Mosaic> = (0..4).map(frame).collect();
+        frames[1].camera = "Another".into();
+        let o = Options::default();
+        let first = develop_burst_unless(frames.clone(), Some(2), &o, &|| false).unwrap();
+        assert_eq!(first.needed, [2, 0, 3], "{:?}", first.report);
+        let again: Vec<Mosaic> = first.needed.iter().map(|i| frames[*i].clone()).collect();
+        let again = develop_burst_unless(again, Some(0), &o, &|| false).unwrap();
+        assert_eq!((again.picture == first.picture, again.needed), (true, vec![0, 1, 2]));
     }
 }

@@ -5,8 +5,13 @@
 //! denoise and demosaic → colour. Each stage lives in its own module and works on the types
 //! in [`types`].
 
+pub mod badpix;
+mod conv;
 pub mod demosaic;
 pub mod dump;
+pub mod highlights;
+#[cfg(test)]
+mod testing;
 pub mod types;
 
 pub use types::{Cfa, Linear, Mosaic};
@@ -27,5 +32,8 @@ impl Default for Options {
 /// Develop one frame to a scene-linear picture.
 pub fn develop(frame: &Mosaic, _options: &Options) -> Result<Linear, String> {
     frame.check()?;
-    Ok(demosaic::develop_plain(frame))
+    let mut frame = frame.clone();
+    badpix::repair(&mut frame);
+    highlights::rebuild(&mut frame);
+    Ok(demosaic::interpolate(&frame).to_linear(&frame.cam_to_srgb))
 }

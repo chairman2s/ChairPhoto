@@ -17,7 +17,7 @@ use rayon::prelude::*;
 const SIDE: usize = 24;
 /// Noise variance over signal² at which half the shift is applied: noise a tenth of the
 /// signal, where the error is about a quarter of a percent.
-const HALF: f32 = 0.01;
+const HALF: f32 = 0.03;
 /// Shares below this are not worth the work: noise a seventeenth of the signal, an error under a
 /// thousandth.
 const LEAST: f32 = 0.1;
@@ -43,6 +43,29 @@ fn sampled_noise(m: &Mosaic) -> NoiseModel {
         })
         .collect();
     fit(&tiles)
+}
+
+/// Noise variance of one colour in the block at `(x0, y0)`, from the median of its second
+/// differences, which small bright detail does not move.
+fn seen_noise(m: &Mosaic, x0: usize, y0: usize, c: usize) -> f32 {
+    let step = if matches!(m.cfa, Cfa::Bayer(_)) { 2 } else { 6 };
+    let mut d = [0f32; SIDE * 6];
+    let mut n = 0;
+    for y in y0..(y0 + 6).min(m.height) {
+        let row = &m.data[y * m.width..(y + 1) * m.width];
+        for x in x0.max(step)..(x0 + SIDE).min(m.width.saturating_sub(step)) {
+            if m.cfa.at(x, y) == c {
+                d[n] = (row[x - step] - 2.0 * row[x] + row[x + step]).abs();
+                n += 1;
+            }
+        }
+    }
+    if n < 8 {
+        return f32::INFINITY;
+    }
+    let median = *d[..n].select_nth_unstable_by(n / 2, f32::total_cmp).1;
+    // For normal noise of variance 1 the median of the differences is 0.6745·√6.
+    (median / 1.652).powi(2)
 }
 
 /// Shift the filled-in values of `out`, the interpolation of `m`, to the measured level.
@@ -93,20 +116,32 @@ pub(crate) fn hold(m: &Mosaic, out: &mut Planes) {
             measure(y, row, &|_| true);
         }
     });
-    let share: Vec<[f32; 3]> = (0..bw * bh)
+    // Per colour: the share of the shift to apply, and the most it can be. Averaging on a
+    // square-root scale errs by a quarter of the noise variance over the signal; anything well
+    // past that is texture falling unevenly on the filter places, which the nets got right.
+    let share: Vec<[(f32, f32); 3]> = (0..bw * bh)
         .into_par_iter()
         .map(|b| {
             [0, 1, 2].map(|c| {
-                let Some(x) = mean(&rough, b, c) else { return 0.0 };
+                let Some(x) = mean(&rough, b, c) else { return (0.0, 0.0) };
                 let raw = x / m.wb[c].max(1e-6);
                 // Without the scatter of sensitivities: that part grows with the signal.
-                let q = (noise.read[c] + noise.gain[c] * raw.max(0.0)) / (raw * raw).max(1e-12);
-                let s = if raw <= 0.0 && q > 0.0 { 1.0 } else { q * q / (q * q + HALF * HALF) };
-                if s > LEAST { s } else { 0.0 }
+                let v = noise.read[c] + noise.gain[c] * raw.max(0.0);
+                let part = |v: f32| {
+                    if raw <= 0.0 {
+                        return if v > 0.0 { (1.0, f32::INFINITY) } else { (0.0, 0.0) };
+                    }
+                    let q = v / (raw * raw).max(1e-12);
+                    let s = q * q / (q * q + HALF * HALF);
+                    if s > LEAST { (s, (0.3 + 2.0 * q) * q * x) } else { (0.0, 0.0) }
+                };
+                // The frame's noise may be judged too high from a busy picture; the block has
+                // to show it as well.
+                if part(v).0 > 0.0 { part(v.min(1.3 * seen_noise(m, (b % bw) * SIDE, (b / bw) * SIDE, c))) } else { (0.0, 0.0) }
             })
         })
         .collect();
-    let wanted: Vec<bool> = share.iter().map(|s| s.iter().any(|s| *s > 0.0)).collect();
+    let wanted: Vec<bool> = share.iter().map(|s| s.iter().any(|s| s.0 > 0.0)).collect();
     if !wanted.contains(&true) {
         return;
     }
@@ -154,13 +189,14 @@ pub(crate) fn hold(m: &Mosaic, out: &mut Planes) {
         let (xs, ys) = (bx.saturating_sub(1)..(bx + 2).min(bw), by.saturating_sub(1)..(by + 2).min(bh));
         for (i, o) in shift.iter_mut().enumerate() {
             let (c, py, px) = (i / (cell * cell), i / cell % cell, i % cell);
-            if share[b][c] == 0.0 || m.cfa.at(px, py) == c {
+            let (part, most) = share[b][c];
+            if part == 0.0 || m.cfa.at(px, py) == c {
                 continue;
             }
             let sum: f64 = ys.clone().flat_map(|y| xs.clone().map(move |x| y * bw + x)).map(|b| filled[b * places + i] as f64).sum();
             let n = count(xs.start * SIDE, (xs.end * SIDE).min(w), px) * (ys.start * SIDE..(ys.end * SIDE).min(h)).filter(|y| taken(*y) && y % cell == py).count();
             if let (Some(level), true) = (mean(&measured, b, c), n > 0 && sum.is_finite()) {
-                *o = share[b][c] * (level - (sum / n as f64) as f32);
+                *o = part * (level - (sum / n as f64) as f32).clamp(-most, most);
             }
         }
     });
@@ -256,6 +292,32 @@ mod tests {
     }
 
     #[test]
+    fn fine_detail_under_mild_noise_is_not_spoilt() {
+        for cfa in CFAS {
+            // Small lights on a quiet dark ground: each falls on some filter places and not on
+            // others, so the means of the places differ though the net is right.
+            let scene = |x: f32, y: f32| {
+                let (dx, dy) = ((x + 3.0 * (y / 29.0).floor()) % 31.0 - 15.0, y % 29.0 - 14.0);
+                let l = 0.03 + 0.6 * (-(dx * dx + dy * dy) / 3.0).exp();
+                [l, l, l]
+            };
+            let mut m = frame(480, 384, cfa, scene);
+            let mut seed = 5u32;
+            for v in &mut m.data {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                // Even noise with the variance of photons at a middling ISO.
+                *v += ((seed >> 8) as f32 / (1u32 << 24) as f32 - 0.5) * (12.0 * 2e-4 * *v).sqrt();
+            }
+            let error = |p: &Planes| -> f64 {
+                let at = |i: usize| scene((i % m.width) as f32, (i / m.width) as f32);
+                (0..m.data.len()).map(|i| (0..3).map(|c| ((p.rgb[c][i] - at(i)[c]) as f64).powi(2)).sum::<f64>()).sum()
+            };
+            let (bare, held) = (error(&demosaic::fill_in(&m)), error(&demosaic::interpolate(&m)));
+            assert!(held < 1.2 * bare, "{cfa:?}: squared error {bare} became {held}");
+        }
+    }
+
+    #[test]
     fn a_dark_noisy_flat_patch_comes_out_of_the_engine_without_a_mesh() {
         for cfa in CFAS {
             let side = if matches!(cfa, Cfa::Bayer(_)) { 2 } else { 6 };
@@ -291,9 +353,7 @@ mod tests {
     fn a_clean_picture_is_left_alone() {
         for cfa in CFAS {
             let m = frame(200, 150, cfa, |x, y| [0.3 + 0.2 * (x * y / 90.0).sin(), 0.3, 0.2 + 0.1 * (x / 2.0).cos()]);
-            let mut p = demosaic::interpolate(&m);
-            let before = p.clone();
-            hold(&m, &mut p);
+            let (before, p) = (demosaic::fill_in(&m), demosaic::interpolate(&m));
             let most = (0..3).flat_map(|c| p.rgb[c].iter().zip(&before.rgb[c])).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
             assert!(most < 2e-3, "{cfa:?} moved by {most}");
         }

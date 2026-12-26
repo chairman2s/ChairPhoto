@@ -23,47 +23,54 @@ type Tiles = Vec<[f32; 3]>;
 
 /// What is left of the black level in `m.data`, 0 where the photo does not show it clearly.
 pub fn offset(m: &Mosaic) -> f32 {
+    look(m).filter(|f| f.clear).map_or(0.0, |f| f.offset)
+}
+
+/// Take what each frame shows off it, and return that. Frames of one burst differ, by a whole
+/// count at worst. Where most of them show an offset clearly, the rest are believed too.
+pub fn settle(frames: &mut [Mosaic]) -> Vec<f32> {
+    let seen: Vec<Option<Found>> = frames.iter().map(look).collect();
+    let clear = seen.iter().flatten().filter(|f| f.clear).count();
+    let most = 2 * clear > seen.len();
+    let offsets: Vec<f32> = seen.iter().map(|f| f.as_ref().filter(|f| f.clear || most).map_or(0.0, |f| f.offset)).collect();
+    for (m, &offset) in frames.iter_mut().zip(&offsets).filter(|(_, o)| **o != 0.0) {
+        // What clipped stays clipped.
+        m.data.par_iter_mut().filter(|v| **v < 0.99).for_each(|v| *v -= offset);
+    }
+    offsets
+}
+
+struct Found {
+    offset: f32,
+    clear: bool,
+}
+
+fn look(m: &Mosaic) -> Option<Found> {
     let (tw, th) = (m.width / TILE, m.height / TILE);
     if tw < 4 || th < 4 {
-        return 0.0;
+        return None;
     }
     let halves = tiles(m, tw, th);
     let mut green: Vec<f32> = halves[0].iter().map(|t| t[1]).filter(|v| v.is_finite()).collect();
     if green.len() < 200 {
-        return 0.0;
+        return None;
     }
     green.sort_by(f32::total_cmp);
     let middle = green[green.len() / 2];
     // Two counts are nothing to a photo brighter than this, and no reason to look further.
     if middle > 15.0 * MOST {
-        return 0.0;
+        return None;
     }
     let (low, low_error) = darkest(&halves);
-    let found = if low < -4.0 * low_error {
-        low + 2.0 * low_error
-    } else {
-        match mixed(&halves, tw, th, middle) {
-            // More than this is no black level: the shadows have a colour of their own.
-            Some((mix, error)) if mix < 1.5 * MOST && mix - 3.0 * error > 0.15 * middle => (mix - 3.0 * error).min(low),
-            _ => 0.0,
-        }
-    };
-    if found.abs() > MOST || found.abs() < 0.2 * COUNT {
-        return 0.0;
+    if low < -4.0 * low_error {
+        let offset = low + 2.0 * low_error;
+        // Far below nothing, something else is wrong with the file.
+        return (offset > -1.5 * MOST).then(|| Found { offset: offset.max(-MOST), clear: offset < -0.2 * COUNT });
     }
-    found
-}
-
-/// Take one offset off every frame of a burst: the middle one of what they show.
-pub fn settle(frames: &mut [Mosaic]) -> f32 {
-    let mut each: Vec<f32> = frames.iter().map(offset).collect();
-    each.sort_by(f32::total_cmp);
-    let Some(&found) = each.get(each.len() / 2) else { return 0.0 };
-    if found != 0.0 {
-        // What clipped stays clipped.
-        frames.iter_mut().for_each(|m| m.data.par_iter_mut().filter(|v| **v < 0.99).for_each(|v| *v -= found));
-    }
-    found
+    let (mix, error) = mixed(&halves, tw, th, middle)?;
+    let (sure, offset) = (mix - 3.0 * error, (mix - 3.0 * error).min(low));
+    // More than this is no black level: the shadows have a colour of their own.
+    (mix < 1.5 * MOST && offset > 0.0 && offset < MOST).then(|| Found { offset, clear: sure > 0.15 * middle && offset > 0.2 * COUNT })
 }
 
 /// Mean of each colour per tile, from either half of the photosites: one half chooses, the other
@@ -204,12 +211,22 @@ use crate::Cfa;
     }
 
     #[test]
+    fn each_frame_of_a_burst_gets_its_own() {
+        let cfa = CFAS[0];
+        let mut frames = [photo(cfa, 6.0, -1.0), photo(cfa, 6.0, -1.0), photo(cfa, 6.0, -0.3)];
+        let first = frames[0].data[0];
+        let found = settle(&mut frames);
+        assert!(found[0] < -0.5 * COUNT && found[2] > found[0] / 2.0 && found[2] <= 0.1 * COUNT, "{found:?}");
+        assert_eq!(frames[0].data[0], first - found[0]);
+    }
+
+    #[test]
     fn small_and_broken_photos_are_left_alone() {
         let mut m = photo(Cfa::Bayer([0, 1, 1, 2]), 6.0, 1.0);
         m.data.fill(f32::NAN);
         assert_eq!(offset(&m), 0.0);
         m.data.fill(0.0);
         assert_eq!(offset(&m), 0.0);
-        assert_eq!(settle(&mut []), 0.0);
+        assert!(settle(&mut []).is_empty());
     }
 }

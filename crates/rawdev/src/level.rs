@@ -9,7 +9,7 @@
 
 use crate::demosaic::Planes;
 use crate::noise::{fit, NoiseModel, Samples};
-use crate::Mosaic;
+use crate::{Cfa, Mosaic};
 use rayon::prelude::*;
 
 /// Side of the areas whose means are compared, a multiple of both colour patterns. Each is
@@ -17,9 +17,10 @@ use rayon::prelude::*;
 const SIDE: usize = 24;
 /// Noise variance over signal² at which half the shift is applied: noise a tenth of the
 /// signal, where the error is about a quarter of a percent.
-const HALF: f32 = 0.01;
-/// Shares below this are not worth the work.
-const LEAST: f32 = 0.01;
+const HALF: f32 = 0.03;
+/// Shares below this are not worth the work: noise a seventeenth of the signal, an error under a
+/// thousandth.
+const LEAST: f32 = 0.1;
 
 /// The noise of a frame from tiles scattered over it; all of it would cost as much as the
 /// interpolation, and only its rough size matters here.
@@ -42,6 +43,29 @@ fn sampled_noise(m: &Mosaic) -> NoiseModel {
         })
         .collect();
     fit(&tiles)
+}
+
+/// Noise variance of one colour in the block at `(x0, y0)`, from the median of its second
+/// differences, which small bright detail does not move.
+fn seen_noise(m: &Mosaic, x0: usize, y0: usize, c: usize) -> f32 {
+    let step = if matches!(m.cfa, Cfa::Bayer(_)) { 2 } else { 6 };
+    let mut d = [0f32; SIDE * 6];
+    let mut n = 0;
+    for y in y0..(y0 + 6).min(m.height) {
+        let row = &m.data[y * m.width..(y + 1) * m.width];
+        for x in x0.max(step)..(x0 + SIDE).min(m.width.saturating_sub(step)) {
+            if m.cfa.at(x, y) == c {
+                d[n] = (row[x - step] - 2.0 * row[x] + row[x + step]).abs();
+                n += 1;
+            }
+        }
+    }
+    if n < 8 {
+        return f32::INFINITY;
+    }
+    let median = *d[..n].select_nth_unstable_by(n / 2, f32::total_cmp).1;
+    // For normal noise of variance 1 the median of the differences is 0.6745·√6.
+    (median / 1.652).powi(2)
 }
 
 /// Shift the filled-in values of `out`, the interpolation of `m`, to the measured level.
@@ -70,61 +94,112 @@ pub(crate) fn hold(m: &Mosaic, out: &mut Planes) {
         (n > 0.0 && s.is_finite()).then(|| (s / n) as f32)
     };
 
-    let measured = gather(&|y, row| {
+    let measure = |y: usize, row: &mut [Sums], take: &dyn Fn(usize) -> bool| {
         let own = colours(y);
-        for (line, sums) in m.data[y * w..(y + 1) * w].chunks(SIDE).zip(row) {
-            for (x, v) in line.iter().enumerate() {
-                let c = own[x % 6];
-                sums[c].0 += (v * m.wb[c]) as f64;
-                sums[c].1 += 1.0;
+        for (bx, (line, sums)) in m.data[y * w..(y + 1) * w].chunks(SIDE).zip(row).enumerate() {
+            if !take(bx) {
+                continue;
+            }
+            let mut six = [0f32; 6];
+            for v in line.chunks(6) {
+                v.iter().zip(&mut six).for_each(|(v, s)| *s += v);
+            }
+            for (x, v) in six.iter().enumerate() {
+                sums[own[x]].0 += (v * m.wb[own[x]]) as f64;
+                sums[own[x]].1 += ((line.len() + 5 - x) / 6) as f64;
             }
         }
+    };
+    // One row of cells in four shows well enough where noise dominates.
+    let rough = gather(&|y, row| {
+        if y % SIDE < 6 {
+            measure(y, row, &|_| true);
+        }
     });
-    let share: Vec<[f32; 3]> = (0..bw * bh)
+    // Per colour: the share of the shift to apply, and the most it can be. Averaging on a
+    // square-root scale errs by a quarter of the noise variance over the signal; anything well
+    // past that is texture falling unevenly on the filter places, which the nets got right.
+    let share: Vec<[(f32, f32); 3]> = (0..bw * bh)
         .into_par_iter()
         .map(|b| {
             [0, 1, 2].map(|c| {
-                let Some(x) = mean(&measured, b, c) else { return 0.0 };
+                let Some(x) = mean(&rough, b, c) else { return (0.0, 0.0) };
                 let raw = x / m.wb[c].max(1e-6);
                 // Without the scatter of sensitivities: that part grows with the signal.
-                let q = (noise.read[c] + noise.gain[c] * raw.max(0.0)) / (raw * raw).max(1e-12);
-                let s = if raw <= 0.0 && q > 0.0 { 1.0 } else { q * q / (q * q + HALF * HALF) };
-                if s > LEAST { s } else { 0.0 }
+                let v = noise.read[c] + noise.gain[c] * raw.max(0.0);
+                let part = |v: f32| {
+                    if raw <= 0.0 {
+                        return if v > 0.0 { (1.0, f32::INFINITY) } else { (0.0, 0.0) };
+                    }
+                    let q = v / (raw * raw).max(1e-12);
+                    let s = q * q / (q * q + HALF * HALF);
+                    if s > LEAST { (s, (0.3 + 2.0 * q) * q * x) } else { (0.0, 0.0) }
+                };
+                // The frame's noise may be judged too high from a busy picture; the block has
+                // to show it as well.
+                if part(v).0 > 0.0 { part(v.min(1.3 * seen_noise(m, (b % bw) * SIDE, (b / bw) * SIDE, c))) } else { (0.0, 0.0) }
             })
         })
         .collect();
-    let wanted: Vec<bool> = share.iter().map(|s| s.iter().any(|s| *s > 0.0)).collect();
+    let wanted: Vec<bool> = share.iter().map(|s| s.iter().any(|s| s.0 > 0.0)).collect();
     if !wanted.contains(&true) {
         return;
     }
-    let near = |b: usize| {
+    let near: Vec<bool> = (0..bw * bh).map(|b| {
         let (bx, by) = (b % bw, b / bw);
         (by.saturating_sub(1)..(by + 2).min(bh)).any(|y| (bx.saturating_sub(1)..(bx + 2).min(bw)).any(|x| wanted[y * bw + x]))
-    };
-    let filled = gather(&|y, row| {
-        let own = colours(y);
-        let by = y / SIDE;
-        for (bx, sums) in row.iter_mut().enumerate().filter(|(bx, _)| near(by * bw + bx)) {
-            for (c, sum) in sums.iter_mut().enumerate() {
-                let x0 = bx * SIDE;
-                for (x, v) in out.rgb[c][y * w + x0..y * w + (x0 + SIDE).min(w)].iter().enumerate() {
-                    if own[x % 6] != c {
-                        sum.0 += *v as f64;
-                        sum.1 += 1.0;
+    }).collect();
+    // Every other row of cells is plenty for a mean, and both sides are taken from the same.
+    let taken = |y: usize| y % 12 < 6;
+    let measured = gather(&|y, row| {
+        if taken(y) {
+            measure(y, row, &|bx| near[y / SIDE * bw + bx]);
+        }
+    });
+    // The error differs between the places of the filter cell (red beside red, red at blue),
+    // which one shift per colour would leave as a mesh: each place is held on its own.
+    let cell = if matches!(m.cfa, Cfa::Bayer(_)) { 2 } else { 6 };
+    let places = 3 * cell * cell;
+    let mut filled = vec![0f32; bw * bh * places];
+    filled.par_chunks_mut(bw * places).enumerate().for_each(|(by, row)| {
+        for bx in (0..bw).filter(|bx| near[by * bw + bx]) {
+            let sums = &mut row[bx * places..][..places];
+            let x0 = bx * SIDE;
+            for y in (by * SIDE..((by + 1) * SIDE).min(h)).filter(|y| taken(*y)) {
+                for c in 0..3 {
+                    let line = &out.rgb[c][y * w + x0..y * w + (x0 + SIDE).min(w)];
+                    // Six columns hold whole cells of either pattern.
+                    let mut six = [0f32; 6];
+                    let (whole, rest) = line.split_at(line.len() / 6 * 6);
+                    for v in whole.chunks_exact(6) {
+                        (0..6).for_each(|i| six[i] += v[i]);
                     }
+                    rest.iter().zip(&mut six).for_each(|(v, s)| *s += v);
+                    let sums = &mut sums[(c * cell + y % cell) * cell..][..cell];
+                    six.iter().enumerate().for_each(|(i, v)| sums[i % cell] += v);
                 }
             }
         }
     });
-    let shift: Vec<[f32; 3]> = (0..bw * bh)
-        .into_par_iter()
-        .map(|b| {
-            [0, 1, 2].map(|c| match share[b][c] {
-                s if s > 0.0 => mean(&measured, b, c).zip(mean(&filled, b, c)).map_or(0.0, |(a, f)| s * (a - f)),
-                _ => 0.0,
-            })
-        })
-        .collect();
+    // How many photosites of one place a run of the frame holds.
+    let count = |from: usize, to: usize, place: usize| (to + cell - 1 - place) / cell - (from + cell - 1 - place) / cell;
+    let mut shift = vec![0f32; bw * bh * places];
+    shift.par_chunks_mut(places).enumerate().for_each(|(b, shift)| {
+        let (bx, by) = (b % bw, b / bw);
+        let (xs, ys) = (bx.saturating_sub(1)..(bx + 2).min(bw), by.saturating_sub(1)..(by + 2).min(bh));
+        for (i, o) in shift.iter_mut().enumerate() {
+            let (c, py, px) = (i / (cell * cell), i / cell % cell, i % cell);
+            let (part, most) = share[b][c];
+            if part == 0.0 || m.cfa.at(px, py) == c {
+                continue;
+            }
+            let sum: f64 = ys.clone().flat_map(|y| xs.clone().map(move |x| y * bw + x)).map(|b| filled[b * places + i] as f64).sum();
+            let n = count(xs.start * SIDE, (xs.end * SIDE).min(w), px) * (ys.start * SIDE..(ys.end * SIDE).min(h)).filter(|y| taken(*y) && y % cell == py).count();
+            if let (Some(level), true) = (mean(&measured, b, c), n > 0 && sum.is_finite()) {
+                *o = part * (level - (sum / n as f64) as f32).clamp(-most, most);
+            }
+        }
+    });
 
     // Spread between the centres of the blocks, so no block edge shows.
     let place = |i: usize, n: usize| -> (usize, usize, f32) {
@@ -135,16 +210,30 @@ pub(crate) fn hold(m: &Mosaic, out: &mut Planes) {
     let columns: Vec<(usize, usize, f32)> = (0..w).map(|x| place(x, bw)).collect();
     for (c, plane) in out.rgb.iter_mut().enumerate() {
         plane.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
-            let own = colours(y);
             let (y0, y1, fy) = place(y, bh);
-            let line: Vec<f32> =
-                (0..bw).map(|b| shift[y0 * bw + b][c] * (1.0 - fy) + shift[y1 * bw + b][c] * fy).collect();
-            if line.iter().all(|v| *v == 0.0) {
+            let first = (c * cell + y % cell) * cell;
+            let line: Vec<[f32; 6]> = (0..bw)
+                .map(|b| {
+                    let at = |by: usize, x: usize| shift[(by * bw + b) * places + first + x % cell];
+                    std::array::from_fn(|x| at(y0, x) * (1.0 - fy) + at(y1, x) * fy)
+                })
+                .collect();
+            if line.iter().flatten().all(|v| *v == 0.0) {
                 return;
             }
-            for (x, (v, (a, b, f))) in row.iter_mut().zip(&columns).enumerate() {
-                if own[x % 6] != c {
-                    *v += line[*a] * (1.0 - f) + line[*b] * f;
+            // Between two centres, which lie on borders of the cells, the shift runs straight;
+            // it is zero where the photosite measured this colour itself.
+            for (row, at) in row.chunks_mut(6).zip(columns.chunks(6)) {
+                let (a, b) = (&line[at[0].0], &line[at[0].1]);
+                if a.iter().chain(b).all(|v| *v == 0.0) {
+                    continue;
+                }
+                if let (Ok(row), Ok(at)) = (<&mut [f32; 6]>::try_from(&mut *row), <&[_; 6]>::try_from(at)) {
+                    for x in 0..6 {
+                        row[x] += a[x] + (b[x] - a[x]) * at[x].2;
+                    }
+                } else {
+                    row.iter_mut().zip(at).enumerate().for_each(|(x, (v, at))| *v += a[x] + (b[x] - a[x]) * at.2);
                 }
             }
         });
@@ -154,8 +243,8 @@ pub(crate) fn hold(m: &Mosaic, out: &mut Planes) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::{frame, CFAS};
-    use crate::{badpix, demosaic, highlights, Cfa};
+    use crate::testing::{frame, mesh, CFAS};
+    use crate::{badpix, demosaic, highlights};
 
     /// Mean of each colour of the balanced mosaic.
     fn measured(m: &Mosaic) -> [f64; 3] {
@@ -167,11 +256,11 @@ mod tests {
         sum.map(|(s, n)| s / n)
     }
 
-    /// A dark tinted scene with soft shapes, under noise two to four times as strong as the
-    /// signal, values below black kept.
-    fn dark(cfa: Cfa) -> Mosaic {
-        let mut m = frame(480, 384, cfa, |x, y| {
-            let l = 0.01 * (1.0 + 0.6 * (x / 40.0).sin() * (y / 31.0).cos());
+    /// A dark tinted scene under noise two to four times as strong as the signal, values below
+    /// black kept. `shapes`: 0 flat, 1 soft light and shade.
+    fn dark(cfa: Cfa, (width, height): (usize, usize), shapes: f32) -> Mosaic {
+        let mut m = frame(width, height, cfa, |x, y| {
+            let l = 0.01 * (1.0 + 0.6 * shapes * (x / 40.0).sin() * (y / 31.0).cos());
             [1.4 * l, l, 0.6 * l]
         });
         let mut seed = 7u64;
@@ -187,12 +276,68 @@ mod tests {
     }
 
     #[test]
+    fn filled_in_and_measured_places_do_not_form_a_mesh() {
+        for cfa in CFAS {
+            // Flat and noisy: only the mean over the whole frame settles below the noise.
+            let side = if matches!(cfa, Cfa::Bayer(_)) { 2 } else { 6 };
+            let m = dark(cfa, (1200, 1200), 0.0);
+            let p = demosaic::interpolate(&m);
+            for c in 0..3 {
+                // What the photosites' own noise puts into a mean over one place of the cell.
+                let noise = 0.022 * m.wb[c] / (1200.0 / side as f32) / [0.014, 0.01, 0.006][c];
+                let (_, worst) = mesh(&p.rgb[c], m.width, side, 1200);
+                assert!(worst < 1.5 * noise + 0.002, "{cfa:?} colour {c}: {worst}, noise explains {noise}");
+            }
+        }
+    }
+
+    #[test]
+    fn fine_detail_under_mild_noise_is_not_spoilt() {
+        for cfa in CFAS {
+            // Small lights on a quiet dark ground: each falls on some filter places and not on
+            // others, so the means of the places differ though the net is right.
+            let scene = |x: f32, y: f32| {
+                let (dx, dy) = ((x + 3.0 * (y / 29.0).floor()) % 31.0 - 15.0, y % 29.0 - 14.0);
+                let l = 0.03 + 0.6 * (-(dx * dx + dy * dy) / 3.0).exp();
+                [l, l, l]
+            };
+            let mut m = frame(480, 384, cfa, scene);
+            let mut seed = 5u32;
+            for v in &mut m.data {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                // Even noise with the variance of photons at a middling ISO.
+                *v += ((seed >> 8) as f32 / (1u32 << 24) as f32 - 0.5) * (12.0 * 2e-4 * *v).sqrt();
+            }
+            let error = |p: &Planes| -> f64 {
+                let at = |i: usize| scene((i % m.width) as f32, (i / m.width) as f32);
+                (0..m.data.len()).map(|i| (0..3).map(|c| ((p.rgb[c][i] - at(i)[c]) as f64).powi(2)).sum::<f64>()).sum()
+            };
+            let (bare, held) = (error(&demosaic::fill_in(&m)), error(&demosaic::interpolate(&m)));
+            assert!(held < 1.2 * bare, "{cfa:?}: squared error {bare} became {held}");
+        }
+    }
+
+    #[test]
+    fn a_dark_noisy_flat_patch_comes_out_of_the_engine_without_a_mesh() {
+        for cfa in CFAS {
+            let side = if matches!(cfa, Cfa::Bayer(_)) { 2 } else { 6 };
+            let m = dark(cfa, (480, 384), 0.0);
+            let out = crate::develop(&m, &crate::Options { denoise: 1.0, ..Default::default() }).unwrap();
+            for c in 0..3 {
+                let plane: Vec<f32> = out.rgb.iter().skip(c).step_by(3).copied().collect();
+                let (median, worst) = mesh(&plane, m.width, side, 48);
+                assert!(median < 0.025 && worst < 0.08, "{cfa:?} colour {c}: {median}, worst {worst}");
+            }
+        }
+    }
+
+    #[test]
     fn every_stage_keeps_each_colours_mean_on_a_dark_noisy_frame() {
         let close = |a: [f64; 3], b: [f64; 3], what: &str| {
             (0..3).for_each(|c| assert!((b[c] / a[c] - 1.0).abs() < 0.01, "{what} colour {c}: {} to {}", a[c], b[c]))
         };
         for cfa in CFAS {
-            let mut m = dark(cfa);
+            let mut m = dark(cfa, (480, 384), 1.0);
             let start = measured(&m);
             badpix::repair(&mut m);
             close(start, measured(&m), "repair");
@@ -208,9 +353,7 @@ mod tests {
     fn a_clean_picture_is_left_alone() {
         for cfa in CFAS {
             let m = frame(200, 150, cfa, |x, y| [0.3 + 0.2 * (x * y / 90.0).sin(), 0.3, 0.2 + 0.1 * (x / 2.0).cos()]);
-            let mut p = demosaic::interpolate(&m);
-            let before = p.clone();
-            hold(&m, &mut p);
+            let (before, p) = (demosaic::fill_in(&m), demosaic::interpolate(&m));
             let most = (0..3).flat_map(|c| p.rgb[c].iter().zip(&before.rgb[c])).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
             assert!(most < 2e-3, "{cfa:?} moved by {most}");
         }

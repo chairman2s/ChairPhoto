@@ -483,9 +483,8 @@ fn working_base(image: &WorkingImage, edit: &EditRecord, purpose: BaseFor, t: &m
         (MadeBy::Engine3 { clipped, .. }, BaseFor::SensorClip) => Some(clipped.as_picture(image.width, image.height)),
         _ => None,
     };
-    let pixels = clipped.as_ref().unwrap_or(&image.linear);
     #[cfg(feature = "raw")]
-    if let Some(corrected) = lens_corrected(image, pixels, edit, purpose) {
+    if let Some(corrected) = lens_corrected(image, clipped.as_ref().unwrap_or(&image.linear), edit, purpose) {
         t.mark("lens");
         return DynamicImage::ImageRgb32F(corrected);
     }

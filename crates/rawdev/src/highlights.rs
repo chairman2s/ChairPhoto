@@ -209,9 +209,13 @@ pub fn rebuild(m: &mut Mosaic) -> usize {
                     // Trust the measured colours; the clipped ones follow the spread offsets.
                     let d = last[i];
                     let (g, sure) = green_from(v, hit, &d);
+                    // A ceiling may prove more light than the offsets give that colour. Raising it
+                    // alone would turn a blue sky violet: light between blue and red is some
+                    // kind of daylight, so a green that is gone too follows half way.
+                    let short = (hit[0] * (lid_root[0] - g - d[0])).max(hit[2] * (lid_root[2] - g - d[1]));
+                    let g = g + 0.5 * hit[1] * short.max(0.0);
                     let of = |c: usize, off: f32| {
-                        let known = if hit[c] > 0.0 { g + off } else { v[c] };
-                        known.max(if hit[c] > 0.0 { lid_root[c] } else { 0.0 })
+                        if hit[c] > 0.0 { (g + off).max(lid_root[c]) } else { v[c] }
                     };
                     let g = of(1, 0.0);
                     if sure > 0.0 { ([of(0, d[0]) - g, of(2, d[1]) - g], even.powi(6)) } else { ([0.0; 2], 0.0) }
@@ -341,6 +345,29 @@ mod tests {
         let (r, g, b) = (at(50, 50), at(51, 50), at(51, 51));
         // The highest ceiling proves this much light, and grey surroundings make it white.
         assert!((r - 2.0).abs() < 0.05 && (g - 2.0).abs() < 0.05 && (b - 2.0).abs() < 0.05, "{r} {g} {b}");
+    }
+
+    #[test]
+    fn a_blown_blue_sky_among_grey_things_does_not_turn_violet() {
+        for cfa in CFAS {
+            // Green and blue are lost in the sky, and nothing near tells of its colour.
+            let mut m = frame(96, 96, cfa, |x, y| {
+                if (30.0..70.0).contains(&x) && (30.0..70.0).contains(&y) { [1.0, 1.3, 1.8] } else { [0.4; 3] }
+            });
+            m.data.iter_mut().for_each(|v| *v = v.min(1.0));
+            rebuild(&mut m);
+            let (mut sum, mut n) = ([0f32; 3], [0f32; 3]);
+            for y in 42..60 {
+                for x in 42..60 {
+                    let c = m.cfa.at(x, y);
+                    sum[c] += m.data[y * 96 + x] * m.wb[c];
+                    n[c] += 1.0;
+                }
+            }
+            let [r, g, b] = [0, 1, 2].map(|c| sum[c] / n[c]);
+            assert!(b > 1.4 * r, "{cfa:?}: not blue: {r} {g} {b}");
+            assert!(g > 0.95 * (r * b).sqrt(), "{cfa:?}: violet: {r} {g} {b}");
+        }
     }
 
     #[test]

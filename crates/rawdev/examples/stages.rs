@@ -2,8 +2,9 @@
 //! it calls defective; `stages hi IN.cpm OUT.cpm` rebuilds the highlights;
 //! `stages rgb IN.cpm OUT.cpl` interpolates and writes balanced camera RGB;
 //! `stages time IN.cpm` only times that; `stages means IN.cpm` prints how far each stage moves
-//! the mean of each colour, over the frame and in its darkest and brightest blocks.
-use chairphoto_rawdev::{badpix, demosaic, dump, highlights, Mosaic};
+//! the mean of each colour, over the frame and in its darkest and brightest blocks;
+//! `stages develop IN.cpm` times every stage of `develop`.
+use chairphoto_rawdev::{badpix, demosaic, denoise, dump, highlights, noise, Mosaic};
 
 /// Processor seconds this process has used (Linux; 0 elsewhere).
 fn cpu() -> f64 {
@@ -94,6 +95,41 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             eprintln!();
         }
+        ["develop", p] => {
+            // The same calls as `develop` and `finish`, in their order.
+            let m = open(p)?;
+            {
+                let (mut t, mut c, start) = (std::time::Instant::now(), cpu(), (std::time::Instant::now(), cpu()));
+                let mut lap = |what: &str| {
+                    println!("{what:14} wall {:6.3} cpu {:6.2}", t.elapsed().as_secs_f64(), cpu() - c);
+                    (t, c) = (std::time::Instant::now(), cpu());
+                };
+                m.check()?;
+                let mut f = m.clone();
+                lap("copy");
+                badpix::repair(&mut f);
+                lap("bad pixels");
+                let n = noise::NoiseModel::measure(&f);
+                lap("noise model");
+                highlights::rebuild(&mut f);
+                lap("highlights");
+                f = denoise::run(&f, &denoise::Noise::frame(n), 1.0);
+                lap("denoise");
+                let planes = demosaic::interpolate(&f);
+                lap("interpolation");
+                std::hint::black_box(planes.to_linear(&f.cam_to_srgb));
+                lap("to linear");
+                println!("{:14} wall {:6.3} cpu {:6.2}", "whole", start.0.elapsed().as_secs_f64(), cpu() - start.1);
+            }
+        }
+        ["noise", p] => {
+            let m = open(p)?;
+            for _ in 0..3 {
+                let (t, c) = (std::time::Instant::now(), cpu());
+                let n = noise::NoiseModel::measure(&m);
+                println!("wall {:.3} cpu {:.3} {n:?}", t.elapsed().as_secs_f64(), cpu() - c);
+            }
+        }
         ["means", p] => {
             let mut m = open(p)?;
             let before = mosaic_means(&m);
@@ -108,7 +144,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             report("interpolation", &rebuilt, &whole);
             report("all three", &before, &whole);
         }
-        _ => return Err("usage: stages means IN.cpm | stages bad IN.cpm | stages hi IN.cpm OUT.cpm | stages rgb IN.cpm OUT.cpl | stages time IN.cpm".into()),
+        _ => return Err("usage: stages means IN.cpm | stages bad IN.cpm | stages hi IN.cpm OUT.cpm | stages rgb IN.cpm OUT.cpl | stages time IN.cpm | stages develop IN.cpm".into()),
     }
     Ok(())
 }

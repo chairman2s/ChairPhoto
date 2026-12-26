@@ -96,6 +96,24 @@ pub fn estimate(m: &Mosaic, net: &dyn Network, stop: &(dyn Fn() -> bool + Sync))
                 };
             }
         }
+        // These networks answer on a scale of their own, some even negative, which drifts with what
+        // a tile shows (by a tenth in Okeinla's): the sensor says what it is.
+        let (mut have, mut want) = (0f64, 0f64);
+        for y in ty.max(0)..(ty + span).min(h) {
+            for x in tx.max(0)..(tx + span).min(w) {
+                let (e, v) = (kept[((y - ty) * span + x - tx) as usize], m.data[(y * w + x) as usize]);
+                if e.is_finite() && v.is_finite() {
+                    have += e as f64;
+                    want += v as f64;
+                }
+            }
+        }
+        // A black tile says nothing about scale, and needs none.
+        let gain = if want > 0.0 { (want / have) as f32 } else { 0.0 };
+        if !gain.is_finite() {
+            return Err("the network returned an empty picture".into());
+        }
+        kept.iter_mut().for_each(|v| *v *= gain);
         Ok(kept)
     };
     let ramp = |i: isize| ((i.min(span - 1 - i) - trim).max(0) as f32 + 0.5) / (overlap - 2 * trim).max(1) as f32;
@@ -117,19 +135,6 @@ pub fn estimate(m: &Mosaic, net: &dyn Network, stop: &(dyn Fn() -> bool + Sync))
         }
     }
     sum.par_iter_mut().zip(&weight).for_each(|(s, w)| *s /= w.max(1e-6));
-    // One gain for the whole frame: a gain per tile would show as seams.
-    let (mut have, mut want) = (0f64, 0f64);
-    for (e, v) in sum.iter().zip(&m.data) {
-        if e.is_finite() && v.is_finite() {
-            have += *e as f64;
-            want += v.max(0.0) as f64;
-        }
-    }
-    let gain = (want / have) as f32;
-    if !(gain.is_finite() && gain > 0.0) {
-        return Err("the network returned an empty picture".into());
-    }
-    sum.par_iter_mut().for_each(|v| *v *= gain);
     Ok(sum)
 }
 
@@ -236,8 +241,13 @@ mod tests {
     use super::*;
     use crate::noise::{tests::scene, tests::XTRANS, NoiseModel};
 
-    /// Gives its input back, at another brightness.
+    /// Gives its input back, at a brightness of its own.
     struct Echo(Reads, bool);
+
+    /// A scale that differs from tile to tile.
+    fn scale(t: &[f32]) -> f32 {
+        -3e6 * (1.0 + t[0] + t[t.len() / 2])
+    }
 
     impl Network for Echo {
         fn reads(&self) -> Reads {
@@ -251,13 +261,13 @@ mod tests {
         }
         fn run(&self, t: &[f32]) -> Result<Vec<f32>, String> {
             if self.0 == Reads::Rec2020 {
-                return Ok(t.iter().map(|v| v * 3.0).collect());
+                return Ok(t.iter().map(|v| v * scale(t)).collect());
             }
             // Each colour at its own photosites, nonsense everywhere else.
             let mut out = vec![9.0; 3 * 128 * 128];
             for (p, c) in [0, 1, 1, 2].into_iter().enumerate() {
                 for i in 0..64 * 64 {
-                    out[c * 128 * 128 + (2 * (i / 64) + p / 2) * 128 + 2 * (i % 64) + p % 2] = 3.0 * t[p * 64 * 64 + i];
+                    out[c * 128 * 128 + (2 * (i / 64) + p / 2) * 128 + 2 * (i % 64) + p % 2] = scale(t) * t[p * 64 * 64 + i];
                 }
             }
             Ok(out)

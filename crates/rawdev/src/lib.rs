@@ -47,12 +47,40 @@ pub fn develop(frame: &Mosaic, options: &Options) -> Result<Linear, String> {
     frame.check()?;
     let mut frame = frame.clone();
     badpix::repair(&mut frame);
-    let noise = (options.denoise > 0.0).then(|| noise::NoiseModel::measure(&frame));
+    let noise = (options.denoise > 0.0).then(|| denoise::Noise::frame(noise::NoiseModel::measure(&frame)));
+    Ok(finish(&mut frame, noise, options).to_linear(&frame.cam_to_srgb))
+}
+
+/// Develop a burst to one scene-linear picture, framed as `reference` (the sharpest frame when
+/// `None`). A frame that does not belong is left out, and what moved is taken from the
+/// reference alone: the report says what was used.
+pub fn develop_burst(
+    frames: &[Mosaic],
+    reference: Option<usize>,
+    options: &Options,
+) -> Result<(Linear, burst::Report), String> {
+    let mut frames = frames.to_vec();
+    for f in &mut frames {
+        f.check()?;
+        badpix::repair(f);
+    }
+    let b = burst::Burst::new(&frames, reference)?;
+    let mut merged = b.merged.mosaic.clone();
+    let noise = (options.denoise > 0.0).then(|| denoise::Noise {
+        model: noise::NoiseModel::measure(&frames[b.merged.report.reference]),
+        map: Some(&b.merged.variance),
+    });
+    let planes = b.full_colour(&finish(&mut merged, noise, options))?.planes;
+    Ok((planes.to_linear(&merged.cam_to_srgb), b.merged.report.clone()))
+}
+
+/// The stages a single frame and a merged burst share: highlights, denoise, demosaic.
+fn finish(frame: &mut Mosaic, noise: Option<denoise::Noise>, options: &Options) -> demosaic::Planes {
     // Before the denoiser: it finds each filter's ceiling by the pile of values at it, which
     // smoothing would spread.
-    highlights::rebuild(&mut frame);
+    highlights::rebuild(frame);
     if let Some(n) = noise {
-        frame = denoise::run(&frame, &denoise::Noise::frame(n), options.denoise);
+        *frame = denoise::run(frame, &n, options.denoise);
     }
-    Ok(demosaic::interpolate(&frame).to_linear(&frame.cam_to_srgb))
+    demosaic::interpolate(frame)
 }

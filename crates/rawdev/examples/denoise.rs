@@ -1,5 +1,5 @@
 //! `denoise IN.cpm OUT.cpm [STRENGTH [ESTIMATE.cpm | WEIGHTS.bin]]`: the noise model and the
-//! denoised mosaic of one dump.
+//! denoised mosaic of one dump. With `PATCHES` set, without the built-in network.
 use chairphoto_rawdev::{denoise, dump, noise::NoiseModel};
 use std::{fs::File, io::BufReader, io::BufWriter, time::Instant};
 
@@ -19,7 +19,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let guess = match (&small, &given) {
         (Some(n), _) => denoise::Guess::Small(n),
         (_, Some(e)) => denoise::Guess::Given(e),
-        _ => denoise::Guess::Patches,
+        _ if rest.get(1).is_some() => return Err("neither a mosaic nor weights".into()),
+        _ if std::env::var_os("PATCHES").is_some() => denoise::Guess::Patches,
+        _ => denoise::Guess::BuiltIn,
     };
     let t = Instant::now();
     let model = NoiseModel::measure(&m);

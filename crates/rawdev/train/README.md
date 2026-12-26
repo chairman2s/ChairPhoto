@@ -26,7 +26,8 @@ What comes out, in `work/`, per sensor type (`bayer`, `xtrans`) and size:
 
 ## How long
 
-The script prints its own remaining steps after 50 steps; trust that over this table. **Nothing
+After 50 and 200 steps the script prints its own measured step time and the hours that makes; trust
+that over this table. **Nothing
 here was run on a GPU.** Measured on a processor: the arithmetic of one step and the loader. Assumed:
 an RTX 3080 does 1 to 3 T multiply-adds per second in training (a tenth to a fifth of its peak).
 
@@ -46,7 +47,8 @@ real noisy/clean RAW pairs, CC BY-SA 4.0 (single photos CC0 or CC BY, listed in 
 name the data set and its authors; the engine is GPL-3.0-only, to which CC BY-SA 4.0 may be converted.
 
 Not used, by rule in `may_train`: scenes its authors reserve for tests; every scene whose name
-hashes to an odd number (kept for the engine's final score); all scenes scored during development.
+hashes to an odd number (kept for the engine's final score); photos of the cameras that score uses (`BODIES`, read from
+each file); all scenes scored during development.
 The development score uses nine frames of six of those last scenes, so it can be compared with the
 numbers in the commit messages, but it is not a final verdict: choices were made by looking at it.
 

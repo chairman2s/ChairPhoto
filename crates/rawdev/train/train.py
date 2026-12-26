@@ -49,8 +49,21 @@ DEV = {
 }
 # Scenes some development score has looked at.
 SEEN = {"2pilesofplates", "7D-1", "7D-4", "Bark", "couch", "Iain01", "MuseeL-feathers-A7C", "Homarus-americanus", "shells"}
+# Scenes and cameras the engine's final score is taken on, or whose photos it has: by name, so that
+# weights from this kit can be scored. A camera is known by what its files say (`allowed_body`).
 RESERVED = {"ursulines-red", "stefantiek", "ursulines-building", "MuseeL-Bobo", "CourtineDeVillersDebris",
             "MuseeL-Bobo-C500D", "Pen-pile"}
+
+
+BODIES = ("DMC-GH1", "DMC-GH2", "DMC-G1", "EOS 550D", "EOS REBEL T2i", "EOS Kiss X4", "EOS 10D", "EOS M50",
+          "EOS Kiss M", "EOS M100", "EOS M6", "ILCE-7CM2", "ILCE-7CR")
+
+
+def allowed_body(path):
+    """The model stands as plain text near the start of every RAW file."""
+    with open(path, "rb") as f:
+        head = f.read(1 << 16)
+    return not any(re.search(re.escape(b.encode()) + rb"(?![0-9A-Za-z])", head) for b in BODIES)
 
 
 def may_train(scene, flags):
@@ -223,6 +236,10 @@ def crop_scene(work, kind, scene, files):
     frames, isos = [], []
     for f in clean + noisy:
         p = get(work, f)
+        if not allowed_body(p):
+            print(f"  left out, camera kept for the final score: {scene}")
+            p.unlink()
+            break
         try:
             d, cfa, _ = read_raw(p)
         except Exception as e:
@@ -367,7 +384,9 @@ class Curve:
     X = 1.5 * (np.arange(2049) / 2048.0) ** 2
 
     def __init__(self, m, c):
-        v = (m["read"][c] + m["gain"][c] * self.X + m["prnu"] * self.X ** 2) * (1 + np.clip(m["smoothed"] - 0.05, 0, 1))
+        read, gain = m["read"][c], m["gain"][c]
+        x = np.maximum(self.X, (gain + math.sqrt(gain * gain + 4 * read)) / 4)  # no steeper near black
+        v = (read + gain * x + m["prnu"] * x ** 2) * (1 + np.clip(m["smoothed"] - 0.05, 0, 1))
         g = 1 / np.sqrt(np.maximum(v, v[-1] * 1e-7))
         self.u = np.concatenate([[0], np.cumsum((g[1:] + g[:-1]) / 2 * np.diff(self.X))])
         self.first, self.last, self.white = g[0], g[-1], np.interp(1.0, self.X, self.u)
@@ -503,12 +522,18 @@ def loss_of(net, batch, kind):
     import torch
     from torch.nn import functional as F
     noisy, clean, white = batch
-    cell = KINDS[kind][2]
+    _, pattern, cell, _ = KINDS[kind]
     e = noisy - F.pixel_shuffle(net(prepare(noisy, white, kind)).float(), cell) - clean
-    # An error that survives averaging over one colour is a blotch: it counts again.
-    n = len(KINDS[kind][1])
-    blotch = F.avg_pool2d(F.pixel_unshuffle(e, n), 8 // n if n == 2 else 2).abs().mean()
-    return torch.sqrt(e * e + 1e-3).clamp_max(6).mean() + blotch
+    # Errors as the eye meets them: the mean of each colour over the smallest cell that holds all
+    # three, how these differ (coloured mottling) at several scales, and slow blotches.
+    n = 2 if len(pattern) == 2 else 3
+    cc = tiled(pattern, SIDE, SIDE)
+    on = torch.from_numpy(np.stack([cc == c for c in range(3)]).astype(np.float32)).to(e.device)[None]
+    mean = F.avg_pool2d(e * on, n) / F.avg_pool2d(on, n)
+    colour = mean[:, [0, 2]] - mean[:, 1:2]
+    at = lambda t, s: F.avg_pool2d(t, s).abs().mean()
+    return (torch.sqrt(e * e + 1e-3).clamp_max(6).mean() + 0.5 * colour.abs().mean()
+            + at(colour, 2) + at(colour, 4) + at(colour, 8) + at(mean, 4))
 
 
 # ---------------------------------------------------------------- training
@@ -586,7 +611,9 @@ def train(work, kind, size, hours, vram, steps_max=None, device=None):
             each = (time.time() - clock) / (step - since)
             used = f", {torch.cuda.max_memory_reserved() / 1e9:.1f} GB" if device == "cuda" else ""
             print(f"{kind} {size} step {step} loss {seen / (step - since):.4f}, {each * 1000:.0f} ms per step{used}, "
-                  f"{(hours * 3600 - spent) / each:.0f} steps left in {hours - spent / 3600:.2f} h", flush=True)
+                  f"{(hours * 3600 - spent) / each:.0f} steps to go, {hours - spent / 3600:.2f} h", flush=True)
+            if step <= 200:
+                print(f"  at this pace 100000 steps of this network take {each * 1e5 / 3600:.1f} h in all", flush=True)
             clock, seen, since = time.time(), 0.0, step
         if step % 1000 == 0:
             save()

@@ -24,7 +24,6 @@ use std::path::Path;
 
 struct Pic {
     id: String,
-    maker: String,
     body: String,
     shoot: String,
     /// In an ordinary style and free to publish: may teach the general look.
@@ -165,7 +164,7 @@ fn main() {
         let agreement = std::fs::read_to_string(format!("{dir}/m/{}.agree", f[0])).unwrap().parse().unwrap();
         let warp = Warp { zoom: 1.0, dx: 0.0, dy: 0.0, barrel: 0.0 };
         let m = Matched { width: l.width, height: l.height, linear: l.rgb, jpeg: j.rgb, warp, light: f[8].parse().unwrap(), agreement };
-        pics.push(Pic { id: f[0].into(), maker: f[1].into(), body: f[2].into(), shoot: f[3].into(), common: f[7] == "1", m });
+        pics.push(Pic { id: f[0].into(), body: f[2].into(), shoot: f[3].into(), common: f[7] == "1", m });
     }
     let wanted = |p: &Pic| only.as_ref().is_none_or(|o| o.contains(&p.body.as_str()));
     // Everything a mode renders lands here: (picture, rendering, note).

@@ -10,9 +10,9 @@ pub mod colour;
 pub mod demosaic;
 pub mod denoise;
 pub mod dump;
-pub mod noise;
 pub mod half;
 pub mod ingest;
+pub mod noise;
 pub mod types;
 
 pub use types::{Cfa, Linear, Mosaic};
@@ -37,7 +37,11 @@ impl Default for Options {
 }
 
 /// Develop one frame to a scene-linear picture.
-pub fn develop(frame: &Mosaic, _options: &Options) -> Result<Linear, String> {
+pub fn develop(frame: &Mosaic, options: &Options) -> Result<Linear, String> {
     frame.check()?;
-    Ok(demosaic::develop_plain(frame))
+    if options.denoise <= 0.0 {
+        return Ok(demosaic::develop_plain(frame));
+    }
+    let noise = denoise::Noise::frame(noise::NoiseModel::measure(frame));
+    Ok(demosaic::develop_plain(&denoise::run(frame, &noise, options.denoise)))
 }

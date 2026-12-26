@@ -98,14 +98,15 @@ pub fn run_with(m: &Mosaic, noise: &Noise, strength: f32, guess: Guess) -> Mosai
         height: m.height,
         steps: lattice(&m.cfa),
         shared: 1.0 + 2.0 * (noise.model.smoothed - 0.05).clamp(0.0, 0.5),
+        seen: seen(m, &noise.model, unit.as_deref()),
     };
     let stable = lift(&stable, &grid);
-    let sigma = |i: usize, x: f32| {
-        noise.model.variance(m.cfa.at(i % w, i / w), x.max(0.0)).sqrt() * unit.as_ref().map_or(1.0, |u| u[i])
+    let var = |i: usize, x: f32| {
+        noise.model.variance(m.cfa.at(i % w, i / w), x) * unit.as_ref().map_or(1.0, |u| u[i] * u[i])
     };
     let first = match guess {
         Guess::Given(e) if e.len() == m.data.len() => {
-            let e = level(m, e, &sigma);
+            let e = level(m, e, &var);
             let put = |(i, v): (usize, &f32)| {
                 let size = unit.as_ref().map_or(1.0, |u| u[i]);
                 let u = curves[m.cfa.at(i % w, i / w)].to_mean(*v, size / hard) / size;
@@ -136,7 +137,7 @@ pub fn run_with(m: &Mosaic, noise: &Noise, strength: f32, guess: Guess) -> Mosai
     // Signal over noise around each photosite of a clean picture.
     let clear = |light: &[f32]| -> Vec<f32> {
         let near = box_mean(light, w, m.height, CELL / 2);
-        near.par_iter().enumerate().map(|(i, l)| l / sigma(i, *l)).collect()
+        near.par_iter().enumerate().map(|(i, l)| l / var(i, *l).sqrt()).collect()
     };
     // An estimate on the stabilised scale and in linear light, held to what the sensor says.
     let hold = |clean: &[f32], light: &[f32]| -> Vec<f32> {
@@ -163,9 +164,8 @@ pub fn run_with(m: &Mosaic, noise: &Noise, strength: f32, guess: Guess) -> Mosai
                 }
             }
         });
-        let mut out = level(m, &out, &sigma);
-        even::even(m, &mut out, grid.shared, &sigma, even::Where::Unproven);
-        even::even(m, &mut out, grid.shared, &sigma, even::Where::Dark);
+        let mut out = level(m, &out, &var);
+        even::even(m, &mut out, &grid, &var);
         out
     };
     let mut out = m.clone();
@@ -181,7 +181,7 @@ pub fn run_with(m: &Mosaic, noise: &Noise, strength: f32, guess: Guess) -> Mosai
     let seen = light(&clean, true);
     out.data = hold(&clean, &seen);
     // For patches only: a network knows colours that no test on the frame can prove.
-    tint::quiet(m, &mut out.data, &sigma, mix);
+    tint::quiet(m, &mut out.data, &var, mix);
     if let Guess::Small(net) = guess {
         let share: Vec<f32> = clear(&seen).par_iter().map(|c| share(*c)).collect();
         let input = small::Input {
@@ -223,6 +223,33 @@ fn clearness(clear: f32, all: f32, none: f32) -> f32 {
     ((none / clear).ln() / (none / all).ln()).max(0.0)
 }
 
+/// How strongly the noise in each [`CELL`] would show on a screen: its deviation in steps of 1/255
+/// of an sRGB picture that was brightened by two stops, or as far as it goes without clipping.
+/// About 1 for the cleanest cameras at base ISO, 10 and more at ISO 12800.
+fn seen(m: &Mosaic, model: &NoiseModel, unit: Option<&[f32]>) -> Vec<f32> {
+    let (w, h) = (m.width, m.height);
+    (0..h.div_ceil(CELL) * w.div_ceil(CELL))
+        .into_par_iter()
+        .map(|i| {
+            let (x, y) = (i % w.div_ceil(CELL) * CELL, i / w.div_ceil(CELL) * CELL);
+            let (mut sum, mut n) = (0f32, 0f32);
+            for row in y..(y + CELL).min(h) {
+                for v in &m.data[row * w + x..row * w + (x + CELL).min(w)] {
+                    if v.is_finite() {
+                        sum += v;
+                        n += 1.0;
+                    }
+                }
+            }
+            let mean = (sum / n.max(1.0)).max(0.0);
+            let lift = (1.0 / mean).min(4.0);
+            let steep = if lift * mean < 0.0031 { 12.92 } else { 0.44 * (lift * mean).powf(-0.583) };
+            let noise = model.variance(1, mean).sqrt() * unit.map_or(1.0, |u| u[y * w + x]);
+            255.0 * lift * steep * noise
+        })
+        .collect()
+}
+
 /// Raise lone values around and below black to the least their neighbours allow. Photon noise
 /// falls to nothing there, so the stabilised scale makes a common dip in a dark area look ten
 /// deviations deep, and every later step would keep it as detail: a black dot.
@@ -255,9 +282,9 @@ fn doubt(noisy: &[f32], clean: &[f32], g: &patches::Grid) -> Vec<f32> {
 }
 
 /// Give an estimate the sensor's own brightness and colour over areas so wide that noise has
-/// averaged out: whatever it drifts by there is its error, not the picture. `sigma` is the noise
-/// at a photosite of a given brightness.
-fn level(m: &Mosaic, estimate: &[f32], sigma: &(dyn Fn(usize, f32) -> f32 + Sync)) -> Vec<f32> {
+/// averaged out: whatever it drifts by there is its error, not the picture. `var` is the variance
+/// of a photosite of a given brightness.
+fn level(m: &Mosaic, estimate: &[f32], var: &(impl Fn(usize, f32) -> f32 + Sync)) -> Vec<f32> {
     let (w, h) = (m.width, m.height);
     let (cw, ch) = (w.div_ceil(CELL), h.div_ceil(CELL));
     // Sum of the misses and their number, per colour and cell.
@@ -272,7 +299,7 @@ fn level(m: &Mosaic, estimate: &[f32], sigma: &(dyn Fn(usize, f32) -> f32 + Sync
                     let off = m.data[i] - estimate[i];
                     if off.is_finite() {
                         // One hot photosite must not tint the dark area around it.
-                        let most = 4.0 * sigma(i, estimate[i]);
+                        let most = 4.0 * var(i, estimate[i]).sqrt();
                         let c = m.cfa.at(x, y);
                         t[c] += off.clamp(-most, most);
                         t[3 + c] += 1.0;
@@ -307,6 +334,16 @@ fn level(m: &Mosaic, estimate: &[f32], sigma: &(dyn Fn(usize, f32) -> f32 + Sync
         }
     });
     out
+}
+
+/// Value between four cells of a picture `wide` cells across.
+#[inline(always)]
+fn blend(f: impl Fn(usize) -> f32, wide: usize, (x, fx): (usize, f32), (y, fy): (usize, f32)) -> f32 {
+    let at = y * wide + x;
+    let (a, b) = (f(at), f(at + 1));
+    let (c, d) = (f(at + wide), f(at + wide + 1));
+    let (top, low) = (a + (b - a) * fx, c + (d - c) * fx);
+    top + (low - top) * fy
 }
 
 /// Bend a correction so it never passes [`MOST`]; up to [`FREE`] it is left alone.
@@ -595,6 +632,21 @@ mod tests {
                 let most = if cfa == XTRANS { 0.005 } else { 0.02 };
                 assert!(apart < most, "{cfa:?}: {apart}");
             }
+        }
+    }
+
+    #[test]
+    fn work_follows_what_can_be_seen() {
+        // Full wells of 100 000 electrons and of 400: base ISO, and very dark.
+        for (electrons, low, high) in [(1e5, 0.3, 1.4), (400.0, 5.0, 40.0)] {
+            let k = model(1.0 / electrons, 1.0 / electrons / electrons);
+            let (m, _) = scene(Cfa::Bayer([0, 1, 1, 2]), 240, 192, &k, 4);
+            let seen = seen(&m, &k, None);
+            assert_eq!(seen.len(), 20 * 16);
+            assert!(seen.iter().all(|s| (low..high).contains(s)), "{electrons}: {seen:?}");
+            // Half the noise by the map, half as visible.
+            let half = super::seen(&m, &k, Some(&vec![0.5; 240 * 192]));
+            assert!(seen.iter().zip(&half).all(|(a, b)| (a / b - 2.0).abs() < 1e-3));
         }
     }
 

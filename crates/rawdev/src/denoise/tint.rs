@@ -6,7 +6,7 @@
 //! predicted from ever wider ones around it, at its own brightness, and keeps a difference only
 //! as far as that is more than noise over an area of its size.
 
-use super::{box_mean, clearness};
+use super::{blend, box_mean, clearness};
 use crate::Mosaic;
 use rayon::prelude::*;
 
@@ -26,8 +26,8 @@ struct Cell {
     clear: f32,
 }
 
-/// `sigma` is the noise at a photosite of a given brightness, `mix` how much of the step to take.
-pub(super) fn quiet(m: &Mosaic, estimate: &mut [f32], sigma: &(dyn Fn(usize, f32) -> f32 + Sync), mix: f32) {
+/// `var_of` is the variance of a photosite of a given brightness, `mix` how much of the step to take.
+pub(super) fn quiet(m: &Mosaic, estimate: &mut [f32], var_of: &(impl Fn(usize, f32) -> f32 + Sync), mix: f32) {
     let w = m.width;
     let (cw, ch) = (w / CELL, m.height / CELL);
     if cw < 2 || ch < 2 {
@@ -43,7 +43,7 @@ pub(super) fn quiet(m: &Mosaic, estimate: &mut [f32], sigma: &(dyn Fn(usize, f32
                     let (c, v) = (m.cfa.at(x, y), est[y * w + x]);
                     if v.is_finite() {
                         mean[c] += v;
-                        var[c] += sigma(y * w + x, v).powi(2);
+                        var[c] += var_of(y * w + x, v);
                         n[c] += 1.0;
                     }
                 }
@@ -56,6 +56,12 @@ pub(super) fn quiet(m: &Mosaic, estimate: &mut [f32], sigma: &(dyn Fn(usize, f32
             Cell { mean, var, clear: mean.iter().sum::<f32>() / 3.0 / one }
         })
         .collect();
+    // Only where noise stands high against the picture; elsewhere patches prove more than any
+    // plain average can.
+    let dark: Vec<f32> = cells.iter().map(|c| mix * clearness(c.clear, 1.0, 16.0)).collect();
+    if dark.iter().all(|d| *d <= 0.0) {
+        return;
+    }
     // Dark cells tell the colour of dark cells: without the weight, one bright edge would tint
     // the shadow beside it.
     let weight: Vec<f32> = cells.iter().map(|c| 1.0 / c.var.iter().sum::<f32>().max(1e-12)).collect();
@@ -94,33 +100,20 @@ pub(super) fn quiet(m: &Mosaic, estimate: &mut [f32], sigma: &(dyn Fn(usize, f32
             })
             .collect();
     }
-    // Only where noise stands high against the picture; elsewhere patches prove more than any
-    // plain average can.
-    let fix: Vec<[f32; 3]> = cells
-        .par_iter()
-        .zip(&kept)
-        .map(|(cell, (to, _))| {
-            let dark = mix * clearness(cell.clear, 1.0, 16.0);
-            std::array::from_fn(|c| dark * (to[c] - cell.mean[c]))
-        })
-        .collect();
+    let fix: Vec<[f32; 3]> =
+        (0..cw * ch).map(|i| std::array::from_fn(|c| dark[i] * (kept[i].0[c] - cells[i].mean[c]))).collect();
     let mid = (CELL as f32 - 1.0) / 2.0;
     let place = |i: usize, n: usize| {
         let t = ((i as f32 - mid) / CELL as f32).clamp(0.0, (n - 1) as f32);
         let a = (t as usize).min(n - 2);
         (a, t - a as f32)
     };
-    let blend = |f: &dyn Fn(usize) -> f32, (x, fx): (usize, f32), (y, fy): (usize, f32)| {
-        let (a, b) = (f(y * cw + x), f(y * cw + x + 1));
-        let (c, d) = (f(y * cw + cw + x), f(y * cw + cw + x + 1));
-        let (top, low) = (a + (b - a) * fx, c + (d - c) * fx);
-        top + (low - top) * fy
-    };
+    let across: Vec<(usize, f32)> = (0..w).map(|x| place(x, cw)).collect();
     estimate.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
         let at_y = place(y, ch);
         for (x, o) in row.iter_mut().enumerate() {
             let c = m.cfa.at(x, y);
-            *o += blend(&|i| fix[i][c], place(x, cw), at_y);
+            *o += blend(|i| fix[i][c], cw, across[x], at_y);
         }
     });
     // Where the signal is lost in its noise no photosite tells a colour of its own: there the
@@ -142,13 +135,13 @@ pub(super) fn quiet(m: &Mosaic, estimate: &mut [f32], sigma: &(dyn Fn(usize, f32
     estimate.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
         let at_y = place(y, ch);
         for (x, o) in row.iter_mut().enumerate() {
-            let at_x = place(x, cw);
-            let k = blend(&|i| deep[i], at_x, at_y);
+            let at_x = across[x];
+            let k = blend(|i| deep[i], cw, at_x, at_y);
             if k > 0.0 {
                 let (c, i) = (m.cfa.at(x, y), y * w + x);
-                let to: [f32; 3] = std::array::from_fn(|c| blend(&|i| kept[i].0[c], at_x, at_y));
+                let to: [f32; 3] = std::array::from_fn(|c| blend(|i| kept[i].0[c], cw, at_x, at_y));
                 let light = (near[0][i] + near[1][i] + near[2][i] - to.iter().sum::<f32>()) / 3.0;
-                let floor = blend(&|i| cells[i].var.iter().sum::<f32>().sqrt(), at_x, at_y);
+                let floor = blend(|i| cells[i].var.iter().sum::<f32>().sqrt(), cw, at_x, at_y);
                 let part = to.map(|v| v.max(0.0) + floor);
                 *o += k * (to[c] + 3.0 * light * part[c] / part.iter().sum::<f32>() - *o);
             }
@@ -192,7 +185,7 @@ mod tests {
             m.data = (0..W * W).map(|i| clean(i) + noise[i]).collect();
             let before: Vec<f32> = slow(&cfa, &noise).iter().enumerate().map(|(i, n)| clean(i) + n).collect();
             let mut after = before.clone();
-            quiet(&m, &mut after, &|_, _| s, 1.0);
+            quiet(&m, &mut after, &|_, _| s * s, 1.0);
             // Mean colour of 12×12 areas in a window, as R, G, B.
             let areas = |d: &[f32], from: usize, to: usize| -> Vec<[f32; 3]> {
                 let at = |cx: usize, cy: usize| {

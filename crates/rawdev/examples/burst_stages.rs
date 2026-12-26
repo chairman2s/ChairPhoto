@@ -42,6 +42,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let c = clean(&b.merged.mosaic, Some(&b.merged.variance));
     save("clean", c.to_linear(&k))?;
     save("both", b.full_colour(&c)?.planes.to_linear(&k))?;
+    // MAP=k,...: the variance map times k, to see whether the denoiser is told the right amount.
+    for k_map in std::env::var("MAP").unwrap_or_default().split(',').filter(|s| !s.is_empty()) {
+        let by: f32 = k_map.parse()?;
+        let map: Vec<f32> = b.merged.variance.iter().map(|v| v * by).collect();
+        save(&format!("m{k_map}"), b.full_colour(&clean(&b.merged.mosaic, Some(&map)))?.planes.to_linear(&k))?;
+    }
     let mut lab = burst::Lab::default();
     // Variants: LAB="name:key=value,...;...", as in burst_lab.
     for e in std::env::var("LAB").unwrap_or_default().split(';').filter(|s| !s.is_empty()) {

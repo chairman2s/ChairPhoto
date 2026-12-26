@@ -78,6 +78,7 @@ struct Tile { e: f64, d: f64, dd: f64, n: f64, flat: f64 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut a: Vec<String> = std::env::args().skip(1).collect();
+    let only_noise = a.iter().position(|s| s == "--noise").map(|i| a.remove(i)).is_some();
     let mut ext = Vec::new();
     let mut dir = None;
     let mut crop: Option<String> = None;
@@ -96,6 +97,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let r = if r > held { r - 1 } else { r };
     let rf = &frames[r];
     let noise = NoiseModel::measure(&y);
+    if only_noise {
+        println!("{:e} {:e}", noise.gain[1], noise.read[1]);
+        return Ok(());
+    }
     println!("noise {:?}", noise);
     let mv = burst::movement(&y, rf);
     let (w, h) = (y.width, y.height);
@@ -113,8 +118,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ("engine", t()),
     ].into_iter().chain(extra()) {
         let s = std::time::Instant::now();
-        let (m, rgb) = burst::merge_with(&frames, Some(r), &t, &mut lab)?;
-        let rgb: Vec<[f32; 3]> = rgb.rgb.chunks(3).map(|v| std::array::from_fn(|c| v[c] / rf.wb[c])).collect();
+        let (m, full) = burst::merge_with(&frames, Some(r), &t, &mut lab)?;
+        let rgb: Vec<[f32; 3]> = full.rgb.chunks(3).map(|v| std::array::from_fn(|c| v[c] / rf.wb[c])).collect();
         println!("{n}: {:.2}s eff {:.2} gains {:.3?} {}", s.elapsed().as_secs_f32(), m.report.effective_frames, lab.gains, m.report.frames.iter().map(|u| match u { burst::Used::Reference => "ref ".into(), burst::Used::Merged(s) => format!("{s:.2} "), burst::Used::Rejected(w) => format!("[{w}] ") }).collect::<String>());
         lab.gains.clear();
         if n == "engine" { eff = m.report.effective_frames; }
@@ -122,9 +127,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             dump::write_mosaic(&mut File::create(format!("{d}/{n}.cpm"))?, &m.mosaic)?;
         }
         if let Some(d) = &dir {
+            let l = chairphoto_rawdev::Linear { width: w, height: h, rgb: full.support.iter().flat_map(|s| [*s; 3]).collect() };
+            dump::write_linear(&mut File::create(format!("{d}/{n}_support.cpl"))?, &l)?;
             let l = chairphoto_rawdev::Linear { width: w, height: h, rgb: rgb.as_flattened().to_vec() };
             dump::write_linear(&mut File::create(format!("{d}/{n}.cpl"))?, &l)?;
         }
+        // What the pipeline shows: full colour where frames agree, the mosaic elsewhere.
+        let plain = demosaic(&m.mosaic);
+        let blend = plain.iter().zip(&rgb).zip(&full.support).map(|((a, b), k)| std::array::from_fn(|c| a[c] + k * (b[c] - a[c])));
+        pics.push((format!("{n} mix"), blend.collect()));
         pics.push((format!("{n} rgb"), rgb));
         cands.push((n.into(), m.mosaic));
     }
@@ -132,15 +143,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let (n, f) = e.split_once('=').unwrap();
         cands.push((n.into(), cut(dump::read_mosaic(&mut BufReader::new(File::open(f)?))?, &crop)));
     }
+    let edge = if w.min(h) < 400 { 12 } else { 32 };
     // Per photosite: noise-normalised squared error, NaN where not scored.
     let err = |rgb: Vec<[f32; 3]>| -> (Vec<f32>, Vec<f32>) {
         let mut out = vec![(f32::NAN, 0f32); w * h];
         out.par_chunks_mut(w).enumerate().for_each(|(yy, row)| {
-            if yy < 32 || yy + 32 >= h { return; }
-            for x in 32..w - 32 {
+            if yy < edge || yy + edge >= h { return; }
+            for x in edge..w - edge {
                 let [u, v] = mv(x, yy);
                 let (px, py) = (x as f32 + u, yy as f32 + v);
-                if !(px >= 34.0 && py >= 34.0 && px < (w - 35) as f32 && py < (h - 35) as f32) { continue; }
+                let near = |v: f32, n: usize| !(v >= (edge + 2) as f32 && v < (n - edge - 3) as f32);
+                if near(px, w) || near(py, h) { continue; }
                 let (i, j) = (px as usize, py as usize);
                 let (kx, ky) = (cubic(px - i as f32), cubic(py - j as f32));
                 let c = y.cfa.at(x, yy);
@@ -201,7 +214,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             b.truncate((b.len() / 10).max(1));
             let (s, q) = (b.iter().map(|b| b.1).sum::<f64>() / b.len() as f64, b.iter().map(|b| b.2).sum::<f64>() / b.len() as f64);
             let g = 1.0 / eff as f64;
-            scale = q - g * (s - q) / (1.0 - g);
+            // Nothing merged: the two frames share the error equally.
+            scale = if g < 0.9 { q - g * (s - q) / (1.0 - g) } else { s / 2.0 };
             println!("noise scale {scale:.3}");
         }
         tiles.iter_mut().for_each(|t| { t.e /= scale; t.d /= scale; t.dd /= scale * scale; });

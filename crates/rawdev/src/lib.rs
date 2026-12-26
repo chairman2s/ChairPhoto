@@ -1,9 +1,9 @@
 //! The RAW engine (engine 3): one or more frames of sensor data in, one scene-linear picture
 //! out. Pure code: the caller unpacks the file and owns threads, cancellation and caching.
 //!
-//! Stages, in order (`develop`): bad pixels → noise model → burst merge → highlight rebuild →
-//! denoise and demosaic → colour. Each stage lives in its own module and works on the types
-//! in [`types`].
+//! Stages, in order: bad pixels → noise model → burst merge → highlight rebuild → denoise →
+//! demosaic → colour. `develop` runs them for one frame, up to the demosaic. Each stage lives
+//! in its own module and works on the types in [`types`].
 
 pub mod badpix;
 pub mod burst;
@@ -46,13 +46,12 @@ pub fn develop(frame: &Mosaic, options: &Options) -> Result<Linear, String> {
     frame.check()?;
     let mut frame = frame.clone();
     badpix::repair(&mut frame);
-    if options.denoise > 0.0 {
-        // The noise is measured on what the sensor recorded; what is rebuilt has none of it.
-        let noise = denoise::Noise::frame(noise::NoiseModel::measure(&frame));
-        highlights::rebuild(&mut frame);
-        frame = denoise::run(&frame, &noise, options.denoise);
-    } else {
-        highlights::rebuild(&mut frame);
+    let noise = (options.denoise > 0.0).then(|| noise::NoiseModel::measure(&frame));
+    // Before the denoiser: it finds each filter's ceiling by the pile of values at it, which
+    // smoothing would spread.
+    highlights::rebuild(&mut frame);
+    if let Some(n) = noise {
+        frame = denoise::run(&frame, &denoise::Noise::frame(n), options.denoise);
     }
     Ok(demosaic::interpolate(&frame).to_linear(&frame.cam_to_srgb))
 }

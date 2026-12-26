@@ -31,8 +31,10 @@ pub use types::{Cfa, Linear, Mosaic};
 /// that changes the pixels of an unchanged frame needs a new number**. While engine 3 is a
 /// test version the old revision's code goes; afterwards it must stay drawable.
 /// 2: calibrated denoising, the trained networks. 3: the faster denoiser. 4: texture is no
-/// longer taken for noise. 5: a small network helps in the dark.
-pub const REVISION: u32 = 5;
+/// longer taken for noise. 5: a small network helps in the dark. 6: bursts weigh
+/// unequal sharpness and give up when nothing is gained; very dark photos get their full noise
+/// removal.
+pub const REVISION: u32 = 6;
 
 /// What the caller may choose. `Default` is what a new photo gets.
 #[derive(Clone, Debug, PartialEq)]

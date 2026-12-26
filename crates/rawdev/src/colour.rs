@@ -1206,8 +1206,15 @@ pub fn exposure(look: &CameraLook, photo: &Matched) -> Option<f32> {
 /// Render it at `ev` 0: the photo's exposure is its baseline. `None` when the JPEG does not
 /// show the same picture; use `camera` as it is then.
 pub fn photo_look(camera: &CameraLook, photo: &Matched) -> Option<CameraLook> {
-    let (look, report) = fit(std::slice::from_ref(photo), camera, &FitOptions::default());
-    (!report[0].misaligned).then_some(look)
+    let (mut look, report) = fit(std::slice::from_ref(photo), camera, &FitOptions::default());
+    if report[0].misaligned {
+        return None;
+    }
+    // The fit's exposure is that of the middle: it takes a difference in light fall-off (a
+    // lens correction in the camera) for the photo's own and drops it. A picture painted
+    // without that correction is closest at the best exposure of the whole.
+    look.baseline_ev += exposure(&look, photo).unwrap_or(0.0);
+    Some(look)
 }
 
 // ── Rendering ───────────────────────────────────────────────────────────────
@@ -1230,6 +1237,18 @@ impl Painter {
     pub fn pixel(&self, x: [f32; 3]) -> [f32; 3] {
         self.model.render(x.map(|v| if v.is_finite() { v as f64 * self.gain } else { 0.0 })).map(|v| v as f32)
     }
+}
+
+/// [`apply`] to 8 bits a channel, from pixels as they lie in memory.
+pub fn paint(look: &CameraLook, rgb: &[f32], ev: f32, light: f32) -> Vec<u8> {
+    let p = Painter::new(look, ev, light);
+    let mut out = vec![0u8; rgb.len()];
+    out.par_chunks_mut(3 * 4096).zip(rgb.par_chunks(3 * 4096)).for_each(|(d, s)| {
+        for (d, s) in d.chunks_exact_mut(3).zip(s.chunks_exact(3)) {
+            d.copy_from_slice(&p.pixel([s[0], s[1], s[2]]).map(|v| (v * 255.0).round().clamp(0.0, 255.0) as u8));
+        }
+    });
+    out
 }
 
 /// Render a picture through a look.
@@ -1354,6 +1373,21 @@ mod tests {
     fn matched(seed: u32, ev: f32) -> Matched {
         let (l, d) = scene(seed, ev);
         match_photo(&l, &d).unwrap()
+    }
+
+    /// The camera lifted the corners of its JPEG, the decode's stay dark.
+    #[test]
+    fn a_photos_look_has_the_exposure_of_the_whole_picture() {
+        let (mut l, d) = scene(5, 0.0);
+        for (i, px) in l.rgb.chunks_exact_mut(3).enumerate() {
+            let (x, y) = ((i % l.width) as f32 / 120.0 - 1.0, (i / l.width) as f32 / 120.0 - 2.0 / 3.0);
+            px.iter_mut().for_each(|v| *v *= (-1.0 * (x * x + y * y)).exp2());
+        }
+        let m = match_photo(&l, &d).unwrap();
+        let look = photo_look(&CameraLook::general(), &m).unwrap();
+        let there = off(&look, &m, 0.0);
+        assert!(there <= off(&look, &m, 0.1) && there <= off(&look, &m, -0.1), "{there}");
+        assert_eq!(exposure(&look, &m).map(|ev| ev.abs() < 0.01), Some(true));
     }
 
     fn off(look: &CameraLook, m: &Matched, ev: f32) -> f32 {

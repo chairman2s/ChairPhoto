@@ -2,6 +2,7 @@
 //! to the white level, and where it clipped. Here rather than with the decoder because these
 //! are loops over every photosite, and this crate is optimized even in a dev build.
 
+use crate::{Linear, Mosaic};
 use rayon::prelude::*;
 
 /// Integer sensor values as the decoder unpacked them, and the rectangle of them to use.
@@ -99,6 +100,34 @@ impl Readout<'_> {
             self.white
         }
     }
+}
+
+/// The frame at a sixth of its size, white-balanced and in linear sRGB like a developed one,
+/// without a demosaic: each pixel is the mean of what its 6×6 photosites (a whole number of
+/// either filter pattern) recorded of each colour. For matching a file with its camera's JPEG
+/// ([`crate::colour::match_photo`]) at a small part of the cost of a develop.
+pub fn reduced(m: &Mosaic) -> Result<Linear, String> {
+    const CELL: usize = 6;
+    m.check()?;
+    let (w, h) = (m.width / CELL, m.height / CELL);
+    let mut rgb = vec![0f32; w * h * 3];
+    rgb.par_chunks_mut(w * 3).enumerate().for_each(|(cy, row)| {
+        for (cx, px) in row.chunks_exact_mut(3).enumerate() {
+            let (mut sum, mut n) = ([0f32; 3], [0f32; 3]);
+            for y in cy * CELL..(cy + 1) * CELL {
+                for x in cx * CELL..(cx + 1) * CELL {
+                    let c = m.cfa.at(x, y);
+                    sum[c] += m.data[y * m.width + x];
+                    n[c] += 1.0;
+                }
+            }
+            let cam = [0, 1, 2].map(|c| sum[c] / n[c].max(1.0) * m.wb[c]);
+            for (v, r) in px.iter_mut().zip(&m.cam_to_srgb) {
+                *v = r[0] * cam[0] + r[1] * cam[1] + r[2] * cam[2];
+            }
+        }
+    });
+    Ok(Linear { width: w, height: h, rgb })
 }
 
 /// One byte per flag (0 or 1) as one bit each, most significant first.
@@ -211,5 +240,20 @@ mod tests {
         assert_eq!(bits, [0b1001_1010, 0b0110_0000]);
         assert_eq!(unpack_bits(&bits, 11), flags);
         assert_eq!(unpack_bits(&bits, 20)[11..], [0; 9]);
+    }
+
+    #[test]
+    fn a_reduced_flat_frame_has_the_developed_colour() {
+        let x = [[1, 1, 0, 1, 1, 2], [1, 1, 2, 1, 1, 0], [2, 0, 1, 0, 2, 1], [1, 1, 2, 1, 1, 0], [1, 1, 0, 1, 1, 2], [0, 2, 1, 2, 0, 1]];
+        for cfa in [crate::Cfa::Bayer([0, 1, 1, 2]), crate::Cfa::XTrans(x)] {
+            let (width, height) = (64, 50);
+            let wb = [2.0, 1.0, 1.6];
+            // Grey 0.2 before white balance is undone, so grey after it is applied again.
+            let data = (0..width * height).map(|i| 0.2 / wb[cfa.at(i % width, i / width)]).collect();
+            let m = Mosaic { width, height, data, cfa, wb, cam_to_srgb: [[1.5, -0.4, -0.1], [-0.2, 1.4, -0.2], [0.0, -0.5, 1.5]], iso: None, camera: String::new() };
+            let r = reduced(&m).unwrap();
+            assert_eq!((r.width, r.height, r.rgb.len()), (10, 8, 240));
+            assert!(r.rgb.iter().all(|v| (v - 0.2).abs() < 1e-5), "{:?}", &r.rgb[..3]);
+        }
     }
 }

@@ -1,0 +1,500 @@
+//! Blind noise model: how much a photosite's value scatters, measured from the frame itself.
+//!
+//! In sensor units the variance of one photosite is `read + gain·x + prnu·x²`: electronics,
+//! photon counting, and pixel-to-pixel sensitivity. A second difference between photosites of
+//! the same filter colour cancels flat areas, slopes and straight edges, so its variance in the
+//! flattest blocks of each brightness is noise alone. No table per camera, no ISO needed.
+//!
+//! One frame seldom shows every brightness; [`Samples`] of many frames of one camera and ISO
+//! can be fitted together, which is how a library calibrates its own cameras.
+
+use crate::{Cfa, Mosaic};
+use rayon::prelude::*;
+
+/// Block side in photosites: a multiple of both colour patterns.
+const BLOCK: usize = 24;
+/// Second difference in two directions: noise gain of [-1 2 -1]⊗[-1 2 -1] is 6.
+const W: [f32; 3] = [-1.0, 2.0, -1.0];
+/// Σ of the filter's squared autocorrelation: neighbouring answers share photosites, so a
+/// block of n answers knows its variance only as well as n / 3.78 independent ones.
+const DOF_LOSS: f32 = 3.78;
+
+/// Steps that lead from a photosite to the nearest ones with the same surroundings.
+pub(crate) fn lattice(cfa: &Cfa) -> [(isize, isize); 2] {
+    match cfa {
+        Cfa::Bayer(_) => [(2, 0), (0, 2)],
+        // X-Trans repeats after three pixels along each diagonal.
+        Cfa::XTrans(_) => [(3, 3), (3, -3)],
+    }
+}
+
+/// The variance of a photosite as a function of its true value (`Mosaic::data` units).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NoiseModel {
+    /// Photon noise: variance per unit of signal, for R, G, B.
+    pub gain: [f32; 3],
+    /// Read noise: variance at black, for R, G, B.
+    pub read: [f32; 3],
+    /// Sensitivity scatter: variance per signal², all colours.
+    pub prnu: f32,
+    /// Standard deviation of an offset shared by a whole row / column (banding).
+    pub row: f32,
+    pub col: f32,
+    /// Noise seen between photosites two lattice steps apart over that one step apart, minus 1.
+    /// 0 = independent photosites; above ~0.1 the camera has already smoothed its RAW.
+    pub smoothed: f32,
+}
+
+impl NoiseModel {
+    /// Variance of a photosite of filter colour `c` whose true value is `x`.
+    #[inline]
+    pub fn variance(&self, c: usize, x: f32) -> f32 {
+        let x = x.max(0.0);
+        self.read[c] + self.gain[c] * x + self.prnu * x * x
+    }
+
+    /// A frame known to be free of noise.
+    pub fn none() -> Self {
+        NoiseModel { gain: [0.0; 3], read: [0.0; 3], prnu: 0.0, row: 0.0, col: 0.0, smoothed: 0.0 }
+    }
+
+    /// Measure and fit one frame.
+    pub fn measure(m: &Mosaic) -> Self {
+        fit(&[Samples::of(m)])
+    }
+}
+
+/// What one frame tells about its noise: variance at a set of brightnesses.
+#[derive(Clone, Debug, Default)]
+pub struct Samples {
+    /// `(colour, mean, variance, blocks)`.
+    points: Vec<(usize, f32, f32, f32)>,
+    row: f32,
+    col: f32,
+    smoothed: f32,
+}
+
+struct Block {
+    mean: f32,
+    var: f32,
+    dof: f32,
+}
+
+impl Samples {
+    pub fn of(m: &Mosaic) -> Samples {
+        if m.check().is_err() {
+            return Samples::default();
+        }
+        let near = blocks(m, 1);
+        let mut points = Vec::new();
+        // The first pass finds each brightness's variance; the second removes the slope of
+        // the noise curve inside each group before looking at the scatter again.
+        let mut model: Option<NoiseModel> = None;
+        for _ in 0..2 {
+            points = grouped(&near, model.as_ref());
+            model = Some(fit_points(&points));
+        }
+        let model = model.unwrap_or_else(NoiseModel::none);
+        let far = blocks(m, 2);
+        let ratio = |set: &[Vec<Block>; 3]| {
+            let mut r: Vec<(f32, f32)> = set
+                .iter()
+                .enumerate()
+                .flat_map(|(c, b)| b.iter().map(move |b| (b.var / model.variance(c, b.mean).max(1e-14), b.dof)))
+                .collect();
+            flat_level(&mut r)
+        };
+        let smoothed = match (ratio(&near), ratio(&far)) {
+            (Some(n), Some(f)) if n > 0.0 => (f / n - 1.0).max(0.0),
+            _ => 0.0,
+        };
+        let (row, col) = banding(m, &model);
+        Samples { points, row, col, smoothed }
+    }
+}
+
+/// Mean and noise variance of every unclipped block, per filter colour. `reach` = lattice
+/// steps between the photosites compared.
+fn blocks(m: &Mosaic, reach: isize) -> [Vec<Block>; 3] {
+    let (w, h) = (m.width, m.height);
+    let [u, v] = lattice(&m.cfa).map(|(x, y)| (x * reach, y * reach));
+    let margin = (u.0.abs() + v.0.abs()).max(u.1.abs() + v.1.abs()) as usize;
+    let mut offs = [(0isize, 0f32); 9];
+    for (i, o) in offs.iter_mut().enumerate() {
+        let (a, b) = (i as isize / 3 - 1, i as isize % 3 - 1);
+        let (dx, dy) = (a * u.0 + b * v.0, a * u.1 + b * v.1);
+        *o = (dy * w as isize + dx, W[i / 3] * W[i % 3] / 6.0);
+    }
+    // A camera that cuts at black piles values up on its lowest one; their scatter is not noise.
+    let floor = m.data.iter().copied().filter(|v| v.is_finite()).fold(f32::INFINITY, f32::min);
+    let rows: Vec<Vec<(usize, Block)>> = (0..h.div_ceil(BLOCK))
+        .into_par_iter()
+        .map(|by| {
+            let mut out = Vec::new();
+            for bx in 0..w.div_ceil(BLOCK) {
+                let (x0, y0) = ((bx * BLOCK).max(margin), (by * BLOCK).max(margin));
+                let (x1, y1) = (
+                    ((bx + 1) * BLOCK).min(w.saturating_sub(margin)),
+                    ((by + 1) * BLOCK).min(h.saturating_sub(margin)),
+                );
+                let (mut n, mut cut) = ([0f32; 3], [0f32; 3]);
+                let (mut sum, mut sq) = ([0f64; 3], [0f64; 3]);
+                for y in y0..y1 {
+                    for x in x0..x1 {
+                        let (c, i) = (m.cfa.at(x, y), y * w + x);
+                        let s = m.data[i];
+                        let d: f32 = offs.iter().map(|(o, k)| k * m.data[(i as isize + o) as usize]).sum();
+                        if !(s < 0.97 && s > floor && d.is_finite()) {
+                            cut[c] += 1.0;
+                            continue;
+                        }
+                        n[c] += 1.0;
+                        sum[c] += s as f64;
+                        sq[c] += (d * d) as f64;
+                    }
+                }
+                for c in 0..3 {
+                    if n[c] >= 40.0 && cut[c] < 0.01 * n[c] {
+                        let k = n[c] as f64;
+                        let (mean, var) = ((sum[c] / k) as f32, (sq[c] / k) as f32);
+                        out.push((c, Block { mean, var, dof: n[c] / DOF_LOSS }));
+                    }
+                }
+            }
+            out
+        })
+        .collect();
+    let mut by_colour = [Vec::new(), Vec::new(), Vec::new()];
+    for (c, b) in rows.into_iter().flatten() {
+        by_colour[c].push(b);
+    }
+    by_colour
+}
+
+/// Blocks sorted into groups of like brightness, one variance each.
+fn grouped(set: &[Vec<Block>; 3], model: Option<&NoiseModel>) -> Vec<(usize, f32, f32, f32)> {
+    let mut points = Vec::new();
+    for (c, blocks) in set.iter().enumerate() {
+        let mut order: Vec<&Block> = blocks.iter().collect();
+        order.sort_by(|a, b| a.mean.total_cmp(&b.mean));
+        let size = (order.len() / 32).max(60);
+        for group in order.chunks(size) {
+            if group.len() < 24 {
+                continue;
+            }
+            let mean = group.iter().map(|b| b.mean).sum::<f32>() / group.len() as f32;
+            let expected = |x: f32| model.map_or(1.0, |m| m.variance(c, x).max(1e-14));
+            let mut r: Vec<(f32, f32)> = group.iter().map(|b| (b.var / expected(b.mean), b.dof)).collect();
+            if let Some(level) = flat_level(&mut r) {
+                points.push((c, mean, level * expected(mean), group.len() as f32));
+            }
+        }
+    }
+    points
+}
+
+/// The variance of the flat blocks among `(variance, degrees of freedom)`, when an unknown part
+/// of them holds texture as well.
+///
+/// Texture only ever adds, so the lowest blocks are the flat ones, but they are also the
+/// luckiest. If a share `f` of the blocks is flat, the lowest `p` of all is the lowest `p/f` of
+/// those, whose place in the χ² spread is known; the right `f` is the one for which several `p`
+/// agree on one variance.
+fn flat_level(r: &mut Vec<(f32, f32)>) -> Option<f32> {
+    r.retain(|v| v.0.is_finite());
+    if r.len() < 24 {
+        return None;
+    }
+    r.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let dof = r.iter().map(|v| v.1).sum::<f32>() / r.len() as f32;
+    let at = |p: f32| r[((p * r.len() as f32) as usize).min(r.len() - 1)].0;
+    let mut best: Option<(f32, f32)> = None;
+    for f in [1.0f32, 0.8, 0.6, 0.45, 0.33, 0.25, 0.18] {
+        let logs = [0.08f32, 0.16, 0.3, 0.45, 0.6].map(|q| (at(q * f) / chi2_share(q, dof)).max(1e-20).ln());
+        let mean = logs.iter().sum::<f32>() / logs.len() as f32;
+        // The larger share wins a near tie: fewer flat blocks make a noisier estimate.
+        let spread = logs.iter().map(|l| (l - mean).powi(2)).sum::<f32>().sqrt() + 0.02 / f;
+        if best.is_none_or(|b| spread < b.0) {
+            best = Some((spread, mean.exp()));
+        }
+    }
+    best.map(|b| b.1)
+}
+
+/// The `p` quantile of a sample variance with `dof` degrees of freedom, true variance 1
+/// (Wilson–Hilferty; the normal quantile is Abramowitz & Stegun 26.2.23).
+fn chi2_share(p: f32, dof: f32) -> f32 {
+    let q = p.min(1.0 - p).max(1e-6);
+    let t = (-2.0 * q.ln()).sqrt();
+    let z = t - (2.515_517 + 0.802_853 * t + 0.010_328 * t * t)
+        / (1.0 + 1.432_788 * t + 0.189_269 * t * t + 0.001_308 * t * t * t);
+    let z = if p < 0.5 { -z } else { z };
+    let k = 2.0 / (9.0 * dof.max(1.0));
+    (1.0 - k + z * k.sqrt()).max(0.05).powi(3)
+}
+
+/// One model for the frames given: one camera at one ISO.
+pub fn fit(frames: &[Samples]) -> NoiseModel {
+    let points: Vec<_> = frames.iter().flat_map(|f| f.points.iter().copied()).collect();
+    let mut m = fit_points(&points);
+    let mid = |pick: fn(&Samples) -> f32| {
+        let mut v: Vec<f32> = frames.iter().filter(|f| !f.points.is_empty()).map(pick).collect();
+        v.sort_by(f32::total_cmp);
+        v.get(v.len() / 2).copied().unwrap_or(0.0)
+    };
+    (m.row, m.col, m.smoothed) = (mid(|f| f.row), mid(|f| f.col), mid(|f| f.smoothed));
+    m
+}
+
+fn fit_points(points: &[(usize, f32, f32, f32)]) -> NoiseModel {
+    if points.is_empty() {
+        return NoiseModel::none();
+    }
+    // Every colour goes through the same amplifier, so one curve is fitted to all of them;
+    // a camera that scales a channel digitally shows up as that channel's ratio to the curve.
+    let mut scale = [1f32; 3];
+    let mut k = [0f32; 3];
+    for _ in 0..4 {
+        k = curve(points, &scale);
+        for (c, s) in scale.iter_mut().enumerate() {
+            let mut r: Vec<(f32, f32)> =
+                points.iter().filter(|p| p.0 == c).map(|p| (p.2 / eval(&k, p.1).max(1e-14), p.3)).collect();
+            if r.is_empty() {
+                continue;
+            }
+            r.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let half = r.iter().map(|v| v.1).sum::<f32>() / 2.0;
+            let mut acc = 0.0;
+            let mid = r
+                .iter()
+                .find(|v| {
+                    acc += v.1;
+                    acc >= half
+                })
+                .map_or(1.0, |v| v.0);
+            // Under 12 % is within what texture does to the estimate: trust the shared curve.
+            let l = mid.max(1e-6).ln();
+            *s = (l.signum() * (l.abs() - 0.12).max(0.0)).exp();
+        }
+        if scale == [1.0; 3] {
+            break;
+        }
+    }
+    NoiseModel {
+        read: scale.map(|s| s * k[0]),
+        gain: scale.map(|s| s * k[1]),
+        prnu: k[2],
+        ..NoiseModel::none()
+    }
+}
+
+fn eval(k: &[f32; 3], x: f32) -> f32 {
+    let x = x.max(0.0);
+    k[0] + k[1] * x + k[2] * x * x
+}
+
+/// Non-negative `read, gain, prnu` through the points, by relative error; points above the
+/// curve (texture) pull less than points below it.
+fn curve(points: &[(usize, f32, f32, f32)], scale: &[f32; 3]) -> [f32; 3] {
+    let floor = points.iter().map(|p| p.2).fold(f32::INFINITY, f32::min).max(1e-14);
+    let mut k = [floor, 0.0, 0.0];
+    let mut weight: Vec<f64> =
+        points.iter().map(|p| (p.3 as f64).sqrt() / (p.2.max(1e-14) as f64).powi(2)).collect();
+    for _ in 0..12 {
+        let mut best: Option<(f64, [f32; 3])> = None;
+        // Non-negative least squares over three terms: try each subset, keep the best allowed.
+        for subset in 1..8usize {
+            let on: Vec<usize> = (0..3).filter(|i| subset >> i & 1 == 1).collect();
+            let mut a = [[0f64; 4]; 3];
+            for (p, w) in points.iter().zip(&weight) {
+                let x = p.1.max(0.0) as f64;
+                let (t, y) = ([1.0, x, x * x], (p.2 / scale[p.0]) as f64);
+                for (r, i) in on.iter().enumerate() {
+                    for (s, j) in on.iter().enumerate() {
+                        a[r][s] += w * t[*i] * t[*j];
+                    }
+                    a[r][3] += w * t[*i] * y;
+                }
+            }
+            let Some(sol) = solve(&mut a, on.len()) else { continue };
+            if sol.iter().take(on.len()).any(|s| *s < 0.0) {
+                continue;
+            }
+            let mut c = [0f32; 3];
+            on.iter().enumerate().for_each(|(r, i)| c[*i] = sol[r] as f32);
+            let err: f64 = points
+                .iter()
+                .zip(&weight)
+                .map(|(p, w)| w * ((p.2 / scale[p.0] - eval(&c, p.1)) as f64).powi(2))
+                .sum();
+            if best.is_none_or(|b| err < b.0) {
+                best = Some((err, c));
+            }
+        }
+        let Some((_, c)) = best else { break };
+        k = c;
+        for (p, w) in points.iter().zip(weight.iter_mut()) {
+            let fitted = eval(&k, p.1).max(floor * 0.1) as f64;
+            let rel = (p.2 / scale[p.0]) as f64 / fitted - 1.0;
+            let give = if rel > 0.0 { 0.05 } else { 0.15 };
+            *w = (p.3 as f64).sqrt() / fitted.powi(2) / (1.0 + (rel / give).powi(2));
+        }
+    }
+    k
+}
+
+/// Gauss–Jordan on the first `n` rows of `[A | b]`, after scaling to a unit diagonal.
+fn solve(a: &mut [[f64; 4]; 3], n: usize) -> Option<[f64; 3]> {
+    let mut d = [0f64; 3];
+    for i in 0..n {
+        if !(a[i][i] > 0.0 && a[i][i].is_finite()) {
+            return None;
+        }
+        d[i] = a[i][i].sqrt();
+    }
+    for i in 0..n {
+        (0..n).for_each(|j| a[i][j] /= d[i] * d[j]);
+        a[i][3] /= d[i];
+    }
+    for i in 0..n {
+        if a[i][i] < 1e-10 {
+            return None;
+        }
+        let row = a[i];
+        for (r, other) in a.iter_mut().enumerate().take(n) {
+            if r != i {
+                let f = other[i] / row[i];
+                (0..4).for_each(|c| other[c] -= f * row[c]);
+            }
+        }
+    }
+    let mut out = [0.0; 3];
+    (0..n).for_each(|i| out[i] = a[i][3] / a[i][i] / d[i]);
+    out.iter().all(|v| v.is_finite()).then_some(out)
+}
+
+/// Standard deviation of offsets shared by whole rows and whole columns.
+fn banding(m: &Mosaic, model: &NoiseModel) -> (f32, f32) {
+    (shared_offsets(m, model, true).1, shared_offsets(m, model, false).1)
+}
+
+/// The offset of each row (or column) against its neighbours with the same colours, and the
+/// standard deviation of true offsets once the photosites' own noise is taken out.
+fn shared_offsets(m: &Mosaic, model: &NoiseModel, rows: bool) -> (Vec<f32>, f32) {
+    let step = if matches!(m.cfa, Cfa::Bayer(_)) { 2 } else { 6 };
+    let (lines, len) = if rows { (m.height, m.width) } else { (m.width, m.height) };
+    let at = |l: usize, i: usize| if rows { l * m.width + i } else { i * m.width + l };
+    let found: Vec<(f32, f32)> = (0..lines)
+        .into_par_iter()
+        .map(|l| {
+            if l < step || l + step >= lines {
+                return (0.0, f32::NAN);
+            }
+            // Dark photosites only: banding is an offset, and there it is largest beside noise.
+            let (mut sum, mut noise, mut n) = (0f64, 0f64, 0usize);
+            for i in 0..len {
+                let (a, b, c) = (m.data[at(l - step, i)], m.data[at(l, i)], m.data[at(l + step, i)]);
+                let mean = (a + b + c) / 3.0;
+                let v = 1.5 * model.variance(if rows { m.cfa.at(i, l) } else { m.cfa.at(l, i) }, mean);
+                let e = b - 0.5 * (a + c);
+                if mean < 0.2 && e * e < 25.0 * v {
+                    sum += e as f64;
+                    noise += v as f64;
+                    n += 1;
+                }
+            }
+            if n < 64 || n < len / 4 {
+                return (0.0, f32::NAN);
+            }
+            ((sum / n as f64) as f32, (noise / (n * n) as f64) as f32)
+        })
+        .collect();
+    let mut sq: Vec<f32> = found.iter().filter(|v| v.1.is_finite()).map(|v| v.0 * v.0 - v.1).collect();
+    if sq.len() < 32 {
+        return (vec![0.0; lines], 0.0);
+    }
+    // Rows along real edges are outliers: leave out the largest tenth.
+    sq.sort_by(f32::total_cmp);
+    sq.truncate(sq.len() * 9 / 10);
+    let var = (sq.iter().sum::<f32>() / sq.len() as f32 / 1.5).max(0.0);
+    (found.iter().map(|v| v.0).collect(), var.sqrt())
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    pub(crate) const XTRANS: Cfa = Cfa::XTrans([
+        [1, 1, 0, 1, 1, 2],
+        [1, 1, 2, 1, 1, 0],
+        [2, 0, 1, 0, 2, 1],
+        [1, 1, 2, 1, 1, 0],
+        [1, 1, 0, 1, 1, 2],
+        [0, 2, 1, 2, 0, 1],
+    ]);
+
+    /// Repeatable unit normal numbers.
+    pub(crate) fn normals(n: usize, mut s: u64) -> Vec<f32> {
+        let mut next = move || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            (s >> 11) as f64 / (1u64 << 53) as f64
+        };
+        (0..n)
+            .map(|_| ((-2.0 * next().max(1e-12).ln()).sqrt() * (std::f64::consts::TAU * next()).cos()) as f32)
+            .collect()
+    }
+
+    /// A ramp with texture over half of it, and noise of a known model: `(noisy, clean)`.
+    pub(crate) fn scene(cfa: Cfa, w: usize, h: usize, model: &NoiseModel, seed: u64) -> (Mosaic, Mosaic) {
+        let n = normals(w * h, seed);
+        let clean: Vec<f32> = (0..w * h)
+            .map(|i| {
+                let (x, y) = (i % w, i / w);
+                let base = 0.01 + 0.6 * (x as f32 / w as f32).powi(2);
+                let busy = if y > h / 2 { 0.3 * base * (x as f32 * 0.9).sin() * (y as f32 * 0.7).sin() } else { 0.0 };
+                (base + busy) * [0.6, 1.0, 0.7][cfa.at(x, y)]
+            })
+            .collect();
+        let noisy =
+            clean.iter().enumerate().map(|(i, v)| v + n[i] * model.variance(cfa.at(i % w, i / w), *v).sqrt()).collect();
+        let m = Mosaic {
+            width: w,
+            height: h,
+            data: noisy,
+            cfa,
+            wb: [2.0, 1.0, 1.5],
+            cam_to_srgb: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            iso: None,
+            camera: "test".into(),
+        };
+        let truth = Mosaic { data: clean, ..m.clone() };
+        (m, truth)
+    }
+
+    #[test]
+    fn a_known_noise_level_is_found_through_texture() {
+        for cfa in [Cfa::Bayer([0, 1, 1, 2]), XTRANS] {
+            let truth = NoiseModel { gain: [1e-3; 3], read: [4e-6; 3], ..NoiseModel::none() };
+            let (m, _) = scene(cfa, 960, 720, &truth, 7);
+            let got = NoiseModel::measure(&m);
+            for x in [0.01, 0.1, 0.3] {
+                let r = got.variance(1, x) / truth.variance(1, x);
+                assert!((0.85..1.15).contains(&r), "{cfa:?} at {x}: {r} ({got:?})");
+            }
+            assert!(got.smoothed < 0.1, "{got:?}");
+            assert!(got.row < 5e-4 && got.col < 5e-4, "{got:?}");
+        }
+    }
+
+    #[test]
+    fn odd_frames_do_not_panic() {
+        let (mut m, _) = scene(XTRANS, 17, 19, &NoiseModel::none(), 1);
+        NoiseModel::measure(&m);
+        m.data.fill(f32::NAN);
+        NoiseModel::measure(&m);
+        m.data.fill(1.0);
+        assert_eq!(NoiseModel::measure(&m), NoiseModel::none());
+    }
+}

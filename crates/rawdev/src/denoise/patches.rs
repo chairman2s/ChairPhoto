@@ -1,0 +1,262 @@
+//! The denoiser that needs no training: groups of look-alike mosaic patches (non-local Bayes,
+//! after Lebrun, Buades & Morel, "A Nonlocal Bayesian Image Denoising Algorithm", SIAM J.
+//! Imaging Sciences 2013).
+//!
+//! A patch is taken straight from the mosaic and compared only with patches that sit on the
+//! same filter colours, so nothing is interpolated and Bayer and X-Trans need no separate code.
+//! Within a group the covariance tells signal (shared) from noise (known: variance 1).
+
+use rayon::prelude::*;
+
+/// Lattice steps of the colour pattern, and the picture's size.
+pub(crate) struct Grid {
+    pub width: usize,
+    pub height: usize,
+    pub steps: [(isize, isize); 2],
+}
+
+/// Two passes over a stabilised mosaic (noise standard deviation 1).
+pub(crate) fn denoise(noisy: &[f32], g: &Grid) -> Vec<f32> {
+    let first = pass::<4, 16>(noisy, None, g, 48, 11, 3);
+    pass::<6, 36>(noisy, Some(&first), g, 72, 13, 4)
+}
+
+/// `P`×`P` patches (`D` = P²), `keep` of them per group within `reach` pixels, one group every
+/// `stride` pixels.
+fn pass<const P: usize, const D: usize>(
+    noisy: &[f32],
+    pilot: Option<&[f32]>,
+    g: &Grid,
+    keep: usize,
+    reach: isize,
+    stride: usize,
+) -> Vec<f32> {
+    let (w, h) = (g.width, g.height);
+    if w < P || h < P {
+        return noisy.to_vec();
+    }
+    let [u, v] = g.steps;
+    let mut near: Vec<(isize, isize)> = (-reach..=reach)
+        .flat_map(|i| (-reach..=reach).map(move |j| (i * u.0 + j * v.0, i * u.1 + j * v.1)))
+        .filter(|(x, y)| x.abs() <= reach && y.abs() <= reach)
+        .collect();
+    near.sort_by_key(|(x, y)| (x * x + y * y, *y, *x));
+    let refs = |n: usize| -> Vec<usize> {
+        let mut r: Vec<usize> = (0..=n - P).step_by(stride).collect();
+        if r.last() != Some(&(n - P)) {
+            r.push(n - P);
+        }
+        r
+    };
+    let (xs, ys) = (refs(w), refs(h));
+    let mut sum = vec![0f32; w * h];
+    let mut weight = vec![0f32; w * h];
+    let guide = pilot.unwrap_or(noisy);
+    let bands: Vec<&[usize]> = ys.chunks(8).collect();
+    // A few bands at a time, added in order: the same bytes for any number of threads.
+    for some in bands.chunks(16) {
+        let done: Vec<(usize, Vec<f32>, Vec<f32>)> = some
+            .par_iter()
+            .map(|rows| {
+                let y0 = rows[0].saturating_sub(reach as usize);
+                let y1 = (rows[rows.len() - 1] + reach as usize + P).min(h);
+                let mut s = vec![0f32; (y1 - y0) * w];
+                let mut n = vec![0f32; (y1 - y0) * w];
+                let mut found: Vec<(f32, u32)> = Vec::with_capacity(near.len());
+                let mut group: Vec<[f32; D]> = Vec::with_capacity(keep);
+                let mut like: Vec<[f32; D]> = Vec::with_capacity(keep);
+                for &y in rows.iter() {
+                    for &x in &xs {
+                        let here = take::<P, D>(guide, w, x, y);
+                        found.clear();
+                        for &(dx, dy) in &near {
+                            let (px, py) = (x as isize + dx, y as isize + dy);
+                            if px < 0 || py < 0 || px as usize + P > w || py as usize + P > h {
+                                continue;
+                            }
+                            let at = py as usize * w + px as usize;
+                            let mut d = 0f32;
+                            for r in 0..P {
+                                let row = &guide[at + r * w..at + r * w + P];
+                                for c in 0..P {
+                                    let e = row[c] - here[r * P + c];
+                                    d += e * e;
+                                }
+                            }
+                            found.push((d, at as u32));
+                        }
+                        let k = keep.min(found.len());
+                        if k < found.len() {
+                            found.select_nth_unstable_by(k - 1, |a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+                        }
+                        found.truncate(k);
+                        found.sort_unstable_by_key(|f| f.1);
+                        group.clear();
+                        like.clear();
+                        for f in &found {
+                            let (px, py) = (f.1 as usize % w, f.1 as usize / w);
+                            group.push(take::<P, D>(noisy, w, px, py));
+                            if pilot.is_some() {
+                                like.push(take::<P, D>(guide, w, px, py));
+                            }
+                        }
+                        let trust = shrink(&mut group, pilot.is_some().then_some(&like[..]));
+                        for (f, p) in found.iter().zip(&group) {
+                            let at = f.1 as usize - y0 * w;
+                            for r in 0..P {
+                                for c in 0..P {
+                                    s[at + r * w + c] += trust * p[r * P + c];
+                                    n[at + r * w + c] += trust;
+                                }
+                            }
+                        }
+                    }
+                }
+                (y0, s, n)
+            })
+            .collect();
+        for (y0, s, n) in done {
+            sum[y0 * w..].iter_mut().zip(&s).for_each(|(o, v)| *o += v);
+            weight[y0 * w..].iter_mut().zip(&n).for_each(|(o, v)| *o += v);
+        }
+    }
+    sum.iter().zip(&weight).zip(noisy).map(|((s, n), v)| if *n > 0.0 { s / n } else { *v }).collect()
+}
+
+#[inline]
+fn take<const P: usize, const D: usize>(d: &[f32], w: usize, x: usize, y: usize) -> [f32; D] {
+    let mut p = [0f32; D];
+    for r in 0..P {
+        p[r * P..r * P + P].copy_from_slice(&d[(y + r) * w + x..(y + r) * w + x + P]);
+    }
+    p
+}
+
+/// Replace each patch by its most likely clean value given the group; returns how much the
+/// result is worth against overlapping groups (one over the noise left in it).
+fn shrink<const D: usize>(group: &mut [[f32; D]], pilot: Option<&[[f32; D]]>) -> f32 {
+    let n = group.len() as f32;
+    let mean = |set: &[[f32; D]]| {
+        let mut m = [0f32; D];
+        for p in set {
+            (0..D).for_each(|i| m[i] += p[i]);
+        }
+        m.map(|v| v / n)
+    };
+    let centre = mean(group);
+    let model = pilot.unwrap_or(group);
+    let model_centre = if pilot.is_some() { mean(model) } else { centre };
+    let mut cov = [[0f32; D]; D];
+    for p in model {
+        let mut d = *p;
+        (0..D).for_each(|i| d[i] -= model_centre[i]);
+        for i in 0..D {
+            let k = d[i];
+            for j in 0..D {
+                cov[i][j] += k * d[j];
+            }
+        }
+    }
+    cov.iter_mut().flatten().for_each(|v| *v /= n);
+    let filter = if pilot.is_some() { wiener(&mut cov) } else { clip(&mut cov, n) };
+    let left: f32 = (0..D).map(|i| filter[i][i]).sum::<f32>() + D as f32 / n;
+    for p in group.iter_mut() {
+        let mut d = *p;
+        (0..D).for_each(|i| d[i] -= centre[i]);
+        let mut out = centre;
+        for j in 0..D {
+            let k = d[j];
+            for i in 0..D {
+                out[i] += filter[j][i] * k;
+            }
+        }
+        *p = out;
+    }
+    1.0 / left.max(0.05)
+}
+
+/// `C(C+1)⁻¹` for the covariance of an already clean group.
+fn wiener<const D: usize>(c: &mut [[f32; D]; D]) -> [[f32; D]; D] {
+    // = 1 - (C+1)⁻¹, by Gauss–Jordan; C+1 is positive with a unit floor, so no pivoting.
+    let mut inv = [[0f32; D]; D];
+    for i in 0..D {
+        c[i][i] += 1.0;
+        inv[i][i] = 1.0;
+    }
+    for i in 0..D {
+        let k = 1.0 / c[i][i].max(1e-6);
+        c[i].iter_mut().for_each(|v| *v *= k);
+        inv[i].iter_mut().for_each(|v| *v *= k);
+        let (row, irow) = (c[i], inv[i]);
+        for r in 0..D {
+            if r != i {
+                let f = c[r][i];
+                (0..D).for_each(|j| c[r][j] -= f * row[j]);
+                (0..D).for_each(|j| inv[r][j] -= f * irow[j]);
+            }
+        }
+    }
+    for (i, row) in inv.iter_mut().enumerate() {
+        row.iter_mut().for_each(|v| *v = -*v);
+        row[i] += 1.0;
+    }
+    inv
+}
+
+/// The same filter from a noisy group: directions whose variance noise alone could explain are
+/// dropped, the others keep their excess over 1.
+fn clip<const D: usize>(c: &mut [[f32; D]; D], n: f32) -> [[f32; D]; D] {
+    let mut v = [[0f32; D]; D];
+    (0..D).for_each(|i| v[i][i] = 1.0);
+    // Cyclic Jacobi: rows of `v` end up as the directions.
+    for _ in 0..6 {
+        let off: f32 = (0..D).map(|i| (0..i).map(|j| c[i][j] * c[i][j]).sum::<f32>()).sum();
+        let diag: f32 = (0..D).map(|i| c[i][i] * c[i][i]).sum();
+        if off <= 1e-6 * diag {
+            break;
+        }
+        for p in 0..D {
+            for q in p + 1..D {
+                if c[p][q].abs() < 1e-12 {
+                    continue;
+                }
+                let t = (c[q][q] - c[p][p]) / (2.0 * c[p][q]);
+                let t = if t >= 0.0 { 1.0 / (t + (1.0 + t * t).sqrt()) } else { -1.0 / (-t + (1.0 + t * t).sqrt()) };
+                let k = 1.0 / (1.0 + t * t).sqrt();
+                let s = t * k;
+                let (a, b) = (c[p], c[q]);
+                for j in 0..D {
+                    c[p][j] = k * a[j] - s * b[j];
+                    c[q][j] = s * a[j] + k * b[j];
+                }
+                for row in c.iter_mut() {
+                    let (a, b) = (row[p], row[q]);
+                    row[p] = k * a - s * b;
+                    row[q] = s * a + k * b;
+                }
+                let (a, b) = (v[p], v[q]);
+                for j in 0..D {
+                    v[p][j] = k * a[j] - s * b[j];
+                    v[q][j] = s * a[j] + k * b[j];
+                }
+            }
+        }
+    }
+    // The largest variance that pure noise shows in a group of n (Marchenko–Pastur edge).
+    let edge = (1.0 + (D as f32 / n).sqrt()).powi(2);
+    let mut out = [[0f32; D]; D];
+    for (e, dir) in v.iter().enumerate() {
+        let l = c[e][e];
+        if !(l > edge) {
+            continue;
+        }
+        let gain = 1.0 - 1.0 / l;
+        for i in 0..D {
+            let k = gain * dir[i];
+            for j in 0..D {
+                out[i][j] += k * dir[j];
+            }
+        }
+    }
+    out
+}

@@ -6,7 +6,9 @@
 //! in [`types`].
 
 pub mod demosaic;
+pub mod denoise;
 pub mod dump;
+pub mod noise;
 pub mod types;
 
 pub use types::{Cfa, Linear, Mosaic};

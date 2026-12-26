@@ -5,7 +5,11 @@
 //! What comes out never differs from what went in by more than noise can explain, so a clean
 //! photo passes through almost untouched and nothing is painted in that the sensor did not see.
 
+mod layers;
+pub mod network;
 mod patches;
+pub mod small;
+pub mod utnet;
 mod vst;
 
 use crate::noise::{lattice, NoiseModel};
@@ -35,16 +39,28 @@ const MOST: f32 = 5.0;
 /// Half the side of the areas over which an estimate is held to the sensor's brightness.
 const WIDE: usize = 32;
 
+/// Where the first estimate of the clean mosaic comes from.
+#[derive(Clone, Copy, Default)]
+pub enum Guess<'a> {
+    /// Look-alike patches of the frame itself; needs nothing else.
+    #[default]
+    Patches,
+    /// The engine's own network, if it was trained for this sensor pattern, else patches.
+    Small(&'a small::Small),
+    /// A clean mosaic from elsewhere, in `Mosaic::data` units ([`network::estimate`]).
+    Given(&'a [f32]),
+}
+
 /// Remove noise from `m`. `strength` 0 = nothing, 1 = the measured amount; above 1 treats the
 /// noise as that much stronger.
 pub fn run(m: &Mosaic, noise: &Noise, strength: f32) -> Mosaic {
-    run_with(m, noise, strength, None)
+    run_with(m, noise, strength, Guess::Patches)
 }
 
-/// [`run`] with a first estimate of the clean mosaic from elsewhere (a neural network). Its
-/// brightness and colour are held to the sensor's, real detail it smoothed away is found in the
-/// difference and put back, and the result is still bound by the noise.
-pub fn run_with(m: &Mosaic, noise: &Noise, strength: f32, estimate: Option<&[f32]>) -> Mosaic {
+/// [`run`] from a network's first estimate. Its brightness and colour are held to the sensor's,
+/// real detail it smoothed away is found in the difference and put back, and the result is
+/// still bound by the noise.
+pub fn run_with(m: &Mosaic, noise: &Noise, strength: f32, guess: Guess) -> Mosaic {
     if m.check().is_err() || !(strength > 0.0) || noise.map.is_some_and(|v| v.len() != m.data.len()) {
         return m.clone();
     }
@@ -67,16 +83,31 @@ pub fn run_with(m: &Mosaic, noise: &Noise, strength: f32, estimate: Option<&[f32
     if let Some(u) = &unit {
         stable.par_iter_mut().zip(u).for_each(|(v, u)| *v /= u);
     }
-    let estimate: Option<Vec<f32>> = estimate.filter(|e| e.len() == m.data.len()).map(|e| {
-        let e = level(m, e);
-        let put = |(i, v): (usize, &f32)| {
-            let u = curves[m.cfa.at(i % w, i / w)].to(*v) / unit.as_ref().map_or(1.0, |u| u[i]);
-            if u.is_finite() { u } else { stable[i] }
-        };
-        e.par_iter().enumerate().map(put).collect()
-    });
     let grid = patches::Grid { width: w, height: m.height, steps: lattice(&m.cfa), shared: 1.0 + 2.0 * (noise.model.smoothed - 0.05).clamp(0.0, 0.5) };
-    let clean = match &estimate {
+    let first = match guess {
+        Guess::Given(e) if e.len() == m.data.len() => {
+            let e = level(m, e);
+            let put = |(i, v): (usize, &f32)| {
+                let u = curves[m.cfa.at(i % w, i / w)].to(*v) / unit.as_ref().map_or(1.0, |u| u[i]);
+                if u.is_finite() {
+                    u
+                } else {
+                    stable[i]
+                }
+            };
+            Some(e.par_iter().enumerate().map(put).collect::<Vec<f32>>())
+        }
+        Guess::Small(net) => net.clean(&small::Input {
+            width: w,
+            height: m.height,
+            cfa: m.cfa,
+            stable: &stable,
+            range: curves[1].to(1.0),
+            unit: unit.as_deref(),
+        }),
+        _ => None,
+    };
+    let clean = match &first {
         Some(e) => patches::recover(&stable, e, &grid),
         None => patches::denoise(&stable, &grid),
     };
@@ -92,7 +123,7 @@ pub fn run_with(m: &Mosaic, noise: &Noise, strength: f32, estimate: Option<&[f32
             // neighbours are; a value none of them saw may not be made up.
             if moved.abs() > FREE {
                 let (lo, hi) = grid.around(&stable, x, y);
-                if !(lo..=hi).contains(&clean[i]) {
+                if clean[i] < lo - 2.0 || clean[i] > hi + 2.0 {
                     moved = limit(moved);
                 }
             }
@@ -247,7 +278,7 @@ mod tests {
                 let flat = 0.01 + 0.6 * (x as f32 / 192.0).powi(2);
                 *v = if y > 96 { flat * [0.6, 1.0, 0.7][cfa.at(x, y)] } else { *v } * [1.1, 1.0, 0.9][cfa.at(x, y)];
             }
-            let out = run_with(&noisy, &Noise::frame(k), 1.0, Some(&e.data));
+            let out = run_with(&noisy, &Noise::frame(k), 1.0, Guess::Given(&e.data));
             let (net, plain, ours) = (error(&e, &clean), error(&noisy, &clean), error(&out, &clean));
             // Even after a network that erased every texture, close to as good as not denoising.
             assert!(ours < 0.3 * net && ours < 1.2 * plain, "{cfa:?}: network {net}, noisy {plain}, ours {ours}");

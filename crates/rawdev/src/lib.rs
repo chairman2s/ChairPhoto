@@ -5,6 +5,7 @@
 //! denoise and demosaic → colour. Each stage lives in its own module and works on the types
 //! in [`types`].
 
+pub mod burst;
 pub mod demosaic;
 pub mod denoise;
 pub mod dump;

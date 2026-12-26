@@ -1,0 +1,181 @@
+use super::*;
+
+const XTRANS: Cfa = Cfa::XTrans([
+    [1, 1, 0, 1, 1, 2],
+    [1, 1, 2, 1, 1, 0],
+    [2, 0, 1, 0, 2, 1],
+    [1, 1, 2, 1, 1, 0],
+    [1, 1, 0, 1, 1, 2],
+    [0, 2, 1, 2, 0, 1],
+]);
+const BAYER: Cfa = Cfa::Bayer([0, 1, 1, 2]);
+const W: usize = 240;
+const H: usize = 192;
+const NOISE: f32 = 0.0004;
+
+/// A smooth scene with structure at several scales, in linear light.
+fn scene(x: f32, y: f32, c: usize) -> f32 {
+    let v = (x * 0.11).sin() * (y * 0.09).cos() + 0.6 * (x * 0.31 + y * 0.23).sin() + 0.5 * ((x - y) * 0.05).sin();
+    (0.2 + 0.05 * v) * [0.7, 1.0, 0.6][c]
+}
+
+struct Rng(u64);
+
+impl Rng {
+    fn normal(&mut self) -> f32 {
+        let mut next = || {
+            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((self.0 >> 33) as f64 + 1.0) / (1u64 << 31) as f64
+        };
+        let (a, b) = (next(), next());
+        ((-2.0 * (a / 1.0001).min(1.0).ln()).sqrt() * (std::f64::consts::TAU * b).cos()) as f32
+    }
+}
+
+fn frame(cfa: Cfa, seed: u64, shift: [f32; 2], light: impl Fn(f32, f32, usize) -> f32) -> Mosaic {
+    let mut r = Rng(seed * 7919 + 13);
+    let data = (0..W * H)
+        .map(|p| {
+            let (x, y) = (p % W, p / W);
+            let v = light(x as f32 - shift[0], y as f32 - shift[1], cfa.at(x, y));
+            v + (NOISE * v + 1e-6).sqrt() * r.normal()
+        })
+        .collect();
+    Mosaic {
+        width: W,
+        height: H,
+        data,
+        cfa,
+        wb: [2.0, 1.0, 1.5],
+        cam_to_srgb: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+        iso: Some(800.0),
+        camera: "Test".into(),
+    }
+}
+
+const SHIFTS: [[f32; 2]; 6] = [[0.0, 0.0], [1.3, -0.7], [-2.6, 1.9], [4.4, 3.2], [-0.5, -5.1], [7.0, 0.4]];
+
+fn burst(cfa: Cfa) -> Vec<Mosaic> {
+    SHIFTS.iter().enumerate().map(|(i, s)| frame(cfa, i as u64, *s, scene)).collect()
+}
+
+/// Mean squared error against the true scene, away from the edges.
+fn error(m: &Mosaic) -> f32 {
+    let mut s = (0.0, 0.0);
+    for y in 16..H - 16 {
+        for x in 16..W - 16 {
+            s.0 += (m.data[y * W + x] - scene(x as f32, y as f32, m.cfa.at(x, y))).powi(2);
+            s.1 += 1.0;
+        }
+    }
+    s.0 / s.1
+}
+
+#[test]
+fn six_shaken_frames_come_close_to_a_sixth_of_the_noise() {
+    for cfa in [BAYER, XTRANS] {
+        let frames = burst(cfa);
+        let (m, rgb) = merge_rgb(&frames, Some(0)).unwrap();
+        let (one, all) = (error(&frames[0]), error(&m.mosaic));
+        assert!(all < one / 4.5, "{cfa:?}: {one} -> {all}, {:?}", m.report);
+        let said = m.variance.iter().sum::<f32>() / m.variance.len() as f32;
+        assert!((0.6..1.4).contains(&(said / all)), "variance says {said}, truth {all}");
+        let mut e = 0.0;
+        for y in 16..H - 16 {
+            for x in 16..W - 16 {
+                for c in 0..3 {
+                    e += (rgb.rgb[(y * W + x) * 3 + c] / frames[0].wb[c] - scene(x as f32, y as f32, c)).powi(2);
+                }
+            }
+        }
+        let e = e / ((W - 32) * (H - 32) * 3) as f32;
+        assert!(e < one / 4.0, "{cfa:?}: full colour {e}, one frame {one}");
+    }
+}
+
+#[test]
+fn what_moved_stays_as_the_reference_saw_it() {
+    // A bright square in the other frames where the reference has none.
+    for cfa in [BAYER, XTRANS] {
+        let mut frames = burst(cfa);
+        for (i, f) in frames.iter_mut().enumerate().skip(1) {
+            let at = [90.0 + 6.0 * i as f32, 80.0];
+            *f = frame(cfa, i as u64, SHIFTS[i], |x, y, c| {
+                let square = (x - at[0]).abs() < 12.0 && (y - at[1]).abs() < 12.0;
+                scene(x, y, c) + if square { 0.1 } else { 0.0 }
+            });
+        }
+        let m = merge(&frames, Some(0)).unwrap();
+        let (mut e, mut n) = (0.0, 0.0);
+        for y in 66..94 {
+            for x in 80..140 {
+                e += m.mosaic.data[y * W + x] - scene(x as f32, y as f32, cfa.at(x, y));
+                n += 1.0;
+            }
+        }
+        assert!((e / n).abs() < 0.002, "{cfa:?}: ghost of {}", e / n);
+        assert!(error(&m.mosaic) < error(&frames[0]));
+    }
+}
+
+#[test]
+fn a_brighter_frame_is_scaled_to_the_reference() {
+    let mut frames = burst(BAYER);
+    frames[2] = frame(BAYER, 2, SHIFTS[2], |x, y, c| 1.4 * scene(x, y, c));
+    let m = merge(&frames, Some(0)).unwrap();
+    assert!(matches!(m.report.frames[2], Used::Merged(s) if s > 0.8), "{:?}", m.report);
+    assert!(error(&m.mosaic) < error(&frames[0]) / 4.5);
+}
+
+#[test]
+fn frames_that_do_not_belong_are_left_out() {
+    let mut frames = burst(BAYER);
+    frames[1] = frame(BAYER, 1, SHIFTS[1], |x, y, c| 0.2 * scene(x, y, c));
+    frames[2] = frame(BAYER, 2, [0.0; 2], |x, y, c| scene(y * 1.7 + 40.0, 300.0 - x * 0.6, c) * if x > y { 1.5 } else { 0.6 });
+    // Motion blur of nine pixels.
+    frames[3] = frame(BAYER, 3, [0.0; 2], |x, y, c| (-4..5).map(|d| scene(x + d as f32, y, c)).sum::<f32>() / 9.0);
+    frames[4].camera = "Another".into();
+    let m = merge(&frames, None).unwrap();
+    let r = &m.report;
+    assert!([0, 5].contains(&r.reference), "{r:?}");
+    for i in [1, 4] {
+        assert!(matches!(r.frames[i], Used::Rejected(_)), "{i}: {r:?}");
+    }
+    for i in [2, 3] {
+        assert!(!matches!(r.frames[i], Used::Merged(s) if s > 0.3), "{i}: {r:?}");
+    }
+}
+
+#[test]
+fn one_frame_comes_back_untouched() {
+    let f = frame(BAYER, 1, [0.0; 2], scene);
+    let m = merge(std::slice::from_ref(&f), None).unwrap();
+    assert_eq!(m.mosaic.data, f.data);
+    assert!(merge(&[], None).is_err());
+    assert!(merge(&[f], Some(3)).is_err());
+}
+
+#[test]
+fn any_thread_count_gives_the_same_bytes() {
+    let frames = burst(XTRANS);
+    let run = |n: usize| {
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(n).build().unwrap();
+        pool.install(|| merge_rgb(&frames, None).unwrap())
+    };
+    let (a, b) = (run(1), run(3));
+    assert_eq!(a.0.mosaic.data, b.0.mosaic.data);
+    assert_eq!(a.0.variance, b.0.variance);
+    assert_eq!((a.1.rgb, a.1.support), (b.1.rgb, b.1.support));
+    assert_eq!(a.0.report.effective_frames, b.0.report.effective_frames);
+}
+
+#[test]
+fn odd_frames_do_not_panic() {
+    let flat = |v: f32, w: usize, h: usize| Mosaic { width: w, height: h, data: vec![v; w * h], ..frame(BAYER, 1, [0.0; 2], scene) };
+    for (w, h) in [(16, 16), (17, 23), (300, 16), (131, 64)] {
+        for v in [0.0, -0.01, 1.0, f32::NAN] {
+            let m = merge(&[flat(v, w, h), flat(0.2, w, h), flat(v, w, h)], None).unwrap();
+            assert_eq!(m.mosaic.data.len(), w * h);
+        }
+    }
+}

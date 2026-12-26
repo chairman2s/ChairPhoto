@@ -44,34 +44,130 @@ pub fn weigh(rf: &Mosaic, noise: &NoiseModel, data: &mut [f32], variance: &mut [
             }
         }
     });
+    // A small window for what is small, a wide one for what is faint. Neither may take the scatter
+    // of noise itself for an error: the reference's worst noise would come back in just those
+    // places, and the denoiser would take it for detail.
     let near = blur(&sums, w, h, &gaussian(t.window));
+    let wide = blur(&sums, w, h, &gaussian(t.wide));
     // How far the noise model is off, from the places that differ least: flat ones, well aligned.
     let mut calm: Vec<f32> = near.iter().step_by(37).filter(|v| v[1] > 0.05).map(|v| v[0] / v[1]).collect();
     calm.sort_by(f32::total_cmp);
     let off = calm.get(calm.len() * 3 / 10).map_or(1.0, |v| v.clamp(0.6, 1.6));
     let mut share = vec![0f32; w * h];
-    share.par_iter_mut().zip(&near).for_each(|(o, v)| {
-        let [e, expected, taken] = *v;
-        let wrong = (e / off - t.doubt * expected).max(0.0);
+    share.par_iter_mut().zip(near.par_iter().zip(&wide)).for_each(|(o, (near, wide))| {
+        let [_, expected, taken] = *near;
+        let beyond = |v: &[f32; 3], doubt: f32| v[0] / off - doubt * v[1];
+        let wrong = beyond(near, t.doubt).max(beyond(wide, t.faint)).max(0.0);
         let s = (taken / (expected + t.harm * wrong).max(1e-6)).min(1.0);
         // The last of it goes too: a trace of a car is still a trace.
         *o = ((s - t.least) / (1.0 - t.least)).max(0.0);
     });
+    let drift = Drift::new(rf, noise, data, own, variance, &share, t.drift);
     let mean = share.chunks(w).map(|r| r.iter().map(|v| *v as f64).sum::<f64>()).sum::<f64>() / (w * h).max(1) as f64;
     let rows = data.par_chunks_mut(rf.width).zip(variance.par_chunks_mut(rf.width));
     rows.enumerate().for_each(|(y, (data, variance))| {
         for (x, (d, v)) in data.iter_mut().zip(variance).enumerate() {
             let s = share[(y / 2).min(h - 1) * w + (x / 2).min(w - 1)];
-            if s >= 1.0 {
-                continue;
-            }
-            let p = y * rf.width + x;
-            let one = noise.variance(rf.cfa.at(x, y), *d);
-            let e = *d - rf.data[p];
+            let (c, p) = (rf.cfa.at(x, y), y * rf.width + x);
+            let one = noise.variance(c, *d);
+            let e = *d - rf.data[p] - drift.at(x, y, c) * one.sqrt();
             *d = rf.data[p] + s * e;
             // Both parts hold the reference's own noise, `own` of it in common.
             *v = s * s * *v + (1.0 - s) * (1.0 - s) * one + 2.0 * s * (1.0 - s) * own[p] * one;
         }
     });
     Trust { share, mean: mean as f32 }
+}
+
+/// Where the frames differ from the reference over a wide area by less than anyone sees in a
+/// single place: light that changed, dirt on a window that moved. A denoiser takes the noise away
+/// and leaves this. Its size is known well from so many photosites, and the reference decides.
+struct Drift {
+    w: usize,
+    h: usize,
+    /// Per cell and colour, in units of the reference's noise.
+    d: Vec<[f32; 3]>,
+}
+
+const CELL: usize = 8;
+
+impl Drift {
+    fn new(rf: &Mosaic, noise: &NoiseModel, data: &[f32], own: &[f32], variance: &[f32], share: &[f32], sure: f32) -> Drift {
+        let (w, h) = ((rf.width / CELL).max(1), (rf.height / CELL).max(1));
+        // Per colour: the difference, its variance from noise alone, the weights.
+        let mut sums = vec![[0f32; 9]; w * h];
+        sums.par_chunks_mut(w).enumerate().for_each(|(cy, row)| {
+            for y in cy * CELL..((cy + 1) * CELL).min(rf.height) {
+                for x in 0..(w * CELL).min(rf.width) {
+                    let p = y * rf.width + x;
+                    let c = rf.cfa.at(x, y);
+                    let s = share[(y / 2).min(rf.height / 2 - 1) * (rf.width / 2) + (x / 2).min(rf.width / 2 - 1)];
+                    let one = noise.variance(c, data[p]).max(1e-14);
+                    let e = (data[p] - rf.data[p]) / one.sqrt();
+                    if e.is_finite() && rf.data[p] < 0.98 {
+                        let o = &mut row[x / CELL];
+                        o[c] += s * e.clamp(-5.0, 5.0);
+                        o[3 + c] += s * s * (1.0 - 2.0 * own[p] + variance[p] / one);
+                        o[6 + c] += s;
+                    }
+                }
+            }
+        });
+        // The noise a cell's mean really has, over what the model says: from cells against the
+        // two beside them, which no slow drift tells apart. A camera that smooths its RAW leaves
+        // several times as much as single photosites suggest.
+        let mut apart: Vec<f32> = Vec::new();
+        for row in sums.chunks(w) {
+            for cells in row.windows(3) {
+                for c in 0..3 {
+                    if cells.iter().all(|v| v[6 + c] > 1.0) {
+                        let mean = |i: usize| cells[i][c] / cells[i][6 + c];
+                        let noise = |i: usize| cells[i][3 + c] / cells[i][6 + c].powi(2);
+                        let expected = noise(1) + 0.25 * (noise(0) + noise(2));
+                        apart.push((mean(1) - 0.5 * (mean(0) + mean(2))).powi(2) / expected.max(1e-12));
+                    }
+                }
+            }
+        }
+        apart.par_sort_by(f32::total_cmp);
+        // 0.455: the median of a squared normal value.
+        let more = apart.get(apart.len() / 2).map_or(1.0, |v| (v / 0.455).clamp(0.5, 30.0));
+        let k = gaussian(1.5);
+        // The mean's variance takes the squares of the weights: a wide mean's fall by 4πσ².
+        let squares: f32 = more * k.iter().map(|v| v * v).sum::<f32>().powi(2);
+        let found: Vec<[(f32, f32); 3]> = blur(&sums, w, h, &k)
+            .into_par_iter()
+            .map(|v| std::array::from_fn(|c| if v[6 + c] > 1.0 { (v[c] / v[6 + c], v[3 + c] * squares / v[6 + c].powi(2)) } else { (0.0, 0.0) }))
+            .collect();
+        // How much drift there is in this frame at all says how far to believe a small one. The
+        // reference's own noise is not even over wide areas either, and looks the same: a little
+        // is no drift, or the merge would lose what it gains in the dark.
+        let usual: [f32; 3] = std::array::from_fn(|c| {
+            let sum: f64 = found.iter().map(|v| (v[c].0.powi(2) - v[c].1) as f64).sum();
+            (sum / found.len().max(1) as f64).max(0.0) as f32
+        });
+        let d = found
+            .par_iter()
+            .map(|v| {
+                std::array::from_fn(|c| {
+                    let (mean, by_noise) = v[c];
+                    let here = 1.0 - sure * by_noise / (mean * mean).max(1e-12);
+                    if sure < 0.0 { 0.0 } else { mean * here.max(1.0 - by_noise / (usual[c] - 4.0 * by_noise).max(1e-12)).max(0.0) }
+                })
+            })
+            .collect();
+        Drift { w, h, d }
+    }
+
+    #[inline]
+    fn at(&self, x: usize, y: usize, c: usize) -> f32 {
+        let place = |v: usize, n: usize| {
+            let f = ((v as f32 + 0.5) / CELL as f32 - 0.5).clamp(0.0, (n - 1) as f32);
+            let i = (f as usize).min(n.saturating_sub(2));
+            (i, (i + 1).min(n - 1), f - i as f32)
+        };
+        let ((i, i1, u), (j, j1, v)) = (place(x, self.w), place(y, self.h));
+        let at = |i: usize, j: usize| self.d[j * self.w + i][c];
+        (at(i, j) * (1.0 - u) + at(i1, j) * u) * (1.0 - v) + (at(i, j1) * (1.0 - u) + at(i1, j1) * u) * v
+    }
 }

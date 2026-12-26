@@ -208,6 +208,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let med = |v: Vec<f64>| { let mut v = v; v.sort_by(f64::total_cmp); v[v.len() / 2] - 1.0 };
         let (m, m0) = (med(ok.iter().map(|i| tiles[*i].e / tiles[*i].n).collect()), med(ok.iter().map(|i| single[*i]).collect()));
         let sure = |k: f64| ok.iter().filter(|i| { let t = &tiles[**i]; let d = t.d / t.n; d > k * ((t.dd / t.n - d * d) / t.n).sqrt() && d > 0.0 }).count();
+        let fine = ok.iter().filter(|i| tiles[**i].e / tiles[**i].n < 0.98 * single[**i]).count();
         let two = ok.iter().filter(|i| tiles[**i].e / tiles[**i].n > 1.02 * single[**i]).count();
         if n.starts_with("engine") {
             let mut b: Vec<(f64, usize)> = ok.iter().map(|&i| (tiles[i].e / tiles[i].n - single[i], i)).filter(|b| b.0 > 0.02).collect();
@@ -215,7 +216,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let s: String = b.iter().take(6).map(|(d, i)| format!("({},{}) {:.2}+{d:.2}  ", i % tw * TILE, i / tw * TILE, single[*i])).collect();
             println!("  worst tiles: {s}");
         }
-        println!("{n:>12} excess {z:.3} gain {:.2} dB | median tile {m:.3} gain {:.2} dB | flat excess {fz:.3} noise /{:.2} | tiles {} worse 4sigma {} >2% {}",
+        println!("{n:>12} excess {z:.3} gain {:.2} dB | median tile {m:.3} gain {:.2} dB | flat excess {fz:.3} noise /{:.2} | tiles {} worse 4sigma {} >2% {} (better {fine})",
             10.0 * (z0 / z.max(1e-4)).log10(), 10.0 * (m0 / m.max(1e-4)).log10(), (fz0 / fz.max(1e-4)).sqrt(), ok.len(), sure(4.0), two);
     }
     Ok(())

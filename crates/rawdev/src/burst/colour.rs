@@ -138,6 +138,7 @@ impl Step<'_> {
         // nothing of the other's. Unlike a comparison with the noise model this stays right
         // where the model is off, or the camera has smoothed its RAW.
         let mut out = vec![[[0f32; 3]; 3]; w * rows];
+        let mut wide = [0; 3].map(|_| vec![0f32; w * rows]);
         let mut alike = vec![0f32; w * rows];
         let mut power = vec![0f32; w * rows];
         let mut noise = vec![0f32; w * rows];
@@ -151,6 +152,7 @@ impl Step<'_> {
                 let n = 1.0 / (a[1] + b[1] + self.hold);
                 let d = (a[0] + b[0]) * n;
                 let one = self.noise.variance(c, guess + d).max(1e-14);
+                wide[c][i] = d;
                 *out = [guess + d, d, one * (a[2] + b[2]) * n * n];
                 if a[1] > 0.02 && b[1] > 0.02 {
                     // In units of the noise, so that the three colours count alike.
@@ -168,6 +170,8 @@ impl Step<'_> {
             }
         }
         let near = |v: &[f32]| average(v, w, rows, self.near);
+        // The reference decides how bright a place is; the frames only add what is finer.
+        let wide = wide.map(|v| near(&v));
         let (alike, power, noise) = (near(&alike), near(&power), near(&noise));
         let (toward, size) = (near(&toward), near(&size));
         let share = |((a, p), n): ((f32, f32), f32)| {
@@ -191,8 +195,9 @@ impl Step<'_> {
             let from = (first - top) * w;
             for (i, (((o, var), s), share)) in rgb.iter_mut().zip(variance).zip(&out[from..]).zip(&mean[from..]).enumerate() {
                 let [all, correction, noise] = s[c];
+                let wide = wide[c][from + i];
                 // The share of the correction that is picture and not noise.
-                *o = wb * (all + (share - 1.0) * correction);
+                *o = wb * (all - correction + share * (correction - wide));
                 // Without a correction, the noise of the guess: what the merge left, in a colour
                 // made from its neighbours about half of it.
                 let (x, y) = (i % w, first + i / w);

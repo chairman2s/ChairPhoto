@@ -75,9 +75,7 @@ pub fn develop_burst(
         model: noise::NoiseModel::measure(&frames[b.merged.report.reference]),
         map: Some(&b.merged.variance),
     });
-    // `Burst::full_colour` is left out: on hidden bursts it put noise back that the denoiser had
-    // removed, and lost to this in the dark every time.
-    let planes = finish(&mut merged, noise, options);
+    let planes = b.full_colour(&finish(&mut merged, noise, options))?.planes;
     Ok((planes.to_linear(&merged.cam_to_srgb), b.merged.report.clone()))
 }
 

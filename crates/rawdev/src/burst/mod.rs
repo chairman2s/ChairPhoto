@@ -336,8 +336,14 @@ pub struct Tuning {
     /// takes noise away afterwards, and no error), and the share below which nothing is taken.
     pub window: f32,
     pub doubt: f32,
+    /// The same two for a wide window, which sees fainter errors.
+    pub wide: f32,
+    pub faint: f32,
     pub harm: f32,
     pub least: f32,
+    /// Differences over a wide area are left out when this many times their variance from noise,
+    /// or as far as the frame shows such drift in general; never when this is negative.
+    pub drift: f32,
     /// How strongly detail across an edge narrows the kernel, and in every direction.
     pub across: f32,
     pub around: f32,
@@ -363,8 +369,11 @@ impl Tuning {
             "t1" => self.t1 = v,
             "window" => self.window = v,
             "doubt" => self.doubt = v,
+            "wide" => self.wide = v,
+            "faint" => self.faint = v,
             "harm" => self.harm = v,
             "least" => self.least = v,
+            "drift" => self.drift = v,
             "robust" => self.robust = v > 0.0,
             "across" => self.across = v,
             "around" => self.around = v,
@@ -376,7 +385,7 @@ impl Tuning {
 
 impl Default for Tuning {
     fn default() -> Self {
-        Tuning { site: 0.8, back: 0.7, hold: 0.3, from: 0.4, to: 0.8, sure: 3.0, shake: 0.5, anchor: 0.6, near: 4.0, slack: 0.2, t0: 4.0, t1: 8.0, window: 1.5, doubt: 1.3, harm: 3.0, least: 0.2, robust: true, across: 4.0, around: 0.4, fine: 2.0 }
+        Tuning { site: 0.8, back: 0.7, hold: 0.3, from: 0.4, to: 0.8, sure: 3.0, shake: 0.5, anchor: 0.6, near: 4.0, slack: 0.2, t0: 4.0, t1: 8.0, window: 1.5, doubt: 2.0, wide: 4.0, faint: 1.35, harm: 3.0, least: 0.2, drift: 10.0, robust: true, across: 4.0, around: 0.4, fine: 2.0 }
     }
 }
 

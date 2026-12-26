@@ -495,8 +495,8 @@ same pixels give the same picture
   *engine 2 (fallback)* with the reason in its tooltip, and what is saved is an engine-2
   record. A saved engine-3 version is drawn by engine 3 or not at all.
 - **The record** carries `"engine": 3` and `"raw"`, the settings that decided the pixels
-  (`develop_source::RawSettings`): `rev`, the engine's revision, and `denoise` when it is not
-  1. A working image renders only the record with its exact settings. A key this build does not
+  (`develop_source::RawSettings`): `rev`, the engine's revision, `denoise` when it is not
+  1, and `burst`, the frames a merged burst was made from. A working image renders only the record with its exact settings. A key this build does not
   know, or another revision, is an error with a reason. **Every push that changes the pixels
   engine 3 makes from an unchanged file bumps `chairphoto_rawdev::REVISION`** — the decode
   cache is keyed by it as well, so without a bump an old picture would pass for the new
@@ -513,7 +513,9 @@ same pixels give the same picture
   for the Original or an engine-1 version, what new edits use; for a preloaded neighbour, its
   Library face. Switching to a version of the other RAW engine (or stepping to it in history)
   prepares its image; until it is there the stage has no RAW, as when a photo opens
-  (`Darkroom::follow_engine`).
+  (`Darkroom::follow_engine`). A photo opens before its versions are read; if the shown version
+  then needs another picture, the develop under way is dropped, not waited for
+  (`develop_source::opens_alike`).
 - **Time.** A first develop can take a minute or more, nearly all of it in the denoiser. The
   Darkroom shows the camera's preview at once and its badge says it is preparing. Opening another
   photo stops the running develop between two blocks (`chairphoto_rawdev::develop_unless`), and a
@@ -523,9 +525,37 @@ same pixels give the same picture
   (`develop/offline.rs`), gives way to the Darkroom's photo, and does not hold up other pictures
   (`image_pool::while_waiting`). A thumbnail never starts a develop: the grid shows the camera's
   until the version was opened or exported on this computer.
-- **Reserved.** Burst merging and a neural stage each have their
-  place described in `develop/engine3.rs`. Each adds a field to `RawSettings`, so it is stamped
-  on the version and versions saved before it stay as they are.
+- **Reserved.** A neural stage has its place described in `develop/engine3.rs`. It adds a field
+  to `RawSettings`, so it is stamped on the version and versions saved before it stay as they are.
+
+#### Merging a burst
+
+*Merge burst* makes one picture with less noise out of 2 or more RAWs of one moment
+(`rawdev/burst/`). The result is a **new version of the reference photo**, the frame the engine
+finds best; no file is written beside the originals and none is changed. It is offered only while
+new edits use engine 3: for the selection (grid menu, bench, More menu) and for a group in
+*Stack bursts*.
+
+- **The job** (`app::burst_merge`) is a job family of its own: progress per frame read, *Cancel
+  merge*, and a second start is refused while one runs. It is bound to the catalog the photos were
+  picked in. Before the frames are read it checks the memory a merge of that size takes against
+  what is free (`develop::burst::room_for`) and refuses with both figures.
+- **What was used** is said in a sentence: "3 of 4 frames merged, without X (reason)". When no other
+  frame could be used, or the engine finds that merging gains nothing, nothing is saved, and the
+  sentence says that.
+- **The record** names every frame the picture depends on in `raw.burst`, reference first: the
+  photo's UUID, the file's SHA-256 and its name (for messages only). It is part of the settings, so
+  a merged image is never taken for the single photo's or for another merge's, and a new edit beside
+  it starts from the one photo. *Reset* keeps it: the frames are what the version is, not an
+  adjustment. Rejected frames are left out and may be deleted, except when
+  they had a say in the burst's black level (`Developed::needed`).
+- **Opening it again** reads the cache, else merges the same frames again, to the same bytes
+  (`a_burst_is_made_again_from_the_frames_it_needed`). A frame that cannot be found, or whose file
+  has changed, is an error that names it; the version is never drawn from fewer frames. So **deleting
+  a used frame ends the version once its picture leaves the cache**; export it first. The same goes
+  for a `.chairphoto` bundle that carries only the reference photo.
+- A merge is never started ahead of time for a neighbour, and its duration does not count for
+  `engine3::worth_ahead`.
 
 #### The camera's look
 

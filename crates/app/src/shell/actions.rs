@@ -70,6 +70,11 @@ actions!(
         /// More ⋯ → Propose stacks…, and the bench's Stack: the "Stack bursts" dialog over
         /// the selection, else the whole view (`library::stacks`).
         ProposeStacks,
+        /// More ⋯ → Merge burst, and the bench's: the selected RAWs of one moment as one new
+        /// version (`StorageState::merge_burst`).
+        MergeBurst,
+        /// The bench's Cancel while a burst is merged.
+        CancelMergeBurst,
         // Albums and export (#115, `crate::export`):
         /// The title bar's and the bench's Export: the Export dialog over the selection.
         ExportSelection,

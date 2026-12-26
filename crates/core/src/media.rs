@@ -397,7 +397,7 @@ fn render_edit(
     // camera preview. `hi_res` needs nothing more — these are always the full decode.
     #[cfg(feature = "raw")]
     if edit::renders_from_raw(&job.edit_json) {
-        let want = crate::develop::Want::for_record(&job.edit_json)?;
+        let want = crate::develop::Want::for_record(&job.edit_json)?.with_frames(|| crate::develop::burst::frames_as(state, job.catalog, &job.edit_json));
         let budget = crate::develop::session::cache_budget_bytes(state);
         // The resident or kept decode it may reuse is matched by the job's catalog as well as
         // the photo id (#259), so it is this catalog's photo whatever a switch left behind;

@@ -285,7 +285,7 @@ fn a_core_event_from_a_worker_thread_reaches_the_model(cx: &mut TestAppContext) 
         assert!(full.starts_with(line.trim_end_matches('…')), "{line}\nis not a prefix of\n{full}");
         assert_eq!(
             m.catalog,
-            Some(CatalogSummary { name: "bridge.chairphoto".into(), photo_count: 0 }),
+            Some(CatalogSummary { name: "bridge.chairphoto".into(), photo_count: 0, new_edit_engine: 2 }),
             "catalog:switched must refresh the catalog summary"
         );
     });

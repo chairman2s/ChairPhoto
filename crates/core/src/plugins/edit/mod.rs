@@ -1345,7 +1345,7 @@ mod tests {
         for i in (0..img.width * img.height).filter(|i| at(i % img.width, i / img.width)) {
             bits[i as usize / 8] |= 0x80 >> (i % 8);
         }
-        let settings = RawSettings { rev: chairphoto_rawdev::REVISION, denoise: 1.0 };
+        let settings = crate::develop::engine3::new_settings();
         img.made_by = MadeBy::Engine3 { settings, clipped: std::sync::Arc::new(ClipMap { bits }) };
         std::sync::Arc::new(img)
     }
@@ -1407,7 +1407,10 @@ mod tests {
         assert!(render(&three, &record(r#", "denoise": 0.5"#), 2).unwrap_err().contains("other RAW settings"));
         // Engine 3 has one frame, the camera's: a "frame" beside its settings changes nothing.
         assert_eq!(render(&three, &e3.replacen('{', r#"{"frame": 2, "#, 1), 2).unwrap(), render(&three, e3, 2).unwrap());
-        assert!(render(&three, &record(r#", "burst": []"#), 2).unwrap_err().contains("does not know"));
+        assert!(render(&three, &record(r#", "neural": 1"#), 2).unwrap_err().contains("does not know"));
+        // A merged burst's record is never drawn from the single frame's image.
+        let burst = r#", "burst": [{"uuid": "a", "sha256": "0", "name": "a"}, {"uuid": "b", "sha256": "1", "name": "b"}]"#;
+        assert!(render(&three, &record(burst), 2).unwrap_err().contains("other RAW settings"));
         assert!(render_proxy(RenderSource::PreviewJpeg(&proxy_jpeg(3)), e3, 48, RenderOpts::default()).is_err());
         assert_eq!(render(&three, &three.as_shot_record(), 2).unwrap(), render(&two, &two.as_shot_record(), 1).unwrap());
     }

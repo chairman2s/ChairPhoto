@@ -28,6 +28,7 @@
 //! the catalog too, so another catalog's photo with the same id is never taken for this
 //! one's, whatever a switch leaves behind.
 
+pub mod burst;
 pub mod cache;
 pub mod engine3;
 pub mod look;
@@ -39,7 +40,7 @@ mod camera_fit;
 pub use session::working_image_from;
 
 use crate::app::CatalogIdentity;
-use crate::develop_source::RawSettings;
+use crate::develop_source::{FrameAt, RawSettings};
 use crate::plugins::edit::{MadeBy, SourceToken, WorkingImage};
 use std::sync::{Arc, Mutex};
 
@@ -51,6 +52,9 @@ pub enum Want {
     /// A saved engine-3 record's: made with exactly these settings, or not at all — a saved
     /// version never falls back to another engine's picture.
     Engine3(RawSettings),
+    /// A saved merged burst's: engine 3's, from the frames its settings name.
+    /// [`Want::with_frames`] says where they are.
+    Burst(RawSettings, Vec<FrameAt>),
     /// Whatever a new edit should use: engine 3 where it can take the file when `engine3` is
     /// set, else engine 2.
     New { engine3: bool },
@@ -63,7 +67,13 @@ impl Want {
             3 => {
                 let settings = crate::plugins::edit::record_raw_settings(edit_json)?;
                 engine3::check(&settings)?;
-                Ok(Want::Engine3(settings))
+                match settings.burst.is_empty() {
+                    true => Ok(Want::Engine3(settings)),
+                    false => {
+                        let frames = settings.burst.iter().map(|f| FrameAt { frame: f.clone(), places: Vec::new() }).collect();
+                        Ok(Want::Burst(settings, frames))
+                    }
+                }
             }
             _ => Ok(Want::Engine2),
         }
@@ -80,10 +90,22 @@ impl Want {
         }
     }
 
-    /// The settings engine 3 would develop it with first, if it is asked at all.
-    fn engine3(&self) -> Option<RawSettings> {
+    /// The same, knowing where a merged burst's frames may be (`develop_source::burst_frames`):
+    /// `find` is asked only for one. Without it only the picture in the cache can be had.
+    pub fn with_frames(self, find: impl FnOnce() -> Vec<FrameAt>) -> Want {
         match self {
-            Want::Engine3(s) => Some(s.clone()),
+            Want::Burst(settings, nowhere) => {
+                let found = find();
+                Want::Burst(settings, if found.len() == nowhere.len() { found } else { nowhere })
+            }
+            other => other,
+        }
+    }
+
+    /// The settings engine 3 would develop it with first, if it is asked at all.
+    pub(crate) fn engine3(&self) -> Option<RawSettings> {
+        match self {
+            Want::Engine3(s) | Want::Burst(s, _) => Some(s.clone()),
             Want::New { engine3: true } => Some(engine3::new_settings()),
             Want::Engine2 | Want::New { engine3: false } => None,
         }
@@ -93,8 +115,8 @@ impl Want {
     pub fn fits(&self, image: &WorkingImage) -> bool {
         match (self, &image.made_by) {
             (Want::Engine2 | Want::New { engine3: false }, made) => matches!(made, MadeBy::Engine2 { .. }),
-            (Want::Engine3(want), MadeBy::Engine3 { settings, .. }) => want == settings,
-            (Want::Engine3(_), MadeBy::Engine2 { .. }) => false,
+            (Want::Engine3(want) | Want::Burst(want, _), MadeBy::Engine3 { settings, .. }) => want == settings,
+            (Want::Engine3(_) | Want::Burst(..), MadeBy::Engine2 { .. }) => false,
             (Want::New { engine3: true }, MadeBy::Engine3 { settings, .. }) => *settings == engine3::new_settings(),
             // Engine 2's, but because engine 3 was asked and refused.
             (Want::New { engine3: true }, MadeBy::Engine2 { instead }) => instead.is_some(),

@@ -30,6 +30,38 @@ pub struct RawSettings {
     /// Noise reduction: 1 = the calibrated amount, 0 = off.
     #[serde(default = "one", skip_serializing_if = "is_one")]
     pub denoise: f32,
+    /// The frames a merged burst was made of, the photo's own first. Empty for one frame.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub burst: Vec<BurstFrame>,
+}
+
+/// One frame of a merged burst: the photo, found through the catalog, and the file it was then.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BurstFrame {
+    /// The photo's identity.
+    pub uuid: String,
+    /// SHA-256 of the original.
+    pub sha256: String,
+    /// Its file name at the time, for messages.
+    pub name: String,
+}
+
+/// Where one of a saved burst's frames may be now.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FrameAt {
+    pub frame: BurstFrame,
+    /// Its copies, the best first; empty when the catalog does not know the photo.
+    pub places: Vec<crate::catalog::PathCandidate>,
+}
+
+/// The frames `edit_json` was merged from, with the places `c` knows for each. Empty for any
+/// other record.
+pub fn burst_frames(c: &crate::catalog::Catalog, edit_json: &str) -> Vec<FrameAt> {
+    let raw = serde_json::from_str::<serde_json::Value>(edit_json).ok().and_then(|v| v.get("raw").cloned());
+    let burst = raw.and_then(|v| RawSettings::from_record(Some(&v)).ok()).map(|s| s.burst).unwrap_or_default();
+    let places = |f: &BurstFrame| c.get_photo_by_uuid(&f.uuid).and_then(|p| c.photo_path_candidates(p.id)).unwrap_or_default();
+    burst.into_iter().map(|frame| FrameAt { places: places(&frame), frame }).collect()
 }
 
 fn one() -> f32 {
@@ -44,10 +76,22 @@ impl RawSettings {
     /// The settings an engine-3 record holds; without a `raw` block, the first revision's.
     pub fn from_record(raw: Option<&serde_json::Value>) -> Result<RawSettings, String> {
         match raw {
-            None | Some(serde_json::Value::Null) => Ok(RawSettings { rev: 1, denoise: 1.0 }),
+            None | Some(serde_json::Value::Null) => Ok(RawSettings { rev: 1, denoise: 1.0, burst: Vec::new() }),
             Some(v) => serde_json::from_value(v.clone())
                 .map_err(|e| format!("this version was made with RAW settings this build does not know ({e})")),
         }
+    }
+}
+
+/// Whether a photo showing the record `a` and one showing `b` (`None`: the Original) open on the
+/// same picture of the RAW, when new edits are made with `new_engine`.
+pub fn opens_alike(a: Option<&str>, b: Option<&str>, new_engine: u32) -> bool {
+    #[cfg(all(feature = "raw", feature = "edit"))]
+    return crate::develop::Want::for_open(a, new_engine).engine3() == crate::develop::Want::for_open(b, new_engine).engine3();
+    #[cfg(not(all(feature = "raw", feature = "edit")))]
+    {
+        let _ = (a, b, new_engine);
+        true
     }
 }
 
@@ -172,11 +216,11 @@ mod tests {
     #[test]
     fn raw_settings_round_trip_and_refuse_what_this_build_does_not_know() {
         let read = |j: &str| RawSettings::from_record(Some(&serde_json::from_str(j).unwrap()));
-        let plain = RawSettings { rev: 1, denoise: 1.0 };
+        let plain = RawSettings { rev: 1, denoise: 1.0, burst: Vec::new() };
         assert_eq!(serde_json::to_string(&plain).unwrap(), r#"{"rev":1}"#);
         assert_eq!(read(r#"{"rev":1}"#).unwrap(), plain);
         assert_eq!(RawSettings::from_record(None).unwrap(), plain);
-        assert_eq!(read(r#"{"rev":2,"denoise":0.5}"#).unwrap(), RawSettings { rev: 2, denoise: 0.5 });
+        assert_eq!(read(r#"{"rev":2,"denoise":0.5}"#).unwrap(), RawSettings { denoise: 0.5, rev: 2, burst: Vec::new() });
         assert!(read(r#"{"rev":1,"neural":"x"}"#).unwrap_err().contains("does not know"));
         assert!(read(r#"{"denoise":1}"#).is_err(), "a block without a revision says nothing");
     }

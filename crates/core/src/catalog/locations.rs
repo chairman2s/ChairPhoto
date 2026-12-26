@@ -26,7 +26,7 @@ const DEFAULT_VOLUME_NAME: &str = "catalog-root";
 /// [`Catalog::photo_path_candidates`] in read-preference order. Pairing the absolute
 /// `path` with its originating `volume_id` lets the off-lock stat pass consult the
 /// volume-reachability cache to REORDER (never change) which copies it stats first.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct PathCandidate {
     /// The absolute path this copy would live at.
     pub path: PathBuf,

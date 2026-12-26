@@ -703,6 +703,12 @@ impl RawStamp {
         record
     }
 
+    /// Whether the image is a merged burst's (`RawSettings::burst`), which only the version it was
+    /// merged for is drawn from.
+    pub fn is_burst(&self) -> bool {
+        names_frames(&self.raw)
+    }
+
     /// Whether `record` renders from the image this stamp describes: a record with no engine
     /// of its own yet does.
     pub fn fits(&self, record: &VersionEdit) -> bool {
@@ -724,6 +730,15 @@ pub fn as_linear_record(record: &VersionEdit, stamp: &RawStamp) -> VersionEdit {
         return record.clone();
     }
     stamp.with_display(VersionEdit { engine: Field::Set(stamp.engine), raw: stamp.raw.clone(), ..record.clone() })
+}
+
+fn names_frames(raw: &Field<Value>) -> bool {
+    raw.value().is_some_and(|r| r.get("burst").is_some())
+}
+
+/// Whether a record is a merged burst's.
+pub fn is_burst(e: &VersionEdit) -> bool {
+    names_frames(&e.raw)
 }
 
 /// Whether a record belongs to an engine that renders from the RAW.

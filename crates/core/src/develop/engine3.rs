@@ -7,13 +7,11 @@
 //!
 //! # Room for what comes next
 //!
-//! Two later stages have their place here. Each is part of what the pixels are, so each
-//! adds a field to [`RawSettings`] — absent on every record saved before it — and is thereby
-//! stamped on the version, part of the cache key, and refused by a build that lacks it.
+//! A later stage has its place here. It is part of what the pixels are, so it adds a field to
+//! [`RawSettings`] — absent on every record saved before it, as `burst` is ([`super::burst`]) —
+//! and is thereby stamped on the version, part of the cache key, and refused by a build that
+//! lacks it.
 //!
-//! - **Merging a burst.** The app action that merges a stack hands the other frames' photo
-//!   UUIDs to the settings; [`develop`] unpacks each with `decode_mosaic` and gives the
-//!   engine the list. The cache key then needs each frame's file identity too.
 //! - **A neural stage.** `chairphoto-rawdev` has no model runtime and stays without one: the
 //!   core would run it through `plugins/onnx.rs`, between unpacking and [`develop`]'s call,
 //!   on the [`Mosaic`](chairphoto_rawdev::Mosaic); the settings name the model by its hash.
@@ -22,7 +20,7 @@
 //! it is on the record beside the settings and not in the cache key.
 
 use super::cache::{self, CacheKey, FloatDecode};
-use crate::develop_source::RawSettings;
+use crate::develop_source::{FrameAt, RawSettings};
 use crate::plugins::edit::{ClipMap, MadeBy, WorkingImage};
 use crate::raw::MosaicError;
 use chairphoto_rawdev::{half, ingest};
@@ -34,7 +32,7 @@ use std::time::Duration;
 
 /// What a new edit is developed with.
 pub fn new_settings() -> RawSettings {
-    RawSettings { rev: chairphoto_rawdev::REVISION, denoise: 1.0 }
+    RawSettings { rev: chairphoto_rawdev::REVISION, denoise: 1.0, burst: Vec::new() }
 }
 
 /// Refuse settings this build would not draw as they were saved.
@@ -48,6 +46,9 @@ pub fn check(settings: &RawSettings) -> Result<(), String> {
     }
     if !(0.0..=1.0).contains(&settings.denoise) {
         return Err("this version's noise reduction setting is out of range".into());
+    }
+    if settings.burst.len() == 1 {
+        return Err("this version was merged from a burst, but names only one frame".into());
     }
     Ok(())
 }
@@ -64,10 +65,11 @@ static LAST_TOOK: AtomicU64 = AtomicU64::new(0);
 const AHEAD: Duration = Duration::from_secs(4);
 
 /// Whether to prepare the file at `path` before it is asked for: when that is a read from the
-/// cache, or the last develop was quick. Before the first one nobody knows, so no.
+/// cache, or the last develop was quick. Before the first one nobody knows, so no. A burst takes
+/// longer than any single frame said.
 pub(super) fn worth_ahead(root: &Path, path: &Path, settings: &RawSettings) -> bool {
     let took = Duration::from_millis(LAST_TOOK.load(Ordering::Relaxed));
-    quick(took) || cached(root, path, settings)
+    (settings.burst.is_empty() && quick(took)) || cached(root, path, settings)
 }
 
 /// Whether [`load`] finds the file at `path` in the cache.
@@ -79,11 +81,13 @@ fn quick(took: Duration) -> bool {
     !took.is_zero() && took <= AHEAD
 }
 
-/// The working image of the file at `path` with `settings`, from the cache or developed now.
+/// The working image of the file at `path` with `settings`, from the cache or developed now — a
+/// merged burst from `frames`.
 pub(super) fn load(
     root: &Path,
     path: &Path,
     settings: &RawSettings,
+    frames: &[FrameAt],
     abort: &AtomicBool,
     cache_budget_bytes: u64,
 ) -> Result<(WorkingImage, &'static str), MosaicError> {
@@ -107,18 +111,31 @@ pub(super) fn load(
         return Ok((image_from(d, settings), "cache"));
     }
     let t = std::time::Instant::now();
-    let d = develop(path, settings, abort)?;
-    LAST_TOOK.store(t.elapsed().as_millis().max(1) as u64, Ordering::Relaxed);
+    let d = if settings.burst.is_empty() {
+        let d = develop(path, settings, abort)?;
+        LAST_TOOK.store(t.elapsed().as_millis().max(1) as u64, Ordering::Relaxed);
+        d
+    } else {
+        super::burst::again(path, settings, frames, abort, &crate::raw::decode_mosaic)?
+    };
     if abort.load(Ordering::Relaxed) {
         return Err(aborted());
     }
-    if let Some(key) = key.filter(|_| cache_budget_bytes > 0) {
-        if let Err(e) = cache::write_float_in(root, &key, settings, &d) {
-            eprintln!("develop: {e}");
-        }
-        cache::trim_in(root, crate::raw::decoder_version(), cache_budget_bytes);
+    if let Some(key) = key {
+        remember(root, &key, settings, &d, cache_budget_bytes);
     }
     Ok((image_from(d, settings), "engine 3"))
+}
+
+/// Put a develop into the cache.
+pub(crate) fn remember(root: &Path, key: &CacheKey, settings: &RawSettings, d: &FloatDecode, cache_budget_bytes: u64) {
+    if cache_budget_bytes == 0 {
+        return;
+    }
+    if let Err(e) = cache::write_float_in(root, key, settings, d) {
+        eprintln!("develop: {e}");
+    }
+    cache::trim_in(root, crate::raw::decoder_version(), cache_budget_bytes);
 }
 
 fn develop(path: &Path, settings: &RawSettings, abort: &AtomicBool) -> Result<FloatDecode, MosaicError> {
@@ -133,6 +150,11 @@ fn develop(path: &Path, settings: &RawSettings, abort: &AtomicBool) -> Result<Fl
         if stop() { MosaicError::Failed("decode aborted".into()) } else { MosaicError::Unsupported(e) }
     })?;
     drop(mosaic);
+    decode_of(info, clipped, picture)
+}
+
+/// The engine's picture as the cache keeps it.
+pub(super) fn decode_of(info: crate::raw::PictureInfo, clipped: Vec<u8>, picture: chairphoto_rawdev::Linear) -> Result<FloatDecode, MosaicError> {
     if (picture.width, picture.height) != (info.width as usize, info.height as usize)
         || picture.rgb.len() != picture.width * picture.height * 3
     {
@@ -142,7 +164,7 @@ fn develop(path: &Path, settings: &RawSettings, abort: &AtomicBool) -> Result<Fl
 }
 
 /// The picture as the pipeline takes it, turned for display.
-fn image_from(d: FloatDecode, settings: &RawSettings) -> WorkingImage {
+pub(crate) fn image_from(d: FloatDecode, settings: &RawSettings) -> WorkingImage {
     let FloatDecode { info, half, clipped } = d;
     let (w, h) = (info.width, info.height);
     let linear = Rgb32FImage::from_raw(w, h, half::unpack(&half)).expect("length checked by develop and the cache");
@@ -217,7 +239,7 @@ pub(super) mod tests {
     #[test]
     fn another_revisions_version_is_refused_not_redrawn() {
         assert!(check(&new_settings()).is_ok());
-        let next = RawSettings { rev: chairphoto_rawdev::REVISION + 1, denoise: 1.0 };
+        let next = RawSettings { rev: chairphoto_rawdev::REVISION + 1, ..new_settings() };
         assert!(check(&next).unwrap_err().contains("revision"));
         assert!(check(&RawSettings { denoise: f32::NAN, ..new_settings() }).is_err());
         let json = format!(r#"{{"engine":3,"raw":{{"rev":{}}}}}"#, next.rev);

@@ -434,6 +434,8 @@ pub fn merge_with<'a>(
     let (ga, gb) = guide_noise(&noise, share);
     let light = |g: f32| ((g * ga / 2.0).powi(2) - gb) / ga;
     let mut lined = Vec::new();
+    let mut others = Others::new(rs.d.len());
+    let mut judged = Vec::new();
     let mut mean = Mean { sum: vec![[0.0; 3]; rs.d.len()], n: vec![0.0; rs.d.len()] };
     let mut used = vec![Used::Reference; frames.len()];
     for (i, f) in frames.iter().enumerate().filter(|(i, _)| *i != r) {
@@ -467,7 +469,8 @@ pub fn merge_with<'a>(
         // Another ISO has another noise; another shutter time only another place on the curve.
         let at = if f.iso == rf.iso { noise } else { NoiseModel::measure(f) };
         let own = NoiseModel { gain: at.gain.map(|v| v * gain), read: at.read.map(|v| v * gain * gain), ..at };
-        let (same, apart) = agreement(&rs, &s, &flow, &noise, &own, &window, t);
+        let (seen, apart) = agreement(&rs, &s, &flow, &noise, &own, &window, t);
+        let same = seen.same(rs.w, rs.h, None);
         let share = same.iter().sum::<f32>() / same.len() as f32;
         if share < 0.05 {
             used[i] = Used::Rejected("another scene");
@@ -478,11 +481,28 @@ pub fn merge_with<'a>(
             continue;
         }
         mean.add(&rs, &apart, &same);
+        if let Some(rest) = &seen.rest {
+            others.add(&blur(&apart, rs.w, rs.h, &gaussian(NEAR)), rest, own.variance(1, 0.05) / noise.variance(1, 0.05).max(1e-14));
+        }
         lab.gains.push(gain);
         used[i] = Used::Merged(share);
         lined.push(Lined { m: f, gain, flow, same, noise: own });
+        judged.push((i, seen));
     }
-    let shapes = shapes(rf, &mean.finish(&rs), &noise, t);
+    let mut mean = mean.finish(&rs);
+    if t.robust && lined.len() > 1 {
+        let odd = others.odd(&rs, &noise, window.noise_after(&gaussian(NEAR)));
+        for (l, (i, seen)) in lined.iter_mut().zip(judged) {
+            l.same = seen.same(rs.w, rs.h, Some(&odd));
+            used[i] = Used::Merged(l.same.iter().sum::<f32>() / l.same.len() as f32);
+        }
+        // Nor may the reference's worst noise pass for detail there.
+        mean.d.par_iter_mut().zip(&rs.d).zip(odd.par_iter().zip(&others.sum).zip(&others.n)).for_each(|((m, r), ((odd, sum), n))| {
+            (0..3).for_each(|c| m[c] += odd * (r[c] + sum[c] / (n + 1.0) - m[c]));
+        });
+    }
+    drop(others);
+    let shapes = shapes(rf, &mean, &noise, t);
     let (mut mosaic, mut variance, own) = add(rf, &noise, &lined, &shapes, t);
     drop(shapes);
     if t.robust {
@@ -621,7 +641,7 @@ fn sharpness(r: &Small, m: &Small, flow: &Flow, same: &[f32], noise: &NoiseModel
 /// Per half-size pixel, how sure it is that the frame shows the same thing as the reference:
 /// differences the noise explains count as the same. Also the differences themselves.
 #[allow(clippy::too_many_arguments)]
-fn agreement(r: &Small, m: &Small, flow: &Flow, noise: &NoiseModel, own: &NoiseModel, window: &Window, t: &Tuning) -> (Vec<f32>, Vec<[f32; 3]>) {
+fn agreement(r: &Small, m: &Small, flow: &Flow, noise: &NoiseModel, own: &NoiseModel, window: &Window, t: &Tuning) -> (Seen, Vec<[f32; 3]>) {
     let (w, h) = (r.w, r.h);
     let mut d = vec![[0f32; 3]; w * h];
     let mut out: Vec<f32> = vec![1.0; w * h];
@@ -636,7 +656,7 @@ fn agreement(r: &Small, m: &Small, flow: &Flow, noise: &NoiseModel, own: &NoiseM
         }
     });
     if !t.robust {
-        return (out, d);
+        return (Seen { near: out, rest: None }, d);
     }
     // Two sizes of window: the small one sees what moved, the large one what differs too faintly
     // to stand out of the noise in the small one (a shadow, a slow drift).
@@ -660,20 +680,97 @@ fn agreement(r: &Small, m: &Small, flow: &Flow, noise: &NoiseModel, own: &NoiseM
         });
         same
     };
-    let k = gaussian(1.5);
-    let mut same = test(&d, &r.d, w, h, &k, window.noise_after(&k), 0.005);
+    let k = gaussian(NEAR);
+    let near = test(&d, &r.d, w, h, &k, window.noise_after(&k), 0.005);
     let ((dq, qw, qh), (rq, _, _)) = (quarter(&d, w, h), quarter(&r.d, w, h));
     let wide = test(&dq, &rq, qw, qh, &k, window.noise_after(&gaussian(6.1)), 0.01);
-    same.par_chunks_mut(w).zip(out.par_chunks(w)).enumerate().for_each(|(y, (row, inside))| {
+    out.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
         for (x, o) in row.iter_mut().enumerate() {
             let q = |v: usize| (v as f32 - 1.5) / 4.0;
-            *o *= bilinear(&wide, qw, qh, q(x), q(y)) * inside[x];
+            *o *= bilinear(&wide, qw, qh, q(x), q(y));
         }
     });
-    // A doubtful spot takes its surroundings with it: the rim of a moving thing is partly it.
-    let e = erode(&same, w, h, 2);
-    let soft = blur(&e.par_iter().map(|v| [*v]).collect::<Vec<_>>(), w, h, &gaussian(1.0));
-    (soft.par_iter().zip(&out).map(|(s, i)| s[0] * i).collect(), d)
+    (Seen { near, rest: Some(out) }, d)
+}
+
+/// What the two windows say about one frame, per half-size pixel.
+struct Seen {
+    near: Vec<f32>,
+    /// The wide window, 0 where the frame does not reach; none when nothing is judged.
+    rest: Option<Vec<f32>>,
+}
+
+impl Seen {
+    /// How far to believe the frame. `odd`: where the reference is the one that is off.
+    fn same(&self, w: usize, h: usize, odd: Option<&[f32]>) -> Vec<f32> {
+        let Some(rest) = &self.rest else { return self.near.clone() };
+        let near = |p: usize| odd.map_or(self.near[p], |o| self.near[p].max(o[p]));
+        let same: Vec<f32> = rest.par_iter().enumerate().map(|(p, v)| v * near(p)).collect();
+        // A doubtful spot takes its surroundings with it: the rim of a moving thing is partly it.
+        let e = erode(&same, w, h, 2);
+        let soft = blur(&e.par_iter().map(|v| [*v]).collect::<Vec<_>>(), w, h, &gaussian(1.0));
+        soft.par_iter().zip(rest).map(|(s, i)| if *i > 0.0 { s[0] } else { 0.0 }).collect()
+    }
+}
+
+/// Width of the small window, in half-size pixels.
+const NEAR: f32 = 1.5;
+
+/// How all the other frames together differ from the reference, in the small window.
+///
+/// Each frame is judged against the reference, so where the reference's own noise is at its
+/// worst they all fail at once, and that worst noise would be all that is left: in the dark, a
+/// black dot. There the frames agree with each other, and the reference is the odd one out.
+struct Others {
+    /// Per colour: Σ difference, Σ difference².
+    sum: Vec<[f32; 6]>,
+    n: Vec<f32>,
+    /// Σ of the frames' noise over the reference's, one number per frame.
+    noise: f32,
+    frames: f32,
+}
+
+impl Others {
+    fn new(len: usize) -> Others {
+        Others { sum: vec![[0.0; 6]; len], n: vec![0.0; len], noise: 0.0, frames: 0.0 }
+    }
+
+    /// `apart` blurred by [`NEAR`]; `rest` is 0 where the frame does not reach.
+    fn add(&mut self, apart: &[[f32; 3]], rest: &[f32], worse: f32) {
+        self.sum.par_iter_mut().zip(&mut self.n).zip(apart).zip(rest).for_each(|(((o, n), d), k)| {
+            if *k > 0.0 {
+                (0..3).for_each(|c| {
+                    o[c] += d[c];
+                    o[3 + c] += d[c] * d[c];
+                });
+                *n += 1.0;
+            }
+        });
+        self.noise += worse;
+        self.frames += 1.0;
+    }
+
+    /// 0..1 per half-size pixel: how sure it is that the reference is off, not the frames. Only
+    /// where that is by less than about one photosite's noise: a small thing which only the
+    /// reference saw looks the same, and must be told from its noise by its strength.
+    fn odd(&self, r: &Small, noise: &NoiseModel, share: [f32; 3]) -> Vec<f32> {
+        let worse = self.noise / self.frames.max(1.0);
+        let mean = blur(&r.d, r.w, r.h, &gaussian(NEAR));
+        let place = |((o, n), mean): ((&[f32; 6], &f32), &[f32; 3])| {
+            if *n < 2.0 || !o.iter().all(|v| v.is_finite()) {
+                return 0.0;
+            }
+            let (mut off, mut scatter) = (0f32, 0f32);
+            for c in 0..3 {
+                let d = o[c] / n;
+                let one = noise.variance(c, mean[c] + d).max(1e-14);
+                off = off.max(d * d / one);
+                scatter += ((o[3 + c] - o[c] * d) / (n - 1.0)).max(0.0) / (one * worse * share[c]) / 3.0;
+            }
+            ((4.0 - off) / 3.0).clamp(0.0, 1.0) * ((6.0 - scatter) / 3.0).clamp(0.0, 1.0)
+        };
+        self.sum.par_iter().zip(&self.n).zip(&mean).map(place).collect()
+    }
 }
 
 /// The frames' small pictures averaged where they agree.

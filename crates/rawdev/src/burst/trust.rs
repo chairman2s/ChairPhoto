@@ -26,18 +26,22 @@ pub struct Trust {
 pub fn weigh(rf: &Mosaic, noise: &NoiseModel, data: &mut [f32], variance: &mut [f32], own: &[f32], t: &Tuning) -> Trust {
     let (w, h) = (rf.width / 2, rf.height / 2);
     // Per half-size pixel, in units of the reference's noise: the difference squared, what noise
-    // alone would make of it, and what of the reference's noise it takes away.
-    let mut sums = vec![[0f32; 3]; w * h];
+    // alone would make of it, what of the reference's noise it takes away, and the difference
+    // squared as it stands, to measure the noise model by.
+    let mut sums = vec![[0f32; 4]; w * h];
     sums.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
         for (x, o) in row.iter_mut().enumerate() {
             for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
                 let (xx, yy) = (2 * x + dx, 2 * y + dy);
                 let p = yy * rf.width + xx;
                 let one = noise.variance(rf.cfa.at(xx, yy), data[p]).max(1e-14);
-                let (e, a) = (data[p] - rf.data[p], own[p]);
-                if e.is_finite() {
+                // Light is never negative: how far the reference lies below black is its noise, and
+                // no word against the merge. Held against it, the darkest noise stayed as a hole.
+                let (e, a) = (data[p].max(0.0) - rf.data[p].max(0.0), own[p]);
+                if data[p].is_finite() && rf.data[p].is_finite() {
                     // One wild photosite must not decide for its neighbours.
                     o[0] += (e * e / one).min(100.0) / 4.0;
+                    o[3] += ((data[p] - rf.data[p]).powi(2) / one).min(100.0) / 4.0;
                 }
                 o[1] += ((1.0 - 2.0 * a) + variance[p] / one) / 4.0;
                 o[2] += (1.0 - a) / 4.0;
@@ -50,13 +54,13 @@ pub fn weigh(rf: &Mosaic, noise: &NoiseModel, data: &mut [f32], variance: &mut [
     let near = blur(&sums, w, h, &gaussian(t.window));
     let wide = blur(&sums, w, h, &gaussian(t.wide));
     // How far the noise model is off, from the places that differ least: flat ones, well aligned.
-    let mut calm: Vec<f32> = near.iter().step_by(37).filter(|v| v[1] > 0.05).map(|v| v[0] / v[1]).collect();
+    let mut calm: Vec<f32> = near.iter().step_by(37).filter(|v| v[1] > 0.05).map(|v| v[3] / v[1]).collect();
     calm.sort_by(f32::total_cmp);
     let off = calm.get(calm.len() * 3 / 10).map_or(1.0, |v| v.clamp(0.6, 1.6));
     let mut share = vec![0f32; w * h];
     share.par_iter_mut().zip(near.par_iter().zip(&wide)).for_each(|(o, (near, wide))| {
-        let [_, expected, taken] = *near;
-        let beyond = |v: &[f32; 3], doubt: f32| v[0] / off - doubt * v[1];
+        let [_, expected, taken, _] = *near;
+        let beyond = |v: &[f32; 4], doubt: f32| v[0] / off - doubt * v[1];
         let wrong = beyond(near, t.doubt).max(beyond(wide, t.faint)).max(0.0);
         let s = (taken / (expected + t.harm * wrong).max(1e-6)).min(1.0);
         // The last of it goes too: a trace of a car is still a trace.

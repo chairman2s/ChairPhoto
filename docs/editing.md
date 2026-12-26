@@ -555,8 +555,11 @@ new edits use engine 3: for the selection (grid menu, bench, More menu) and for 
 - **Opening it again** reads the cache, else merges the same frames again, to the same bytes
   (`a_burst_is_made_again_from_the_frames_it_needed`). A frame that cannot be found, or whose file
   has changed, is an error that names it; the version is never drawn from fewer frames. So **deleting
-  a used frame ends the version once its picture leaves the cache**; export it first. The same goes
-  for a `.chairphoto` bundle that carries only the reference photo.
+  a used frame ends the version once its picture leaves the cache**; export it first. So does
+  removing it from the catalog, which is where its file is looked up. Both confirmations name the
+  number of merged versions of other photos that need what goes (`catalog/merged.rs`). Moving a
+  frame to the trash ends nothing, and its status line says how many versions still need it. The same
+  goes for a `.chairphoto` bundle that carries only the reference photo.
 - A merge is never started ahead of time for a neighbour, and its duration does not count for
   `engine3::worth_ahead`.
 

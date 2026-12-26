@@ -21,12 +21,13 @@ use super::ui;
 use super::state::StorageEvent;
 use super::{CloseDialog, Runner, StorageState};
 use crate::image_store::{ImageState, ImageStore};
+use crate::library::photo_actions::needed_line;
 use crate::model::AppModel;
 use crate::shell::style::Colors;
 use crate::loupe::zoom::fitted;
 use chairphoto_core::app::storage::EmptyTrashReport;
 use chairphoto_core::app::{with_catalog_identified, AppState, CatalogIdentity};
-use chairphoto_core::catalog::Photo;
+use chairphoto_core::catalog::{merged_versions_needing, MergedVersion, Photo};
 use chairphoto_core::image_pool::ImageKind;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::*;
@@ -42,6 +43,8 @@ pub struct TrashDialog {
     model: Entity<AppModel>,
     images: Entity<ImageStore>,
     pub photos: Option<Vec<Photo>>,
+    /// The versions merged from bursts, read with `photos`: which need what is deleted.
+    merged: Vec<MergedVersion>,
     /// The catalog `photos` (and so every id in `selected`) was read from.
     pub loaded_from: Option<CatalogIdentity>,
     /// In click order.
@@ -91,6 +94,7 @@ impl TrashDialog {
             model,
             images,
             photos: None,
+            merged: Vec::new(),
             loaded_from: None,
             selected: Vec::new(),
             error: None,
@@ -107,7 +111,7 @@ impl TrashDialog {
     pub fn reload(&mut self, cx: &mut Context<Self>) {
         let state = self.app.clone();
         let epoch = self.storage.read(cx).epoch();
-        let rx = Runner::get(cx).run(move || with_catalog_identified(&state, |c| c.list_trash()));
+        let rx = Runner::get(cx).run(move || with_catalog_identified(&state, |c| Ok((c.list_trash()?, c.merged_versions()?))));
         cx.spawn(async move |this, cx| {
             let Ok(result) = rx.await else { return };
             this.update(cx, |s, cx| {
@@ -115,8 +119,9 @@ impl TrashDialog {
                     return;
                 }
                 match result {
-                    Ok((from, photos)) => {
+                    Ok((from, (photos, merged))) => {
                         s.photos = Some(photos);
+                        s.merged = merged;
                         s.loaded_from = Some(from);
                         s.selected.clear();
                     }
@@ -146,6 +151,12 @@ impl TrashDialog {
         } else {
             self.selected.clone()
         }
+    }
+
+    /// What the typed confirmation adds when merged versions of other photos need the targets.
+    pub fn needed(&self) -> Option<String> {
+        let targets = self.targets();
+        needed_line(merged_versions_needing(&self.merged, &targets), targets.len())
     }
 
     /// Something left the trash: the counts and the grid re-read.
@@ -403,6 +414,7 @@ impl Render for TrashDialog {
                     .flex_wrap()
                     .items_center()
                     .gap(px(6.))
+                    .children(self.needed().map(|line| div().w_full().child(ui::error("trash-needed", line, colors))))
                     .child(ui::sub(
                         format!(
                             "This destroys {} and every copy of {}. Type {CONFIRM_WORD} to confirm:",

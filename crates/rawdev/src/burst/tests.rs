@@ -418,6 +418,114 @@ fn a_small_light_only_the_reference_saw_is_kept() {
     assert!(patch(&m, 90, 90) > 0.8 * one, "{} of {one}", patch(&m, 90, 90));
 }
 
+// The reference's lone photosites (`lone`).
+
+const GROUND: f32 = 0.02;
+
+/// Six frames of a dim ground plus `light` (frame, x, y), in units of the ground's noise,
+/// from a tripod or held by hand.
+fn night(cfa: Cfa, by_hand: bool, light: impl Fn(usize, f32, f32) -> f32) -> Vec<Mosaic> {
+    let sd = (NOISE * GROUND + 1e-6f32).sqrt();
+    let shift = |i: usize| if by_hand { SHIFTS[i] } else { [0.0; 2] };
+    // A light is grey: it stands in the RAW as the white balance will undo it.
+    let grey = [0.5, 1.0, 1.0 / 1.5];
+    (0..6).map(|i| frame(cfa, 60 + i as u64, shift(i), |x, y, c| 5.0 * GROUND * scene(x, y, 1) + sd * grey[c] * light(i, x, y))).collect()
+}
+
+/// Which photosites of the reference were left out.
+fn left_out(frames: &[Mosaic]) -> Vec<usize> {
+    let b = Burst::new(frames, Some(0)).unwrap();
+    assert!(b.merged.report.frames[1..].iter().all(|u| matches!(u, Used::Merged(_))), "{:?}", b.merged.report);
+    (0..W * H).filter(|p| b.clean.data[*p] != frames[0].data[*p]).collect()
+}
+
+/// A point of light through a lens, `fwhm` photosites wide, with 1 in all.
+fn point(dx: f32, dy: f32, fwhm: f32) -> f32 {
+    // A photosite gathers over its whole width.
+    let over = |d: f32| (0..8).map(|i| (-4.0 * std::f32::consts::LN_2 * ((d + (i as f32 - 3.5) / 8.0) / fwhm).powi(2)).exp()).sum::<f32>() / 8.0;
+    over(dx) * over(dy) * 4.0 * std::f32::consts::LN_2 / (std::f32::consts::PI * fwhm * fwhm)
+}
+
+/// 42 places, each a little otherwise between the photosites.
+fn places() -> Vec<[f32; 2]> {
+    (0..42).map(|i| [20.0 + 30.0 * (i % 7) as f32 + 0.37 * i as f32 % 1.0, 16.0 + 30.0 * (i / 7) as f32 + 0.71 * i as f32 % 1.0]).collect()
+}
+
+fn near(p: usize, [x, y]: [f32; 2], r: f32) -> bool {
+    ((p % W) as f32 - x).abs() <= r && ((p / W) as f32 - y).abs() <= r
+}
+
+#[test]
+fn a_photosite_that_flickers_in_the_reference_leaves_no_dot() {
+    for (cfa, by_hand) in [(BAYER, false), (BAYER, true), (XTRANS, false), (XTRANS, true)] {
+        let mut frames = night(cfa, by_hand, |_, _, _| 0.0);
+        let sd = (NOISE * GROUND + 1e-6f32).sqrt();
+        let quiet = merge(&frames, Some(0)).unwrap();
+        let spikes: Vec<usize> = places().iter().map(|p| p[1] as usize * W + p[0] as usize).collect();
+        spikes.iter().for_each(|p| frames[0].data[*p] += 12.0 * sd);
+        let left = |lone: f32| {
+            let m = merge_with(&frames, Some(0), &Tuning { lone, ..Tuning::default() }, &mut Lab::default()).unwrap().merged;
+            spikes.iter().filter(|p| m.mosaic.data[**p] > quiet.mosaic.data[**p] + 3.0 * sd).count()
+        };
+        let (with, without) = (left(5.0), left(0.0));
+        assert!(2 * without > spikes.len() && 5 * with < spikes.len(), "{cfa:?} by hand {by_hand}: {with} dots, {without} without");
+    }
+}
+
+#[test]
+fn noise_alone_is_not_left_out() {
+    for cfa in [BAYER, XTRANS] {
+        let n = left_out(&night(cfa, true, |_, _, _| 0.0)).len();
+        assert!(n < 3, "{cfa:?}: {n} photosites");
+    }
+}
+
+#[test]
+fn a_light_only_the_reference_saw_is_not_taken_for_a_flicker() {
+    let lights = places();
+    for (cfa, by_hand) in [(BAYER, false), (XTRANS, true)] {
+        let lost = |light: &dyn Fn(f32, f32) -> f32| {
+            let out = left_out(&night(cfa, by_hand, |i, x, y| if i == 0 { light(x, y) } else { 0.0 }));
+            lights.iter().filter(|l| out.iter().any(|p| near(*p, **l, 3.0))).count()
+        };
+        for height in [10.0, 40.0] {
+            // Two by two photosites, nothing beside them.
+            let block = |x: f32, y: f32| if lights.iter().any(|l| (0.0..2.0).contains(&(x - l[0].floor())) && (0.0..2.0).contains(&(y - l[1].floor()))) { height } else { 0.0 };
+            let n = lost(&block);
+            assert!(n <= 1, "{cfa:?} by hand {by_hand}: {n} of 42 blocks of {height}");
+            for fwhm in [1.0, 1.5, 3.0] {
+                let top = height / point(0.0, 0.0, fwhm);
+                let n = lost(&|x, y| lights.iter().filter(|l| (x - l[0]).abs() < 8.0 && (y - l[1]).abs() < 8.0).map(|l| top * point(x - l[0], y - l[1], fwhm)).sum());
+                assert!(n <= 2, "{cfa:?} by hand {by_hand}: {n} of 42 lights of {height}, {fwhm} wide");
+            }
+        }
+    }
+}
+
+#[test]
+fn an_edge_that_moves_is_not_taken_for_flicker() {
+    for cfa in [BAYER, XTRANS] {
+        // A bar five photosites wide, sharp to one photosite, further along in every frame.
+        let bar = |i: usize, x: f32, y: f32| if (60.0..110.0).contains(&y) { 25.0 * (3.0 - (x + 0.3 * y - 90.0 - 6.0 * i as f32).abs()).clamp(0.0, 1.0) } else { 0.0 };
+        let out = left_out(&night(cfa, true, bar));
+        assert!(out.len() < 3, "{cfa:?}: {} photosites", out.len());
+    }
+}
+
+#[test]
+fn stars_in_every_frame_stay_as_bright() {
+    let stars = places();
+    for (cfa, by_hand) in [(BAYER, false), (XTRANS, true)] {
+        for (fwhm, height) in [(1.0, 6.0), (1.0, 40.0), (2.0, 6.0), (3.0, 40.0)] {
+            let top = height / point(0.0, 0.0, fwhm);
+            let sky = |_: usize, x: f32, y: f32| stars.iter().filter(|l| (x - l[0]).abs() < 8.0 && (y - l[1]).abs() < 8.0).map(|l| top * point(x - l[0], y - l[1], fwhm)).sum::<f32>();
+            let out = left_out(&night(cfa, by_hand, sky));
+            let n = stars.iter().filter(|l| out.iter().any(|p| near(*p, **l, 3.0))).count();
+            assert!(n <= 1, "{cfa:?} by hand {by_hand}: {n} of 42 stars of {height}, {fwhm} wide");
+        }
+    }
+}
+
 /// The vector code and the plain code must agree to the last bit.
 #[cfg(target_arch = "x86_64")]
 #[test]

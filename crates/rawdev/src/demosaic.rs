@@ -131,7 +131,7 @@ struct Net {
 
 /// Quads per tile, a multiple of 3: a tile's rows sit in the processor's second cache.
 const TILE_W: usize = 192;
-const TILE_H: usize = 96;
+const TILE_H: usize = 192;
 
 impl Net {
     fn bayer() -> &'static Net {
@@ -201,7 +201,7 @@ impl Net {
                 let y0 = band * rows + sy;
                 let y1 = y0 + r.len() / w;
                 let (q0, q1) = (y0 / side * self.phases, y1.div_ceil(side) * self.phases);
-                let mut out = Band { rgb: [r, g, b], w, y0, y1, sx, sy };
+                let mut out = Band { rgb: [r, g, b], w, y0, y1, sx };
                 for x0 in (0..quads_w).step_by(TILE_W) {
                     self.tile(m, (sx, sy), (x0, (x0 + TILE_W).min(quads_w)), (q0, q1), s, &mut out);
                 }
@@ -228,6 +228,7 @@ impl Net {
         let top = 2 * qy0 - margin;
         let lines = (2 * (qy1 - qy0) + 2 * margin) as usize;
         s.input.resize(lines * step * part, 0.0);
+        s.measured.resize(lines * step * part, 0.0);
         let mx = Mirror::new(m.width, sx, step);
         let my = Mirror::new(m.height, sy, step);
         s.columns.clear();
@@ -243,6 +244,7 @@ impl Net {
                     *o = src[*x] * gain;
                 }
             }
+            s.measured[l * step * part..(l + 1) * step * part].copy_from_slice(dst);
             encode(dst);
         }
 
@@ -257,7 +259,8 @@ impl Net {
         let split = fw.div_ceil(self.phases).div_ceil(BLOCK) * BLOCK + 2 * BLOCK;
         s.part.resize(groups.max(8) * split, 0.0);
         s.apart.resize(3 * c * self.phases * split, 0.0);
-        s.out.resize(8 * (stride + BLOCK), 0.0);
+        s.out.resize(self.phases * 8 * split, 0.0);
+        s.line.resize(2 * (qx1 - qx0) as usize, 0.0);
 
         for y in qy0 - reach..qy1 + reach {
             // First layer, row y, one pass per column phase.
@@ -342,20 +345,32 @@ impl Net {
                     let (ty, tx) = ((t / self.skip_side) as isize, (t % self.skip_side) as isize);
                     self.row(&s.input, part, 2 * yy - cs + ty - top, 2 * q - cs + tx - left)
                 }));
-                let len = if self.phases == 1 { stride } else { split };
-                let dst = if self.phases == 1 { &mut s.out } else { &mut s.part };
-                conv(k, &rows, n, false, None, dst, len);
-                if self.phases > 1 {
-                    for o in 0..8 {
-                        let from = &s.part[o * split..][..n];
-                        for (o, v) in s.out[o * stride + f..].iter_mut().step_by(self.phases).zip(from) {
-                            *o = *v;
-                        }
-                    }
-                }
+                conv(k, &rows, n, false, None, &mut s.out[f * 8 * split..], split);
             }
             decode(&mut s.out);
-            out.write(m, yy as usize * 2, qx.0 * 2, n_all, &s.out, stride);
+
+            // Two pixel rows. Every colour of a row is woven from `step` sources in turn: the
+            // measured samples where the filter had that colour, the net's answer elsewhere.
+            for dy in 0..2 {
+                let home = 2 * yy as usize + dy;
+                if home < out.y0 || home >= out.y1 {
+                    continue;
+                }
+                let cells = n_all / self.phases;
+                for c in 0..3 {
+                    let from: [&[f32]; 6] = std::array::from_fn(|i| {
+                        let i = i % step;
+                        let own = m.cfa.at(i + step - sx, home + step - sy);
+                        if own == c {
+                            return self.row(&s.measured, part, home as isize - top, 2 * qx0 + i as isize - left);
+                        }
+                        let o = (dy * 2 + i % 2) * 2 + (MISSING[own][1] == c) as usize;
+                        &s.out[(i / 2 * 8 + o) * split..][..split]
+                    });
+                    weave(&from[..step], cells, &mut s.line);
+                    out.put(c, home, 2 * qx.0, &s.line);
+                }
+            }
         }
     }
 
@@ -371,12 +386,15 @@ impl Net {
 /// Buffers one worker reuses from tile to tile.
 #[derive(Default)]
 struct Scratch {
+    /// Balanced samples on the root scale, and as they are.
     input: Vec<f32>,
+    measured: Vec<f32>,
     columns: Vec<usize>,
     rings: Vec<Vec<f32>>,
     part: Vec<f32>,
     apart: Vec<f32>,
     out: Vec<f32>,
+    line: Vec<f32>,
 }
 
 /// The rows of the picture one worker owns. `y0..y1` are home-pattern rows.
@@ -386,46 +404,29 @@ struct Band<'a> {
     y0: usize,
     y1: usize,
     sx: usize,
-    sy: usize,
 }
 
 impl Band<'_> {
-    /// Two pixel rows from one row of quads: measured samples as they are, the rest from `v`.
-    fn write(&mut self, m: &Mosaic, y: usize, x: usize, quads: usize, v: &[f32], stride: usize) {
-        for dy in 0..2 {
-            if y + dy < self.y0 || y + dy >= self.y1 {
-                continue;
-            }
-            let row = (y + dy - self.y0) * self.w;
-            let line = y + dy - self.sy;
-            // Colours repeat every `cell` quads along the row.
-            let cell = if matches!(m.cfa, Cfa::Bayer(_)) { 1 } else { 3 };
-            for i in 0..2 * cell {
-                let (dx, first) = (i % 2, i / 2);
-                // Skip the quads that lie before the frame.
-                let mut q = first;
-                while x + 2 * q + dx < self.sx {
-                    q += cell;
-                }
-                let start = x + 2 * q + dx - self.sx;
-                if start >= self.w || q >= quads {
-                    continue;
-                }
-                let own = m.cfa.at(start, line);
-                let gain = m.wb[own];
-                let src = &m.data[line * self.w..(line + 1) * self.w];
-                let measured = self.rgb[own][row..row + self.w][start..].iter_mut().step_by(2 * cell);
-                for (o, v) in measured.zip(src[start..].iter().step_by(2 * cell)).take((quads - q).div_ceil(cell)) {
-                    *o = *v * gain;
-                }
-                for (j, c) in MISSING[own].into_iter().enumerate() {
-                    let from = &v[((dy * 2 + dx) * 2 + j) * stride..][q..quads];
-                    let to = self.rgb[c][row..row + self.w][start..].iter_mut().step_by(2 * cell);
-                    for (o, v) in to.zip(from.iter().step_by(cell)) {
-                        *o = *v;
-                    }
-                }
-            }
+    /// Store the part of a home-pattern row that lies inside the frame.
+    fn put(&mut self, c: usize, y: usize, x: usize, line: &[f32]) {
+        let row = &mut self.rgb[c][(y - self.y0) * self.w..][..self.w];
+        let skip = self.sx.saturating_sub(x);
+        let at = x + skip - self.sx;
+        let n = (self.w - at).min(line.len() - skip);
+        row[at..at + n].copy_from_slice(&line[skip..skip + n]);
+    }
+}
+
+/// `line[i] = from[i % n][i / n]`.
+fn weave(from: &[&[f32]], cells: usize, line: &mut [f32]) {
+    if let [a, b] = from {
+        for ((o, a), b) in line.chunks_exact_mut(2).zip(&a[..cells]).zip(&b[..cells]) {
+            (o[0], o[1]) = (*a, *b);
+        }
+    } else if let [a, b, c, d, e, f] = from {
+        let (a, b, c, d, e, f) = (&a[..cells], &b[..cells], &c[..cells], &d[..cells], &e[..cells], &f[..cells]);
+        for (i, o) in line.chunks_exact_mut(6).enumerate().take(cells) {
+            (o[0], o[1], o[2], o[3], o[4], o[5]) = (a[i], b[i], c[i], d[i], e[i], f[i]);
         }
     }
 }
@@ -516,6 +517,18 @@ mod tests {
             }
         }
         e
+    }
+
+    #[test]
+    fn a_flat_patch_stays_exactly_as_flat() {
+        for cfa in CFAS {
+            for level in [[0.002, 0.002, 0.002], [0.6, 0.2, 0.05], [3.0, 3.0, 3.0]] {
+                let p = interpolate(&frame(64, 50, cfa, |_, _| level));
+                for c in 0..3 {
+                    assert!(p.rgb[c].iter().all(|v| (v / level[c] - 1.0).abs() < 1e-3), "{cfa:?} {level:?}");
+                }
+            }
+        }
     }
 
     #[test]

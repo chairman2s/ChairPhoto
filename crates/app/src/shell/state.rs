@@ -214,6 +214,8 @@ pub struct Jobs {
     /// The burst being merged (`burst_merge:progress` of this job): frames read of all of them.
     /// Set and cleared by `StorageState::merge_burst`.
     pub burst_merge: Option<ExportTrack>,
+    /// Its cancel was asked for; it stops at the end of the step it is in.
+    pub burst_merge_stops: bool,
 }
 
 /// Whether photos of these paths and stack counts may be frames of one burst.
@@ -251,6 +253,7 @@ impl Jobs {
         }
         if let Some(t) = &self.burst_merge {
             let label = match t.total {
+                _ if self.burst_merge_stops => "Cancelling the merge…".into(),
                 0 => "Merging the burst…".into(),
                 n if t.done < n => format!("Reading frame {} of {n}…", t.done + 1),
                 n => format!("Merging {n} frames…"),

@@ -765,6 +765,7 @@ fn the_bench_follows_a_merge_and_cancels_it(cx: &mut TestAppContext) {
     }
     render(app, cx);
     click(app, "bench-cancel-merge", cx);
+    assert_eq!(label(cx).as_deref(), Some("Cancelling the merge…"));
     work(cx);
     assert_eq!((status(app, cx), label(cx)), (MERGE_CANCELLED.to_string(), None));
 }

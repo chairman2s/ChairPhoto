@@ -556,7 +556,10 @@ impl StorageState {
         #[cfg(all(feature = "raw", feature = "edit"))]
         if self.burst_merge.is_some() {
             match chairphoto_core::app::burst_merge::cancel(&self.app) {
-                Ok(()) => self.status("Cancelling the merge…".into(), cx),
+                Ok(()) => self.shell.update(cx, |s, cx| {
+                    s.jobs.burst_merge_stops = true;
+                    cx.notify();
+                }),
                 Err(e) => self.status(format!("Cancel failed: {e}"), cx),
             }
         }
@@ -569,6 +572,7 @@ impl StorageState {
     fn set_bench_merge(&self, job: Option<u64>, cx: &mut Context<Self>) {
         self.shell.update(cx, |s, cx| {
             s.jobs.burst_merge = job.map(crate::shell::state::ExportTrack::new);
+            s.jobs.burst_merge_stops = false;
             cx.notify();
         });
     }

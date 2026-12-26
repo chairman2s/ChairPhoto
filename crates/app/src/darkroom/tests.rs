@@ -994,6 +994,13 @@ fn a_new_edit_beside_a_merged_burst_starts_from_one_frame(cx: &mut TestAppContex
     d.update(cx, |d, cx| d.switch_version(Some(version), cx));
     work(cx);
     assert!(burst(cx));
+    // "Reset" clears the adjustments, not what the version is made of.
+    rig.slide(Control::Tone(ToneKey::Ev), 1.0, cx);
+    d.update(cx, |d, cx| d.reset(cx));
+    advance(cx, AUTOSAVE_QUIET);
+    work(cx);
+    let kept: Value = rig.catalog(|c| serde_json::from_str(&c.list_versions(photo).unwrap()[0].edit_json).unwrap());
+    assert_eq!(kept, serde_json::from_str::<Value>(&merged).unwrap());
     d.update(cx, |d, cx| d.switch_version(None, cx));
     work(cx);
     assert!(!burst(cx));

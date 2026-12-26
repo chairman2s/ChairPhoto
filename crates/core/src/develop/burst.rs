@@ -105,9 +105,11 @@ fn the_same(frame: &BurstFrame, places: &[&Path], abort: &AtomicBool) -> Result<
 }
 
 /// Memory a merge needs at its highest, in bytes per photosite: for the picture, and for every
-/// frame. Measured on whole merges (`develop_burst_unless`), with a tenth on top.
-const PER_PICTURE: usize = 60;
-const PER_FRAME: usize = 13;
+/// frame. From the peaks of whole merges (`a_real_burst_merges_and_comes_back_the_same`), none of
+/// which took more: 74 and 84 for 2 and 4 frames of 42 MP Bayer, 84, 100 and 123 for 2, 4 and 8 of
+/// 16 MP X-Trans, 140 for 10 of 12 MP Bayer.
+const PER_PICTURE: usize = 72;
+const PER_FRAME: usize = 7;
 /// Left for everything else on the computer, this app included.
 const SPARE: u64 = 1 << 30;
 
@@ -152,5 +154,31 @@ mod tests {
     #[test]
     fn the_system_says_what_is_free() {
         assert!(available().is_some_and(|b| b > 1 << 20));
+    }
+
+    /// A real burst, `CHAIRPHOTO_BURST=<folder of its RAWs>`: what was used, how long it took and
+    /// how much memory, against what [`room_for`] asks; merged again from the frames it needed it
+    /// is the same picture.
+    #[test]
+    fn a_real_burst_merges_and_comes_back_the_same() {
+        let Ok(dir) = std::env::var("CHAIRPHOTO_BURST") else {
+            println!("SKIPPED: a_real_burst_merges_and_comes_back_the_same — set CHAIRPHOTO_BURST");
+            return;
+        };
+        let mut files: Vec<_> = std::fs::read_dir(dir).unwrap().flatten().map(|e| e.path()).filter(|p| crate::scanner::is_raw(p)).collect();
+        files.sort();
+        let idle = AtomicBool::new(false);
+        let t = std::time::Instant::now();
+        let made = develop(&files, None, 1.0, &idle, &crate::raw::decode_mosaic, &|_| {}).unwrap_or_else(|e| panic!("{e}"));
+        let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+        let peak = status.lines().find_map(|l| l.strip_prefix("VmHWM:")).unwrap_or("unknown").trim();
+        let pixels = made.decode.info.width as usize * made.decode.info.height as usize;
+        let asked = pixels * (PER_PICTURE + PER_FRAME * files.len()) / 1024;
+        println!("{} frames of {:.1} MP in {:.1?}, peak {peak}, asked {asked} kB; {:?}", files.len(), pixels as f64 / 1e6, t.elapsed(), made.report);
+        let again: Vec<_> = made.needed.iter().map(|&i| files[i].clone()).collect();
+        if again.len() > 1 {
+            let again = develop(&again, Some(0), 1.0, &idle, &crate::raw::decode_mosaic, &|_| {}).unwrap_or_else(|e| panic!("{e}"));
+            assert!(again.decode.half == made.decode.half && again.decode.clipped == made.decode.clipped, "another picture");
+        }
     }
 }

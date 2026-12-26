@@ -10,6 +10,10 @@ if A.init:
     sd=torch.load(A.init)['sd']; cut=lambda v,k:v[...,(v.shape[-1]-k)//2:,(v.shape[-1]-k)//2:][...,:k,:k]
     for n_ in ('skip.w','mix.w'):
         if n_ in sd: sd[n_]=cut(sd[n_],A.ks).clone()
+    if 'gate.w' in sd and sd['gate.w'].shape[1]<A.K+1:
+        o=sd['gate.w'].shape[1]-1; new=net.state_dict()
+        for n_ in('gate.w','gate.b'): v=new[n_].clone(); v[:,:o]=sd[n_][:,:o]; v[:,-1]=sd[n_][:,-1]; sd[n_]=v
+        v=new['mix.w'].clone(); v[:,:8*o]=sd['mix.w']; sd['mix.w']=v
     miss=net.load_state_dict(sd,strict=False)[0]; print('grown',miss)
     with torch.no_grad():
         for n_ in miss:

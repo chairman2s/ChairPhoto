@@ -368,21 +368,35 @@ fn curve(points: &[(usize, f32, f32, f32)], scale: &[f32; 3]) -> [f32; 3] {
         };
         points.iter().map(one).sum()
     };
-    let plain = settle(points, scale, floor, None);
-    let mut best = (score(&plain), plain);
-    for at in [0.02, 0.1, 0.25, 0.5] {
-        let k = settle(points, scale, floor, Some(level[((level.len() - 1) as f32 * at) as usize]));
-        // The plain start wins a near tie.
-        if score(&k) > best.0 + 0.05 * best.0.abs() {
-            best = (score(&k), k);
+    let find = |uneven: f32| {
+        let plain = settle(points, scale, floor, None, uneven);
+        let mut best = (score(&plain), plain);
+        for at in [0.02, 0.1, 0.25, 0.5] {
+            let start = level[((level.len() - 1) as f32 * at) as usize];
+            let k = settle(points, scale, floor, Some(start), uneven);
+            // The plain start wins a near tie.
+            if score(&k) > best.0 + 0.05 * best.0.abs() {
+                best = (score(&k), k);
+            }
         }
+        best
+    };
+    // Photosites differ in sensitivity by 1 % or so, never by 3; more is texture as a rule, and
+    // would bend the curve down in the dark. But where a tenth more of the points agree on it,
+    // and not just a few of them, something does scatter with the light, and a curve that leaves
+    // it out reads far too little noise there. Texture reaches 10 % and more.
+    let (even, uneven) = (find(1e-3), find(1e-2));
+    let all: f32 = points.iter().map(|p| p.3.sqrt()).sum();
+    if uneven.1[2] <= 1e-2 && uneven.0 > (1.1 * even.0).max(0.3 * all) {
+        return uneven.1;
     }
-    best.1
+    even.1
 }
 
 /// Fit again and again, each time by how well the last curve explains a point, beginning with
-/// photon noise of a given gain or with every point alike.
-fn settle(points: &[(usize, f32, f32, f32)], scale: &[f32; 3], floor: f32, gain: Option<f32>) -> [f32; 3] {
+/// photon noise of a given gain or with every point alike. A curve that needs more than `uneven`
+/// scatter of sensitivity (squared) has to fit twice as well.
+fn settle(points: &[(usize, f32, f32, f32)], scale: &[f32; 3], floor: f32, gain: Option<f32>, uneven: f32) -> [f32; 3] {
     let pull = |p: &(usize, f32, f32, f32), fitted: f64| {
         let rel = (p.2 / scale[p.0]) as f64 / fitted - 1.0;
         let give = if rel > 0.0 { 0.05 } else { 0.15 };
@@ -426,9 +440,7 @@ fn settle(points: &[(usize, f32, f32, f32)], scale: &[f32; 3], floor: f32, gain:
             // `gain` is one electron, and no camera's read noise passes some 35 of them; more is
             // texture. Not a ban: a frame that is all black shows no photon noise at all.
             let err = if c[0] > 1200.0 * c[1] * c[1] { 4.0 * err } else { err };
-            // Photosites differ in sensitivity by 1 % or so, never by 3; more is texture, which
-            // would bend the curve down in the dark.
-            let err = if c[2] > 1e-3 { 4.0 * err } else { err };
+            let err = if c[2] > uneven { 4.0 * err } else { err };
             if best.is_none_or(|b| err < b.0) {
                 best = Some((err, c));
             }
@@ -671,6 +683,30 @@ pub(crate) mod tests {
                 let r = got.variance(1, x) / truth.variance(1, x);
                 assert!((0.8..1.3).contains(&r), "{cfa:?} at {x}: {r} ({got:?})");
             }
+        }
+    }
+
+    #[test]
+    fn noise_that_grows_with_the_light_is_not_left_out() {
+        // Brightness, and measured over true variance, in greens of a photo with noise added where
+        // photosites differ by 6 %. Most of it is one dark tone with some texture, and those many
+        // points are content with a straight line, which has a quarter of the noise in the light.
+        let truth = [2.14e-7f32, 1.89e-4, 3.6e-3];
+        let green = [
+            (0.0095f32, 1.31f32), (0.0130, 1.23), (0.0145, 1.20), (0.0147, 1.27), (0.0148, 1.17), (0.0149, 1.23),
+            (0.0150, 1.17), (0.0151, 1.23), (0.0152, 1.22), (0.0152, 1.17), (0.0153, 1.11), (0.0155, 1.25),
+            (0.0157, 1.17), (0.0160, 1.37), (0.0164, 2.67), (0.0168, 3.60), (0.0174, 2.18), (0.0213, 1.39),
+            (0.0684, 1.22), (0.1108, 1.22), (0.1355, 1.09), (0.1476, 1.01), (0.1736, 1.04), (0.2329, 1.02),
+            (0.2343, 1.03), (0.2353, 1.02), (0.2362, 1.05), (0.2374, 1.01),
+        ];
+        let points: Vec<_> = [(0, 0.52), (1, 1.0), (2, 0.43)]
+            .into_iter()
+            .flat_map(|(c, k)| green.map(|(x, off)| (c, k * x, eval(&truth, k * x) * off, 60.0)))
+            .collect();
+        let got = fit_points(&points);
+        for x in [0.007, 0.015, 0.1, 0.23] {
+            let r = got.variance(1, x) / eval(&truth, x);
+            assert!((0.8..1.4).contains(&r), "at {x}: {r} ({got:?})");
         }
     }
 

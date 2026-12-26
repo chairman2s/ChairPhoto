@@ -2,7 +2,7 @@ import sys,time,json,torch,torch.nn.functional as F,numpy as np,os
 from net import *
 W=os.environ['DEMOSAIC_WORK']+'/'
 import argparse; A=argparse.ArgumentParser(); a=A.add_argument
-a('name');a('--cfa',default='bay');a('--C',type=int,default=16);a('--D',type=int,default=3);a('--k1',type=int,default=6);a('--ks',type=int,default=10);a('--k3',type=int,default=3);a('--kind',default='relu');a('--steps',type=int,default=20000);a('--bs',type=int,default=24);a('--lr',type=float,default=2e-3);a('--init',default='');a('--th',type=int,default=1);a('--noise',type=float,default=.35);a('--seed',type=int,default=0);a('--crop',type=int,default=48);a('--ch',type=float,default=.5);a('--K',type=int,default=0);a('--db',type=float,default=0.)
+a('name');a('--cfa',default='bay');a('--C',type=int,default=16);a('--D',type=int,default=3);a('--k1',type=int,default=6);a('--ks',type=int,default=10);a('--k3',type=int,default=3);a('--kind',default='relu');a('--steps',type=int,default=20000);a('--bs',type=int,default=24);a('--lr',type=float,default=2e-3);a('--init',default='');a('--th',type=int,default=1);a('--noise',type=float,default=.35);a('--seed',type=int,default=0);a('--crop',type=int,default=48);a('--ch',type=float,default=.5);a('--K',type=int,default=0);a('--stop',type=int,default=0);a('--db',type=float,default=0.)
 A=A.parse_args(); torch.set_num_threads(A.th); torch.manual_seed(A.seed); rng=np.random.default_rng(A.seed)
 cfa=BAY if A.cfa=='bay' else XT; net=Net(cfa,A.C,A.D,A.k1,A.ks,A.kind,A.k3,True,A.K)
 if A.init:
@@ -59,3 +59,4 @@ for it in range(1,A.steps+1):
         for n,v in net.state_dict().items(): ema[n].lerp_(v,1-b)
     if it%1000==0: print(it,'loss %.5f'%(run_/1000),'%.0fs'%(time.time()-t0),flush=True); run_=0
     if it%2000==0 or it==A.steps: torch.save(dict(sd=ema,cfg=net.cfg,cfa=A.cfa),W+'ck_%s.pt'%A.name)
+    if it==A.stop: break   # a short trial on the long run's schedule

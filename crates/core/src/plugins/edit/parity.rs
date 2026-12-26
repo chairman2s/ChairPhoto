@@ -50,7 +50,7 @@ thread_local! {
 /// Run one export, `f`, collecting the checks it records into a tally of its own instead of
 /// the process-wide one: the export job carries its own count to its own catalog, and no
 /// other export — before or after a catalog switch — can drain or add to it. An export
-/// records on the thread that runs it (`export::export_engine2`), so the collector is
+/// records on the thread that runs it (`export::export_from_raw`), so the collector is
 /// thread-local. A nested `collect` keeps its checks to itself; the outer one resumes after.
 pub fn collect<R>(f: impl FnOnce() -> R) -> (R, ParityTally) {
     /// Puts the outer collector back even if `f` panics.
@@ -136,6 +136,7 @@ mod tests {
             width: 96,
             height: 64,
             linear,
+            made_by: crate::plugins::edit::MadeBy::Engine2 { instead: None },
             cam_mul: [1.0; 4],
             pre_mul: [1.0; 4],
             rgb_cam: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],

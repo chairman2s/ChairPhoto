@@ -238,6 +238,7 @@ pub fn look_only(record: &VersionEdit) -> VersionEdit {
         straighten: Field::Absent,
         perspective: Field::Absent,
         engine: Field::Absent,
+        raw: Field::Absent,
         display: Field::Absent,
         camera_ev: Field::Absent,
         lens: Field::Absent,
@@ -319,7 +320,7 @@ mod tests {
         ));
         let look = look_only(&record);
         assert!([look.crop.is_absent(), look.straighten.is_absent(), look.perspective.is_absent()].iter().all(|a| *a));
-        assert!([look.engine.is_absent(), look.display.is_absent(), look.camera_ev.is_absent(), look.lens.is_absent()].iter().all(|a| *a));
+        assert!([look.engine.is_absent(), look.raw.is_absent(), look.display.is_absent(), look.camera_ev.is_absent(), look.lens.is_absent()].iter().all(|a| *a));
         assert_eq!(look.tone.value().and_then(|t| t.ev.get()), Some(0.5));
         assert_eq!(look.zones, Field::Set(vec![0.0, 0.1, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]));
         assert_eq!(look.fade, Field::Set(0.2));

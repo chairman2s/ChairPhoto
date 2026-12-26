@@ -42,6 +42,8 @@ pub struct ToPrepare {
     pub path: PathBuf,
     /// The settings shown when it opens (`None`: the original).
     pub record: Option<String>,
+    /// How its camera renders, when the catalog has learned it (`app::camera_looks`).
+    pub look: Option<String>,
 }
 
 /// The `.rawf` cache budget this catalog's settings ask for, in bytes.
@@ -197,7 +199,7 @@ pub fn open(
     let state = state.clone();
     std::thread::Builder::new()
         .name(format!("develop-decode-{photo_id}"))
-        .spawn(move || prepare(claim, state, catalog, (photo_id, photo.path, want), probe, current_ready, neighbours, prep))
+        .spawn(move || prepare(claim, state, catalog, (photo, want), probe, current_ready, neighbours, prep))
         .map_err(|e| format!("could not start the decode thread: {e}"))?;
     Ok(answer)
 }
@@ -250,6 +252,7 @@ fn with_token(probe: DevelopSource, token: &SourceToken) -> DevelopSource {
             decoder,
             token: Some(token.to_query()),
             camera_ev: resident_image.as_ref().and_then(|i| i.camera_ev),
+            camera_look: resident_image.as_ref().and_then(|i| i.camera_look.clone()),
             as_shot_wb: resident_image.as_ref().and_then(|i| {
                 crate::plugins::edit::linear::as_shot_kelvin(&i.cam_mul, &i.pre_mul, &i.rgb_cam, &i.wbct).map(|(k, t)| [k, t])
             }),
@@ -333,7 +336,7 @@ fn prepare(
     claim: JobClaim<DevelopStatus>,
     state: AppState,
     catalog: CatalogIdentity,
-    (photo_id, path, want): (i64, PathBuf, Want),
+    (ToPrepare { photo_id, path, look, .. }, want): (ToPrepare, Want),
     probe: DevelopSource,
     current_ready: bool,
     neighbours: Vec<ToPrepare>,
@@ -366,7 +369,7 @@ fn prepare(
         if aborted() {
             return fail();
         }
-        image.camera_ev = measure_camera_ev(&path, &image);
+        match_camera(&path, &mut image, look.as_deref());
         let image = Arc::new(image);
         if aborted() {
             return fail();
@@ -399,7 +402,7 @@ pub(crate) fn preload_neighbours(
 ) {
     let generation = claim.job;
     let abort = claim.abort.clone();
-    for ToPrepare { photo_id: nid, path: npath, record } in neighbours {
+    for ToPrepare { photo_id: nid, path: npath, record, look } in neighbours {
         if abort.load(Ordering::Relaxed) {
             return;
         }
@@ -422,7 +425,7 @@ pub(crate) fn preload_neighbours(
         if abort.load(Ordering::Relaxed) {
             return;
         }
-        image.camera_ev = measure_camera_ev(npath, &image);
+        match_camera(npath, &mut image, look.as_deref());
         if !preload_insert(claim, catalog, &token, Arc::new(image)) {
             return;
         }
@@ -511,6 +514,20 @@ pub(crate) fn publish(
     }
 }
 
+/// Measure what new edits of this frame need to look as its camera made it: engine 2's
+/// exposure offset, or the look engine 3's records carry. `look`: the camera's, if learned.
+fn match_camera(path: &std::path::Path, image: &mut WorkingImage, look: Option<&str>) {
+    if matches!(image.made_by, MadeBy::Engine2 { .. }) {
+        image.camera_ev = measure_camera_ev(path, image);
+        return;
+    }
+    let t = std::time::Instant::now();
+    let camera = look.and_then(|l| super::look::unpack(l).ok());
+    let jpeg = crate::thumbnails::preview_bytes(path).ok().and_then(|b| image::load_from_memory(&b).ok()).map(|i| i.to_rgb8());
+    image.camera_look = super::look::of_photo(image, camera.as_ref(), jpeg.as_ref());
+    eprintln!("develop: camera look ({}) in {:.2?}", if camera.is_some() { "learned" } else { "general" }, t.elapsed());
+}
+
 /// How far this frame's camera JPEG sits from the camera transform's as-shot render, in EV
 /// (`linear::camera_match_ev` on a 256 px copy against the app's own preview, which is
 /// oriented and already converted to sRGB). `None` when there is no preview or the frames
@@ -549,6 +566,7 @@ pub fn working_image_from(d: crate::raw::LinearDecode) -> WorkingImage {
         wbct: d.wbct,
         decoder: crate::raw::decoder_version(),
         camera_ev: None,
+        camera_look: None,
         lens: d.lens,
     }
 }
@@ -573,7 +591,7 @@ mod tests {
     }
 
     fn raw_probe() -> DevelopSource {
-        DevelopSource::Raw { camera: "Test".into(), megapixels: 1.0, bits: 16, decoder: "test".into(), token: None, camera_ev: None, as_shot_wb: None, engine: 2, raw_settings: None, engine_note: None, lens: None }
+        DevelopSource::Raw { camera: "Test".into(), megapixels: 1.0, bits: 16, decoder: "test".into(), token: None, camera_ev: None, camera_look: None, as_shot_wb: None, engine: 2, raw_settings: None, engine_note: None, lens: None }
     }
 
     /// The open catalog's identity: the one the tests' photo ids are read from.
@@ -707,13 +725,14 @@ mod tests {
         let ta = token_of(&a, 1);
         let mut img = WorkingImage::clone_for_test(&test_image(8, 8));
         img.camera_ev = Some(-1.5);
+        img.camera_look = Some("1.abc".into());
         assert_eq!(publish(&a, cat(&state), 1, &ta, Arc::new(img)), Published::Resident);
         match current(&state, cat(&state), 1, raw_probe()) {
             DevelopSource::Raw { token: Some(_), camera_ev, .. } => assert_eq!(camera_ev, Some(-1.5)),
             other => panic!("{other:?}"),
         }
         let json = serde_json::to_value(current(&state, cat(&state), 1, raw_probe())).unwrap();
-        assert_eq!(json["cameraEv"], -1.5);
+        assert_eq!((&json["cameraEv"], &json["cameraLook"]), (&serde_json::json!(-1.5), &serde_json::json!("1.abc")));
         close(&state, crate::app::editing::develop_ticket(&state)).unwrap();
         a.slot.clear();
     }
@@ -949,7 +968,7 @@ mod tests {
             _ => panic!("the newer open claims"),
         };
 
-        let late = open(&state, t2, cat(&state), ToPrepare { photo_id: 2, path: dir.join("photos/2.ARW"), record: None }, raw_probe(), Vec::new());
+        let late = open(&state, t2, cat(&state), ToPrepare { photo_id: 2, path: dir.join("photos/2.ARW"), record: None, look: None }, raw_probe(), Vec::new());
 
         assert_eq!(late.unwrap_err(), DEVELOP_SUPERSEDED);
         assert!(!b.abort.load(Ordering::Relaxed), "photo 3's worker runs on");
@@ -959,7 +978,7 @@ mod tests {
         let (t_open, t_close) = (order.ticket(), order.ticket());
         close(&state, t_close).unwrap();
         assert!(b.abort.load(Ordering::Relaxed), "the close took effect");
-        let late = open(&state, t_open, cat(&state), ToPrepare { photo_id: 4, path: dir.join("photos/4.ARW"), record: None }, raw_probe(), Vec::new());
+        let late = open(&state, t_open, cat(&state), ToPrepare { photo_id: 4, path: dir.join("photos/4.ARW"), record: None, look: None }, raw_probe(), Vec::new());
         assert_eq!(late.unwrap_err(), DEVELOP_SUPERSEDED);
         let status = state.jobs.develop.status().unwrap().unwrap();
         assert_eq!(status.photo_id, 3, "no claim was made for photo 4");

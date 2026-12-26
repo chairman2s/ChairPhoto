@@ -69,6 +69,9 @@ core_events! {
     CatalogSwitched(String) = "catalog:switched",
     SharpnessProgress(SharpnessProgressEvent) = "sharpness:progress",
     SharpnessIndexDone(SharpnessIndexDone) = "sharpness:index_done",
+    /// Learning a camera's look (`app::camera_looks`): photos read of the ones wanted.
+    #[cfg(all(feature = "raw", feature = "edit"))]
+    CameraLookProgress(CameraLookProgress) = "camera_look:progress",
     PhashProgress(PhashProgressEvent) = "phash:progress",
     PhashIndexDone(PhashIndexDone) = "phash:index_done",
     IdentityRepairProgress(IdentityRepairProgress) = "identity:repair_progress",
@@ -216,6 +219,17 @@ pub struct GeocodeProgress {
 /// ignore stragglers from a superseded run.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct SharpnessProgressEvent {
+    pub done: usize,
+    pub total: usize,
+    pub job: u64,
+}
+
+/// Progress event payload for `camera_look:progress`. Carries the job id so the UI can ignore
+/// stragglers from a superseded run.
+#[cfg(all(feature = "raw", feature = "edit"))]
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct CameraLookProgress {
+    pub camera: String,
     pub done: usize,
     pub total: usize,
     pub job: u64,

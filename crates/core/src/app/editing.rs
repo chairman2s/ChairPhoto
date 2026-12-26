@@ -160,15 +160,16 @@ pub fn develop_open(
     {
         use crate::develop::session::ToPrepare;
         let face = |id: i64| with_catalog_as(state, catalog, |c| c.cover_of(id)).ok().flatten().map(|(_, _, json)| json);
+        let look = |id: i64| with_catalog_as(state, catalog, |c| Ok(super::camera_looks::of_photo(c, id))).ok().flatten();
         let neighbours: Vec<ToPrepare> = neighbours
             .iter()
             .copied()
             .filter(|&n| n != photo_id)
             .filter_map(|n| original_path(state, Some(catalog), n).ok().map(|p| (n, p)))
             .filter(|(_, p)| crate::scanner::is_raw(p))
-            .map(|(photo_id, path)| ToPrepare { photo_id, path, record: face(photo_id) })
+            .map(|(photo_id, path)| ToPrepare { photo_id, path, record: face(photo_id), look: look(photo_id) })
             .collect();
-        let photo = ToPrepare { photo_id, path, record: record.map(str::to_string) };
+        let photo = ToPrepare { photo_id, path, record: record.map(str::to_string), look: look(photo_id) };
         crate::develop::session::open(state, ticket, catalog, photo, probe, neighbours)
     }
     #[cfg(not(all(feature = "raw", feature = "edit")))]

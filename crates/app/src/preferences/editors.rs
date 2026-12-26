@@ -297,6 +297,19 @@ impl Render for EditorsSection {
     }
 }
 
+/// The cameras learned so far; `None` before the first.
+#[cfg(all(feature = "raw", feature = "edit"))]
+fn learned_looks(scope: &Scope) -> Option<String> {
+    let learned = scope.catalog(|c| Ok(chairphoto_core::app::camera_looks::learned(c))).ok()?;
+    let each: Vec<String> = learned.iter().map(|l| format!("{} ({} photos)", l.camera, l.photos)).collect();
+    (!each.is_empty()).then(|| format!("Cameras learned: {}", each.join(", ")))
+}
+
+#[cfg(not(all(feature = "raw", feature = "edit")))]
+fn learned_looks(_: &Scope) -> Option<String> {
+    None
+}
+
 // --- the Darkroom ------------------------------------------------------------------------
 
 /// What the Darkroom section reads when it opens.
@@ -305,6 +318,7 @@ struct DarkroomRead {
     preload: bool,
     wb: WbPrefer,
     engine: u32,
+    looks: Option<String>,
     parity: Option<String>,
     timing: bool,
     last_summary: String,
@@ -318,6 +332,8 @@ pub struct DarkroomSection {
     pub wb: Option<WbPrefer>,
     /// The engine new RAW edits are made with.
     pub engine: Option<u32>,
+    /// The cameras whose look is learned, as one line.
+    pub looks: Option<String>,
     /// Bytes the decode cache holds; `None` until known.
     pub usage: Option<u64>,
     pub parity: Option<String>,
@@ -349,6 +365,7 @@ impl DarkroomSection {
                     preload: get(PRELOAD_KEY).as_deref() != Some("0"),
                     wb: WbPrefer::from_setting(get(WB_SLIDER_KEY).as_deref()),
                     engine: new_edit_engine(get(NEW_EDIT_ENGINE_KEY).as_deref()),
+                    looks: learned_looks(scope),
                     parity: format_export_parity(get(EXPORT_PARITY_KEY).as_deref()),
                     timing: get(RENDER_TIMING_KEY).as_deref() == Some("1"),
                     last_summary: get(RENDER_TIMING_SUMMARY_KEY).unwrap_or_default(),
@@ -360,6 +377,7 @@ impl DarkroomSection {
                 s.preload = Some(r.preload);
                 s.wb = Some(r.wb);
                 s.engine = Some(r.engine);
+                s.looks = r.looks;
                 s.parity = r.parity;
                 s.timing = Some(r.timing);
                 s.last_summary = r.last_summary;
@@ -371,6 +389,7 @@ impl DarkroomSection {
             preload: None,
             wb: None,
             engine: None,
+            looks: None,
             usage: None,
             parity: None,
             timing: None,
@@ -450,7 +469,14 @@ impl DarkroomSection {
         self.engine = Some(next);
         cx.notify();
         let ctx = self.ctx.clone();
-        ctx.write_setting(cx, NEW_EDIT_ENGINE_KEY, next.to_string(), |_| Ok(()), move |s: &mut Self, result, _| {
+        let model = ctx.model.clone();
+        // Whether or not this section is still shown: engine 3 wants the cameras' looks.
+        let landed = move |result: &Result<_, String>, cx: &mut gpui_kit::App| {
+            if result.is_ok() {
+                model.update(cx, |m, cx| m.raw_engine_changed(cx));
+            }
+        };
+        ctx.write_setting_landed(cx, NEW_EDIT_ENGINE_KEY, next.to_string(), |_| Ok(()), landed, move |s: &mut Self, result, _| {
             s.engine = match result {
                 Ok((stored, ())) => Some(new_edit_engine(stored.as_deref())),
                 Err(_) => before,
@@ -534,9 +560,13 @@ impl Render for DarkroomSection {
                 "Engine 3 is a test version: an edit saved with it may stop opening when the engine changes. It works from the \
                  sensor's own data. Preparing a photo with it the first time takes longer. A file it \
                  cannot take is developed with engine 2, and the Darkroom says so. Versions you have already saved keep the \
-                 engine they were made with and look as they did.",
+                 engine they were made with and look as they did. With engine 3, ChairPhoto also learns in the background, \
+                 on this computer, how each of your cameras renders its own JPEGs; new edits start from that.",
                 colors,
             ));
+        if let Some(looks) = &self.looks {
+            body = body.child(status("darkroom-looks", looks.clone(), colors));
+        }
         if let Some(p) = &self.parity {
             body = body.child(status("darkroom-parity", p.clone(), colors));
         }

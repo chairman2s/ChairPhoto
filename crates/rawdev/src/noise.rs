@@ -13,9 +13,6 @@ use rayon::prelude::*;
 
 /// Block side in photosites: a multiple of both colour patterns.
 const BLOCK: usize = 24;
-/// Photosites that tell the noise as well as a whole frame does; a larger one is measured in
-/// blocks and lines spread evenly over it.
-const ENOUGH: usize = 4_000_000;
 /// Second difference in two directions: noise gain of [-1 2 -1]⊗[-1 2 -1] is 6.
 const W: [f32; 3] = [-1.0, 2.0, -1.0];
 /// Σ of the filter's squared autocorrelation: neighbouring answers share photosites, so a
@@ -40,9 +37,6 @@ pub struct NoiseModel {
     pub read: [f32; 3],
     /// Sensitivity scatter: variance per signal², all colours.
     pub prnu: f32,
-    /// Standard deviation of an offset shared by a whole row / column (banding).
-    pub row: f32,
-    pub col: f32,
     /// Noise seen between photosites two lattice steps apart over that one step apart, minus 1.
     /// 0 = independent photosites; above ~0.1 the camera has already smoothed its RAW.
     pub smoothed: f32,
@@ -64,7 +58,7 @@ impl NoiseModel {
 
     /// A frame known to be free of noise.
     pub fn none() -> Self {
-        NoiseModel { gain: [0.0; 3], read: [0.0; 3], prnu: 0.0, row: 0.0, col: 0.0, smoothed: 0.0 }
+        NoiseModel { gain: [0.0; 3], read: [0.0; 3], prnu: 0.0, smoothed: 0.0 }
     }
 
     /// Measure and fit one frame.
@@ -78,8 +72,6 @@ impl NoiseModel {
 pub struct Samples {
     /// `(colour, mean, variance, blocks)`.
     points: Vec<(usize, f32, f32, f32)>,
-    row: f32,
-    col: f32,
     smoothed: f32,
 }
 
@@ -117,8 +109,7 @@ impl Samples {
             (Some(n), Some(f)) if n > 0.0 => (f / n - 1.0).max(0.0),
             _ => 0.0,
         };
-        let (row, col) = banding(m, &model);
-        Samples { points, row, col, smoothed }
+        Samples { points, smoothed }
     }
 }
 
@@ -134,40 +125,55 @@ fn blocks(m: &Mosaic, reach: isize) -> [Vec<Block>; 3] {
         let (dx, dy) = (a * u.0 + b * v.0, a * u.1 + b * v.1);
         *o = (dy * w as isize + dx, W[i / 3] * W[i % 3] / 6.0);
     }
-    let every = (w * h).div_ceil(ENOUGH).max(1);
     // A camera that cuts at black piles values up on its lowest one; their scatter is not noise.
-    let floor = m.data.iter().copied().filter(|v| v.is_finite()).fold(f32::INFINITY, f32::min);
+    let least = |d: &[f32]| d.iter().copied().filter(|v| v.is_finite()).fold(f32::INFINITY, f32::min);
+    let floor = m.data.par_chunks(w).map(least).reduce(|| f32::INFINITY, f32::min);
+    // The pattern's colours for whole blocks: BLOCK is a multiple of both patterns.
+    let colour: Vec<[u8; BLOCK]> =
+        (0..BLOCK).map(|y| std::array::from_fn(|x| m.cfa.at(x, y) as u8)).collect();
     let rows: Vec<Vec<(usize, Block)>> = (0..h.div_ceil(BLOCK))
         .into_par_iter()
         .map(|by| {
-            let mut out = Vec::new();
-            for bx in (0..w.div_ceil(BLOCK)).filter(|bx| (bx + 3 * by) % every == 0) {
-                let (x0, y0) = ((bx * BLOCK).max(margin), (by * BLOCK).max(margin));
-                let (x1, y1) = (
-                    ((bx + 1) * BLOCK).min(w.saturating_sub(margin)),
-                    ((by + 1) * BLOCK).min(h.saturating_sub(margin)),
-                );
-                let (mut n, mut cut) = ([0f32; 3], [0f32; 3]);
-                let (mut sum, mut sq) = ([0f64; 3], [0f64; 3]);
-                for y in y0..y1 {
-                    for x in x0..x1 {
-                        let (c, i) = (m.cfa.at(x, y), y * w + x);
-                        let s = m.data[i];
-                        let d: f32 = offs.iter().map(|(o, k)| k * m.data[(i as isize + o) as usize]).sum();
-                        if !(s < 0.97 && s > floor && d.is_finite()) {
-                            cut[c] += 1.0;
-                            continue;
+            let (y0, y1) = ((by * BLOCK).max(margin), ((by + 1) * BLOCK).min(h.saturating_sub(margin)));
+            // A block row at a time: the filter runs over whole lines, which is several times
+            // faster than photosite by photosite.
+            let mut sums = vec![[[0f64; 2]; 3]; w.div_ceil(BLOCK)];
+            let mut counts = vec![[[0f32; 2]; 3]; w.div_ceil(BLOCK)];
+            let (x0, x1) = (margin, w.saturating_sub(margin));
+            let mut diff = vec![0f32; x1.saturating_sub(x0)];
+            for y in if x0 < x1 { y0..y1 } else { 0..0 } {
+                let from = |o: isize| {
+                    let i = ((y * w + x0) as isize + o) as usize;
+                    &m.data[i..i + (x1 - x0)]
+                };
+                let taps = offs.map(|(o, k)| (from(o), k));
+                diff.fill(0.0);
+                for (line, k) in taps {
+                    diff.iter_mut().zip(line).for_each(|(d, v)| *d += k * v);
+                }
+                let line = from(0);
+                for (bx, (sum, count)) in sums.iter_mut().zip(&mut counts).enumerate() {
+                    let (a, b) = ((bx * BLOCK).max(x0), ((bx + 1) * BLOCK).min(x1));
+                    for x in a..b {
+                        let (c, s, d) = (colour[y % BLOCK][x % BLOCK] as usize, line[x - x0], diff[x - x0]);
+                        if s < 0.97 && s > floor && d.is_finite() {
+                            count[c][0] += 1.0;
+                            sum[c][0] += s as f64;
+                            sum[c][1] += (d * d) as f64;
+                        } else {
+                            count[c][1] += 1.0;
                         }
-                        n[c] += 1.0;
-                        sum[c] += s as f64;
-                        sq[c] += (d * d) as f64;
                     }
                 }
+            }
+            let mut out = Vec::new();
+            for (sum, count) in sums.iter().zip(&counts) {
                 for c in 0..3 {
-                    if n[c] >= 40.0 && cut[c] < 0.01 * n[c] {
-                        let k = n[c] as f64;
-                        let (mean, var) = ((sum[c] / k) as f32, (sq[c] / k) as f32);
-                        out.push((c, Block { mean, var, dof: n[c] / DOF_LOSS }));
+                    let ([n, cut], [sum, sq]) = (count[c], sum[c]);
+                    if n >= 40.0 && cut < 0.01 * n {
+                        let k = n as f64;
+                        let (mean, var) = ((sum / k) as f32, (sq / k) as f32);
+                        out.push((c, Block { mean, var, dof: n / DOF_LOSS }));
                     }
                 }
             }
@@ -247,12 +253,9 @@ fn chi2_share(p: f32, dof: f32) -> f32 {
 pub fn fit(frames: &[Samples]) -> NoiseModel {
     let points: Vec<_> = frames.iter().flat_map(|f| f.points.iter().copied()).collect();
     let mut m = fit_points(&points);
-    let mid = |pick: fn(&Samples) -> f32| {
-        let mut v: Vec<f32> = frames.iter().filter(|f| !f.points.is_empty()).map(pick).collect();
-        v.sort_by(f32::total_cmp);
-        v.get(v.len() / 2).copied().unwrap_or(0.0)
-    };
-    (m.row, m.col, m.smoothed) = (mid(|f| f.row), mid(|f| f.col), mid(|f| f.smoothed));
+    let mut v: Vec<f32> = frames.iter().filter(|f| !f.points.is_empty()).map(|f| f.smoothed).collect();
+    v.sort_by(f32::total_cmp);
+    m.smoothed = v.get(v.len() / 2).copied().unwrap_or(0.0);
     m
 }
 
@@ -386,8 +389,9 @@ fn solve(a: &mut [[f64; 4]; 3], n: usize) -> Option<[f64; 3]> {
     out.iter().all(|v| v.is_finite()).then_some(out)
 }
 
-/// Standard deviation of offsets shared by whole rows and whole columns.
-fn banding(m: &Mosaic, model: &NoiseModel) -> (f32, f32) {
+/// Banding: the standard deviation of offsets shared by whole rows and by whole columns. No
+/// stage uses it yet, and it takes as long as the rest of the measurement: ask for it apart.
+pub fn banding(m: &Mosaic, model: &NoiseModel) -> (f32, f32) {
     (shared_offsets(m, model, true).1, shared_offsets(m, model, false).1)
 }
 
@@ -397,31 +401,39 @@ fn shared_offsets(m: &Mosaic, model: &NoiseModel, rows: bool) -> (Vec<f32>, f32)
     let step = if matches!(m.cfa, Cfa::Bayer(_)) { 2 } else { 6 };
     let (lines, len) = if rows { (m.height, m.width) } else { (m.width, m.height) };
     let at = |l: usize, i: usize| if rows { l * m.width + i } else { i * m.width + l };
-    // Whole periods of the pattern, so that every colour is met.
-    let every = 1 + ((lines * len / ENOUGH) as f32).sqrt() as usize;
-    let found: Vec<(f32, f32)> = (0..lines)
+    // Columns are taken many side by side: down a single one, every photosite is a cache miss.
+    let bunch = if rows { 1 } else { 64 };
+    let found: Vec<(f32, f32)> = (0..lines.div_ceil(bunch))
         .into_par_iter()
-        .map(|l| {
-            if l < step || l + step >= lines || l / step % every != 0 {
-                return (0.0, f32::NAN);
-            }
+        .flat_map_iter(|first| {
+            let these = first * bunch..((first + 1) * bunch).min(lines);
             // Dark photosites only: banding is an offset, and there it is largest beside noise.
-            let (mut sum, mut noise, mut n) = (0f64, 0f64, 0usize);
-            for i in (0..len).filter(|i| i / step % every == 0) {
-                let (a, b, c) = (m.data[at(l - step, i)], m.data[at(l, i)], m.data[at(l + step, i)]);
-                let mean = (a + b + c) / 3.0;
-                let v = 1.5 * model.variance(if rows { m.cfa.at(i, l) } else { m.cfa.at(l, i) }, mean);
-                let e = b - 0.5 * (a + c);
-                if mean < 0.2 && e * e < 25.0 * v {
-                    sum += e as f64;
-                    noise += v as f64;
-                    n += 1;
+            let mut sums = vec![(0f64, 0f64, 0usize); these.len()];
+            for i in 0..len {
+                for (l, (sum, noise, n)) in these.clone().zip(&mut sums) {
+                    if l < step || l + step >= lines {
+                        continue;
+                    }
+                    let (a, b, c) = (m.data[at(l - step, i)], m.data[at(l, i)], m.data[at(l + step, i)]);
+                    let mean = (a + b + c) / 3.0;
+                    if !(mean < 0.2) {
+                        continue;
+                    }
+                    let v = 1.5 * model.variance(if rows { m.cfa.at(i, l) } else { m.cfa.at(l, i) }, mean);
+                    let e = b - 0.5 * (a + c);
+                    if e * e < 25.0 * v {
+                        *sum += e as f64;
+                        *noise += v as f64;
+                        *n += 1;
+                    }
                 }
             }
-            if n < 64 || n < len / every / 4 {
-                return (0.0, f32::NAN);
-            }
-            ((sum / n as f64) as f32, (noise / (n * n) as f64) as f32)
+            sums.into_iter().map(move |(sum, noise, n)| {
+                if n < 64 || n < len / 4 {
+                    return (0.0, f32::NAN);
+                }
+                ((sum / n as f64) as f32, (noise / (n * n) as f64) as f32)
+            })
         })
         .collect();
     let mut sq: Vec<f32> = found.iter().filter(|v| v.1.is_finite()).map(|v| v.0 * v.0 - v.1).collect();
@@ -499,7 +511,8 @@ pub(crate) mod tests {
                 assert!((0.85..1.15).contains(&r), "{cfa:?} at {x}: {r} ({got:?})");
             }
             assert!(got.smoothed < 0.1, "{got:?}");
-            assert!(got.row < 5e-4 && got.col < 5e-4, "{got:?}");
+            let (row, col) = banding(&m, &got);
+            assert!(row < 5e-4 && col < 5e-4, "{row} {col}");
         }
     }
 

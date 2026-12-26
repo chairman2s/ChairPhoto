@@ -12,6 +12,7 @@
 
 pub mod heif;
 pub mod light;
+pub mod style;
 
 use crate::catalog::{MetadataEntry, PromotedMetadata};
 use std::collections::HashMap;

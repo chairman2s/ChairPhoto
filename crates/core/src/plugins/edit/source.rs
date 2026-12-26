@@ -99,6 +99,9 @@ pub struct WorkingImage {
     /// (`linear::camera_match_ev`), measured when the image was prepared. New engine-2
     /// records carry it as `cameraEv`; the image never applies it by itself.
     pub camera_ev: Option<f32>,
+    /// Engine 3's counterpart (`develop::look::of_photo`): what new records carry as
+    /// `cameraLook`, measured when the image was prepared.
+    pub camera_look: Option<String>,
     /// The camera's lens-correction tables (`raw::LinearDecode::lens`). Radial about this
     /// image's centre, so orientation does not move them.
     #[cfg(feature = "raw")]
@@ -120,6 +123,7 @@ impl WorkingImage {
             wbct: self.wbct.clone(),
             decoder: self.decoder,
             camera_ev: self.camera_ev,
+            camera_look: self.camera_look.clone(),
             #[cfg(feature = "raw")]
             lens: self.lens.clone(),
         }

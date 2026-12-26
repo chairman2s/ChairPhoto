@@ -1206,8 +1206,15 @@ pub fn exposure(look: &CameraLook, photo: &Matched) -> Option<f32> {
 /// Render it at `ev` 0: the photo's exposure is its baseline. `None` when the JPEG does not
 /// show the same picture; use `camera` as it is then.
 pub fn photo_look(camera: &CameraLook, photo: &Matched) -> Option<CameraLook> {
-    let (look, report) = fit(std::slice::from_ref(photo), camera, &FitOptions::default());
-    (!report[0].misaligned).then_some(look)
+    let (mut look, report) = fit(std::slice::from_ref(photo), camera, &FitOptions::default());
+    if report[0].misaligned {
+        return None;
+    }
+    // The fit's exposure is that of the middle: it takes a difference in light fall-off (a
+    // lens correction in the camera) for the photo's own and drops it. A picture painted
+    // without that correction is closest at the best exposure of the whole.
+    look.baseline_ev += exposure(&look, photo).unwrap_or(0.0);
+    Some(look)
 }
 
 // ── Rendering ───────────────────────────────────────────────────────────────
@@ -1216,20 +1223,52 @@ pub fn photo_look(camera: &CameraLook, photo: &Matched) -> Option<CameraLook> {
 pub struct Painter {
     model: Model,
     gain: f64,
+    /// The light at which the curve is as good as white.
+    white: f64,
+}
+
+/// How much of its distance from white a colour keeps when its brightest channel is `over`
+/// times the light of white: all of it up to 1, then less, so that this times `over` never
+/// passes 2. Without it a channel at or below zero stays there however bright the others are,
+/// and a hair beside it the same light is white: a hard edge.
+#[inline]
+fn colour_kept(over: f64) -> f64 {
+    if over > 1.0 {
+        2.0 * over / (over * over + 1.0)
+    } else {
+        1.0
+    }
 }
 
 impl Painter {
     /// `ev`: stops from the look's baseline — the photo's own match plus the user's exposure.
     /// `light`: the photo's [`light`], or `NaN`.
     pub fn new(look: &CameraLook, ev: f32, light: f32) -> Painter {
-        Painter { model: Model::of(look).under(light), gain: ((look.baseline_ev + ev) as f64).exp2() }
+        let model = Model::of(look).under(light);
+        let white = (0..160).map(|i| (i as f64 / 16.0 - 5.0).exp2()).find(|x| model.tone.at(*x).0 >= 0.98).unwrap_or(32.0);
+        Painter { model, gain: ((look.baseline_ev + ev) as f64).exp2(), white }
     }
 
     /// One pixel, scene-linear in, sRGB-encoded 0..=1 out.
     #[inline]
     pub fn pixel(&self, x: [f32; 3]) -> [f32; 3] {
-        self.model.render(x.map(|v| if v.is_finite() { v as f64 * self.gain } else { 0.0 })).map(|v| v as f32)
+        let x = x.map(|v| if v.is_finite() { v as f64 * self.gain } else { 0.0 });
+        let brightest = self.model.m.iter().map(|m| m[0] * x[0] + m[1] * x[1] + m[2] * x[2]).fold(0.0, f64::max);
+        let keep = colour_kept(brightest / self.white);
+        self.model.render(x).map(|v| (1.0 - (1.0 - v) * keep) as f32)
     }
+}
+
+/// [`apply`] to 8 bits a channel, from pixels as they lie in memory.
+pub fn paint(look: &CameraLook, rgb: &[f32], ev: f32, light: f32) -> Vec<u8> {
+    let p = Painter::new(look, ev, light);
+    let mut out = vec![0u8; rgb.len()];
+    out.par_chunks_mut(3 * 4096).zip(rgb.par_chunks(3 * 4096)).for_each(|(d, s)| {
+        for (d, s) in d.chunks_exact_mut(3).zip(s.chunks_exact(3)) {
+            d.copy_from_slice(&p.pixel([s[0], s[1], s[2]]).map(|v| (v * 255.0).round().clamp(0.0, 255.0) as u8));
+        }
+    });
+    out
 }
 
 /// Render a picture through a look.
@@ -1356,6 +1395,21 @@ mod tests {
         match_photo(&l, &d).unwrap()
     }
 
+    /// The camera lifted the corners of its JPEG, the decode's stay dark.
+    #[test]
+    fn a_photos_look_has_the_exposure_of_the_whole_picture() {
+        let (mut l, d) = scene(5, 0.0);
+        for (i, px) in l.rgb.chunks_exact_mut(3).enumerate() {
+            let (x, y) = ((i % l.width) as f32 / 120.0 - 1.0, (i / l.width) as f32 / 120.0 - 2.0 / 3.0);
+            px.iter_mut().for_each(|v| *v *= (-1.0 * (x * x + y * y)).exp2());
+        }
+        let m = match_photo(&l, &d).unwrap();
+        let look = photo_look(&CameraLook::general(), &m).unwrap();
+        let there = off(&look, &m, 0.0);
+        assert!(there <= off(&look, &m, 0.1) && there <= off(&look, &m, -0.1), "{there}");
+        assert_eq!(exposure(&look, &m).map(|ev| ev.abs() < 0.01), Some(true));
+    }
+
     fn off(look: &CameraLook, m: &Matched, ev: f32) -> f32 {
         let d = apply(look, &Linear { width: m.width, height: m.height, rgb: m.linear.clone() }, ev, m.light);
         let e: Vec<f32> = d.rgb.iter().zip(&m.jpeg).filter(|(_, j)| !j.is_nan()).map(|(a, b)| (a - b).abs()).collect();
@@ -1430,6 +1484,35 @@ mod tests {
                     assert!(l >= last - 2e-3, "{c:?} at {k}: {l} after {last}");
                     last = l;
                 }
+            }
+        }
+    }
+
+    /// Strongly coloured light, in and beyond sRGB, from well below white to six stops above:
+    /// going round the hues, no step is larger than twice the display encoding's below white,
+    /// and the brightest is white for every hue.
+    #[test]
+    fn coloured_light_fades_to_white_without_an_edge() {
+        let set: Vec<Matched> = (1..4).map(|s| matched(s, 0.0)).collect();
+        for look in [CameraLook::general(), fit(&set, &CameraLook::plain(), &FitOptions::default()).0] {
+            let p = Painter::new(&look, 0.0, f32::NAN);
+            for sat in [0.9f32, 1.0, 1.25, 1.6] {
+                let round = |light: f32| -> (f32, f32) {
+                    let at = |i: usize| {
+                        let h = i as f32 * std::f32::consts::TAU / 1440.0;
+                        p.pixel([0.0, 2.094, 4.189].map(|o: f32| light * (1.0 - sat + sat * (0.5 + 0.5 * (h + o).cos()))))
+                    };
+                    let all: Vec<[f32; 3]> = (0..=1440).map(at).collect();
+                    let step = all.windows(2).flat_map(|w| [0, 1, 2].map(|c| (w[0][c] - w[1][c]).abs())).fold(0.0, f32::max);
+                    (step, all.iter().flatten().fold(1.0, |a: f32, b| a.min(*b)))
+                };
+                let white = p.white as f32 / p.gain as f32;
+                let below = (0..24).map(|i| round(white * (-(i as f32) / 4.0).exp2()).0).fold(0.0, f32::max);
+                for i in 1..=24 {
+                    let step = round(white * (i as f32 / 4.0).exp2()).0;
+                    assert!(step <= 2.0 * below, "saturation {sat}, {} stops above white: {step} against {below}", i as f32 / 4.0);
+                }
+                assert!(round(white * 256.0).1 > 0.98);
             }
         }
     }

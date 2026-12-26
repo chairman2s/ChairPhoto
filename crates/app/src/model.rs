@@ -140,6 +140,13 @@ pub struct EditorsChanged;
 
 impl EventEmitter<EditorsChanged> for AppModel {}
 
+/// The RAW engine of new edits was chosen ([`AppModel::raw_engine_changed`]); the storage
+/// state starts learning the cameras' looks for engine 3.
+#[derive(Debug, Clone, Copy)]
+pub struct RawEngineChanged;
+
+impl EventEmitter<RawEngineChanged> for AppModel {}
+
 impl AppModel {
     pub fn new(state: AppState, pool: Option<Arc<ImagePool<Loaded>>>) -> Self {
         Self {
@@ -467,6 +474,11 @@ impl AppModel {
         eprintln!("shell: {what}: not yet ported (#{ticket})");
         self.status = not_yet_ported_line(what, ticket).into();
         cx.notify();
+    }
+
+    /// The RAW engine of new edits was saved: say so ([`RawEngineChanged`]).
+    pub fn raw_engine_changed(&mut self, cx: &mut Context<Self>) {
+        cx.emit(RawEngineChanged);
     }
 
     /// An external editor's setting was saved: say so ([`EditorsChanged`]).

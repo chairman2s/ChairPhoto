@@ -153,10 +153,17 @@ unsafe fn read_unpacked(lr: *mut ffi::libraw_data_t) -> Result<RawMosaic, Mosaic
     // already starts at the margins, so on bodies with margins their frame is shifted and
     // smaller. Saved versions depend on that, so it stays there.)
     let inset = &sizes.raw_inset_crops[0];
+    // Only its part inside the active area counts: some files state a pixel more.
     let (x0, y0, width, height) = {
-        let (l, t, w, h) = (inset.cleft as usize, inset.ctop as usize, inset.cwidth as usize, inset.cheight as usize);
-        if w > 0 && h > 0 && inset.cwidth != u16::MAX && l + w <= raw_w && t + h <= raw_h {
-            (l, t, w, h)
+        let within = |at: u16, len: u16, from: usize, size: usize| {
+            let (a, b) = (at as usize, at as usize + len as usize);
+            (a.clamp(from, from + size), b.clamp(from, from + size))
+        };
+        let (l, r) = within(inset.cleft, inset.cwidth, left, sizes.width as usize);
+        let (t, b) = within(inset.ctop, inset.cheight, top, sizes.height as usize);
+        let stated = [inset.cleft, inset.ctop, inset.cwidth, inset.cheight].iter().all(|v| *v != u16::MAX);
+        if stated && r > l && b > t {
+            (l, t, r - l, b - t)
         } else {
             (left, top, sizes.width as usize, sizes.height as usize)
         }
@@ -168,8 +175,7 @@ unsafe fn read_unpacked(lr: *mut ffi::libraw_data_t) -> Result<RawMosaic, Mosaic
         _ => return unsupported("the colour filter pattern is neither Bayer nor X-Trans"),
     };
     // LibRaw counts filter and black patterns from the active area's corner. A whole number
-    // of every period is added so the coordinate stays positive when the rectangle starts
-    // before that corner.
+    // of every period is added so the coordinate stays positive.
     let (black_h, black_w) = (color.cblack[4] as usize, color.cblack[5] as usize);
     let tiled = black_h > 0 && black_w > 0 && 6 + black_h * black_w <= color.cblack.len();
     let (tile_h, tile_w) = if tiled { (lcm(period, black_h), lcm(period, black_w)) } else { (period, period) };
@@ -347,7 +353,8 @@ mod tests {
     /// A body whose readout has margins (Canon, Fujifilm): the picture rectangle counts from
     /// the readout's corner, so it is applied once, never on top of the margins, and the
     /// filter pattern and the repeating black level are those of its own first pixel — also
-    /// when it starts an odd number of pixels in, or before the active area.
+    /// when it starts an odd number of pixels in. What it states beyond the active area is
+    /// left out.
     #[test]
     fn the_picture_rectangle_counts_from_the_readouts_corner() {
         const RGGB: u32 = 0x9494_9494;
@@ -371,6 +378,8 @@ mod tests {
                 }
             }
         }
+        let m = synthetic(RGGB, (12, 6), (9, 10, 40, 15));
+        assert_eq!((m.width, m.height, m.cfa.at(0, 0)), (28, 15, 0), "from the active area's edge to its other");
         // No rectangle: the active area.
         let m = synthetic(RGGB, (12, 6), (0, 0, 0, 0));
         assert_eq!((m.width, m.height, m.cfa.at(0, 0)), (28, 24, 0));

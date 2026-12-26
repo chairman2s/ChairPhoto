@@ -2,12 +2,19 @@ import sys,time,json,torch,torch.nn.functional as F,numpy as np,os
 from net import *
 W=os.environ['DEMOSAIC_WORK']+'/'
 import argparse; A=argparse.ArgumentParser(); a=A.add_argument
-a('name');a('--cfa',default='bay');a('--C',type=int,default=16);a('--D',type=int,default=3);a('--k1',type=int,default=6);a('--ks',type=int,default=10);a('--k3',type=int,default=3);a('--kind',default='relu');a('--steps',type=int,default=20000);a('--bs',type=int,default=24);a('--lr',type=float,default=2e-3);a('--init',default='');a('--th',type=int,default=1);a('--noise',type=float,default=.35);a('--seed',type=int,default=0);a('--crop',type=int,default=48);a('--ch',type=float,default=.5);a('--K',type=int,default=0);a('--stop',type=int,default=0);a('--db',type=float,default=0.)
+a('name');a('--cfa',default='bay');a('--C',type=int,default=16);a('--D',type=int,default=3);a('--k1',type=int,default=6);a('--ks',type=int,default=10);a('--k3',type=int,default=3);a('--kind',default='relu');a('--steps',type=int,default=20000);a('--bs',type=int,default=24);a('--lr',type=float,default=2e-3);a('--init',default='');a('--th',type=int,default=1);a('--noise',type=float,default=.35);a('--seed',type=int,default=0);a('--crop',type=int,default=48);a('--ch',type=float,default=.5);a('--K',type=int,default=0);a('--dn',type=float,default=0.);a('--stop',type=int,default=0);a('--db',type=float,default=0.)
 A=A.parse_args(); torch.set_num_threads(A.th); torch.manual_seed(A.seed); rng=np.random.default_rng(A.seed)
 cfa=BAY if A.cfa=='bay' else XT; net=Net(cfa,A.C,A.D,A.k1,A.ks,A.kind,A.k3,True,A.K)
 if A.init:
     # a deeper net may start from a shallower one: the new residual layers start as almost nothing
-    sd=torch.load(A.init)['sd']; miss=net.load_state_dict(sd,strict=False)[0]; print('grown',miss)
+    sd=torch.load(A.init)['sd']; cut=lambda v,k:v[...,(v.shape[-1]-k)//2:,(v.shape[-1]-k)//2:][...,:k,:k]
+    for n_ in ('skip.w','mix.w'):
+        if n_ in sd: sd[n_]=cut(sd[n_],A.ks).clone()
+    if 'gate.w' in sd and sd['gate.w'].shape[1]<A.K+1:
+        o=sd['gate.w'].shape[1]-1; new=net.state_dict()
+        for n_ in('gate.w','gate.b'): v=new[n_].clone(); v[:,:o]=sd[n_][:,:o]; v[:,-1]=sd[n_][:,-1]; sd[n_]=v
+        v=new['mix.w'].clone(); v[:,:8*o]=sd['mix.w']; sd['mix.w']=v
+    miss=net.load_state_dict(sd,strict=False)[0]; print('grown',miss)
     with torch.no_grad():
         for n_ in miss:
             if 'body' in n_: net.get_parameter(n_).mul_(.05)
@@ -31,6 +38,19 @@ def batch():
     k=torch.from_numpy(np.where(rng.random((A.bs,1,1,1))<A.noise,10**rng.uniform(-4.5,-2.5,(A.bs,1,1,1)),10**rng.uniform(-6,-4.5,(A.bs,1,1,1)))).float(); rd=k*torch.from_numpy(rng.uniform(.5,4,(A.bs,1,1,1))).float()
     m=m+torch.randn_like(m)*torch.sqrt(k*m.clamp_min(0)+rd*rd*1.0)
     return enc(m),enc(t),k
+if A.dn:   # mosaics as the engine's denoiser leaves them, with their truth (dnmake.py)
+    Dm,Dt=[np.load(W+'dn_train_%s_%s.npy'%(A.cfa,k),mmap_mode='r') for k in 'mt']; cf_=net.cfa
+    def where(p):   # the first place in a turned pattern where the home pattern starts
+        return next((y,x) for y in range(s) for x in range(s) if (np.roll(p,(-y,-x),(0,1))==cf_).all())
+    TURN=[(a,b,c_) for a in(0,1) for b in(0,1) for c_ in(0,1)]
+    def turn(v,k): v=v[::-1] if k[0] else v; v=v[:,::-1] if k[1] else v; return v.swapaxes(0,1) if k[2] else v
+    Q=Dm.shape[1]; AT={k:where(turn(np.tile(cf_,(Q//s,Q//s)),k)[:s,:s]) for k in TURN}
+def batch_dn():
+    ms,ts=[],[]
+    for _ in range(A.bs):
+        i=rng.integers(len(Dm)); k=TURN[rng.integers(8)]; oy,ox=AT[k]; y,x=[o+s*int(rng.integers((Q-o-full_)//s+1)) for o in(oy,ox)]
+        m,t=turn(Dm[i],k)[y:y+full_,x:x+full_].astype(np.float32),turn(Dt[i],k)[y:y+full_,x:x+full_].astype(np.float32); g=float(np.exp(rng.normal(0,.3))); ms.append(m*g); ts.append(t*g)
+    return enc(torch.from_numpy(np.stack(ms))[:,None]),enc(torch.from_numpy(np.stack(ts)).permute(0,3,1,2)),torch.zeros(A.bs,1,1,1)
 def linear_start():
     # least squares for the linear window, on what the constraint leaves free
     with torch.no_grad():
@@ -47,7 +67,7 @@ t0=time.time(); run_=0; ema={k:v.clone() for k,v in net.state_dict().items()}
 CW=A.ch
 for it in range(1,A.steps+1):
     for q in opt.param_groups: q['lr']=A.lr*min(1,it/300)*(.5*(1+math.cos(math.pi*it/A.steps))+.005)
-    m,t,k=batch(); o=net(m); p=net.pad; tg=target8(t[:,:,p:-p,p:-p],cfa); d=o-tg
+    m,t,k=batch_dn() if A.dn and rng.random()<A.dn else batch(); o=net(m); p=net.pad; tg=target8(t[:,:,p:-p,p:-p],cfa); d=o-tg
     wt=1/(1+20*torch.sqrt(k))     # noisy samples carry less weight, clean detail decides
     l=(torch.sqrt(d*d+1e-6)*wt).mean()+10*((d*d)*wt).mean()
     if CW:                       # false colour: disagreement between the two rebuilt colours of a pixel

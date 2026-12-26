@@ -141,9 +141,12 @@ pub struct StorageState {
     pub repair: RepairState,
     /// The storage dialog opened last (tests drive it through this).
     pub last_dialog: Option<super::open::StorageDialog>,
+    /// The job learning the cameras' looks (`app::camera_looks`) and the epoch it started in.
+    pub camera_looks: Option<(u64, u64)>,
     /// The epoch whose launch reconcile check ran (React's on-`ready` `checkReconcile`).
     launch_checked: Option<u64>,
     _model_events: Subscription,
+    _engine_changes: Subscription,
 }
 
 impl EventEmitter<StorageEvent> for StorageState {}
@@ -160,10 +163,12 @@ impl StorageState {
                     this.launch_checked = Some(this.epoch);
                     this.check_reconcile(cx);
                     this.start_sharpness_rescore(cx);
+                    this.start_camera_looks(cx);
                 }
             }
             AppModelEvent::DeepLink(_) => {}
         });
+        let _engine_changes = cx.subscribe(model, |this, _, _: &crate::model::RawEngineChanged, cx| this.start_camera_looks(cx));
         StorageState {
             app,
             model: model.clone(),
@@ -180,7 +185,9 @@ impl StorageState {
             repair: RepairState::default(),
             last_dialog: None,
             launch_checked: None,
+            camera_looks: None,
             _model_events,
+            _engine_changes,
         }
     }
 
@@ -244,6 +251,7 @@ impl StorageState {
                 if let Some(abort) = self.cache_abort.take() {
                     abort.store(true, std::sync::atomic::Ordering::Relaxed);
                 }
+                self.camera_looks = None; // the switch tripped it
                 self.sharpness = None;
                 if let Some(abort) = self.sharpness_abort.take() {
                     abort.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -267,6 +275,10 @@ impl StorageState {
             }
             CoreEvent::SharpnessProgress(p) if self.sharpness.is_some_and(|j| j.job == p.job) && p.done < p.total => {
                 self.status(format!("Re-measuring sharpness {}/{}…", p.done, p.total), cx);
+            }
+            #[cfg(all(feature = "raw", feature = "edit"))]
+            CoreEvent::CameraLookProgress(p) if self.camera_looks.is_some_and(|(job, _)| job == p.job) => {
+                self.status(format!("Learning how your {} renders {}/{}…", p.camera, p.done, p.total), cx);
             }
             CoreEvent::IdentityRepairDone(d) => match self.repair.job {
                 Some(job) if self.repair.running && job == d.job => self.end_repair(d.clone(), cx),
@@ -453,6 +465,41 @@ impl StorageState {
             Err(e) => self.status(format!("Cache failed: {e}"), cx),
         }
     }
+
+    /// Learn how the cameras of the open catalog render, for engine 3's new edits
+    /// (`app::camera_looks`); it does nothing while those use engine 2, or when every camera is
+    /// learned. A newer start trips the one before it.
+    #[cfg(all(feature = "raw", feature = "edit"))]
+    pub fn start_camera_looks(&mut self, cx: &mut Context<Self>) {
+        use chairphoto_core::app::camera_looks;
+        let claim = match camera_looks::claim(&self.app) {
+            Ok(c) => c,
+            Err(e) => return self.status(format!("Learning the cameras' looks failed: {e}"), cx),
+        };
+        let token = (claim.job, self.epoch);
+        self.camera_looks = Some(token);
+        let state = self.app.clone();
+        let rx = Runner::get(cx).run(move || camera_looks::learn_claimed(&state, &claim));
+        cx.spawn(async move |this, cx| {
+            let result = rx.await.unwrap_or_else(|_| Err("the worker stopped".into()));
+            this.update(cx, |s, cx| {
+                if s.camera_looks != Some(token) || token.1 != s.epoch {
+                    return; // superseded by a newer start, or by a catalog switch
+                }
+                s.camera_looks = None;
+                match result {
+                    Ok(learned) if learned.is_empty() => {}
+                    Ok(learned) => s.status(looks_line(&learned), cx),
+                    Err(e) => s.status(format!("Learning the cameras' looks failed: {e}"), cx),
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    #[cfg(not(all(feature = "raw", feature = "edit")))]
+    pub fn start_camera_looks(&mut self, _: &mut Context<Self>) {}
 
     /// Settle the legacy sharpness scores of the open catalog (#262) in the background. A
     /// newer start trips the one before it.
@@ -788,6 +835,13 @@ pub fn rescan_line(r: &ScanResult) -> String {
         line += &format!(", {} errors", r.errors);
     }
     line
+}
+
+/// The status line after learning cameras' looks.
+#[cfg(all(feature = "raw", feature = "edit"))]
+pub fn looks_line(learned: &[chairphoto_core::app::camera_looks::Learned]) -> String {
+    let each: Vec<String> = learned.iter().map(|l| format!("{} ({} photos)", l.camera, l.photos)).collect();
+    format!("Learned how your cameras render: {}", each.join(", "))
 }
 
 /// The status line after a legacy sharpness re-measure that had something to settle.

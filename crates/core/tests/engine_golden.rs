@@ -7,6 +7,8 @@
 //! The synthetic half always runs. The other half renders real RAW files
 //! (`CHAIRPHOTO_RAW_CORPUS`, a folder) against a manifest made the same way on the parent
 //! (`CHAIRPHOTO_GOLDEN_MANIFEST`); with `CHAIRPHOTO_GOLDEN_WRITE=1` it writes that manifest.
+//! Make and check it with `OMP_NUM_THREADS=1`: LibRaw's own X-Trans demosaic, run on several
+//! threads, reads rows a neighbouring tile is writing, and no two decodes are quite the same.
 #![cfg(all(feature = "raw", feature = "edit"))]
 
 use chairphoto_core::develop::working_image_from;

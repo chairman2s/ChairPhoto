@@ -32,7 +32,7 @@
 //!
 //! Engine 3's picture is not clipped to 0..=1, so it cannot be 16-bit integers; it is kept as
 //! half floats (`chairphoto_rawdev::half`), the same size. Its files live in a directory of
-//! their own (`rawf4e3-<decoder>`), so engine 2's stay valid as they are, and differ in: the
+//! their own (`rawfe1-<decoder>`), so engine 2's stay valid as they are, and differ in: the
 //! magic; the key, which ends in the RAW settings (`RawSettings` as JSON, the engine's
 //! revision included), so a decode made another way is a miss; the pixels, half floats; and
 //! after them the clip map, one bit per pixel ([`ClipMap`](crate::plugins::edit::ClipMap)).
@@ -54,9 +54,9 @@ use std::path::{Path, PathBuf};
 /// original unmounted still corrects (docs/plans/lens-corrections).
 const FORMAT: u32 = 3;
 const MAGIC: &[u8; 8] = b"CPRAWF03";
-/// Engine 3's format, counted on its own.
-const FLOAT_FORMAT: &str = "4e3";
-const FLOAT_MAGIC: &[u8; 8] = b"CPRAWF4F";
+/// Engine 3's format, counted on its own: `e` keeps it apart from every number of engine 2's.
+const FLOAT_FORMAT: &str = "e1";
+const FLOAT_MAGIC: &[u8; 8] = b"CPRAWFE1";
 /// Far above any real table set (a few KB of JSON); a larger length is a damaged file.
 const MAX_LENS_JSON: usize = 256 * 1024;
 const EXT: &str = "rawf";
@@ -644,14 +644,14 @@ mod tests {
     fn a_float_decode_round_trips_beside_the_integer_one() {
         let r = root("float");
         let (k, d) = (key("/photos/a.ARW|1|2", "dec"), floats(13, 7));
-        let made = RawSettings { rev: 1, denoise: 1.0 };
+        let made = RawSettings { rev: chairphoto_rawdev::REVISION, denoise: 1.0 };
         write_float_in(&r, &k, &made, &d).unwrap();
         assert!(read_in(&r, &k).is_none(), "never read as engine 2's");
         write_in(&r, &k, &decode(13, 7, 1)).unwrap();
         let back = read_float_in(&r, &k, &made).expect("a hit");
         assert_eq!((back.info, back.half, back.clipped), (d.info.clone(), d.half.clone(), d.clipped.clone()));
         assert_eq!(read_in(&r, &k).unwrap().rgb16, decode(13, 7, 1).rgb16);
-        for other in [RawSettings { rev: 2, ..made.clone() }, RawSettings { denoise: 0.5, ..made.clone() }] {
+        for other in [RawSettings { rev: made.rev + 1, ..made.clone() }, RawSettings { denoise: 0.5, ..made.clone() }] {
             assert!(read_float_in(&r, &k, &other).is_none(), "{other:?} is another picture");
         }
         // A file cut short by a byte is a miss.
@@ -666,7 +666,7 @@ mod tests {
     #[test]
     fn trimming_counts_both_engines_decodes() {
         let r = root("trim-both");
-        let made = RawSettings { rev: 1, denoise: 1.0 };
+        let made = RawSettings { rev: chairphoto_rawdev::REVISION, denoise: 1.0 };
         let keys: Vec<CacheKey> = (0..2).map(|i| key(&format!("/p{i}.ARW|1|1"), "dec")).collect();
         let mut files = Vec::new();
         for k in &keys {

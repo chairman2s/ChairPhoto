@@ -32,7 +32,7 @@
 //! the declaration order of [`JobRegistry`]: scan, face indexing, face matching, sharpness,
 //! pHash, trash, import, reconcile, Smart Tagging, identity repair, identity conflict
 //! resolution, burst analysis, export, bundle export, slideshow, LocalSend send, ChairFrame send, the Flickr,
-//! SmugMug and Instagram uploads, the cache warm-up, the import dialog's card scan.
+//! SmugMug and Instagram uploads, the cache warm-up, the import dialog's card scan, develop, the cameras' looks.
 //!
 //! Every nested acquisition in the backend obeys it:
 //!
@@ -44,7 +44,7 @@
 //! | [`JobRegistry::lock_for_publish`] (switch phase two) | every abort |
 //! | `detach_catalog_and_trip_jobs_with`'s `before_drop` hook calling `rapidraw::trip_catalog` (switch phase one's own hook, `catalogs::switch_catalog_in`; reroot's own hook, `catalogs::reroot`) | catalog → every abort → every slot → the RapidRAW registry mutex, nested inside `before_drop`, itself called after `lock_for_detach` |
 //! | `rapidraw::resolve`'s claim of the round-trip's registry entry (`register_cancel`, #188 M3) | catalog → the RapidRAW registry mutex, held through registering the entry — the same two locks `trip_catalog` takes in the same order, so a switch's trip can never land in the gap between reading this round-trip's identity and its entry actually existing in the registry (resolve and switch each hold the catalog lock for their whole critical section, so they cannot interleave) |
-//! | [`AbortGeneration::install_fresh`] (pHash starts), `sharpness::claim_sharpness`, `scans::claim_import` | one abort, released before the catalog is read |
+//! | [`AbortGeneration::install_fresh`] (pHash starts), `sharpness::claim_sharpness`, `camera_looks::claim`, `scans::claim_import` | one abort, released before the catalog is read |
 //! | a scan start (`scans::scan_two_phase`), `storage::empty_trash_as`, `storage::restore_trashed_as` | catalog → that family's abort (the catalog identity checked before the abort is touched) |
 //! | `storage::claim_reconcile` (a back-up drain or offload-policy start) | catalog → the reconcile abort |
 //! | `storage::StorageClaims` (every backup, offload and restore the service layer runs — a user's verb, a drain op, the offload-policy sweep — claims its photo and stack frames before it plans, #254; Empty Trash claims each photo before it reads its copies and deletes them, Relocate in the catalog lock hold that re-points the row, and an IPTC sidecar write (`iptc::write_and_settle`) takes a sidecar-write claim before it opens the sidecar, which only an offload or Empty Trash excludes, #256) | a leaf: its mutex is taken with at most the catalog lock or a sidecar's write turn (`xmp::lock::WriteOrder`) held, and nothing is acquired while it is held. The claim it grants is held from before the plan to after the record, across the op's own catalog-lock acquisitions, but nothing ever waits on a claim — a second op on a claimed photo is refused (`storage::IN_PROGRESS`) or left pending — so it adds no edge to this order |
@@ -618,6 +618,11 @@ pub struct JobRegistry {
     /// opened photo; a switch, exit or catalog change trips it and the image is released.
     #[cfg(all(feature = "raw", feature = "edit"))]
     pub develop: JobFamily<super::DevelopStatus>,
+    /// Learning the cameras' looks (`app::camera_looks`): claimed as the sharpness job, one abort
+    /// released before the catalog is read. A newer start or a catalog switch trips it, and it
+    /// stops before its next photo. No status slot; its events carry the job id.
+    #[cfg(all(feature = "raw", feature = "edit"))]
+    pub camera_looks: AbortGeneration,
     /// The order of the develop session's opens and closes (`editing::DevelopOrder`, #225):
     /// a call made earlier never undoes one made later. Not an abort generation — a catalog
     /// switch neither reads nor resets it (it trips `develop` itself).
@@ -674,6 +679,8 @@ impl JobRegistry {
             card_scan: _,
             #[cfg(all(feature = "raw", feature = "edit"))]
             develop,
+            #[cfg(all(feature = "raw", feature = "edit"))]
+            camera_looks: _,
             develop_order: _,
         } = self;
         let slots = SlotGuards {
@@ -732,6 +739,8 @@ impl JobRegistry {
             card_scan,
             #[cfg(all(feature = "raw", feature = "edit"))]
             develop,
+            #[cfg(all(feature = "raw", feature = "edit"))]
+            camera_looks,
             develop_order: _,
         } = self;
         Ok(AbortGuards {
@@ -765,6 +774,8 @@ impl JobRegistry {
             card_scan: card_scan.lock()?,
             #[cfg(all(feature = "raw", feature = "edit"))]
             develop: develop.abort.lock()?,
+            #[cfg(all(feature = "raw", feature = "edit"))]
+            camera_looks: camera_looks.lock()?,
         })
     }
 }
@@ -801,6 +812,8 @@ pub struct AbortGuards<'a> {
     card_scan: MutexGuard<'a, Arc<AtomicBool>>,
     #[cfg(all(feature = "raw", feature = "edit"))]
     develop: MutexGuard<'a, Arc<AtomicBool>>,
+    #[cfg(all(feature = "raw", feature = "edit"))]
+    camera_looks: MutexGuard<'a, Arc<AtomicBool>>,
 }
 
 impl AbortGuards<'_> {
@@ -837,6 +850,8 @@ impl AbortGuards<'_> {
             card_scan,
             #[cfg(all(feature = "raw", feature = "edit"))]
             develop,
+            #[cfg(all(feature = "raw", feature = "edit"))]
+            camera_looks,
         } = self;
         scan.store(true, Ordering::Relaxed);
         #[cfg(feature = "faces")]
@@ -868,6 +883,8 @@ impl AbortGuards<'_> {
         card_scan.store(true, Ordering::Relaxed);
         #[cfg(all(feature = "raw", feature = "edit"))]
         develop.store(true, Ordering::Relaxed);
+        #[cfg(all(feature = "raw", feature = "edit"))]
+        camera_looks.store(true, Ordering::Relaxed);
     }
 
     /// Trip every installed generation and replace each with a fresh, un-tripped one,
@@ -921,6 +938,8 @@ impl AbortGuards<'_> {
             ref mut card_scan,
             #[cfg(all(feature = "raw", feature = "edit"))]
                 ref mut develop,
+            #[cfg(all(feature = "raw", feature = "edit"))]
+                ref mut camera_looks,
         } = self;
         let fresh_scan = Arc::new(AtomicBool::new(false));
         **scan = fresh_scan.clone();
@@ -963,6 +982,7 @@ impl AbortGuards<'_> {
         #[cfg(all(feature = "raw", feature = "edit"))]
         {
             **develop = Arc::new(AtomicBool::new(false));
+            **camera_looks = Arc::new(AtomicBool::new(false));
         }
         fresh_scan
     }

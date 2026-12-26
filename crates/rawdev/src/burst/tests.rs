@@ -132,7 +132,7 @@ fn a_brighter_frame_is_scaled_to_the_reference() {
 #[test]
 fn frames_that_do_not_belong_are_left_out() {
     let mut frames = burst(BAYER);
-    frames[1] = frame(BAYER, 1, SHIFTS[1], |x, y, c| 0.2 * scene(x, y, c));
+    frames[1] = frame(BAYER, 1, SHIFTS[1], |x, y, c| 0.1 * scene(x, y, c));
     frames[2] = frame(BAYER, 2, [0.0; 2], |x, y, c| scene(y * 1.7 + 40.0, 300.0 - x * 0.6, c) * if x > y { 1.5 } else { 0.6 });
     // Motion blur of nine pixels.
     frames[3] = frame(BAYER, 3, [0.0; 2], |x, y, c| (-4..5).map(|d| scene(x + d as f32, y, c)).sum::<f32>() / 9.0);
@@ -168,7 +168,7 @@ fn any_thread_count_gives_the_same_bytes() {
     assert_eq!(a.0.mosaic.data, b.0.mosaic.data);
     assert_eq!(a.0.variance, b.0.variance);
     assert_eq!((a.1.planes, a.1.variance), (b.1.planes, b.1.variance));
-    assert_eq!(a.0.report.effective_frames, b.0.report.effective_frames);
+    assert_eq!(a.0.report.light, b.0.report.light);
 }
 
 #[test]
@@ -180,6 +180,92 @@ fn odd_frames_do_not_panic() {
             assert_eq!(m.mosaic.data.len(), w * h);
         }
     }
+}
+
+#[test]
+fn the_frames_noise_does_not_come_back_into_a_clean_guess() {
+    for cfa in [BAYER, XTRANS] {
+        let frames = burst(cfa);
+        let b = Burst::new(&frames, Some(0)).unwrap();
+        let wb = frames[0].wb;
+        let truth = |c: usize| (0..W * H).map(|p| wb[c] * scene((p % W) as f32, (p / W) as f32, c)).collect::<Vec<f32>>();
+        let guess = Planes { width: W, height: H, rgb: [truth(0), truth(1), truth(2)] };
+        let full = b.full_colour(&guess).unwrap().planes;
+        for c in 0..3 {
+            let e: f32 = full.rgb[c].iter().zip(&guess.rgb[c]).map(|(a, b)| ((a - b) / wb[c]).powi(2)).sum::<f32>() / (W * H) as f32;
+            assert!(e < 0.01 * error(&frames[0]), "{cfa:?} colour {c}: {e}, one frame {}", error(&frames[0]));
+        }
+    }
+}
+
+#[test]
+fn a_much_shorter_frame_still_adds_its_light() {
+    let mut frames = burst(BAYER);
+    frames.truncate(2);
+    let alone = error(&merge(&frames[..1], None).unwrap().mosaic);
+    frames[1] = frame(BAYER, 1, SHIFTS[1], |x, y, c| 0.25 * scene(x, y, c));
+    let m = merge(&frames, Some(0)).unwrap();
+    assert!(matches!(m.report.frames[1], Used::Merged(s) if s > 0.8), "{:?}", m.report);
+    assert!(error(&m.mosaic) < 0.95 * alone, "{} -> {}", alone, error(&m.mosaic));
+}
+
+#[test]
+fn a_frame_laid_down_wrong_is_drawn_back_to_the_reference() {
+    let frames = burst(BAYER);
+    let (rf, noise) = (&frames[0], NoiseModel::measure(&frames[0]));
+    let t = Tuning::default();
+    // Half the picture is the truth with a quarter of the noise left, the other half is off by
+    // several times the noise.
+    let one = |p: usize| noise.variance(rf.cfa.at(p % W, p / W), rf.data[p]);
+    let truth = |p: usize| scene((p % W) as f32, (p / W) as f32, rf.cfa.at(p % W, p / W));
+    let mut data: Vec<f32> = (0..W * H).map(|p| truth(p) + 0.25 * (rf.data[p] - truth(p)) + if p % W > W / 2 { 6.0 * one(p).sqrt() } else { 0.0 }).collect();
+    let mut variance: Vec<f32> = (0..W * H).map(|p| one(p) / 16.0).collect();
+    let before = data.clone();
+    let trust = trust::weigh(rf, &noise, &mut data, &mut variance, &vec![0.25; W * H], &t);
+    let at = |x: usize| trust.share[H / 4 * (W / 2) + x / 2];
+    assert!(at(W / 4) > 0.9 && at(3 * W / 4) < 0.1, "{} {}", at(W / 4), at(3 * W / 4));
+    let p = H / 2 * W + 3 * W / 4;
+    assert!((data[p] - rf.data[p]).abs() < 0.1 * (before[p] - rf.data[p]).abs());
+    assert!(variance[p] > 0.8 * one(p));
+}
+
+/// Flat dim light in noise as strong as itself, and `add` on a few photosites of the reference.
+fn dim_with(add: impl Fn(usize, usize, f32) -> f32) -> (Vec<Mosaic>, Merged) {
+    let mut frames: Vec<Mosaic> = (0..5).map(|i| frame(BAYER, 40 + i, SHIFTS[i as usize], |_, _, _| 0.002)).collect();
+    let sd = (NOISE * 0.002 + 1e-6f32).sqrt();
+    for y in 0..H {
+        for x in 0..W {
+            frames[0].data[y * W + x] += sd * add(x, y, sd);
+        }
+    }
+    let m = merge(&frames, Some(0)).unwrap();
+    (frames, m)
+}
+
+/// Mean of the merge over the 6 x 6 photosites from (`x`, `y`).
+fn patch(m: &Merged, x: usize, y: usize) -> f32 {
+    (0..36).map(|i| m.mosaic.data[(y + i / 6) * W + x + i % 6]).sum::<f32>() / 36.0
+}
+
+#[test]
+fn the_references_darkest_noise_does_not_stay_as_a_black_dot() {
+    // Where its noise happens to lie low together, all other frames differ from the reference.
+    let places: Vec<(usize, usize)> = (0..20).map(|i| (30 + 36 * (i % 5), 30 + 36 * (i / 5))).collect();
+    let low = |x: usize, y: usize, _: f32| if places.iter().any(|(a, b)| (*a..a + 6).contains(&x) && (*b..b + 6).contains(&y)) { -2.0 } else { 0.0 };
+    let (frames, m) = dim_with(low);
+    let mean = |f: &dyn Fn(usize, usize) -> f32| places.iter().map(|(x, y)| f(*x, *y)).sum::<f32>() / places.len() as f32;
+    let one = mean(&|x, y| (0..36).map(|i| frames[0].data[(y + i / 6) * W + x + i % 6]).sum::<f32>() / 36.0);
+    let all = mean(&|x, y| patch(&m, x, y));
+    // A plain mean of the five gives 0.0015; judging each frame alone gave -0.0004.
+    assert!(one < -0.0005, "the reference has no hole: {one}");
+    assert!(all > 0.0003, "a hole of {all} is left, the light is 0.002, the reference {one}");
+}
+
+#[test]
+fn a_small_light_only_the_reference_saw_is_kept() {
+    let (frames, m) = dim_with(|x, y, _| if (90..96).contains(&x) && (90..96).contains(&y) { 12.0 } else { 0.0 });
+    let one = (0..36).map(|i| frames[0].data[(90 + i / 6) * W + 90 + i % 6]).sum::<f32>() / 36.0;
+    assert!(patch(&m, 90, 90) > 0.8 * one, "{} of {one}", patch(&m, 90, 90));
 }
 
 /// The vector code and the plain code must agree to the last bit.

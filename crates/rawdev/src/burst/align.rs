@@ -108,7 +108,7 @@ impl Flow {
             // Movement changes slowly from place to place, so this settles at once.
             (0..4).fold([0f32; 2], |d, _| self.at(x + d[0], y + d[1]).map(|v| -v))
         };
-        Flow { gw: self.gw, gh: self.gh, d: (0..self.d.len()).map(back).collect() }
+        Flow { gw: self.gw, gh: self.gh, d: (0..self.d.len()).into_par_iter().with_min_len(1024).map(back).collect() }
     }
 
     /// The same movement on a level twice as large.
@@ -250,6 +250,8 @@ fn cells(r: &Plane, m: &Plane) -> Vec<Cell> {
 fn spread(c: &[Cell], gw: usize, gh: usize) -> Vec<Cell> {
     let pass = |c: &[Cell], dx: isize, dy: isize| -> Vec<Cell> {
         (0..gw * gh)
+            .into_par_iter()
+            .with_min_len(1024)
             .map(|p| {
                 let (x, y) = ((p % gw) as isize, (p / gw) as isize);
                 let mut o = [0f32; 5];
@@ -280,16 +282,30 @@ fn camera(flow: &Flow, trust: &[f32], full: bool) -> Flow {
     let mut keep: Vec<f64> = trust.iter().map(|t| *t as f64).collect();
     let mut k = [[0f64; 6]; 2];
     for _ in 0..8 {
-        let (mut a, mut b) = ([[0f64; 6]; 6], [[0f64; 6]; 2]);
-        for (p, w) in keep.iter().enumerate() {
-            let f = basis(p);
-            for i in 0..n {
-                for j in 0..n {
-                    a[i][j] += w * f[i] * f[j];
+        // Row by row, added up in order: the same digits for any number of threads.
+        let rows: Vec<Sums> = keep
+            .par_chunks(flow.gw)
+            .enumerate()
+            .map(|(y, keep)| {
+                let (mut a, mut b) = ([[0f64; 6]; 6], [[0f64; 6]; 2]);
+                for (x, w) in keep.iter().enumerate() {
+                    let p = y * flow.gw + x;
+                    let f = basis(p);
+                    for i in 0..n {
+                        for j in 0..n {
+                            a[i][j] += w * f[i] * f[j];
+                        }
+                        b[0][i] += w * f[i] * flow.d[p][0] as f64;
+                        b[1][i] += w * f[i] * flow.d[p][1] as f64;
+                    }
                 }
-                b[0][i] += w * f[i] * flow.d[p][0] as f64;
-                b[1][i] += w * f[i] * flow.d[p][1] as f64;
-            }
+                (a, b)
+            })
+            .collect();
+        let (mut a, mut b) = ([[0f64; 6]; 6], [[0f64; 6]; 2]);
+        for (ra, rb) in rows {
+            a.as_flattened_mut().iter_mut().zip(ra.as_flattened()).for_each(|(a, r)| *a += r);
+            b.as_flattened_mut().iter_mut().zip(rb.as_flattened()).for_each(|(b, r)| *b += r);
         }
         // A touch of ridge keeps empty frames solvable without moving a real fit.
         let t = a[0][0].max(1e-6) * 1e-5;
@@ -298,6 +314,8 @@ fn camera(flow: &Flow, trust: &[f32], full: bool) -> Flow {
         }
         k = b.map(|b| solve(a, b));
         let e: Vec<f64> = (0..keep.len())
+            .into_par_iter()
+            .with_min_len(1024)
             .map(|p| {
                 let f = basis(p);
                 (0..2)
@@ -306,7 +324,7 @@ fn camera(flow: &Flow, trust: &[f32], full: bool) -> Flow {
             })
             .collect();
         let mut m: Vec<(f64, f64)> = e.iter().zip(trust).map(|(e, t)| (*e, *t as f64)).collect();
-        m.sort_by(|a, b| a.0.total_cmp(&b.0));
+        m.par_sort_by(|a, b| a.0.total_cmp(&b.0));
         let (all, mut half) = (trust.iter().map(|t| *t as f64).sum::<f64>(), 0.0);
         let mid = m
             .iter()
@@ -318,6 +336,8 @@ fn camera(flow: &Flow, trust: &[f32], full: bool) -> Flow {
         keep = e.iter().zip(trust).map(|(e, t)| *t as f64 / (1.0 + e / (2.0 * mid + 1e-3)).powi(2)).collect();
     }
     let d = (0..flow.d.len())
+        .into_par_iter()
+        .with_min_len(1024)
         .map(|p| {
             let f = basis(p);
             k.map(|k| f.iter().zip(&k).map(|(f, k)| f * k).sum::<f64>() as f32)
@@ -325,6 +345,9 @@ fn camera(flow: &Flow, trust: &[f32], full: bool) -> Flow {
         .collect();
     Flow { gw: flow.gw, gh: flow.gh, d }
 }
+
+/// Normal equations of the camera's movement: the matrix, and one right side per direction.
+type Sums = ([[f64; 6]; 6], [[f64; 6]; 2]);
 
 fn solve(mut a: [[f64; 6]; 6], mut b: [f64; 6]) -> [f64; 6] {
     for i in 0..6 {

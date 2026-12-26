@@ -347,6 +347,10 @@ pub enum DisplayTransform {
     CameraColour,
 }
 
+/// The `display` of a record painted with the camera look it carries (`develop::look`), which
+/// is not a [`DisplayTransform`]: it needs the look and the light of the photo.
+pub const CAMERA_LOOK_DISPLAY: &str = "camera.3";
+
 impl DisplayTransform {
     /// From the record's `display` field: absent or `"srgb"` = sRGB; `"soft"` = the
     /// shoulder; `"camera"` = the camera-style curve; `"camera.2"` = matrix and curve.

@@ -51,35 +51,74 @@ pub struct Flow {
 
 pub const STEP: usize = 8;
 
+/// The node before `v` of `n`, and how far `v` lies towards the next.
+#[inline(always)]
+fn cell(v: f32, n: usize) -> (usize, f32) {
+    let v = ((v + 0.5) / STEP as f32 - 0.5).max(0.0).min((n - 1) as f32);
+    let i = v as usize;
+    (i, v - i as f32)
+}
+
+/// One row of a [`Flow`].
+pub struct Along(Vec<[f32; 2]>);
+
+impl Along {
+    #[inline(always)]
+    pub fn at(&self, x: f32) -> [f32; 2] {
+        let (i, f) = cell(x, self.0.len() - 1);
+        let (a, b) = (self.0[i], self.0[i + 1]);
+        [a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f]
+    }
+
+    /// The least and the most this row moves down.
+    pub fn down(&self) -> (f32, f32) {
+        self.0.iter().fold((f32::MAX, f32::MIN), |(lo, hi), d| (lo.min(d[1]), hi.max(d[1])))
+    }
+}
+
 impl Flow {
     pub fn new(w: usize, h: usize, d: [f32; 2]) -> Flow {
         let (gw, gh) = (w.div_ceil(STEP).max(1), h.div_ceil(STEP).max(1));
         Flow { gw, gh, d: vec![d; gw * gh] }
     }
 
+    /// The displacements along row `y` of the flow's own level.
+    pub fn row(&self, y: f32) -> Along {
+        let (j, f) = cell(y, self.gh);
+        let below = if j + 1 < self.gh { self.gw } else { 0 };
+        let a = &self.d[j * self.gw..][..self.gw];
+        let b = &self.d[j * self.gw + below..][..self.gw];
+        let mix = |(a, b): (&[f32; 2], &[f32; 2])| [a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f];
+        let mut d: Vec<[f32; 2]> = a.iter().zip(b).map(mix).collect();
+        // A second node even in the narrowest picture, so `at` never has to ask.
+        d.push(d[d.len() - 1]);
+        Along(d)
+    }
+
     /// The displacement at pixel `(x, y)` of the flow's own level.
-    #[inline]
     pub fn at(&self, x: f32, y: f32) -> [f32; 2] {
-        let f = |v: f32, n: usize| {
-            let v = ((v + 0.5) / STEP as f32 - 0.5).clamp(0.0, (n - 1) as f32);
-            let i = (v as usize).min(n.saturating_sub(2));
-            (i, v - i as f32)
+        self.row(y).at(x)
+    }
+
+    /// The way back: where a pixel of the other frame lies in the reference.
+    pub fn turned(&self) -> Flow {
+        let c = |v: usize| v as f32 * STEP as f32 + STEP as f32 / 2.0 - 0.5;
+        let back = |p: usize| {
+            let (x, y) = (c(p % self.gw), c(p / self.gw));
+            // Movement changes slowly from place to place, so this settles at once.
+            (0..4).fold([0f32; 2], |d, _| self.at(x + d[0], y + d[1]).map(|v| -v))
         };
-        let ((i, fx), (j, fy)) = (f(x, self.gw), f(y, self.gh));
-        let (a, i1, j1) = (j * self.gw + i, (self.gw > 1) as usize, if self.gh > 1 { self.gw } else { 0 });
-        let (p, q, r, s) = (self.d[a], self.d[a + i1], self.d[a + j1], self.d[a + i1 + j1]);
-        std::array::from_fn(|k| {
-            (p[k] * (1.0 - fx) + q[k] * fx) * (1.0 - fy) + (r[k] * (1.0 - fx) + s[k] * fx) * fy
-        })
+        Flow { gw: self.gw, gh: self.gh, d: (0..self.d.len()).map(back).collect() }
     }
 
     /// The same movement on a level twice as large.
     fn up(&self, w: usize, h: usize) -> Flow {
         let mut f = Flow::new(w, h, [0.0; 2]);
+        let c = |v: usize| (v as f32 * STEP as f32 + STEP as f32 / 2.0) / 2.0 - 0.5;
         for j in 0..f.gh {
+            let along = self.row(c(j));
             for i in 0..f.gw {
-                let c = |v: usize| (v as f32 * STEP as f32 + STEP as f32 / 2.0) / 2.0 - 0.5;
-                f.d[j * f.gw + i] = self.at(c(i), c(j)).map(|v| v * 2.0);
+                f.d[j * f.gw + i] = along.at(c(i)).map(|v| v * 2.0);
             }
         }
         f
@@ -90,8 +129,9 @@ impl Flow {
 pub fn warp(m: &Plane, flow: &Flow) -> Plane {
     let mut d = vec![f32::NAN; m.w * m.h];
     d.par_chunks_mut(m.w).enumerate().for_each(|(y, row)| {
+        let along = flow.row(y as f32);
         for (x, o) in row.iter_mut().enumerate() {
-            let [u, v] = flow.at(x as f32, y as f32);
+            let [u, v] = along.at(x as f32);
             *o = sample(m, x as f32 + u, y as f32 + v);
         }
     });

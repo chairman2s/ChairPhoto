@@ -1,6 +1,6 @@
 //! Working images for renders outside the Develop session (docs/plans/raw-foundation,
-//! slice 5): an engine-2 version on the Library loupe, a cover thumbnail, a render the
-//! session did not ask for. An engine-2 record means "this RAW through this pipeline", so
+//! slice 5): an engine-2 or engine-3 version on the Library loupe, a cover thumbnail, a render the
+//! session did not ask for. Such a record means "this RAW through this pipeline", so
 //! without the session's image it is rendered from one loaded here — never from the
 //! camera preview.
 //!
@@ -14,7 +14,7 @@
 //! Lock order: the session lookup (`RESIDENT`, a leaf) happens before this slot is taken,
 //! never under it.
 
-use super::{with_resident, working_image_from};
+use super::{with_resident, Want};
 use crate::app::CatalogIdentity;
 use crate::plugins::edit::{SourceToken, WorkingImage};
 use std::path::Path;
@@ -42,27 +42,29 @@ static NEXT: AtomicU64 = AtomicU64::new(0);
 /// session: the session's when it holds that catalog's photo, else the kept offline image
 /// when it is that photo's file as it is on disk now, else a fresh load (which first drops
 /// the previous offline image). Both lookups match the catalog as well as the id (#259), so
-/// another catalog's photo with this id is never reused for it.
+/// another catalog's photo with this id is never reused for it; both also match `want`, so
+/// one engine's image is never reused for the other's record.
 pub fn working_image_for(
     catalog: CatalogIdentity,
     photo_id: i64,
     path: &Path,
+    want: &Want,
     cache_budget_bytes: u64,
 ) -> Result<(SourceToken, Arc<WorkingImage>), String> {
-    if let Some(found) = with_resident(|r| r.find_photo(catalog, photo_id)) {
+    if let Some(found) = with_resident(|r| r.find_photo(catalog, photo_id, want)) {
         return Ok(found);
     }
     let key = super::cache::CacheKey::for_file(path).ok_or_else(|| format!("cannot read {}", path.display()))?;
     let mut slot = SLOT.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(o) = slot.as_ref() {
-        if o.catalog == catalog && o.photo_id == photo_id && o.key == key {
+        if o.catalog == catalog && o.photo_id == photo_id && o.key == key && want.fits(&o.image) {
             return Ok((o.token.clone(), o.image.clone()));
         }
     }
     *slot = None; // one offline image in memory at a time, even while the next loads
     let t = std::time::Instant::now();
-    let (decoded, from) = super::session::load_linear(path, &AtomicBool::new(false), cache_budget_bytes)?;
-    let image = Arc::new(working_image_from(decoded));
+    let (image, from) = super::session::load_image(path, want, &AtomicBool::new(false), cache_budget_bytes)?;
+    let image = Arc::new(image);
     let token = SourceToken::Working { photo_id, generation: OFFLINE_GENERATION | NEXT.fetch_add(1, Ordering::Relaxed) };
     *slot = Some(Offline { key, catalog, photo_id, token: token.clone(), image: image.clone() });
     drop(slot);
@@ -114,7 +116,7 @@ mod tests {
         let other = CatalogIdentity::unopened(2);
         let session = SourceToken::Working { photo_id: 7, generation: 3 };
         assert!(with_resident(|r| r.insert(other, session.clone(), test_image(4, 4))));
-        assert!(working_image_for(cat(), 7, Path::new("/nonexistent/x.arw"), 0).is_err(), "not the other catalog's session image");
+        assert!(working_image_for(cat(), 7, Path::new("/nonexistent/x.arw"), &Want::Engine2, 0).is_err(), "not the other catalog's session image");
         crate::develop::release_all();
 
         // The same file, kept for the other catalog's photo 7. The load it falls to reads the
@@ -127,7 +129,7 @@ mod tests {
         let key = super::super::cache::CacheKey::for_file(&file).unwrap();
         let kept = SourceToken::Working { photo_id: 7, generation: OFFLINE_GENERATION | 902 };
         *SLOT.lock().unwrap() = Some(Offline { key, catalog: other, photo_id: 7, token: kept.clone(), image: test_image(2, 2) });
-        match working_image_for(cat(), 7, &file, 0) {
+        match working_image_for(cat(), 7, &file, &Want::Engine2, 0) {
             Ok((t, _)) => panic!("reused {t:?}, the other catalog's offline image"),
             Err(_) => assert!(held().is_none(), "the other catalog's image was dropped for the load"),
         }
@@ -140,7 +142,7 @@ mod tests {
         let token = SourceToken::Working { photo_id: 7, generation: 3 };
         assert!(with_resident(|r| r.insert(cat(), token.clone(), test_image(4, 4))));
         // A path that does not exist: had it tried to load, this would be an error.
-        let (t, _) = working_image_for(cat(), 7, Path::new("/nonexistent/x.arw"), 0).unwrap();
+        let (t, _) = working_image_for(cat(), 7, Path::new("/nonexistent/x.arw"), &Want::Engine2, 0).unwrap();
         assert_eq!(t, token);
         assert!(held().is_none());
         crate::develop::release_all();
@@ -150,7 +152,7 @@ mod tests {
     fn a_missing_file_is_an_error_and_holds_nothing() {
         let _serial = serial();
         crate::develop::release_all();
-        assert!(working_image_for(cat(), 8, Path::new("/nonexistent/y.arw"), 0).is_err());
+        assert!(working_image_for(cat(), 8, Path::new("/nonexistent/y.arw"), &Want::Engine2, 0).is_err());
         assert!(held().is_none());
     }
 
@@ -178,8 +180,8 @@ mod tests {
         let _serial = serial();
         crate::develop::release_all();
         let p = Path::new(&fixture);
-        let (t1, i1) = working_image_for(cat(), 9, p, 0).unwrap();
-        let (t2, i2) = working_image_for(cat(), 9, p, 0).unwrap();
+        let (t1, i1) = working_image_for(cat(), 9, p, &Want::Engine2, 0).unwrap();
+        let (t2, i2) = working_image_for(cat(), 9, p, &Want::Engine2, 0).unwrap();
         assert_eq!(t1, t2);
         assert!(Arc::ptr_eq(&i1, &i2));
         clear();

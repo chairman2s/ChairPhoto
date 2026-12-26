@@ -9,6 +9,7 @@
 use chairphoto_core::develop_source::{DevelopSource, LensInfo};
 
 use crate::darkroom::kelvin::AsShotWb;
+use crate::editing::{Field, RawStamp};
 use crate::js_compat;
 
 /// The badge's visual weight: `Raw` is the developed state, `Warn` an honest exception,
@@ -47,11 +48,25 @@ pub fn badge_for(s: &DevelopSource) -> SourceBadge {
             "The camera's embedded preview: the RAW is not prepared for this photo.",
             BadgeTone::Plain,
         ),
-        DevelopSource::Raw { camera, megapixels, bits, decoder, .. } => badge(
-            format!("RAW · {bits}-bit · {} MP", format_megapixels(js_compat::f32_as_js(*megapixels))),
-            format!("{camera} — decoded by LibRaw {decoder}"),
-            BadgeTone::Raw,
-        ),
+        DevelopSource::Raw { camera, megapixels, bits, decoder, engine, raw_settings, engine_note, .. } => {
+            let how = match (raw_settings, engine_note) {
+                (Some(s), _) if *engine == 3 => {
+                    format!("developed by ChairPhoto's own RAW engine (engine 3, revision {}), read by LibRaw {decoder}", s.rev)
+                }
+                (_, Some(why)) => format!("developed by LibRaw {decoder} (engine 2). ChairPhoto's own RAW engine cannot take this file: {why}"),
+                _ => format!("decoded by LibRaw {decoder}"),
+            };
+            let engine = match (*engine, engine_note) {
+                (3, _) => " · engine 3",
+                (_, Some(_)) => " · engine 2 (fallback)",
+                _ => "",
+            };
+            badge(
+                format!("RAW · {bits}-bit · {} MP{engine}", format_megapixels(js_compat::f32_as_js(*megapixels))),
+                format!("{camera} — {how}"),
+                BadgeTone::Raw,
+            )
+        }
         DevelopSource::Unsupported { camera, reason } => badge(
             match camera.as_deref() {
                 Some(c) if !c.is_empty() => format!("camera preview · RAW not supported yet · {c}"),
@@ -88,8 +103,13 @@ pub fn is_preparing(s: Option<&DevelopSource>) -> bool {
 pub struct SourceState {
     /// The token to put in render requests — `None` = the camera preview.
     pub token: Option<String>,
-    /// The engine the working record should be written for: 2 once the RAW is resident.
+    /// The engine the working record should be written for: 1 on the preview; once the RAW is
+    /// resident, the engine that made its working image (2 or 3).
     pub engine: u32,
+    /// That engine's settings, as a record carries them ([`VersionEdit::raw`]).
+    ///
+    /// [`VersionEdit::raw`]: crate::editing::VersionEdit::raw
+    pub raw: Field<serde_json::Value>,
     /// The resident RAW's camera match, in EV (0 when unmeasured or not on the RAW).
     pub camera_ev: f64,
     /// The resident RAW's as-shot light, for Kelvin white balance.
@@ -103,22 +123,30 @@ pub struct SourceState {
 impl Default for SourceState {
     /// `INITIAL_SOURCE`: the camera preview, engine 1, nothing known yet.
     fn default() -> Self {
-        SourceState { token: None, engine: 1, camera_ev: 0.0, as_shot_wb: None, lens: None, source: None }
+        SourceState { token: None, engine: 1, raw: Field::Absent, camera_ev: 0.0, as_shot_wb: None, lens: None, source: None }
+    }
+}
+
+impl SourceState {
+    /// What a record starting on the resident RAW is stamped with; `None` on the preview.
+    pub fn stamp(&self) -> Option<RawStamp> {
+        (self.engine >= 2).then(|| RawStamp { engine: self.engine.into(), raw: self.raw.clone(), camera_ev: self.camera_ev })
     }
 }
 
 /// Fold a source event in. Events for another photo (`event_photo_id` set and different)
-/// return `prev` unchanged; a resident RAW (a non-empty token) yields its token and engine
-/// 2; anything else drops back to the preview path.
+/// return `prev` unchanged; a resident RAW (a non-empty token) yields its token and the
+/// engine that made it; anything else drops back to the preview path.
 pub fn reduce_source(prev: SourceState, e: &DevelopSource, event_photo_id: Option<i64>, photo_id: i64) -> SourceState {
     if event_photo_id.is_some_and(|id| id != photo_id) {
         return prev;
     }
-    if let DevelopSource::Raw { token: Some(token), camera_ev, as_shot_wb, lens, .. } = e {
+    if let DevelopSource::Raw { token: Some(token), camera_ev, as_shot_wb, engine, raw_settings, lens, .. } = e {
         if !token.is_empty() {
             return SourceState {
                 token: Some(token.clone()),
-                engine: 2,
+                engine: *engine,
+                raw: raw_settings.as_ref().and_then(|s| serde_json::to_value(s).ok()).into(),
                 camera_ev: camera_ev.map(js_compat::f32_as_js).unwrap_or(0.0),
                 as_shot_wb: as_shot_wb.map(|[k, t]| AsShotWb { kelvin: js_compat::f32_as_js(k), tint: js_compat::f32_as_js(t) }),
                 lens: lens.clone(),
@@ -143,6 +171,9 @@ mod tests {
             token: Some("w:5:3".into()),
             camera_ev: None,
             as_shot_wb: None,
+            engine: 2,
+            raw_settings: None,
+            engine_note: None,
             lens: None,
         };
         f(&mut s);
@@ -175,11 +206,39 @@ mod tests {
             token: None,
             camera_ev: None,
             as_shot_wb: None,
+            engine: 2,
+            raw_settings: None,
+            engine_note: None,
             lens: None,
         });
         assert_eq!(b.label, "RAW · 16-bit · 66.5 MP");
         assert!(b.title.contains("Sony ILCE-7RM6"));
         assert_eq!(b.tone, BadgeTone::Raw);
+    }
+
+    #[test]
+    fn says_which_engine_developed_the_raw_and_why_not_the_one_asked_for() {
+        use chairphoto_core::develop_source::RawSettings;
+        assert!(!badge_for(&raw()).label.contains("engine"), "the default needs no mention");
+        let three = raw_with(|s| {
+            if let DevelopSource::Raw { engine, raw_settings, .. } = s {
+                (*engine, *raw_settings) = (3, Some(RawSettings { rev: 1, denoise: 1.0 }));
+            }
+        });
+        assert_eq!(badge_for(&three).label, "RAW · 16-bit · 66.5 MP · engine 3");
+        let state = reduce_source(SourceState::default(), &three, Some(5), 5);
+        assert_eq!((state.engine, &state.raw), (3, &Field::Set(serde_json::json!({"rev": 1}))));
+        assert_eq!(state.stamp().unwrap().engine, 3.0);
+        let fell_back = raw_with(|s| {
+            if let DevelopSource::Raw { engine_note, .. } = s {
+                *engine_note = Some("not a mosaic".into());
+            }
+        });
+        let b = badge_for(&fell_back);
+        assert!(b.label.ends_with("engine 2 (fallback)") && b.title.contains("not a mosaic"), "{b:?}");
+        let state = reduce_source(SourceState::default(), &fell_back, Some(5), 5);
+        assert_eq!(state.stamp(), Some(RawStamp::engine2(0.0)));
+        assert_eq!(SourceState::default().stamp(), None);
     }
 
     #[test]

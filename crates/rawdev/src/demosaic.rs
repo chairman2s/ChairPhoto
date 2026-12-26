@@ -1,17 +1,19 @@
 //! Demosaic: the two colours every photosite is missing.
 //!
-//! A very small trained net does it, one for Bayer and one for Fujifilm's X-Trans. Its output
-//! is a linear interpolation over a 10×10 window plus a correction from a few convolutions at
-//! half resolution, which is where the choice of direction, and the refusal of zipper, maze
-//! and false colour, was learned. It was trained on real photographs shrunk until every pixel
-//! had true red, green and blue, then thinned back to a mosaic.
+//! A very small trained net does it, one for Bayer and one for Fujifilm's X-Trans. A few
+//! convolutions at half resolution look at the structure around each quad and choose how to
+//! blend several linear interpolations over a 10×10 window, then add a small correction. That
+//! choice is where direction, and the refusal of zipper, maze and false colour, was learned.
+//! It was trained on real photographs shrunk until every pixel had true red, green and blue,
+//! then thinned back to a mosaic; `train/demosaic` makes it.
 //!
 //! What was measured is passed through untouched; only the missing colours are computed. The
 //! net works on a square-root scale, so exposure hardly matters to it and values above 1.0
-//! (rebuilt highlights) are ordinary input.
+//! (rebuilt highlights) are ordinary input. Averages taken on that scale are not averages of
+//! light, which shows where noise drowns the signal; [`crate::level`] puts that right.
 
-use crate::conv::{conv, Weights, BLOCK};
-use crate::{Cfa, Linear, Mosaic};
+use crate::conv::{Pass, Weights, BLOCK};
+use crate::{level, Cfa, Linear, Mosaic};
 use rayon::prelude::*;
 use std::sync::OnceLock;
 
@@ -53,7 +55,11 @@ pub fn interpolate(m: &Mosaic) -> Planes {
         (0..side * side).all(|i| m.cfa.at(i % side + ox, i / side + oy) as u8 == home(i % side, i / side))
     });
     match place {
-        Some((ox, oy)) if m.width >= 16 && m.height >= 16 => net.run(m, (side - ox) % side, (side - oy) % side),
+        Some((ox, oy)) if m.width >= 16 && m.height >= 16 => {
+            let mut out = net.run(m, (side - ox) % side, (side - oy) % side);
+            level::hold(m, &mut out);
+            out
+        }
         _ => average(m),
     }
 }
@@ -96,12 +102,12 @@ fn decode_all(v: &mut [f32]) {
 /// Compile a loop twice and take the wide one where the CPU has it. No fused operations
 /// inside, so both give the same bits.
 macro_rules! wide {
-    ($name:ident, $body:ident) => {
-        fn $name(v: &mut [f32]) {
+    ($name:ident, $body:ident, $of:ty) => {
+        fn $name(v: $of) {
             #[cfg(target_arch = "x86_64")]
             {
                 #[target_feature(enable = "avx2")]
-                fn wide(v: &mut [f32]) {
+                fn wide(v: $of) {
                     $body(v)
                 }
                 if is_x86_feature_detected!("avx2") {
@@ -113,8 +119,50 @@ macro_rules! wide {
         }
     };
 }
-wide!(encode, encode_all);
-wide!(decode, decode_all);
+/// What one row of quads is blended from, eight outputs `stride` apart: the linear windows'
+/// answers (the first counts in full), then the features': a correction and the gates.
+struct Blend<'a> {
+    windows: &'a [f32],
+    features: &'a [f32],
+    extra: usize,
+    stride: usize,
+}
+
+/// `out = window 0 + correction + sum_k gate_k / (|gate_K| + SOFT) * window_k`. Dividing by the
+/// strength of the features makes the choice depend on their proportions, not on contrast.
+#[inline(always)]
+fn blend_all((out, b): (&mut [f32], &Blend)) {
+    let row = |v: &'_ [f32], i: usize, x: usize| -> [f32; BLOCK] { v[i * b.stride + x..][..BLOCK].try_into().unwrap() };
+    for x in (0..b.stride / BLOCK).map(|x| x * BLOCK) {
+        let strength = row(b.features, 8 + b.extra, x);
+        let mut gates = [[0f32; BLOCK]; MOST_EXTRA];
+        for (k, g) in gates.iter_mut().enumerate().take(b.extra) {
+            *g = row(b.features, 8 + k, x);
+            for (g, s) in g.iter_mut().zip(&strength) {
+                *g /= s.abs() + SOFT;
+            }
+        }
+        for o in 0..8 {
+            let (mut sum, fix) = (row(b.windows, o, x), row(b.features, o, x));
+            for (k, g) in gates.iter().enumerate().take(b.extra) {
+                let v = row(b.windows, 8 * (k + 1) + o, x);
+                for l in 0..BLOCK {
+                    sum[l] += g[l] * v[l];
+                }
+            }
+            for l in 0..BLOCK {
+                sum[l] += fix[l];
+            }
+            out[o * b.stride + x..][..BLOCK].copy_from_slice(&sum);
+        }
+    }
+}
+const SOFT: f32 = 0.05;
+const MOST_EXTRA: usize = 7;
+
+wide!(encode, encode_all, &mut [f32]);
+wide!(decode, decode_all, &mut [f32]);
+wide!(blend, blend_all, (&mut [f32], &Blend));
 
 /// One trained net. Layers work on quads (2×2 photosites); the first and last have a weight
 /// set for each of the `phases`² ways a quad can lie on the pattern (Bayer 1, X-Trans 3).
@@ -125,13 +173,19 @@ struct Net {
     skip_side: usize,
     first: Vec<Weights>,
     body: Vec<Weights>,
-    /// The last convolution (3×3 quads of every channel), then the linear window.
+    /// The last convolution, 3×3 quads of every channel: the correction, then the gates and
+    /// what they are measured against.
     last: Vec<Weights>,
+    /// The linear windows, eight outputs each: the one that always counts, then `extra` more.
+    windows: Vec<Weights>,
+    extra: usize,
 }
 
-/// Quads per tile, a multiple of 3: a tile's rows sit in the processor's second cache.
-const TILE_W: usize = 192;
-const TILE_H: usize = 96;
+/// Quads per tile, multiples of 3. A tile's rows sit in the processor's near caches, and the
+/// width, with its margin, fills whole blocks of [`conv`] for both patterns.
+const TILE_W: usize = 564;
+const TILE_H: usize = 192;
+const STRIP: usize = 2 * BLOCK;
 
 impl Net {
     fn bayer() -> &'static Net {
@@ -143,12 +197,14 @@ impl Net {
         NET.get_or_init(|| Net::parse(include_bytes!("demosaic_xtrans.bin")))
     }
 
-    /// `u32` phases, channels, body layers, first and skip window sides; then `f32` weights in
-    /// the order first (weights, bias), body, last, skip, each `[phase][out][in][y][x]`.
+    /// `u32` phases, channels, body layers, first and linear window sides, extra windows; then
+    /// `f32` weights in the order first (weights, bias), body, last, windows, each
+    /// `[phase][out][in][y][x]`.
     fn parse(b: &[u8]) -> Net {
         let u = |i: usize| u32::from_le_bytes(b[i * 4..i * 4 + 4].try_into().unwrap()) as usize;
-        let (phases, c, depth, k1, ks) = (u(0), u(1), u(2), u(3), u(4));
-        let mut at = 5usize;
+        let (phases, c, depth, k1, ks, extra) = (u(0), u(1), u(2), u(3), u(4), u(5));
+        assert!(extra <= MOST_EXTRA);
+        let mut at = 6usize;
         let mut take = |n: usize| -> Vec<f32> {
             let v = (at..at + n).map(|i| f32::from_le_bytes(b[i * 4..i * 4 + 4].try_into().unwrap())).collect();
             at += n;
@@ -156,32 +212,24 @@ impl Net {
         };
         let sets = phases * phases;
         let (fw, fb) = (take(sets * c * k1 * k1), take(sets * c));
-        let first = (0..sets)
-            .map(|p| {
-                let n = c * k1 * k1;
-                Weights::new(k1 * k1, c, &fw[p * n..(p + 1) * n], Some(&fb[p * c..(p + 1) * c]))
-            })
-            .collect();
+        // One set of weights per phase, `n_in` rows in and `n_out` out.
+        let split = |n_in: usize, n_out: usize, w: &[f32], bias: Option<&[f32]>| -> Vec<Weights> {
+            let bias = |p: usize| bias.map(|b| &b[p * n_out..(p + 1) * n_out]);
+            (0..sets).map(|p| Weights::new(n_in, n_out, &w[p * n_in * n_out..][..n_in * n_out], bias(p))).collect()
+        };
+        let first = split(k1 * k1, c, &fw, Some(&fb));
         let body = (0..depth)
             .map(|_| {
                 let (w, bias) = (take(c * c * 9), take(c));
                 Weights::new(c * 9, c, &w, Some(&bias))
             })
             .collect();
-        let (lw, lb, sw) = (take(sets * 8 * c * 9), take(sets * 8), take(sets * 8 * ks * ks));
-        let last = (0..sets)
-            .map(|p| {
-                let mut w = Vec::new();
-                for o in 0..8 {
-                    let (i, j) = ((p * 8 + o) * c * 9, (p * 8 + o) * ks * ks);
-                    w.extend_from_slice(&lw[i..i + c * 9]);
-                    w.extend_from_slice(&sw[j..j + ks * ks]);
-                }
-                Weights::new(c * 9 + ks * ks, 8, &w, Some(&lb[p * 8..(p + 1) * 8]))
-            })
-            .collect();
+        let n_last = 8 + extra + 1;
+        let (lw, lb) = (take(sets * n_last * c * 9), take(sets * n_last));
+        let last = split(c * 9, n_last, &lw, Some(&lb));
+        let windows = split(ks * ks, 8 * (extra + 1), &take(sets * 8 * (extra + 1) * ks * ks), None);
         assert_eq!(at * 4, b.len(), "demosaic weights");
-        Net { phases, channels: c, first_side: k1, skip_side: ks, first, body, last }
+        Net { phases, channels: c, first_side: k1, skip_side: ks, first, body, last, windows, extra }
     }
 
     /// `(sx, sy)`: how far into the home pattern the frame's first photosite lies.
@@ -201,7 +249,7 @@ impl Net {
                 let y0 = band * rows + sy;
                 let y1 = y0 + r.len() / w;
                 let (q0, q1) = (y0 / side * self.phases, y1.div_ceil(side) * self.phases);
-                let mut out = Band { rgb: [r, g, b], w, y0, y1, sx, sy };
+                let mut out = Band { rgb: [r, g, b], w, y0, y1, sx };
                 for x0 in (0..quads_w).step_by(TILE_W) {
                     self.tile(m, (sx, sy), (x0, (x0 + TILE_W).min(quads_w)), (q0, q1), s, &mut out);
                 }
@@ -228,6 +276,7 @@ impl Net {
         let top = 2 * qy0 - margin;
         let lines = (2 * (qy1 - qy0) + 2 * margin) as usize;
         s.input.resize(lines * step * part, 0.0);
+        s.measured.resize(lines * step * part, 0.0);
         let mx = Mirror::new(m.width, sx, step);
         let my = Mirror::new(m.height, sy, step);
         s.columns.clear();
@@ -243,46 +292,48 @@ impl Net {
                     *o = src[*x] * gain;
                 }
             }
+            s.measured[l * step * part..(l + 1) * step * part].copy_from_slice(dst);
             encode(dst);
         }
 
-        // Rows of features: a ring of three per layer, from quad `f0`, a whole pattern cell.
-        let fw = (qx1 + reach - f0) as usize;
-        let stride = fw.div_ceil(BLOCK) * BLOCK + 2 * BLOCK;
+        // Rows of features, split by column phase like the input: a ring of three rows per
+        // layer. Cell 0 of a row is quad `f0 - p`, so a 3-wide window never starts before it.
+        let cells = ((qx1 + reach - f0) as usize).div_ceil(self.phases);
+        let stride = (cells + 1).div_ceil(BLOCK) * BLOCK + 2 * BLOCK;
         let groups = c.div_ceil(8) * 8;
+        let row_len = self.phases * groups * stride;
         s.rings.resize_with(depth + 1, Vec::new);
         for r in &mut s.rings {
-            r.resize(3 * groups * stride, 0.0);
+            r.resize(3 * row_len, 0.0);
         }
-        let split = fw.div_ceil(self.phases).div_ceil(BLOCK) * BLOCK + 2 * BLOCK;
-        s.part.resize(groups.max(8) * split, 0.0);
-        s.apart.resize(3 * c * self.phases * split, 0.0);
-        s.out.resize(8 * (stride + BLOCK), 0.0);
+        let n_out = (qx1 - qx0) as usize / self.phases;
+        s.out.resize(self.phases * 8 * stride, 0.0);
+        s.fix.resize(16 * stride, 0.0);
+        s.linear.resize(8 * (self.extra + 1) * stride, 0.0);
+        s.line.resize(2 * (qx1 - qx0) as usize, 0.0);
+
+        // Where each column of a window falls in the split rows: (part, offset), per phase.
+        // Worked out once; these divisions would cost more than the arithmetic.
+        let split_at = |x: isize, n: usize| (x as usize % n, x as usize / n);
+        s.at_first.clear();
+        s.at_skip.clear();
+        s.at_body.clear();
+        s.at_last.clear();
+        for f in 0..p {
+            s.at_first.extend((0..self.first_side as isize).map(|t| split_at(2 * (f0 + f) - c1 + t - left, step)));
+            s.at_skip.extend((0..self.skip_side as isize).map(|t| split_at(2 * (qx0 + f) - cs + t - left, step)));
+            s.at_body.extend((0..3).map(|t| split_at(p + f - 1 + t, self.phases)));
+            s.at_last.extend((0..3).map(|t| split_at(qx0 + f - 1 + t - (f0 - p), self.phases)));
+        }
 
         for y in qy0 - reach..qy1 + reach {
             // First layer, row y, one pass per column phase.
-            let ring = y.rem_euclid(3) as usize;
             for f in 0..self.phases {
                 let k = &self.first[y.rem_euclid(p) as usize * self.phases + f];
-                let rows: Vec<&[f32]> = (0..self.first_side * self.first_side)
-                    .map(|t| {
-                        let (ty, tx) = ((t / self.first_side) as isize, (t % self.first_side) as isize);
-                        self.row(&s.input, part, 2 * y - c1 + ty - top, 2 * (f0 + f as isize) - c1 + tx - left)
-                    })
-                    .collect();
-                let n = (fw - f).div_ceil(self.phases);
-                let dst = &mut s.rings[0][ring * groups * stride..(ring + 1) * groups * stride];
-                if self.phases == 1 {
-                    conv(k, &rows, n, true, None, dst, stride);
-                } else {
-                    conv(k, &rows, n, true, None, &mut s.part, split);
-                    for ch in 0..c {
-                        let from = &s.part[ch * split..][..n];
-                        for (o, v) in dst[ch * stride + f..].iter_mut().step_by(self.phases).zip(from) {
-                            *o = *v;
-                        }
-                    }
-                }
+                let mut rows = Rows::with_capacity(k.inputs);
+                self.window(&s.input, part, (2 * y - c1 - top) as usize, &s.at_first[f * self.first_side..][..self.first_side], &mut rows);
+                let to = &mut s.rings[0][y.rem_euclid(3) as usize * row_len + f * groups * stride + 1..];
+                Pass::new(k, &rows, cells, true, None).run(to, stride);
             }
             // The body: each layer lags one row behind the one before it.
             for (d, k) in self.body.iter().enumerate() {
@@ -292,70 +343,75 @@ impl Net {
                 }
                 let (from, to) = s.rings.split_at_mut(d + 1);
                 let from = &from[d];
-                let at = |r: isize, ch: usize| &from[(r.rem_euclid(3) as usize * groups + ch) * stride..][..stride];
-                let rows: Vec<&[f32]> = (0..c * 9)
-                    .map(|i| &at(yy - 1 + (i % 9 / 3) as isize, i / 9)[i % 3..])
+                let sets: Vec<(Rows, Rows)> = (0..self.phases)
+                    .map(|f| {
+                        let mut rows = Rows::with_capacity(k.inputs);
+                        features(from, (c, groups, stride, row_len), yy, &s.at_body[f * 3..][..3], &mut rows);
+                        let same = &from[yy.rem_euclid(3) as usize * row_len + f * groups * stride..];
+                        (rows, (0..c).map(|ch| &same[ch * stride + 1..][..stride - 1]).collect())
+                    })
                     .collect();
-                let keep: Vec<&[f32]> = (0..c).map(|ch| &at(yy, ch)[1..]).collect();
-                let to = &mut to[0][yy.rem_euclid(3) as usize * groups * stride..];
-                conv(k, &rows, fw - 2, true, Some(&keep), &mut to[1..], stride);
-            }
-            // The last body row that is ready, split by column phase for the last layer.
-            let ready = y - depth as isize;
-            if ready < qy0 - 1 {
-                continue;
-            }
-            let slot = ready.rem_euclid(3) as usize;
-            if self.phases > 1 {
-                for ch in 0..c {
-                    let from = &s.rings[depth][(slot * groups + ch) * stride..][..fw];
-                    for f in 0..self.phases {
-                        let to = &mut s.apart[((slot * c + ch) * self.phases + f) * split..][..split];
-                        for (o, v) in to.iter_mut().zip(from[f..].iter().step_by(self.phases)) {
-                            *o = *v;
-                        }
+                let passes: Vec<Pass> =
+                    sets.iter().map(|(rows, keep)| Pass::new(k, rows, cells, true, Some(keep))).collect();
+                // The phases read the same features: go through them together, a strip at a
+                // time, while those are in the nearest cache.
+                for x in (0..cells).step_by(STRIP) {
+                    for (f, pass) in passes.iter().enumerate() {
+                        let to = &mut to[0][yy.rem_euclid(3) as usize * row_len + f * groups * stride + 1..];
+                        pass.piece(x..x + STRIP, to, stride);
                     }
                 }
             }
-            let yy = ready - 1;
+            // The last layer, on the newest row whose neighbours are ready.
+            let yy = y - depth as isize - 1;
             if yy < qy0 {
                 continue;
             }
-            let n_all = (qx1 - qx0) as usize;
             for f in 0..self.phases {
-                let k = &self.last[yy.rem_euclid(p) as usize * self.phases + f];
-                let n = n_all.div_ceil(self.phases);
-                let q = qx0 + f as isize;
-                let mut rows: Vec<&[f32]> = (0..c * 9)
-                    .map(|i| {
-                        let slot = (yy - 1 + (i % 9 / 3) as isize).rem_euclid(3) as usize;
-                        let x = (q - 1 + (i % 3) as isize - f0) as usize;
-                        if self.phases == 1 {
-                            &s.rings[depth][(slot * groups + i / 9) * stride + x..][..stride - x]
-                        } else {
-                            let k = x / self.phases;
-                            &s.apart[((slot * c + i / 9) * self.phases + x % self.phases) * split + k..][..split - k]
-                        }
-                    })
-                    .collect();
-                rows.extend((0..self.skip_side * self.skip_side).map(|t| {
-                    let (ty, tx) = ((t / self.skip_side) as isize, (t % self.skip_side) as isize);
-                    self.row(&s.input, part, 2 * yy - cs + ty - top, 2 * q - cs + tx - left)
-                }));
-                let len = if self.phases == 1 { stride } else { split };
-                let dst = if self.phases == 1 { &mut s.out } else { &mut s.part };
-                conv(k, &rows, n, false, None, dst, len);
-                if self.phases > 1 {
-                    for o in 0..8 {
-                        let from = &s.part[o * split..][..n];
-                        for (o, v) in s.out[o * stride + f..].iter_mut().step_by(self.phases).zip(from) {
-                            *o = *v;
-                        }
-                    }
+                let set = yy.rem_euclid(p) as usize * self.phases + f;
+                let (k, kw) = (&self.last[set], &self.windows[set]);
+                let mut rows = Rows::with_capacity(k.inputs);
+                features(&s.rings[depth], (c, groups, stride, row_len), yy, &s.at_last[f * 3..][..3], &mut rows);
+                let mut under = Rows::with_capacity(kw.inputs);
+                self.window(&s.input, part, (2 * yy - cs - top) as usize, &s.at_skip[f * self.skip_side..][..self.skip_side], &mut under);
+                let (last, windows) = (Pass::new(k, &rows, n_out, false, None), Pass::new(kw, &under, n_out, false, None));
+                for x in (0..n_out).step_by(STRIP) {
+                    last.piece(x..x + STRIP, &mut s.fix, stride);
+                    windows.piece(x..x + STRIP, &mut s.linear, stride);
                 }
+                blend((&mut s.out[f * 8 * stride..], &Blend { windows: &s.linear, features: &s.fix, extra: self.extra, stride }));
             }
             decode(&mut s.out);
-            out.write(m, yy as usize * 2, qx.0 * 2, n_all, &s.out, stride);
+
+            // Two pixel rows. Every colour of a row is woven from `step` sources in turn: the
+            // measured samples where the filter had that colour, the net's answer elsewhere.
+            for dy in 0..2 {
+                let home = 2 * yy as usize + dy;
+                if home < out.y0 || home >= out.y1 {
+                    continue;
+                }
+                for c in 0..3 {
+                    let from: [&[f32]; 6] = std::array::from_fn(|i| {
+                        let i = i % step;
+                        let own = m.cfa.at(i + step - sx, home + step - sy);
+                        if own == c {
+                            return self.row(&s.measured, part, home as isize - top, 2 * qx0 + i as isize - left);
+                        }
+                        let o = (dy * 2 + i % 2) * 2 + (MISSING[own][1] == c) as usize;
+                        &s.out[(i / 2 * 8 + o) * stride..][..stride]
+                    });
+                    weave(&from[..step], n_out, &mut s.line);
+                    out.put(c, home, 2 * qx.0, &s.line);
+                }
+            }
+        }
+    }
+
+    /// The rows of a square window over the split input, its first line at `line`.
+    fn window<'a>(&self, input: &'a [f32], part: usize, line: usize, at: &[(usize, usize)], rows: &mut Rows<'a>) {
+        let step = 2 * self.phases;
+        for l in line..line + at.len() {
+            rows.extend(at.iter().map(|&(j, k)| &input[(l * step + j) * part + k..][..part - k]));
         }
     }
 
@@ -368,15 +424,40 @@ impl Net {
     }
 }
 
+type Rows<'a> = Vec<&'a [f32]>;
+
+/// The rows of a 3×3 window over every channel of a ring of features, centred on row `y`.
+fn features<'a>(
+    ring: &'a [f32],
+    (channels, groups, stride, row_len): (usize, usize, usize, usize),
+    y: isize,
+    at: &[(usize, usize)],
+    rows: &mut Rows<'a>,
+) {
+    let slots = [y - 1, y, y + 1].map(|y| y.rem_euclid(3) as usize * row_len);
+    for ch in 0..channels {
+        for slot in slots {
+            rows.extend(at.iter().map(|&(j, k)| &ring[slot + (j * groups + ch) * stride + k..][..stride - k]));
+        }
+    }
+}
+
 /// Buffers one worker reuses from tile to tile.
 #[derive(Default)]
 struct Scratch {
+    /// Balanced samples on the root scale, and as they are.
     input: Vec<f32>,
+    measured: Vec<f32>,
     columns: Vec<usize>,
+    at_first: Vec<(usize, usize)>,
+    at_skip: Vec<(usize, usize)>,
+    at_body: Vec<(usize, usize)>,
+    at_last: Vec<(usize, usize)>,
     rings: Vec<Vec<f32>>,
-    part: Vec<f32>,
-    apart: Vec<f32>,
+    fix: Vec<f32>,
+    linear: Vec<f32>,
     out: Vec<f32>,
+    line: Vec<f32>,
 }
 
 /// The rows of the picture one worker owns. `y0..y1` are home-pattern rows.
@@ -386,46 +467,29 @@ struct Band<'a> {
     y0: usize,
     y1: usize,
     sx: usize,
-    sy: usize,
 }
 
 impl Band<'_> {
-    /// Two pixel rows from one row of quads: measured samples as they are, the rest from `v`.
-    fn write(&mut self, m: &Mosaic, y: usize, x: usize, quads: usize, v: &[f32], stride: usize) {
-        for dy in 0..2 {
-            if y + dy < self.y0 || y + dy >= self.y1 {
-                continue;
-            }
-            let row = (y + dy - self.y0) * self.w;
-            let line = y + dy - self.sy;
-            // Colours repeat every `cell` quads along the row.
-            let cell = if matches!(m.cfa, Cfa::Bayer(_)) { 1 } else { 3 };
-            for i in 0..2 * cell {
-                let (dx, first) = (i % 2, i / 2);
-                // Skip the quads that lie before the frame.
-                let mut q = first;
-                while x + 2 * q + dx < self.sx {
-                    q += cell;
-                }
-                let start = x + 2 * q + dx - self.sx;
-                if start >= self.w || q >= quads {
-                    continue;
-                }
-                let own = m.cfa.at(start, line);
-                let gain = m.wb[own];
-                let src = &m.data[line * self.w..(line + 1) * self.w];
-                let measured = self.rgb[own][row..row + self.w][start..].iter_mut().step_by(2 * cell);
-                for (o, v) in measured.zip(src[start..].iter().step_by(2 * cell)).take((quads - q).div_ceil(cell)) {
-                    *o = *v * gain;
-                }
-                for (j, c) in MISSING[own].into_iter().enumerate() {
-                    let from = &v[((dy * 2 + dx) * 2 + j) * stride..][q..quads];
-                    let to = self.rgb[c][row..row + self.w][start..].iter_mut().step_by(2 * cell);
-                    for (o, v) in to.zip(from.iter().step_by(cell)) {
-                        *o = *v;
-                    }
-                }
-            }
+    /// Store the part of a home-pattern row that lies inside the frame.
+    fn put(&mut self, c: usize, y: usize, x: usize, line: &[f32]) {
+        let row = &mut self.rgb[c][(y - self.y0) * self.w..][..self.w];
+        let skip = self.sx.saturating_sub(x);
+        let at = x + skip - self.sx;
+        let n = (self.w - at).min(line.len() - skip);
+        row[at..at + n].copy_from_slice(&line[skip..skip + n]);
+    }
+}
+
+/// `line[i] = from[i % n][i / n]`.
+fn weave(from: &[&[f32]], cells: usize, line: &mut [f32]) {
+    if let [a, b] = from {
+        for ((o, a), b) in line.chunks_exact_mut(2).zip(&a[..cells]).zip(&b[..cells]) {
+            (o[0], o[1]) = (*a, *b);
+        }
+    } else if let [a, b, c, d, e, f] = from {
+        let (a, b, c, d, e, f) = (&a[..cells], &b[..cells], &c[..cells], &d[..cells], &e[..cells], &f[..cells]);
+        for (i, o) in line.chunks_exact_mut(6).enumerate().take(cells) {
+            (o[0], o[1], o[2], o[3], o[4], o[5]) = (a[i], b[i], c[i], d[i], e[i], f[i]);
         }
     }
 }
@@ -516,6 +580,18 @@ mod tests {
             }
         }
         e
+    }
+
+    #[test]
+    fn a_flat_patch_stays_exactly_as_flat() {
+        for cfa in CFAS {
+            for level in [[0.002, 0.002, 0.002], [0.6, 0.2, 0.05], [3.0, 3.0, 3.0]] {
+                let p = interpolate(&frame(64, 50, cfa, |_, _| level));
+                for c in 0..3 {
+                    assert!(p.rgb[c].iter().all(|v| (v / level[c] - 1.0).abs() < 1e-3), "{cfa:?} {level:?}");
+                }
+            }
+        }
     }
 
     #[test]

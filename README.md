@@ -154,6 +154,7 @@ The Rust side is a Cargo workspace at the repository root, with build output in 
 | Crate | Package | Role |
 |---|---|---|
 | `crates/core` | `chairphoto-core` | Catalog, import, decode, XMP, jobs and module backends. No UI dependency. |
+| `crates/rawdev` | `chairphoto-rawdev` | The RAW engine: sensor data to a scene-linear picture. Pure code, no I/O. |
 | `crates/model` | `chairphoto-model` | UI logic with no I/O (library session, editing, presets, tag graph layout, deep links, …), shared by the GPUI views and tested on its own. |
 | `crates/app` | `chairphoto-app` | The GPUI front end — the only front end (binary `chairphoto`). |
 

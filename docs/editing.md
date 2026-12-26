@@ -374,13 +374,18 @@ implemented — the crop fixes shape, resize would fix pixels.
 - **Hand-off export (RAW + XMP) stays unedited** — you're giving the RAW to another editor;
   crop/exposure are not written into the sidecar (merge-safe invariant).
 
-### Two engines, one record shape (docs/plans/raw-foundation)
+### The engines, one record shape (docs/plans/raw-foundation)
 
 Every record carries an **engine id** — absent or `1`: the pipeline above, on the camera's
 embedded preview, rendered exactly as it always was; `2`: the scene-linear pipeline on the
-RAW **working image**. A version means one thing forever: the Darkroom never reinterprets
+RAW **working image** as LibRaw develops it; `3`: that same pipeline on a working image
+ChairPhoto develops itself (["Engine 3"](#engine-3-chairphotos-own-raw-development) below —
+until there, what is said of engine 2 holds for both). A version means one thing forever: the
+Darkroom never reinterprets
 an engine-1 record as engine 2 (an EV of +1 on gamma pixels is not the same picture as +1
-in linear light). New edits of a supported RAW are engine 2. A saved engine-1 version keeps
+in linear light), nor one RAW engine's as the other's. New edits of a supported RAW are
+engine 2, or engine 3 if Preferences › Darkroom says so (`develop.newEditEngine`; the default
+is the one constant `develop_source::DEFAULT_NEW_EDIT_ENGINE`). A saved engine-1 version keeps
 rendering on engine 1 even with the RAW open, and the bar offers **Develop with the new
 engine**, which forks "<name> (RAW)" with the framing copied and tone and look reset.
 
@@ -458,6 +463,61 @@ engine**, which forks "<name> (RAW)" with the framing copied and tone and look r
   a detailed frame, below any other-source or other-pipeline mismatch) and tallied per
   catalog in `metrics.exportParity`; Preferences › Darkroom shows the count — the product's
   success metric, "0 exports that differ from the view".
+
+### Engine 3: ChairPhoto's own RAW development
+
+`crates/rawdev` (`chairphoto-rawdev`) turns sensor data into a scene-linear picture. It is
+pure code — no file access, no dependency but rayon, the same bytes for any thread count —
+and is compiled with the `raw` feature. Everything after the working image (exposure, white
+balance, display transform, look, geometry, export) is engine 2's pipeline, unchanged; the
+same pixels give the same picture
+(`an_engine3_record_renders_like_engine2_and_only_from_its_own_image`).
+
+- **Sensor data.** `raw::decode_mosaic` lets LibRaw open and unpack the file and nothing
+  more, under its own crash-marker kind (`libraw-unpack`; a file that crashed there is
+  skipped by the full decode too, and the reverse). It crops to the camera's picture
+  rectangle, subtracts the black level (per filter, plus the repeating pattern some bodies
+  have), scales so the clipping point is 1.0, and states the filter pattern after the crop, the
+  as-shot white balance and LibRaw's camera matrix. Orientation is applied to the finished
+  picture. The picture rectangle counts from the readout's corner. Engines 1 (full-size export)
+  and 2 apply it to a picture LibRaw has already cropped to the margins, so on bodies with
+  margins (Canon and some Fujifilm files) their frame is smaller and shifted; saved versions
+  depend on that, so it stays there. **So the two engines' frames differ on such a body**: a
+  crop, mask or spot placed on one engine's frame must not be carried to a version of the other
+  without mapping it, and a comparison of the two must allow for the shift. Nothing carries them
+  today: a copy of a version keeps its engine, and presets hold no framing.
+- **What it refuses**, each with its reason: files that hold no filter mosaic (sRAW, linear
+  DNG, lossless-compressed "M"/"S" sizes), sensors that are neither Bayer nor X-Trans in red,
+  green and blue, floating-point data, Phase One's own calibration, white balance already
+  applied, non-square or diagonal pixels, no known colour matrix.
+- **Falling back.** Only a **new** edit falls back: the photo opens on engine 2, the badge says
+  *engine 2 (fallback)* with the reason in its tooltip, and what is saved is an engine-2
+  record. A saved engine-3 version is drawn by engine 3 or not at all.
+- **The record** carries `"engine": 3` and `"raw"`, the settings that decided the pixels
+  (`develop_source::RawSettings`): `rev`, the engine's revision, and `denoise` when it is not
+  1. A working image renders only the record with its exact settings. A key this build does not
+  know, or another revision, is an error with a reason. **Any change to the pixels engine 3
+  makes from an unchanged file needs a new `chairphoto_rawdev::REVISION`** once versions have
+  been saved with it — the decode cache is keyed by it as well — and the old revision must then
+  still be drawable.
+- **Not clipped.** Colours outside sRGB have negative channels and rebuilt highlights are above
+  1; exposure, white balance and geometry keep them, and the display transform brings them into
+  range. So a value of 1 does not mean the sensor clipped: *◩ Clipping* reads a one-bit map
+  made from the sensor data (`edit::ClipMap`).
+- **Cache.** Half floats plus the clip map, in a directory of their own beside engine 2's
+  (`rawf4e3-…`; `develop::cache`), under the same size limit. A fresh develop goes through the
+  same half floats, so it equals the cache hit after it.
+- **Which image a photo opens with** (`develop::Want`): the shown version's engine and settings;
+  for the Original or an engine-1 version, what new edits use; for a preloaded neighbour, its
+  Library face. Switching to a version of the other RAW engine (or stepping to it in history)
+  prepares its image; until it is there the stage has no RAW, as when a photo opens
+  (`Darkroom::follow_engine`).
+- **Reserved.** The learned look per camera, burst merging and a neural stage each have their
+  place described in `develop/engine3.rs`. Each adds a field to `RawSettings`, so it is stamped
+  on the version and versions saved before it stay as they are.
+
+`crates/core/tests/engine_golden.rs` holds hashes of engine-1 and engine-2 renders written by
+the code before engine 3 existed; it must keep passing without regenerating them.
 
 ### Measuring the render path
 

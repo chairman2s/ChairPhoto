@@ -92,7 +92,7 @@ chairframe = ["dep:reqwest", "dep:jpeg-encoder", "dep:moxcms", "dep:icu_normaliz
 # open a Sony ILCE-7RM6; the pinned snapshot can). Needs a C++ compiler, zlib and a working
 # clang/libclang (bindgen) at build time; no system LibRaw. `git submodule update --init`
 # after cloning. Build without it: `--no-default-features --features ai,edit`.
-raw = []
+raw = ["dep:chairphoto-rawdev"]
 # Test-only, a pure compile gate (no extra deps): exposes the slideshow module's frame-root
 # override (`app::slideshow::test_hooks::set_test_frame_root`) outside `#[cfg(test)]`, so a
 # *consumer*
@@ -125,6 +125,9 @@ bindgen = "0.70"
 cc = { version = "1", features = ["parallel"] }
 
 [dependencies]
+# Only compiled when the `raw` feature is on: engine 3, from sensor data to a linear picture
+# (docs/editing.md "Engine 3"). Pure code with no dependency but rayon.
+chairphoto-rawdev = { path = "../rawdev", optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 rusqlite = { version = "0.31", features = ["bundled"] }

@@ -12,12 +12,12 @@
 //! reads as "not resident", never as other pixels.
 
 use crate::app::{CoreEvent, EventSink};
-use super::{release_all, with_resident};
+use super::{release_all, with_resident, Want};
 use crate::app::jobs::{JobClaim, JobStatus};
 use crate::app::editing::{DevelopTicket, DEVELOP_SUPERSEDED};
 use crate::app::{AppState, CatalogIdentity};
 use crate::develop_source::{DevelopSource, LensInfo};
-use crate::plugins::edit::{SourceToken, WorkingImage};
+use crate::plugins::edit::{MadeBy, SourceToken, WorkingImage};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -31,6 +31,17 @@ pub(crate) struct Prep {
     /// The decode cache's size limit.
     pub cache_budget_bytes: u64,
     pub preload: bool,
+    /// The engine new edits are made with (`NEW_EDIT_ENGINE_KEY`).
+    pub new_engine: u32,
+}
+
+/// One photo a session prepares: its file, and the settings that say which working image.
+#[derive(Debug, Clone)]
+pub struct ToPrepare {
+    pub photo_id: i64,
+    pub path: PathBuf,
+    /// The settings shown when it opens (`None`: the original).
+    pub record: Option<String>,
 }
 
 /// The `.rawf` cache budget this catalog's settings ask for, in bytes.
@@ -50,6 +61,7 @@ fn prep_settings(state: &AppState) -> Prep {
     Prep {
         cache_budget_bytes: (gb * 1024.0 * 1024.0 * 1024.0) as u64,
         preload: get(PRELOAD_KEY).as_deref() != Some("0"),
+        new_engine: crate::develop_source::new_edit_engine(get(crate::develop_source::NEW_EDIT_ENGINE_KEY).as_deref()),
     }
 }
 
@@ -98,11 +110,13 @@ pub(crate) enum Claimed {
 /// `catalog` is the catalog `photo_id` (and `neighbours`) were read from: the claim is taken
 /// only while it is still the open one (`JobFamily::begin_as`, else
 /// [`CATALOG_CHANGED`](crate::app::CATALOG_CHANGED) before anything is tripped), and only
-/// that catalog's resident images are answered from or kept (#259).
+/// that catalog's resident images are answered from or kept (#259). An image of `photo_id`
+/// that is not what `want` asks for — another engine's — is dropped, not adopted.
 pub(crate) fn claim(
     state: &AppState,
     catalog: CatalogIdentity,
     photo_id: i64,
+    want: &Want,
     probe: DevelopSource,
     neighbours: &[i64],
 ) -> Result<Claimed, String> {
@@ -117,7 +131,7 @@ pub(crate) fn claim(
     if let Ok(Some(status)) = state.jobs.develop.status() {
         if status.photo_id == photo_id && status.resident {
             let token = SourceToken::Working { photo_id, generation: status.generation };
-            if resident_in(catalog, &token) {
+            if with_resident(|r| r.get_in(catalog, &token).is_some_and(|i| want.fits(&i))) {
                 return Ok(Claimed::Ready(with_token(probe, &token)));
             }
         }
@@ -136,7 +150,10 @@ pub(crate) fn claim(
     // before this, so it inserts nothing from now on (`publish`, `preload_insert`).
     let mut keep = vec![photo_id];
     keep.extend(neighbours.iter().copied().filter(|&n| n != photo_id));
-    let kept = with_resident(|r| r.retain_rekey(catalog, &keep, claim.job));
+    let kept = with_resident(|r| {
+        r.drop_unfit(catalog, photo_id, want);
+        r.retain_rekey(catalog, &keep, claim.job)
+    });
     if kept.contains(&photo_id) {
         let token = SourceToken::Working { photo_id, generation: claim.job };
         claim.slot.publish(|job| DevelopStatus { job, photo_id, generation: job, resident: true });
@@ -146,7 +163,7 @@ pub(crate) fn claim(
 }
 
 /// Claim the family for `photo_id` and start preparing its working image and then its
-/// `neighbours` (resolved paths, N+1 first). Returns the state right now:
+/// `neighbours` (N+1 first). Returns the state right now:
 /// `Preview{preparing:true}` while the load runs, `Raw{token}` when the image is already
 /// resident (the same photo, or a preloaded neighbour), or the honest exceptions.
 ///
@@ -154,19 +171,20 @@ pub(crate) fn claim(
 /// has (`editing::DevelopOrder`); a stale open claims nothing and answers
 /// [`DEVELOP_SUPERSEDED`](crate::app::editing::DEVELOP_SUPERSEDED).
 ///
-/// `catalog` is the catalog `photo_id`, `path` and `neighbours` were read from (#259).
+/// `catalog` is the catalog `photo` and `neighbours` were read from (#259).
 pub fn open(
     state: &AppState,
     ticket: DevelopTicket,
     catalog: CatalogIdentity,
-    photo_id: i64,
-    path: PathBuf,
+    photo: ToPrepare,
     probe: DevelopSource,
-    neighbours: Vec<(i64, PathBuf)>,
+    neighbours: Vec<ToPrepare>,
 ) -> Result<DevelopSource, String> {
     let prep = prep_settings(state);
-    let ids: Vec<i64> = if prep.preload { neighbours.iter().map(|(id, _)| *id).collect() } else { Vec::new() };
-    let claimed = state.jobs.develop_order.apply(ticket, || claim(state, catalog, photo_id, probe.clone(), &ids))?;
+    let photo_id = photo.photo_id;
+    let want = Want::for_open(photo.record.as_deref(), prep.new_engine);
+    let ids: Vec<i64> = if prep.preload { neighbours.iter().map(|n| n.photo_id).collect() } else { Vec::new() };
+    let claimed = state.jobs.develop_order.apply(ticket, || claim(state, catalog, photo_id, &want, probe.clone(), &ids))?;
     let Some(claimed) = claimed else {
         return Err(DEVELOP_SUPERSEDED.into());
     };
@@ -179,7 +197,7 @@ pub fn open(
     let state = state.clone();
     std::thread::Builder::new()
         .name(format!("develop-decode-{photo_id}"))
-        .spawn(move || prepare(claim, state, catalog, photo_id, path, probe, current_ready, neighbours, prep))
+        .spawn(move || prepare(claim, state, catalog, (photo_id, photo.path, want), probe, current_ready, neighbours, prep))
         .map_err(|e| format!("could not start the decode thread: {e}"))?;
     Ok(answer)
 }
@@ -235,6 +253,15 @@ fn with_token(probe: DevelopSource, token: &SourceToken) -> DevelopSource {
             as_shot_wb: resident_image.as_ref().and_then(|i| {
                 crate::plugins::edit::linear::as_shot_kelvin(&i.cam_mul, &i.pre_mul, &i.rgb_cam, &i.wbct).map(|(k, t)| [k, t])
             }),
+            engine: resident_image.as_ref().map_or(2, |i| i.engine()),
+            raw_settings: resident_image.as_ref().and_then(|i| match &i.made_by {
+                MadeBy::Engine3 { settings, .. } => Some(settings.clone()),
+                MadeBy::Engine2 { .. } => None,
+            }),
+            engine_note: resident_image.as_ref().and_then(|i| match &i.made_by {
+                MadeBy::Engine2 { instead } => instead.clone(),
+                MadeBy::Engine3 { .. } => None,
+            }),
             lens: resident_image.as_ref().and_then(|i| i.lens.as_ref()).map(|l| LensInfo {
                 source: l.source.clone(),
                 vignetting: l.vignetting.is_some(),
@@ -246,17 +273,36 @@ fn with_token(probe: DevelopSource, token: &SourceToken) -> DevelopSource {
     }
 }
 
+/// The working image `want` asks for, made from the file at `path` (or from the decode
+/// cache), and where it came from. Only a new edit's falls back from engine 3 to engine 2,
+/// and the image then says why.
+pub(crate) fn load_image(
+    path: &std::path::Path,
+    want: &Want,
+    abort: &std::sync::atomic::AtomicBool,
+    cache_budget_bytes: u64,
+) -> Result<(WorkingImage, &'static str), String> {
+    let root = super::cache::root();
+    let engine3 = |s: &crate::develop_source::RawSettings| super::engine3::load(&root, path, s, abort, cache_budget_bytes);
+    let mut instead = None;
+    match want {
+        Want::Engine3(settings) => return engine3(settings).map_err(|e| e.to_string()),
+        Want::New { engine3: true } => match engine3(&super::engine3::new_settings()) {
+            Ok(done) => return Ok(done),
+            Err(e) if abort.load(Ordering::Relaxed) => return Err(e.to_string()),
+            Err(e) => instead = Some(e.to_string()),
+        },
+        Want::Engine2 | Want::New { engine3: false } => {}
+    }
+    let (decoded, from) = load_linear_in(&root, path, abort, cache_budget_bytes)?;
+    let mut image = working_image_from(decoded);
+    image.made_by = MadeBy::Engine2 { instead };
+    Ok((image, from))
+}
+
 /// Load `path`'s linear decode: the `.rawf` cache when it holds this file for this decoder,
 /// else LibRaw (under its crash marker), writing the cache and trimming it to the budget.
 /// A cache that cannot be written costs the next open a decode, nothing more.
-pub(crate) fn load_linear(
-    path: &std::path::Path,
-    abort: &std::sync::atomic::AtomicBool,
-    cache_budget_bytes: u64,
-) -> Result<(crate::raw::LinearDecode, &'static str), String> {
-    load_linear_in(&super::cache::root(), path, abort, cache_budget_bytes)
-}
-
 fn load_linear_in(
     root: &std::path::Path,
     path: &std::path::Path,
@@ -287,11 +333,10 @@ fn prepare(
     claim: JobClaim<DevelopStatus>,
     state: AppState,
     catalog: CatalogIdentity,
-    photo_id: i64,
-    path: PathBuf,
+    (photo_id, path, want): (i64, PathBuf, Want),
     probe: DevelopSource,
     current_ready: bool,
-    neighbours: Vec<(i64, PathBuf)>,
+    neighbours: Vec<ToPrepare>,
     prep: Prep,
 ) {
     let generation = claim.job;
@@ -307,7 +352,7 @@ fn prepare(
             return fail();
         }
         let t = std::time::Instant::now();
-        let (decoded, from) = match load_linear(&path, &abort, prep.cache_budget_bytes) {
+        let (mut image, from) = match load_image(&path, &want, &abort, prep.cache_budget_bytes) {
             Ok(d) => d,
             Err(e) => {
                 if !aborted() {
@@ -321,7 +366,6 @@ fn prepare(
         if aborted() {
             return fail();
         }
-        let mut image = working_image_from(decoded);
         image.camera_ev = measure_camera_ev(&path, &image);
         let image = Arc::new(image);
         if aborted() {
@@ -339,7 +383,7 @@ fn prepare(
             Published::Superseded => return,
         }
     }
-    preload_neighbours(&claim, catalog, &neighbours, prep.cache_budget_bytes);
+    preload_neighbours(&claim, catalog, &neighbours, &prep);
 }
 
 /// Prepare each neighbour (of `catalog`) into the claim's budget, silently: nothing is
@@ -350,28 +394,34 @@ fn prepare(
 pub(crate) fn preload_neighbours(
     claim: &JobClaim<DevelopStatus>,
     catalog: CatalogIdentity,
-    neighbours: &[(i64, PathBuf)],
-    cache_budget_bytes: u64,
+    neighbours: &[ToPrepare],
+    prep: &Prep,
 ) {
     let generation = claim.job;
     let abort = claim.abort.clone();
-    for (nid, npath) in neighbours {
+    for ToPrepare { photo_id: nid, path: npath, record } in neighbours {
         if abort.load(Ordering::Relaxed) {
             return;
         }
         let token = SourceToken::Working { photo_id: *nid, generation };
-        if resident_in(catalog, &token) {
-            continue; // kept from the previous claim
+        let want = Want::for_open(record.as_deref(), prep.new_engine);
+        let kept = with_resident(|r| {
+            if !abort.load(Ordering::Relaxed) {
+                r.drop_unfit(catalog, *nid, &want);
+            }
+            r.get_in(catalog, &token).is_some()
+        });
+        if kept {
+            continue; // from the previous claim
         }
         if !matches!(crate::raw::probe(npath), crate::raw::RawSupport::Supported(_)) {
             continue;
         }
         let t = std::time::Instant::now();
-        let Ok((decoded, from)) = load_linear(npath, &abort, cache_budget_bytes) else { continue };
+        let Ok((mut image, from)) = load_image(npath, &want, &abort, prep.cache_budget_bytes) else { continue };
         if abort.load(Ordering::Relaxed) {
             return;
         }
-        let mut image = working_image_from(decoded);
         image.camera_ev = measure_camera_ev(npath, &image);
         if !preload_insert(claim, catalog, &token, Arc::new(image)) {
             return;
@@ -477,7 +527,7 @@ fn measure_camera_ev(path: &std::path::Path, image: &WorkingImage) -> Option<f32
     ev
 }
 
-/// The decoder's 16-bit linear output as the engine's f32 working image: normalized to
+/// The decoder's 16-bit linear output as engine 2's f32 working image: normalized to
 /// sensor white, oriented for display.
 pub fn working_image_from(d: crate::raw::LinearDecode) -> WorkingImage {
     use image::{DynamicImage, Rgb32FImage};
@@ -492,6 +542,7 @@ pub fn working_image_from(d: crate::raw::LinearDecode) -> WorkingImage {
         width: linear.width(),
         height: linear.height(),
         linear,
+        made_by: MadeBy::Engine2 { instead: None },
         cam_mul: d.cam_mul,
         pre_mul: d.pre_mul,
         rgb_cam: d.rgb_cam,
@@ -522,7 +573,7 @@ mod tests {
     }
 
     fn raw_probe() -> DevelopSource {
-        DevelopSource::Raw { camera: "Test".into(), megapixels: 1.0, bits: 16, decoder: "test".into(), token: None, camera_ev: None, as_shot_wb: None, lens: None }
+        DevelopSource::Raw { camera: "Test".into(), megapixels: 1.0, bits: 16, decoder: "test".into(), token: None, camera_ev: None, as_shot_wb: None, engine: 2, raw_settings: None, engine_note: None, lens: None }
     }
 
     /// The open catalog's identity: the one the tests' photo ids are read from.
@@ -535,7 +586,7 @@ mod tests {
     }
 
     fn decode_claim_with(state: &AppState, photo_id: i64, neighbours: &[i64]) -> JobClaim<DevelopStatus> {
-        match claim(state, cat(state), photo_id, raw_probe(), neighbours).unwrap() {
+        match claim(state, cat(state), photo_id, &Want::Engine2, raw_probe(), neighbours).unwrap() {
             Claimed::Decode(c) => c,
             Claimed::Adopted(_, t) => panic!("expected a decode claim, got an adoption of {t:?}"),
             Claimed::Ready(s) => panic!("expected a decode claim, got {s:?}"),
@@ -544,6 +595,32 @@ mod tests {
 
     fn token_of(claim: &JobClaim<DevelopStatus>, photo_id: i64) -> SourceToken {
         SourceToken::Working { photo_id, generation: claim.job }
+    }
+
+    /// The two RAW engines: the open photo asked for again with a record of the other engine
+    /// (a version switch) is a new claim and a new decode — the resident image is released,
+    /// not handed over — and the same engine again is answered at once.
+    #[test]
+    fn the_other_engines_record_never_gets_the_resident_image() {
+        let _serial = serial();
+        let (state, _dir) = state();
+        let a = decode_claim(&state, 1);
+        let ta = token_of(&a, 1);
+        assert_eq!(publish(&a, cat(&state), 1, &ta, test_image(8, 8)), Published::Resident);
+        let settings = crate::develop::engine3::new_settings();
+        let three = Want::Engine3(settings.clone());
+        let Claimed::Decode(b) = claim(&state, cat(&state), 1, &three, raw_probe(), &[]).unwrap() else { panic!("engine 2's image was handed over") };
+        assert!(a.abort.load(Ordering::Relaxed));
+        assert_eq!(resident_bytes(), 0);
+
+        let mut image = test_image(8, 8).clone_for_test();
+        image.made_by = MadeBy::Engine3 { settings, clipped: Arc::new(crate::plugins::edit::ClipMap { bits: vec![0; 8] }) };
+        assert_eq!(publish(&b, cat(&state), 1, &token_of(&b, 1), Arc::new(image)), Published::Resident);
+        assert!(matches!(
+            claim(&state, cat(&state), 1, &three, raw_probe(), &[]).unwrap(),
+            Claimed::Ready(DevelopSource::Raw { engine: 3, raw_settings: Some(_), engine_note: None, token: Some(_), .. })
+        ));
+        assert!(matches!(claim(&state, cat(&state), 1, &Want::Engine2, raw_probe(), &[]).unwrap(), Claimed::Decode(_)));
     }
 
     /// **Forced.** Opening another photo trips the first claim, releases its image, and
@@ -673,7 +750,7 @@ mod tests {
         let ta = token_of(&a, 1);
         assert_eq!(publish(&a, cat(&state), 1, &ta, test_image(8, 8)), Published::Resident);
 
-        match claim(&state, cat(&state), 1, raw_probe(), &[]).unwrap() {
+        match claim(&state, cat(&state), 1, &Want::Engine2, raw_probe(), &[]).unwrap() {
             Claimed::Ready(DevelopSource::Raw { token: Some(t), .. }) => assert_eq!(t, ta.to_query()),
             other => panic!("expected the resident token, got {:?}", matches!(other, Claimed::Decode(_))),
         }
@@ -691,7 +768,7 @@ mod tests {
         let ta = token_of(&a, 1);
         assert_eq!(publish(&a, cat(&state), 1, &ta, test_image(8, 8)), Published::Resident);
 
-        assert!(matches!(claim(&state, cat(&state), 2, DevelopSource::Jpeg, &[]).unwrap(), Claimed::Ready(DevelopSource::Jpeg)));
+        assert!(matches!(claim(&state, cat(&state), 2, &Want::Engine2, DevelopSource::Jpeg, &[]).unwrap(), Claimed::Ready(DevelopSource::Jpeg)));
         assert!(a.abort.load(Ordering::Relaxed));
         assert!(resident(&ta).is_none());
     }
@@ -711,7 +788,7 @@ mod tests {
         assert!(preload_insert(&a, cat(&state), &t3, test_image(8, 8)));
 
         // The user steps to photo 2, whose neighbours are 1 and 4 (3 is no longer adjacent).
-        let (b, token) = match claim(&state, cat(&state), 2, raw_probe(), &[1, 4]).unwrap() {
+        let (b, token) = match claim(&state, cat(&state), 2, &Want::Engine2, raw_probe(), &[1, 4]).unwrap() {
             Claimed::Adopted(b, token) => (b, token),
             _ => panic!("a preloaded neighbour must be adopted, not decoded again"),
         };
@@ -815,11 +892,11 @@ mod tests {
         let b_catalog = Catalog::open(&dir.join("b.chairphoto"), &dir.join("b")).unwrap();
         *state.catalog.lock().unwrap() = Some(b_catalog);
         let b = cat(&state);
-        assert!(matches!(claim(&state, a, 2, raw_probe(), &[1]), Err(e) if e == crate::app::CATALOG_CHANGED));
+        assert!(matches!(claim(&state, a, 2, &Want::Engine2, raw_probe(), &[1]), Err(e) if e == crate::app::CATALOG_CHANGED));
         assert!(!running.abort.load(Ordering::Relaxed), "the refused claim tripped nothing");
 
         // B's own open of its photo 1 adopts nothing of A's decode: it decodes, and A's goes.
-        match claim(&state, b, 1, raw_probe(), &[]).unwrap() {
+        match claim(&state, b, 1, &Want::Engine2, raw_probe(), &[]).unwrap() {
             Claimed::Decode(_) => {}
             Claimed::Adopted(_, t) => panic!("B adopted A's decode of photo 1 as {t:?}"),
             Claimed::Ready(s) => panic!("B answered from A's decode: {s:?}"),
@@ -838,7 +915,7 @@ mod tests {
         let (state, _dir) = state();
         let order = &state.jobs.develop_order;
         let (t_close, t_open) = (order.ticket(), order.ticket());
-        let b = match order.apply(t_open, || claim(&state, cat(&state), 2, raw_probe(), &[])).unwrap() {
+        let b = match order.apply(t_open, || claim(&state, cat(&state), 2, &Want::Engine2, raw_probe(), &[])).unwrap() {
             Some(Claimed::Decode(b)) => b,
             _ => panic!("the open claims"),
         };
@@ -867,12 +944,12 @@ mod tests {
         let (state, dir) = state();
         let order = &state.jobs.develop_order;
         let (t2, t3) = (order.ticket(), order.ticket());
-        let b = match order.apply(t3, || claim(&state, cat(&state), 3, raw_probe(), &[])).unwrap() {
+        let b = match order.apply(t3, || claim(&state, cat(&state), 3, &Want::Engine2, raw_probe(), &[])).unwrap() {
             Some(Claimed::Decode(b)) => b,
             _ => panic!("the newer open claims"),
         };
 
-        let late = open(&state, t2, cat(&state), 2, dir.join("photos/2.ARW"), raw_probe(), Vec::new());
+        let late = open(&state, t2, cat(&state), ToPrepare { photo_id: 2, path: dir.join("photos/2.ARW"), record: None }, raw_probe(), Vec::new());
 
         assert_eq!(late.unwrap_err(), DEVELOP_SUPERSEDED);
         assert!(!b.abort.load(Ordering::Relaxed), "photo 3's worker runs on");
@@ -882,7 +959,7 @@ mod tests {
         let (t_open, t_close) = (order.ticket(), order.ticket());
         close(&state, t_close).unwrap();
         assert!(b.abort.load(Ordering::Relaxed), "the close took effect");
-        let late = open(&state, t_open, cat(&state), 4, dir.join("photos/4.ARW"), raw_probe(), Vec::new());
+        let late = open(&state, t_open, cat(&state), ToPrepare { photo_id: 4, path: dir.join("photos/4.ARW"), record: None }, raw_probe(), Vec::new());
         assert_eq!(late.unwrap_err(), DEVELOP_SUPERSEDED);
         let status = state.jobs.develop.status().unwrap().unwrap();
         assert_eq!(status.photo_id, 3, "no claim was made for photo 4");
@@ -901,7 +978,7 @@ mod tests {
         assert_eq!(publish(&a, cat(&state), 1, &t, test_image(8, 8)), Published::Resident);
         // The worker ends here on success — it does not clear the slot.
         assert!(matches!(current(&state, cat(&state), 1, raw_probe()), DevelopSource::Raw { token: Some(_), .. }));
-        match claim(&state, cat(&state), 1, raw_probe(), &[]).unwrap() {
+        match claim(&state, cat(&state), 1, &Want::Engine2, raw_probe(), &[]).unwrap() {
             Claimed::Ready(DevelopSource::Raw { token: Some(q), .. }) => assert_eq!(q, t.to_query()),
             _ => panic!("reopening the resident photo must answer at once"),
         }

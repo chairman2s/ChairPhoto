@@ -2,6 +2,8 @@
 //! time, vectorised along the row. Every path does the same fused multiply-adds in the same
 //! order, so the answer does not depend on the machine or on how the work was split.
 
+use std::ops::Range;
+
 /// Rows are read and written in whole blocks of this many samples; give every row this much
 /// slack past its end.
 pub(crate) const BLOCK: usize = 16;
@@ -35,55 +37,80 @@ impl Weights {
     }
 }
 
-/// `out[o] = bias[o] + sum_i w[o][i] * rows[i]`, then, when `keep` is given, the negative
-/// part is cut and `keep[o]` added (the net's residual step). `out` holds `outputs` rows,
-/// each `stride` long.
-pub(crate) fn conv(k: &Weights, rows: &[&[f32]], len: usize, cut: bool, keep: Option<&[&[f32]]>, out: &mut [f32], stride: usize) {
-    let full = len.div_ceil(BLOCK) * BLOCK;
-    assert_eq!(rows.len(), k.inputs);
-    assert!(rows.iter().all(|r| r.len() >= full) && stride >= full);
-    assert!(out.len() >= stride * (k.outputs.div_ceil(8) * 8 - 1) + full);
-    if let Some(keep) = keep {
-        assert!(keep.len() >= k.outputs && keep.iter().all(|r| r.len() >= full));
+/// One layer applied to one row, checked once and then run in as many pieces as suits the
+/// cache: `out[o] = bias[o] + sum_i w[o][i] * rows[i]`. With `cut` the negative part goes;
+/// with `keep`, `keep[o]` is then added (the nets' residual step).
+pub(crate) struct Pass<'a> {
+    weights: &'a Weights,
+    rows: &'a [&'a [f32]],
+    cut: bool,
+    keep: Option<&'a [&'a [f32]]>,
+    /// Samples to write per row, in whole blocks.
+    full: usize,
+}
+
+impl<'a> Pass<'a> {
+    pub fn new(weights: &'a Weights, rows: &'a [&'a [f32]], len: usize, cut: bool, keep: Option<&'a [&'a [f32]]>) -> Self {
+        let full = len.div_ceil(BLOCK) * BLOCK;
+        assert_eq!(rows.len(), weights.inputs);
+        assert!(rows.iter().all(|r| r.len() >= full));
+        assert!(keep.is_none_or(|k| k.len() >= weights.outputs && k.iter().all(|r| r.len() >= full)));
+        Pass { weights, rows, cut, keep, full }
     }
-    let groups = k.outputs.div_ceil(8);
-    let mut g = 0;
-    #[cfg(target_arch = "x86_64")]
-    if is_x86_feature_detected!("avx512f") {
-        // Two groups at once: enough sums in flight to keep both multipliers busy.
-        while g + 2 <= groups {
-            let (w0, w1) = k.w[g * k.inputs..(g + 2) * k.inputs].split_at(k.inputs);
-            let keep = keep.map(|r| &r[g * 8..]);
-            // SAFETY: the feature is present and the lengths were checked above.
-            unsafe { x86::pair512(w0, w1, [&k.bias[g], &k.bias[g + 1]], rows, full, cut, keep, &mut out[g * 8 * stride..], stride) };
-            g += 2;
-        }
+
+    /// The whole row. `out` holds the outputs `stride` apart, their number rounded up to 8.
+    pub fn run(&self, out: &mut [f32], stride: usize) {
+        self.piece(0..self.full, out, stride);
     }
-    for g in g..groups {
-        let w = &k.w[g * k.inputs..(g + 1) * k.inputs];
-        let o = &mut out[g * 8 * stride..];
-        let keep = keep.map(|r| &r[g * 8..]);
+
+    /// Samples `x` of the row, both ends on a block or past the end of the row.
+    pub fn piece(&self, x: Range<usize>, out: &mut [f32], stride: usize) {
+        let k = self.weights;
+        let x = x.start.min(self.full)..x.end.min(self.full);
+        let groups = k.outputs.div_ceil(8);
+        assert!(x.start % BLOCK == 0 && x.end % BLOCK == 0 && stride >= self.full);
+        assert!(out.len() >= stride * (groups * 8 - 1) + self.full);
+        let mut g = 0;
         #[cfg(target_arch = "x86_64")]
-        {
-            if is_x86_feature_detected!("avx512f") {
-                // SAFETY: the feature is present and the lengths were checked above.
-                unsafe { x86::group512(w, &k.bias[g], rows, full, cut, keep, o, stride) };
-                continue;
-            }
-            if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
-                // SAFETY: as above.
-                unsafe { x86::group256(w, &k.bias[g], rows, full, cut, keep, o, stride) };
-                continue;
+        if is_x86_feature_detected!("avx512f") {
+            // Two groups at once: enough sums in flight to keep both multipliers busy.
+            while g + 2 <= groups {
+                let (w0, w1) = k.w[g * k.inputs..(g + 2) * k.inputs].split_at(k.inputs);
+                let keep = self.keep.map(|r| &r[g * 8..]);
+                // SAFETY: the feature is present; `new` and the lines above checked the lengths.
+                unsafe {
+                    let out = &mut out[g * 8 * stride..];
+                    x86::pair512(w0, w1, [&k.bias[g], &k.bias[g + 1]], self.rows, x.clone(), self.cut, keep, out, stride)
+                };
+                g += 2;
             }
         }
-        plain(w, &k.bias[g], rows, full, cut, keep, o, stride);
+        for g in g..groups {
+            let w = &k.w[g * k.inputs..(g + 1) * k.inputs];
+            let o = &mut out[g * 8 * stride..];
+            let keep = self.keep.map(|r| &r[g * 8..]);
+            #[cfg(target_arch = "x86_64")]
+            {
+                if is_x86_feature_detected!("avx512f") {
+                    // SAFETY: as above.
+                    unsafe { x86::group512(w, &k.bias[g], self.rows, x.clone(), self.cut, keep, o, stride) };
+                    continue;
+                }
+                if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+                    // SAFETY: as above.
+                    unsafe { x86::group256(w, &k.bias[g], self.rows, x.clone(), self.cut, keep, o, stride) };
+                    continue;
+                }
+            }
+            plain(w, &k.bias[g], self.rows, x.clone(), self.cut, keep, o, stride);
+        }
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-fn plain(w: &[[f32; 8]], bias: &[f32; 8], rows: &[&[f32]], full: usize, cut: bool, keep: Option<&[&[f32]]>, out: &mut [f32], stride: usize) {
+fn plain(w: &[[f32; 8]], bias: &[f32; 8], rows: &[&[f32]], span: Range<usize>, cut: bool, keep: Option<&[&[f32]]>, out: &mut [f32], stride: usize) {
     const L: usize = 8;
-    for x in (0..full).step_by(L) {
+    for x in span.step_by(L) {
         let mut acc = [[0f32; L]; 8];
         for (a, b) in acc.iter_mut().zip(bias) {
             *a = [*b; L];
@@ -111,26 +138,27 @@ fn plain(w: &[[f32; 8]], bias: &[f32; 8], rows: &[&[f32]], full: usize, cut: boo
 #[cfg(target_arch = "x86_64")]
 mod x86 {
     use std::arch::x86_64::*;
+    use std::ops::Range;
 
     macro_rules! group {
         ($name:ident, $feature:literal, $l:literal, $set:ident, $zero:ident, $load:ident, $fma:ident, $max:ident, $add:ident, $store:ident) => {
             /// # Safety
-            /// The CPU has the feature; every row holds `full` samples (a multiple of 16) and
-            /// `out` holds eight rows `stride >= full` apart.
+            /// The CPU has the feature; every row holds `span.end` samples, `span` lies on
+            /// whole blocks and `out` holds eight rows `stride >= span.end` apart.
             #[target_feature(enable = $feature)]
             #[allow(clippy::too_many_arguments)]
             pub(super) unsafe fn $name(
                 w: &[[f32; 8]],
                 bias: &[f32; 8],
                 rows: &[&[f32]],
-                full: usize,
+                span: Range<usize>,
                 cut: bool,
                 keep: Option<&[&[f32]]>,
                 out: &mut [f32],
                 stride: usize,
             ) {
-                let mut x = 0;
-                while x < full {
+                let mut x = span.start;
+                while x < span.end {
                     let mut a: [_; 8] = [
                         $set(bias[0]), $set(bias[1]), $set(bias[2]), $set(bias[3]),
                         $set(bias[4]), $set(bias[5]), $set(bias[6]), $set(bias[7]),
@@ -169,14 +197,14 @@ mod x86 {
         w1: &[[f32; 8]],
         bias: [&[f32; 8]; 2],
         rows: &[&[f32]],
-        full: usize,
+        span: Range<usize>,
         cut: bool,
         keep: Option<&[&[f32]]>,
         out: &mut [f32],
         stride: usize,
     ) {
-        let mut x = 0;
-        while x < full {
+        let mut x = span.start;
+        while x < span.end {
             let mut a = [_mm512_setzero_ps(); 16];
             for (i, a) in a.iter_mut().enumerate() {
                 *a = _mm512_set1_ps(bias[i / 8][i % 8]);
@@ -226,15 +254,21 @@ mod tests {
         let keep: Vec<&[f32]> = data[inputs..].iter().map(|r| &r[..]).collect();
         let k = Weights::new(inputs, 10, &w, Some(&b));
         let (mut got, mut want) = (vec![0f32; 16 * 48], vec![0f32; 16 * 48]);
-        conv(&k, &rows, len, true, Some(&keep), &mut got, 48);
+        let pass = Pass::new(&k, &rows, len, true, Some(&keep));
+        // In pieces, out of order: the same as in one go.
+        pass.piece(32..64, &mut got, 48);
+        pass.piece(0..32, &mut got, 48);
+        let mut whole = vec![0f32; 16 * 48];
+        pass.run(&mut whole, 48);
+        assert_eq!(got, whole);
         for g in 0..2 {
-            plain(&k.w[g * inputs..(g + 1) * inputs], &k.bias[g], &rows, 48, true, Some(&keep[g * 8..]), &mut want[g * 8 * 48..(g + 1) * 8 * 48], 48);
+            plain(&k.w[g * inputs..(g + 1) * inputs], &k.bias[g], &rows, 0..48, true, Some(&keep[g * 8..]), &mut want[g * 8 * 48..(g + 1) * 8 * 48], 48);
         }
         assert_eq!(got, want);
         #[cfg(target_arch = "x86_64")]
         if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
             let mut a = vec![0f32; 8 * 48];
-            unsafe { x86::group256(&k.w[..inputs], &k.bias[0], &rows, 48, true, Some(&keep[..8]), &mut a, 48) };
+            unsafe { x86::group256(&k.w[..inputs], &k.bias[0], &rows, 0..48, true, Some(&keep[..8]), &mut a, 48) };
             assert_eq!(a, want[..8 * 48]);
         }
         // And it is the sum it says it is.

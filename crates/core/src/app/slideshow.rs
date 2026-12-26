@@ -170,7 +170,7 @@ impl SlideshowJob {
             // doesn't produce gigantic intermediate JPEGs.
             let frame_max_width = (opts.width.max(opts.height) * 2).min(4096);
             // This render's own parity tally (an engine-2 frame is checked against the
-            // view, `export::export_engine2`): collected here and recorded against the
+            // view, `export::export_from_raw`): collected here and recorded against the
             // catalog the photos were read from, not the process-wide tally nothing drains
             // (#212) and not whichever catalog happens to be open once this returns.
             let (frames, tally) = super::exports::collect_parity(|| -> Result<Vec<PathBuf>, String> {
@@ -514,7 +514,7 @@ mod tests {
     }
 
     /// #212 Nit-1: a slideshow frame is an engine-2 render too (`export::write_item_jpeg` →
-    /// `export_engine2`, when the frame writer is the production one over an edited photo),
+    /// `export_from_raw`, when the frame writer is the production one over an edited photo),
     /// so its parity check must land in the catalog's own tally (`EXPORT_PARITY_KEY`), the
     /// way every other export path's does — not the process-wide tally nothing in
     /// production drains (parity.rs's `TALLY`/`take`).

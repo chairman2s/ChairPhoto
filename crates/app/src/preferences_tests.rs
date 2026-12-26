@@ -755,6 +755,10 @@ fn editors_and_darkroom_save_reacts_keys(cx: &mut TestAppContext) {
     d.update(cx, |d, cx| d.set_wb(WbPrefer::Relative, cx));
     work(cx);
     assert_eq!(setting(&app, "develop.wbSlider").as_deref(), Some("relative"));
+    assert_eq!(d.read_with(cx, |d, _| d.engine), Some(chairphoto_core::develop_source::DEFAULT_NEW_EDIT_ENGINE));
+    d.update(cx, |d, cx| d.set_engine(3, cx));
+    work(cx);
+    assert_eq!(setting(&app, "develop.newEditEngine").as_deref(), Some("3"));
     d.update(cx, |d, cx| d.set_timing(false, cx));
     work(cx);
     assert_eq!(setting(&app, "editor.renderTiming").as_deref(), Some("0"));

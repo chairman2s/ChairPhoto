@@ -84,7 +84,7 @@ fn six_shaken_frames_come_close_to_a_sixth_of_the_noise() {
         for y in 16..H - 16 {
             for x in 16..W - 16 {
                 for c in 0..3 {
-                    e += (rgb.rgb[(y * W + x) * 3 + c] / frames[0].wb[c] - scene(x as f32, y as f32, c)).powi(2);
+                    e += (rgb.planes.rgb[c][y * W + x] / frames[0].wb[c] - scene(x as f32, y as f32, c)).powi(2);
                 }
             }
         }
@@ -105,15 +105,17 @@ fn what_moved_stays_as_the_reference_saw_it() {
                 scene(x, y, c) + if square { 0.1 } else { 0.0 }
             });
         }
-        let m = merge(&frames, Some(0)).unwrap();
-        let (mut e, mut n) = (0.0, 0.0);
+        let (m, rgb) = merge_rgb(&frames, Some(0)).unwrap();
+        let (mut e, mut full, mut n) = (0.0, 0.0, 0.0);
         for y in 66..94 {
             for x in 80..140 {
                 e += m.mosaic.data[y * W + x] - scene(x as f32, y as f32, cfa.at(x, y));
+                full += rgb.planes.rgb[1][y * W + x] - scene(x as f32, y as f32, 1);
                 n += 1.0;
             }
         }
         assert!((e / n).abs() < 0.002, "{cfa:?}: ghost of {}", e / n);
+        assert!((full / n).abs() < 0.002, "{cfa:?}: ghost of {} in full colour", full / n);
         assert!(error(&m.mosaic) < error(&frames[0]));
     }
 }
@@ -165,7 +167,7 @@ fn any_thread_count_gives_the_same_bytes() {
     let (a, b) = (run(1), run(3));
     assert_eq!(a.0.mosaic.data, b.0.mosaic.data);
     assert_eq!(a.0.variance, b.0.variance);
-    assert_eq!((a.1.rgb, a.1.support), (b.1.rgb, b.1.support));
+    assert_eq!((a.1.planes, a.1.variance), (b.1.planes, b.1.variance));
     assert_eq!(a.0.report.effective_frames, b.0.report.effective_frames);
 }
 
@@ -176,6 +178,60 @@ fn odd_frames_do_not_panic() {
         for v in [0.0, -0.01, 1.0, f32::NAN] {
             let m = merge(&[flat(v, w, h), flat(0.2, w, h), flat(v, w, h)], None).unwrap();
             assert_eq!(m.mosaic.data.len(), w * h);
+        }
+    }
+}
+
+/// The vector code and the plain code must agree to the last bit.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn vector_and_plain_code_give_the_same_bytes() {
+    if !std::arch::is_x86_feature_detected!("avx2") {
+        println!("SKIPPED: vector_and_plain_code_give_the_same_bytes — no AVX2");
+        return;
+    }
+    for cfa in [BAYER, XTRANS] {
+        let m = frame(cfa, 1, [0.0; 2], scene);
+        let kernel = Kernel::new(&m.cfa, 0.8);
+        let rows = Rows { data: &m.data, width: W, top: 0 };
+        for i in 0..500 {
+            // From well outside the picture to well inside.
+            let (x, y) = (-9.0 + 0.71 * i as f32 % 258.0, -9.0 + 0.53 * i as f32 % 210.0);
+            let shape = [0.2 + 0.3 * (i % 5) as f32, 0.1, 0.1 + 0.2 * (i % 7) as f32];
+            let own = |k| (kernel.own::<eight::Plain>(&rows, x, y, k, shape), kernel.own::<eight::Avx>(&rows, x, y, k, shape));
+            let (a, b) = own(i % 3);
+            assert_eq!(a, b);
+            assert_eq!(kernel.all::<eight::Plain>(&rows, x, y), kernel.all::<eight::Avx>(&rows, x, y));
+        }
+    }
+}
+
+/// Root-mean-square error of a developed picture against the scene, away from the border.
+fn picture_error(l: &crate::Linear, wb: [f32; 3]) -> f32 {
+    let (mut s, mut n) = (0.0, 0.0);
+    for y in 16..H - 16 {
+        for x in 16..W - 16 {
+            for c in 0..3 {
+                let e = l.rgb[(y * W + x) * 3 + c] - scene(x as f32, y as f32, c) * wb[c];
+                s += e * e;
+                n += 1.0;
+            }
+        }
+    }
+    (s / n as f32).sqrt()
+}
+
+#[test]
+fn a_whole_burst_develops_closer_to_the_scene_than_its_reference() {
+    for cfa in [BAYER, XTRANS] {
+        let frames = burst(cfa);
+        for denoise in [0.0, 1.0] {
+            let o = crate::Options { denoise };
+            let one = picture_error(&crate::develop(&frames[0], &o).unwrap(), frames[0].wb);
+            let (all, report) = crate::develop_burst(&frames, Some(0), &o).unwrap();
+            let all = picture_error(&all, frames[0].wb);
+            assert_eq!(report.reference, 0);
+            assert!(all < one, "{cfa:?} denoise {denoise}: burst {all} against single {one}");
         }
     }
 }

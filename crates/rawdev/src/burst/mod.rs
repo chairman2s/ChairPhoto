@@ -22,11 +22,12 @@ mod eight;
 mod kernel;
 #[cfg(test)]
 mod tests;
+mod gains;
 mod trust;
 
 use crate::demosaic::{self, Planes};
 use crate::noise::NoiseModel;
-use crate::{Cfa, Mosaic, Stop};
+use crate::{Cfa, Mosaic, Options, Stop};
 use align::{Flow, Plane};
 use eight::{Eight, Plain};
 use kernel::{Kernel, Rows};
@@ -81,6 +82,7 @@ pub struct Burst<'a> {
     rf: &'a Mosaic,
     noise: NoiseModel,
     lined: Vec<Lined<'a>>,
+    tuning: Tuning,
 }
 
 impl<'a> Burst<'a> {
@@ -95,10 +97,28 @@ impl<'a> Burst<'a> {
         merge_unless(frames, reference, &Tuning::default(), &mut Lab::default(), stop)
     }
 
+    /// The reference alone, whatever was merged before: hardly anywhere were the others of use.
+    fn alone(rf: &'a Mosaic, reference: usize, mut frames: Vec<Used>, noise: NoiseModel) -> Burst<'a> {
+        frames.iter_mut().filter(|u| matches!(u, Used::Merged(_))).for_each(|u| *u = Used::Rejected("no better than the reference alone"));
+        let variance: Vec<f32> = rf.data.iter().enumerate().map(|(p, v)| noise.variance(rf.cfa.at(p % rf.width, p / rf.width), *v)).collect();
+        let report = Report { reference, frames, light: 1.0 };
+        Burst { merged: Merged { mosaic: rf.clone(), grain: variance.clone(), variance, report }, rf, noise, lined: Vec::new(), tuning: Tuning::default() }
+    }
+
+    /// The burst, or its reference alone where a frame left out of the merge shows that the
+    /// single frame, developed with the same `options`, comes closer to it.
+    pub fn if_it_gains(self, options: &Options, stop: Stop) -> Result<Burst<'a>, String> {
+        if !(options.denoise > 0.0) || gains::gains(&self, options, stop)? {
+            return Ok(self);
+        }
+        let Report { reference, frames, .. } = self.merged.report;
+        Ok(Burst::alone(self.rf, reference, frames, self.noise))
+    }
+
     /// Correct `guess`, a demosaic of the merged mosaic, by what every frame's own photosites
     /// recorded.
     pub fn full_colour(&self, guess: &Planes) -> Result<MergedRgb, String> {
-        self.full_colour_with(guess, &Tuning::default())
+        self.full_colour_with(guess, &self.tuning)
     }
 
     #[doc(hidden)]
@@ -354,6 +374,8 @@ pub struct Tuning {
     /// Differences over a wide area are left out when this many times their variance from noise,
     /// or as far as the frame shows such drift in general; never when this is negative.
     pub drift: f32,
+    /// How much less a frame counts that is less sharp than the reference, where there is detail.
+    pub blur: f32,
     /// How strongly detail across an edge narrows the kernel, and in every direction.
     pub across: f32,
     pub around: f32,
@@ -384,6 +406,7 @@ impl Tuning {
             "harm" => self.harm = v,
             "least" => self.least = v,
             "drift" => self.drift = v,
+            "blur" => self.blur = v,
             "robust" => self.robust = v > 0.0,
             "across" => self.across = v,
             "around" => self.around = v,
@@ -395,7 +418,7 @@ impl Tuning {
 
 impl Default for Tuning {
     fn default() -> Self {
-        Tuning { site: 0.8, back: 0.7, hold: 0.3, from: 0.4, to: 0.8, sure: 3.0, shake: 0.5, anchor: 0.6, near: 4.0, slack: 0.2, t0: 4.0, t1: 8.0, window: 1.5, doubt: 2.0, wide: 4.0, faint: 1.35, harm: 3.0, least: 0.2, drift: 10.0, robust: true, across: 4.0, around: 0.4, fine: 2.0 }
+        Tuning { site: 0.8, back: 0.7, hold: 0.3, from: 0.4, to: 0.8, sure: 3.0, shake: 0.5, anchor: 0.6, near: 4.0, slack: 0.2, t0: 4.0, t1: 8.0, window: 1.5, doubt: 2.0, wide: 4.0, faint: 1.35, harm: 3.0, least: 0.2, drift: 10.0, blur: 100.0, robust: true, across: 4.0, around: 0.4, fine: 2.0 }
     }
 }
 
@@ -407,6 +430,8 @@ struct Lined<'a> {
     /// 0..1 per half-size pixel: does this frame show what the reference shows?
     same: Vec<f32>,
     noise: NoiseModel,
+    /// How much of the reference's finest detail it keeps, see [`sharpness`].
+    sharp: f32,
 }
 
 /// Alignments kept between experiments on the same frames.
@@ -416,6 +441,8 @@ pub struct Lab {
     /// By the frame's place in the burst: a rejected frame must not hand its own to the next.
     flows: Vec<Option<Flow>>,
     pub gains: Vec<f32>,
+    /// The reference's noise, when it is known better than from the frame at hand.
+    noise: Option<NoiseModel>,
 }
 
 #[doc(hidden)]
@@ -447,7 +474,7 @@ fn merge_unless<'a>(
     };
     let rf = &frames[r];
     let window = Window::new(&rf.cfa);
-    let noise = NoiseModel::measure(rf);
+    let noise = lab.noise.unwrap_or_else(|| NoiseModel::measure(rf));
     let share_of_noise = window.noise_after(&[1.0]);
     let share = share_of_noise;
     let rs = window.small(rf, 1.0);
@@ -458,6 +485,8 @@ fn merge_unless<'a>(
     let mut lined = Vec::new();
     let mut others = Others::new(rs.d.len());
     let mut judged = Vec::new();
+    let rd = detail(&guide(&rs, &noise, share));
+    let mut busy = vec![0f32; rs.d.len()];
     let mut mean = Mean { sum: vec![[0.0; 3]; rs.d.len()], n: vec![0.0; rs.d.len()] };
     let mut used = vec![Used::Reference; frames.len()];
     lab.flows.resize_with(frames.len(), || None);
@@ -497,30 +526,28 @@ fn merge_unless<'a>(
             used[i] = Used::Rejected("another scene");
             continue;
         }
-        if t.robust {
-            let sharp = |by| sharpness(&rs, &s, &flow, &same, &noise, share_of_noise, by);
-            // Less noise looks like blur, and frames of one burst can differ in it by a sixth:
-            // look again before a frame is given up.
-            if sharp(1.0) < 0.6 && sharp(noisier(&rs, f, gain, &noise)) < 0.6 {
-                used[i] = Used::Rejected("blurred");
-                continue;
-            }
+        let sharp = if t.robust { sharpness(&rs, &s, &flow, &same, &noise, &own, share_of_noise) } else { [1.0; 2] };
+        if sharp[1] < 0.6 {
+            used[i] = Used::Rejected("blurred");
+            continue;
         }
         mean.add(&rs, &apart, &same);
         if let Some(rest) = &seen.rest {
             others.add(&blur(&apart, rs.w, rs.h, &gaussian(NEAR)), rest, own.variance(1, 0.05) / noise.variance(1, 0.05).max(1e-14));
         }
+        if t.robust {
+            shared_detail(&rs, &rd, &apart, &noise, share_of_noise, &mut busy);
+        }
         lab.gains.push(gain);
         used[i] = Used::Merged(share);
-        lined.push(Lined { m: f, gain, flow, same, noise: own });
+        lined.push(Lined { m: f, gain, flow, same, noise: own, sharp: sharp[0] });
         judged.push((i, seen));
     }
     let mut mean = mean.finish(&rs);
     if t.robust && lined.len() > 1 {
         let odd = others.odd(&rs, &noise, window.noise_after(&gaussian(NEAR)));
-        for (l, (i, seen)) in lined.iter_mut().zip(judged) {
+        for (l, (_, seen)) in lined.iter_mut().zip(&judged) {
             l.same = seen.same(rs.w, rs.h, Some(&odd));
-            used[i] = Used::Merged(l.same.iter().sum::<f32>() / l.same.len() as f32);
         }
         // Nor may the reference's worst noise pass for detail there.
         mean.d.par_iter_mut().zip(&rs.d).zip(odd.par_iter().zip(&others.sum).zip(&others.n)).for_each(|((m, r), ((odd, sum), n))| {
@@ -528,6 +555,17 @@ fn merge_unless<'a>(
         });
     }
     drop(others);
+    // A frame that shook more has the light and not the detail. Its share of the noise is taken
+    // out again by a denoiser, the detail it blurs is gone: it helps only where there is none.
+    let busy = blur(&busy.par_iter().map(|v| [*v / lined.len().max(1) as f32]).collect::<Vec<_>>(), rs.w, rs.h, &gaussian(2.0));
+    for (l, (i, _)) in lined.iter_mut().zip(&judged) {
+        let lost = t.blur * (1.0 - l.sharp).max(0.0).powi(2);
+        if lost > 0.0 {
+            l.same.par_iter_mut().zip(&busy).for_each(|(s, d)| *s /= 1.0 + lost * d[0].max(0.0));
+        }
+        used[*i] = Used::Merged(l.same.iter().sum::<f32>() / l.same.len() as f32);
+    }
+    drop((busy, judged));
     go_on()?;
     let shapes = shapes(rf, &mean, &noise, t);
     let [mut mosaic, mut variance, mut grain, own] = add(rf, &noise, &lined, &shapes, t);
@@ -536,14 +574,7 @@ fn merge_unless<'a>(
     if t.robust {
         let trust = trust::weigh(rf, &noise, &mut mosaic, [&mut variance, &mut grain], &own, t);
         if !lined.is_empty() && trust.mean < 0.25 {
-            // Hardly anywhere better than the reference: then the reference it is.
-            used.iter_mut().filter(|u| matches!(u, Used::Merged(_))).for_each(|u| *u = Used::Rejected("no better than the reference alone"));
-            lined.clear();
-            mosaic.copy_from_slice(&rf.data);
-            for (y, v) in variance.chunks_mut(rf.width).enumerate() {
-                v.iter_mut().enumerate().for_each(|(x, v)| *v = noise.variance(rf.cfa.at(x, y), rf.data[y * rf.width + x]));
-            }
-            grain.copy_from_slice(&variance);
+            return Ok(Burst::alone(rf, r, used, noise));
         }
         for l in &mut lined {
             l.same.par_iter_mut().zip(&trust.share).for_each(|(s, t)| *s *= t);
@@ -554,7 +585,7 @@ fn merge_unless<'a>(
     let light = 1.0 + light.sum::<f32>();
     let report = Report { reference: r, frames: used, light };
     let merged = Merged { mosaic: Mosaic { data: mosaic, ..rf.clone() }, variance, grain, report };
-    Ok(Burst { merged, rf, noise, lined })
+    Ok(Burst { merged, rf, noise, lined, tuning: t.clone() })
 }
 
 fn same_camera(a: &Mosaic, b: &Mosaic) -> bool {
@@ -624,61 +655,86 @@ fn detail(p: &Plane) -> Vec<f32> {
     out
 }
 
-/// How much of the reference's fine detail a lined-up frame keeps: 1 = as sharp, 0 = none.
+/// How much of the reference's fine detail a lined-up frame keeps, at two scales: 1 = as sharp,
+/// 0 = none. The first is detail of about four photosites, the second of eight.
 ///
-/// With r = s + n and m = b·s + n′, `⟨r²⟩ − ⟨m²⟩ = (1 − b²)⟨s²⟩` and `⟨r·m⟩ = b⟨s²⟩`: the
-/// noise, equally strong in both, drops out and leaves b.
-fn sharpness(r: &Small, m: &Small, flow: &Flow, same: &[f32], noise: &NoiseModel, share: [f32; 3], noisier: f32) -> f32 {
-    let (rg, mg) = (guide(r, noise, share).half(), guide(m, noise, share).half());
-    let half = Flow { d: flow.d.iter().map(|v| v.map(|v| v / 2.0)).collect(), ..flow.clone() };
-    let (rd, md) = (detail(&rg), Plane { w: mg.w, h: mg.h, d: detail(&mg) });
-    let row = |y: usize| {
-        let (mut rr, mut mm, mut rm) = (0f64, 0f64, 0f64);
-        let along = half.row(2.0 * y as f32 + 0.5);
-        for x in 2..rg.w.saturating_sub(2) {
-            if same[2 * y * r.w + 2 * x] < 0.5 {
-                continue;
+/// With r = s + n and m = b·s + n′, `⟨r²⟩ − ⟨m²⟩ = (1 − b²)⟨s²⟩ + (⟨n²⟩ − ⟨n′²⟩)` and
+/// `⟨r·m⟩ = b⟨s²⟩`. The noise is nearly alike in both frames; in the dark, what it is not alike
+/// by is still more than all the detail there is. But it is the same in busy places and in calm
+/// ones, and the detail is not. So the line through all places, busy to calm, tells them apart.
+fn sharpness(r: &Small, m: &Small, flow: &Flow, same: &[f32], noise: &NoiseModel, own: &NoiseModel, share: [f32; 3]) -> [f32; 2] {
+    let (r0, m0) = (guide(r, noise, share), guide(m, noise, share));
+    let (r1, m1) = (r0.half(), m0.half());
+    // Where a frame agrees nowhere for long, the reason may be its blur.
+    let any = same.iter().filter(|s| **s >= 0.5).count() * 10 < same.len();
+    let keep = |x: usize, y: usize| any || same[y * r.w + x] >= 0.5;
+    let less = 1.0 - own.variance(1, 0.05) / noise.variance(1, 0.05).max(1e-14);
+    [kept(&r0, &m0, flow, 1, less as f64, &keep), kept(&r1, &m1, flow, 2, less as f64, &keep)]
+}
+
+/// [`sharpness`] at one scale, whose pixels are `size` of the flow's. `quieter`: by what share the
+/// frame should have less noise than the reference.
+fn kept(rg: &Plane, mg: &Plane, flow: &Flow, size: usize, quieter: f64, keep: &(impl Fn(usize, usize) -> bool + Sync)) -> f32 {
+    const BLOCK: usize = 16;
+    let (rd, md) = (detail(rg), Plane { w: mg.w, h: mg.h, d: detail(mg) });
+    let middle = (size - 1) as f32 / 2.0;
+    let (bw, bh) = (rg.w / BLOCK, rg.h / BLOCK);
+    let mut blocks = vec![[0f64; 4]; bw * bh];
+    blocks.par_chunks_mut(bw.max(1)).enumerate().for_each(|(by, blocks)| {
+        for y in (by * BLOCK).max(2)..((by + 1) * BLOCK).min(rg.h - 2) {
+            let along = flow.row((size * y) as f32 + middle);
+            for x in 2..(bw * BLOCK).min(rg.w.saturating_sub(2)) {
+                if !keep(size * x, size * y) {
+                    continue;
+                }
+                let [u, v] = along.at((size * x) as f32 + middle);
+                let (px, py) = (x as f32 + u / size as f32, y as f32 + v / size as f32);
+                let (e, a) = (align::sample(&md, px, py), rd[y * rg.w + x]);
+                if !e.is_finite() {
+                    continue;
+                }
+                // Energy from the pixel nearest, the product from between them: interpolation
+                // must not pass for blur.
+                let near = md.d[(py.round() as usize).min(md.h - 1) * md.w + (px.round() as usize).min(md.w - 1)];
+                let o = &mut blocks[x / BLOCK];
+                *o = [o[0] + (a * a) as f64, o[1] + (near * near) as f64, o[2] + (a * e) as f64, o[3] + 1.0];
             }
-            // The flow's own pixels are half the size of these.
-            let [u, v] = along.at(2.0 * x as f32 + 0.5);
-            let (px, py) = (x as f32 + u, y as f32 + v);
-            let (e, a) = (align::sample(&md, px, py), rd[y * rg.w + x]);
-            if !e.is_finite() {
-                continue;
-            }
-            rr += (a * a) as f64;
-            // Energy from the photosite nearest, the product from between them: interpolation
-            // must not pass for blur.
-            mm += (md.d[(py.round() as usize).min(md.h - 1) * md.w + (px.round() as usize).min(md.w - 1)] as f64).powi(2);
-            rm += (a * e) as f64;
         }
-        [rr, mm, rm]
-    };
-    // Added up in order, so the thread count can not change the last digits.
-    let rows: Vec<[f64; 3]> = (2..rg.h.saturating_sub(2)).into_par_iter().map(row).collect();
-    let [rr, mm, rm] = rows.iter().fold([0.0; 3], |s, r| [s[0] + r[0], s[1] + r[1], s[2] + r[2]]);
-    if rm <= 0.02 * rr {
+    });
+    blocks.retain(|b| b[3] >= (BLOCK * BLOCK / 2) as f64);
+    let all = blocks.iter().fold([0.0; 4], |s, b| std::array::from_fn(|i| s[i] + b[i]));
+    if all[2] <= 0.01 * all[0] {
         return 1.0; // Nothing but noise at this scale: no detail to lose.
     }
-    // What the reference does not share with the frame is noise, and the frame's own is so much more.
-    let mm = mm - (noisier as f64 - 1.0) * (rr - rm).max(0.0);
-    // Two frames' noise is alike to a few per cent only. In the dark that is more than all the
-    // detail there is, and must not pass for blur.
-    let less = (rr - mm).signum() * ((rr - mm).abs() - 0.05 * rr).max(0.0);
-    let q = less / rm; // (1 − b²) / b
+    // Weighted least squares of rr − mm on (1, rm), per pixel. Busy blocks scatter more.
+    let one = all[0] / all[3];
+    let mut a = [0f64; 5];
+    for b in &blocks {
+        let (less, both) = ((b[0] - b[1]) / b[3], b[2] / b[3]);
+        let w = b[3] / (b[0] / b[3] + one).powi(2);
+        a = [a[0] + w, a[1] + w * both, a[2] + w * both * both, a[3] + w * less, a[4] + w * less * both];
+    }
+    // That the noise is what the exposures say, to a per cent or so, is known without looking:
+    // it decides where a picture is all texture.
+    let known = 1.0 / (0.01 * one).powi(2);
+    a[0] += known;
+    a[3] += known * quieter * (all[0] - all[2]).max(0.0) / all[3];
+    let det = (a[0] * a[2] - a[1] * a[1]).max(1e-30);
+    let q = (a[0] * a[4] - a[1] * a[3]) / det; // (1 − b²) / b
+    // Neighbouring pixels of the detail share noise, hence 8 and not 4. What chance can make of
+    // the same sharpness is no blur.
+    let chance = 2.0 * (8.0 * a[0] / det).sqrt();
+    let q = q.signum() * (q.abs() - chance).max(0.0);
     ((-q + (q * q + 4.0).sqrt()) / 2.0) as f32
 }
 
-/// The noise of frame `m` over the reference's, at the reference's brightness. Not far from one:
-/// where all is texture, some of that is in it, and blur takes that away as well.
-fn noisier(r: &Small, m: &Mosaic, gain: f32, noise: &NoiseModel) -> f32 {
-    let own = NoiseModel::measure(m);
-    let (mut sum, mut n) = (0f64, 0f64);
-    for v in r.d.iter().step_by(101).map(|v| v[1]).filter(|v| v.is_finite()) {
-        sum += (own.variance(1, v / gain) * gain * gain / noise.variance(1, v).max(1e-14)) as f64;
-        n += 1.0;
-    }
-    if n > 0.0 { ((sum / n) as f32).clamp(0.8, 1.25) } else { 1.0 }
+/// Add to `sum` the fine detail that the reference (`rd`) and a frame `apart` from it both show,
+/// squared, in units of the reference's noise. Noise is in one of them only and averages out.
+fn shared_detail(r: &Small, rd: &[f32], apart: &[[f32; 3]], noise: &NoiseModel, share: [f32; 3], sum: &mut [f32]) {
+    let d = r.d.par_iter().zip(apart).map(|(r, a)| std::array::from_fn(|c| r[c] + a[c])).collect();
+    let md = detail(&guide(&Small { w: r.w, h: r.h, d }, noise, share));
+    // 1.25: what the detail filter makes of unit noise.
+    sum.par_iter_mut().zip(rd.par_iter().zip(&md)).for_each(|(s, (r, m))| *s += r * m / 1.25);
 }
 
 /// Per half-size pixel, how sure it is that the frame shows the same thing as the reference:

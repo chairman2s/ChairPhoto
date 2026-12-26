@@ -93,7 +93,7 @@ pub fn develop_burst_unless(
     });
     black::settle(&mut frames);
     go_on()?;
-    let b = burst::Burst::new_unless(&frames, reference, stop)?;
+    let b = burst::Burst::new_unless(&frames, reference, stop)?.if_it_gains(options, stop)?;
     go_on()?;
     let mut merged = b.merged.mosaic.clone();
     let noise = (options.denoise > 0.0).then(|| denoise::Noise {

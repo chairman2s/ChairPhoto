@@ -11,6 +11,7 @@ pub mod bench;
 pub mod command_pill;
 pub mod inspector;
 pub mod layout_prefs;
+mod overflow_row;
 pub mod sidebar;
 pub mod splash;
 pub mod state;

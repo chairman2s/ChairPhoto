@@ -229,6 +229,45 @@ fn a_frame_laid_down_wrong_is_drawn_back_to_the_reference() {
     assert!(variance[p] > 0.8 * one(p));
 }
 
+/// Flat dim light in noise as strong as itself, and `add` on a few photosites of the reference.
+fn dim_with(add: impl Fn(usize, usize, f32) -> f32) -> (Vec<Mosaic>, Merged) {
+    let mut frames: Vec<Mosaic> = (0..5).map(|i| frame(BAYER, 40 + i, SHIFTS[i as usize], |_, _, _| 0.002)).collect();
+    let sd = (NOISE * 0.002 + 1e-6f32).sqrt();
+    for y in 0..H {
+        for x in 0..W {
+            frames[0].data[y * W + x] += sd * add(x, y, sd);
+        }
+    }
+    let m = merge(&frames, Some(0)).unwrap();
+    (frames, m)
+}
+
+/// Mean of the merge over the 6 x 6 photosites from (`x`, `y`).
+fn patch(m: &Merged, x: usize, y: usize) -> f32 {
+    (0..36).map(|i| m.mosaic.data[(y + i / 6) * W + x + i % 6]).sum::<f32>() / 36.0
+}
+
+#[test]
+fn the_references_darkest_noise_does_not_stay_as_a_black_dot() {
+    // Where its noise happens to lie low together, all other frames differ from the reference.
+    let places: Vec<(usize, usize)> = (0..20).map(|i| (30 + 36 * (i % 5), 30 + 36 * (i / 5))).collect();
+    let low = |x: usize, y: usize, _: f32| if places.iter().any(|(a, b)| (*a..a + 6).contains(&x) && (*b..b + 6).contains(&y)) { -2.0 } else { 0.0 };
+    let (frames, m) = dim_with(low);
+    let mean = |f: &dyn Fn(usize, usize) -> f32| places.iter().map(|(x, y)| f(*x, *y)).sum::<f32>() / places.len() as f32;
+    let one = mean(&|x, y| (0..36).map(|i| frames[0].data[(y + i / 6) * W + x + i % 6]).sum::<f32>() / 36.0);
+    let all = mean(&|x, y| patch(&m, x, y));
+    // A plain mean of the five gives 0.0015; judging each frame alone gave -0.0004.
+    assert!(one < -0.0005, "the reference has no hole: {one}");
+    assert!(all > 0.0003, "a hole of {all} is left, the light is 0.002, the reference {one}");
+}
+
+#[test]
+fn a_small_light_only_the_reference_saw_is_kept() {
+    let (frames, m) = dim_with(|x, y, _| if (90..96).contains(&x) && (90..96).contains(&y) { 12.0 } else { 0.0 });
+    let one = (0..36).map(|i| frames[0].data[(90 + i / 6) * W + 90 + i % 6]).sum::<f32>() / 36.0;
+    assert!(patch(&m, 90, 90) > 0.8 * one, "{} of {one}", patch(&m, 90, 90));
+}
+
 /// The vector code and the plain code must agree to the last bit.
 #[cfg(target_arch = "x86_64")]
 #[test]

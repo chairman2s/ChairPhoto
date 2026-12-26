@@ -121,10 +121,18 @@ impl Samples {
         }
         // Three colours, near and far.
         let mut flat: Vec<[f32; 4]> = at.into_values().filter(|t| t[3] == 6.0).collect();
-        // The flattest there are, and only if they are flat.
         flat.sort_by(|a, b| a[0].total_cmp(&b[0]));
-        flat.truncate((flat.len() / 20).max(24));
-        flat.retain(|b| b[0] < 6.0);
+        // Where a camera smoothed its RAW hard, neighbours differ by little of the noise and even
+        // a flat block looks rough beside that; but then all of them equally so, which texture
+        // never is: the flattest tenth of real ones differ by half and more.
+        let tenth = flat.len() / 10;
+        if tenth >= 24 && flat[tenth][0] < (1.2 * flat[tenth / 10][0]).min(18.0) {
+            flat.truncate(tenth);
+        } else {
+            // The flattest there are, and only if they are flat.
+            flat.truncate((flat.len() / 20).max(24));
+            flat.retain(|b| b[0] < 6.0);
+        }
         // The middle one: beside an edge the wider comparison reaches across it.
         let mut ratio: Vec<f32> = flat.iter().map(|b| b[2] / b[1].max(1e-20)).collect();
         ratio.sort_by(f32::total_cmp);
@@ -613,6 +621,29 @@ pub(crate) mod tests {
                 assert!((0.7..1.6).contains(&r), "{cfa:?} at {x}: {r} ({got:?})");
             }
             assert_eq!(got.gain[0], got.gain[1], "{cfa:?}: {got:?}");
+        }
+    }
+
+    #[test]
+    fn noise_shared_by_neighbours_is_found_in_the_dark() {
+        // A few electrons a photosite, and a camera that smoothed its RAW: no block looks flat
+        // beside what the differences of neighbours show.
+        let one = 0.0025f32;
+        for cfa in [Cfa::Bayer([0, 1, 1, 2]), XTRANS] {
+            let (w, h) = (960, 720);
+            let (mut m, _) = scene(cfa, w, h, &NoiseModel::none(), 1);
+            let light = |i: usize| one * (2.0 + 2.0 * ((i % w) as f32 / 200.0).sin() * ((i / w) as f32 / 150.0).cos());
+            let own: Vec<f32> =
+                normals(w * h, 9).iter().enumerate().map(|(i, n)| n * (one * light(i) + 4.0 * one * one).sqrt()).collect();
+            let [u, v] = lattice(&cfa).map(|(x, y)| (y * w as isize + x) as usize);
+            for part in [0.35f32, 0.6] {
+                for i in 0..w * h {
+                    let near = [u, v].map(|o| own[(i + o) % (w * h)]);
+                    m.data[i] = light(i) + (own[i] + part * (near[0] + near[1])) / (1.0 + 2.0 * part * part).sqrt();
+                }
+                let got = NoiseModel::measure(&m);
+                assert!(got.smoothed > 0.5, "{cfa:?}, {part}: {got:?}");
+            }
         }
     }
 

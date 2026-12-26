@@ -29,9 +29,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         frames.push(dump::read_mosaic(&mut BufReader::new(File::open(f)?))?);
     }
     let before = status("VmRSS:");
+    let alone_before = std::fs::read_to_string("/proc/thread-self/schedstat").unwrap_or_default();
+    let alone_before = alone_before.split(' ').next().and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0) / 1e9;
     let t = std::time::Instant::now();
     let (m, full) = burst::merge_rgb(&frames, reference)?;
-    println!("{:.2} s, frames {before}, peak {}, {:?}", t.elapsed().as_secs_f64(), status("VmHWM:"), m.report);
+    // This thread only works while the others wait: what it spent could not run in parallel.
+    let alone = std::fs::read_to_string("/proc/thread-self/schedstat").unwrap_or_default();
+    let alone = alone.split(' ').next().and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0) / 1e9 - alone_before;
+    println!("{:.2} s, {alone:.2} CPU s on one thread, frames {before}, peak {}, {:?}", t.elapsed().as_secs_f64(), status("VmHWM:"), m.report);
     dump::write_mosaic(&mut BufWriter::new(File::create(output)?), &m.mosaic)?;
     let one = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
     if let Some(p) = rgb {

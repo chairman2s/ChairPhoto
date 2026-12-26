@@ -6,6 +6,7 @@
 //! same filter colours, so nothing is interpolated and Bayer and X-Trans need no separate code.
 //! Within a group the covariance tells signal (shared) from noise (known: variance 1).
 
+use super::CELL;
 use rayon::prelude::*;
 
 /// Lattice steps of the colour pattern, and the picture's size.
@@ -15,9 +16,30 @@ pub(crate) struct Grid {
     pub steps: [(isize, isize); 2],
     /// How much further than independent noise this camera's noise can look like a pattern (≥ 1).
     pub shared: f32,
+    /// How strongly noise will be seen, per cell of [`CELL`] ([`super::seen`]).
+    pub seen: Vec<f32>,
+}
+
+/// Estimates of a photosite after which more change nothing one can see. Every group cleans all
+/// its patches, so most places are covered many times over before their own turn comes.
+const ENOUGH: f32 = 6.0;
+
+/// 0 up to `from`, 1 from `to` on.
+pub(crate) fn ramp(v: f32, from: f32, to: f32) -> f32 {
+    ((v - from) / (to - from)).clamp(0.0, 1.0)
 }
 
 impl Grid {
+    pub(crate) fn seen(&self, x: usize, y: usize) -> f32 {
+        self.seen.get(y / CELL * self.width.div_ceil(CELL) + x / CELL).copied().unwrap_or(f32::MAX)
+    }
+
+    /// Part of the second pass in the result. On a clean photo the first one leaves nothing that
+    /// shows.
+    fn second(&self, x: usize, y: usize) -> f32 {
+        ramp(self.seen(x, y), 1.4, 2.2)
+    }
+
     /// Second least and second greatest value among the nearest photosites of the same colour:
     /// a range that one wild neighbour cannot stretch.
     pub(crate) fn around(&self, d: &[f32], x: usize, y: usize) -> (f32, f32) {
@@ -45,13 +67,21 @@ impl Grid {
 
 /// Clean a stabilised mosaic (noise standard deviation 1) with no help.
 pub(crate) fn denoise(noisy: &[f32], g: &Grid) -> Vec<f32> {
-    refine(noisy, &pass::<4, 16>(noisy, None, g, 48, 11, 3), g)
+    let first = pass::<4, 16, 16>(noisy, None, g, 48, 11, 3);
+    if !g.seen.is_empty() && g.seen.iter().all(|s| ramp(*s, 1.4, 2.2) == 0.0) {
+        return first;
+    }
+    let mut out = refine(noisy, &first, g);
+    out.par_iter_mut().zip(&first).enumerate().for_each(|(i, (o, f))| {
+        *o = f + (*o - f) * g.second(i % g.width, i / g.width);
+    });
+    out
 }
 
 /// Clean it again from the sensor's own values, using an earlier estimate only to find which
 /// patches belong together and how much each kind of detail stands above the noise.
 pub(crate) fn refine(noisy: &[f32], estimate: &[f32], g: &Grid) -> Vec<f32> {
-    pass::<6, 36>(noisy, Some(estimate), g, 72, 13, 4)
+    pass::<6, 36, 40>(noisy, Some(estimate), g, 72, 13, 4)
 }
 
 /// Give back what an estimate dropped: look-alike places (by the estimate) are searched for
@@ -68,7 +98,7 @@ pub(crate) fn recover(noisy: &[f32], estimate: &[f32], g: &Grid) -> Vec<f32> {
             v.clamp(lo.min(0.0) - 3.0, hi.max(0.0) + 3.0)
         })
         .collect();
-    let back = groups::<4, 16>(&lost, estimate, Task::Residual, g, 72, 11, 3);
+    let back = groups::<4, 16, 16>(&lost, estimate, Task::Residual, g, 72, 11, 3);
     estimate.par_iter().zip(&back).map(|(e, b)| e + b).collect()
 }
 
@@ -83,9 +113,9 @@ enum Task {
     Residual,
 }
 
-/// `P`×`P` patches (`D` = P²), `keep` of them per group within `reach` pixels, one group every
+/// `P`×`P` patches (`N` = P² values, kept in `D`: whole registers of eight, the rest 0), `keep` of them per group within `reach` pixels, one group every
 /// `stride` pixels.
-fn pass<const P: usize, const D: usize>(
+fn pass<const P: usize, const N: usize, const D: usize>(
     noisy: &[f32],
     pilot: Option<&[f32]>,
     g: &Grid,
@@ -94,10 +124,10 @@ fn pass<const P: usize, const D: usize>(
     stride: usize,
 ) -> Vec<f32> {
     let task = if pilot.is_some() { Task::Again } else { Task::First };
-    groups::<P, D>(noisy, pilot.unwrap_or(noisy), task, g, keep, reach, stride)
+    groups::<P, N, D>(noisy, pilot.unwrap_or(noisy), task, g, keep, reach, stride)
 }
 
-fn groups<const P: usize, const D: usize>(
+fn groups<const P: usize, const N: usize, const D: usize>(
     noisy: &[f32],
     guide: &[f32],
     task: Task,
@@ -133,7 +163,7 @@ fn groups<const P: usize, const D: usize>(
             .par_iter()
             .map(|rows| {
                 let job = Band { noisy, guide, task, g, near: &near, keep, reach: reach as usize, rows, xs: &xs };
-                job.run::<P, D>()
+                job.run::<P, N, D>()
             })
             .collect();
         for (y0, s, n) in done {
@@ -159,24 +189,24 @@ struct Band<'a> {
 
 impl Band<'_> {
     /// First row, weighted sums and weights of the rows this band touches.
-    fn run<const P: usize, const D: usize>(&self) -> (usize, Vec<f32>, Vec<f32>) {
+    fn run<const P: usize, const N: usize, const D: usize>(&self) -> (usize, Vec<f32>, Vec<f32>) {
         #[cfg(target_arch = "x86_64")]
         if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
             // SAFETY: the processor was just asked for both. The code is the same Rust; the last
             // bits differ from a processor without fused multiply-add, never between threads.
-            return unsafe { self.run_fma::<P, D>() };
+            return unsafe { self.run_fma::<P, N, D>() };
         }
-        self.body::<P, D, false>()
+        self.body::<P, N, D, false>()
     }
 
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2,fma")]
-    unsafe fn run_fma<const P: usize, const D: usize>(&self) -> (usize, Vec<f32>, Vec<f32>) {
-        self.body::<P, D, true>()
+    unsafe fn run_fma<const P: usize, const N: usize, const D: usize>(&self) -> (usize, Vec<f32>, Vec<f32>) {
+        self.body::<P, N, D, true>()
     }
 
     #[inline(always)]
-    fn body<const P: usize, const D: usize, const FMA: bool>(&self) -> (usize, Vec<f32>, Vec<f32>) {
+    fn body<const P: usize, const N: usize, const D: usize, const FMA: bool>(&self) -> (usize, Vec<f32>, Vec<f32>) {
         let Band { noisy, guide, task, g, near, keep, reach, rows, xs } = *self;
         let (w, h) = (g.width, g.height);
         let y0 = rows[0].saturating_sub(reach);
@@ -186,8 +216,25 @@ impl Band<'_> {
         let mut found: Vec<(f32, u32)> = Vec::with_capacity(near.len());
         let mut group: Vec<[f32; D]> = Vec::with_capacity(keep);
         let mut like: Vec<[f32; D]> = Vec::with_capacity(keep);
-        for &y in rows {
-            for &x in xs {
+        // Estimates so far. Every other reference patch first, so that the rest often find their
+        // place covered.
+        let mut done = vec![0u8; (y1 - y0) * w];
+        for (turn, (ry, y)) in (0..4).flat_map(|t| rows.iter().copied().enumerate().map(move |r| (t, r))) {
+            let (odd_x, odd_y) = [(0, 0), (1, 1), (1, 0), (0, 1)][turn];
+            if ry % 2 != odd_y {
+                continue;
+            }
+            for x in xs.iter().copied().skip(odd_x).step_by(2) {
+                let seen = g.seen(x + P / 2, y + P / 2);
+                let wanted = match task {
+                    Task::Residual => f32::MAX,
+                    Task::Again if (0..4).all(|k| g.second(x + k % 2 * (P - 1), y + k / 2 * (P - 1)) == 0.0) => continue,
+                    _ => 1.0 + (ENOUGH - 1.0) * ramp(seen, 1.0, 4.0),
+                };
+                let there = |r: usize| (y - y0 + r) * w + x;
+                if (0..P).all(|r| done[there(r)..][..P].iter().all(|n| f32::from(*n) >= wanted)) {
+                    continue;
+                }
                 let here = take::<P, D>(guide, w, x, y);
                 found.clear();
                 for &(dx, dy) in near {
@@ -221,14 +268,14 @@ impl Band<'_> {
                         like.push(take::<P, D>(guide, w, px, py));
                     }
                 }
-                let trust = if task == Task::Residual { keep_shared::<D, FMA>(&mut group, 1.6 * g.shared) } else { shrink::<D, FMA>(&mut group, (task == Task::Again).then_some(&like[..])) };
+                let trust = if task == Task::Residual { keep_shared::<N, D, FMA>(&mut group, 1.6 * g.shared) } else { shrink::<N, D, FMA>(&mut group, (task == Task::Again).then_some(&like[..])) };
                 for (f, p) in found.iter().zip(&group) {
                     let at = f.1 as usize - y0 * w;
                     for r in 0..P {
-                        for c in 0..P {
-                            s[at + r * w + c] += trust * p[r * P + c];
-                            n[at + r * w + c] += trust;
-                        }
+                        let to = at + r * w..at + r * w + P;
+                        s[to.clone()].iter_mut().zip(&p[r * P..]).for_each(|(s, p)| *s += trust * p);
+                        n[to.clone()].iter_mut().for_each(|n| *n += trust);
+                        done[to].iter_mut().for_each(|n| *n = n.saturating_add(1));
                     }
                 }
             }
@@ -246,6 +293,9 @@ fn take<const P: usize, const D: usize>(d: &[f32], w: usize, x: usize, y: usize)
     p
 }
 
+/// Numbers the processor takes at once; `D` is a multiple of it.
+const LANES: usize = 8;
+
 /// `to += k·v`
 #[inline(always)]
 fn add<const D: usize, const FMA: bool>(to: &mut [f32; D], k: f32, v: &[f32; D]) {
@@ -254,10 +304,38 @@ fn add<const D: usize, const FMA: bool>(to: &mut [f32; D], k: f32, v: &[f32; D])
     }
 }
 
+#[inline(always)]
+fn dot<const D: usize, const FMA: bool>(a: &[f32; D], b: &[f32; D]) -> f32 {
+    let mut t = [0f32; LANES];
+    for i in 0..D / LANES {
+        for l in 0..LANES {
+            let (a, b) = (a[i * LANES + l], b[i * LANES + l]);
+            t[l] = if FMA { a.mul_add(b, t[l]) } else { t[l] + a * b };
+        }
+    }
+    ((t[0] + t[1]) + (t[2] + t[3])) + ((t[4] + t[5]) + (t[6] + t[7]))
+}
+
+/// `Σ p·pᵀ / n` over a group from which `centre` is taken off.
+#[inline(always)]
+fn square<const N: usize, const D: usize, const FMA: bool>(group: &[[f32; D]], centre: &[f32; D]) -> [[f32; D]; D] {
+    let mut out = [[0f32; D]; D];
+    for p in group {
+        let mut d = *p;
+        (0..D).for_each(|i| d[i] -= centre[i]);
+        for i in 0..N {
+            add::<D, FMA>(&mut out[i], d[i], &d);
+        }
+    }
+    let n = group.len() as f32;
+    out[..N].iter_mut().for_each(|row| row.iter_mut().for_each(|v| *v /= n));
+    out
+}
+
 /// Replace each patch by its most likely clean value given the group; returns how much the
 /// result is worth against overlapping groups (one over the noise left in it).
 #[inline(always)]
-fn shrink<const D: usize, const FMA: bool>(group: &mut [[f32; D]], pilot: Option<&[[f32; D]]>) -> f32 {
+fn shrink<const N: usize, const D: usize, const FMA: bool>(group: &mut [[f32; D]], pilot: Option<&[[f32; D]]>) -> f32 {
     let n = group.len() as f32;
     let mean = |set: &[[f32; D]]| {
         let mut m = [0f32; D];
@@ -267,148 +345,159 @@ fn shrink<const D: usize, const FMA: bool>(group: &mut [[f32; D]], pilot: Option
         m.map(|v| v / n)
     };
     let centre = mean(group);
-    let model = pilot.unwrap_or(group);
-    let model_centre = if pilot.is_some() { mean(model) } else { centre };
-    let mut cov = [[0f32; D]; D];
-    for p in model {
-        let mut d = *p;
-        (0..D).for_each(|i| d[i] -= model_centre[i]);
-        for i in 0..D {
-            add::<D, FMA>(&mut cov[i], d[i], &d);
-        }
-    }
-    cov.iter_mut().flatten().for_each(|v| *v /= n);
-    let filter = if pilot.is_some() { wiener::<D, FMA>(&mut cov) } else { clip::<D, FMA>(&mut cov, n, 1.0) };
-    let left: f32 = (0..D).map(|i| filter[i][i]).sum::<f32>() + D as f32 / n;
+    let Some(like) = pilot else {
+        let mut cov = square::<N, D, FMA>(group, &centre);
+        let found = clip::<N, D, FMA>(&mut cov, n, 1.0);
+        found.keep::<FMA>(group, &centre, &centre);
+        return 1.0 / (found.kept() + N as f32 / n).max(0.05);
+    };
+    let mut cov = square::<N, D, FMA>(like, &mean(like));
+    let filter = wiener::<N, D, FMA>(&mut cov);
+    let left = (0..N).map(|i| filter[i][i]).sum::<f32>() + N as f32 / n;
     for p in group.iter_mut() {
         let mut d = *p;
         (0..D).for_each(|i| d[i] -= centre[i]);
-        let mut out = centre;
-        for j in 0..D {
-            add::<D, FMA>(&mut out, d[j], &filter[j]);
+        *p = centre;
+        for j in 0..N {
+            add::<D, FMA>(p, d[j], &filter[j]);
         }
-        *p = out;
     }
     1.0 / left.max(0.05)
 }
 
 /// Keep of each patch of a residual only the directions the group shares beyond noise.
 #[inline(always)]
-fn keep_shared<const D: usize, const FMA: bool>(group: &mut [[f32; D]], wider: f32) -> f32 {
-    let n = group.len() as f32;
-    let mut power = [[0f32; D]; D];
-    for p in group.iter() {
-        for i in 0..D {
-            add::<D, FMA>(&mut power[i], p[i] / n, p);
-        }
-    }
-    let filter = clip::<D, FMA>(&mut power, n, wider);
-    for p in group.iter_mut() {
-        let d = std::mem::replace(p, [0f32; D]);
-        for j in 0..D {
-            add::<D, FMA>(p, d[j], &filter[j]);
-        }
-    }
+fn keep_shared<const N: usize, const D: usize, const FMA: bool>(group: &mut [[f32; D]], wider: f32) -> f32 {
+    let mut power = square::<N, D, FMA>(group, &[0.0; D]);
+    let found = clip::<N, D, FMA>(&mut power, group.len() as f32, wider);
+    found.keep::<FMA>(group, &[0.0; D], &[0.0; D]);
     1.0
 }
 
 /// `C(C+1)⁻¹` for the covariance of an already clean group.
 #[inline(always)]
-fn wiener<const D: usize, const FMA: bool>(c: &mut [[f32; D]; D]) -> [[f32; D]; D] {
+fn wiener<const N: usize, const D: usize, const FMA: bool>(c: &mut [[f32; D]; D]) -> [[f32; D]; D] {
     // = 1 - (C+1)⁻¹, inverted in place by Gauss–Jordan; C+1 is positive with a unit floor, so no
     // pivoting.
-    for i in 0..D {
+    for i in 0..N {
         c[i][i] += 1.0;
     }
-    for i in 0..D {
+    for i in 0..N {
         let k = 1.0 / c[i][i].max(1e-6);
         c[i][i] = 1.0;
         c[i].iter_mut().for_each(|v| *v *= k);
         let row = c[i];
-        for (r, line) in c.iter_mut().enumerate() {
+        for (r, line) in c[..N].iter_mut().enumerate() {
             if r != i {
                 let f = std::mem::replace(&mut line[i], 0.0);
                 add::<D, FMA>(line, -f, &row);
             }
         }
     }
-    for (i, row) in c.iter_mut().enumerate() {
+    for (i, row) in c[..N].iter_mut().enumerate() {
         row.iter_mut().for_each(|v| *v = -*v);
         row[i] += 1.0;
     }
     *c
 }
 
+/// The directions in which a group differs by more than noise, and how much of each to keep.
+struct Found<const D: usize> {
+    dirs: [[f32; D]; D],
+    gain: [f32; D],
+    n: usize,
+}
+
+impl<const D: usize> Found<D> {
+    fn kept(&self) -> f32 {
+        self.gain[..self.n].iter().sum()
+    }
+
+    /// Each patch of a group becomes `to` plus what it has along these directions from `from`.
+    #[inline(always)]
+    fn keep<const FMA: bool>(&self, group: &mut [[f32; D]], from: &[f32; D], to: &[f32; D]) {
+        for p in group.iter_mut() {
+            let mut d = *p;
+            (0..D).for_each(|i| d[i] -= from[i]);
+            *p = *to;
+            for (dir, gain) in self.dirs[..self.n].iter().zip(&self.gain) {
+                add::<D, FMA>(p, gain * dot::<D, FMA>(&d, dir), dir);
+            }
+        }
+    }
+}
+
 /// The same filter from a noisy group: directions whose variance noise alone could explain are
 /// dropped, the others keep their excess over 1.
 #[inline(always)]
-fn clip<const D: usize, const FMA: bool>(c: &mut [[f32; D]; D], n: f32, wider: f32) -> [[f32; D]; D] {
+fn clip<const N: usize, const D: usize, const FMA: bool>(c: &mut [[f32; D]; D], n: f32, wider: f32) -> Found<D> {
     // The largest variance that pure noise shows in a group of n (Marchenko–Pastur edge),
     // `wider` because patches that overlap are not independent.
-    let edge = wider * (1.0 + (D as f32 / n).sqrt()).powi(2);
-    let mut out = [[0f32; D]; D];
+    let edge = wider * (1.0 + (N as f32 / n).sqrt()).powi(2);
+    let mut out = Found { dirs: [[0f32; D]; D], gain: [0.0; D], n: 0 };
     // Few directions stand out, mostly none to three: they are taken off one by one, the
     // strongest first, until a cheap exact test says that none is left.
-    for _ in 0..D {
-        if below::<D, FMA>(c, edge) {
+    for _ in 0..N {
+        if below::<N, D, FMA>(c, edge) {
             break;
         }
-        // The strongest direction outgrows the others in the matrix's 16th power.
+        // The strongest direction outgrows the others in the powers of the matrix: first its
+        // fourth, then a vector sent through that a few times.
         let mut p = *c;
-        for _ in 0..4 {
-            let size = (0..D).map(|i| p[i][i]).fold(1e-20f32, f32::max);
+        for _ in 0..2 {
+            let size = (0..N).map(|i| p[i][i]).fold(1e-20f32, f32::max);
             let mut q = [[0f32; D]; D];
-            for i in 0..D {
-                for k in 0..D {
+            for i in 0..N {
+                for k in 0..N {
                     add::<D, FMA>(&mut q[i], p[i][k] / size, &p[k]);
                 }
             }
             p = q;
         }
-        let most = (0..D).fold(0, |a, i| if p[i][i] > p[a][a] { i } else { a });
-        let mut dir = p[most];
-        let mut l = 0.0;
-        for _ in 0..3 {
-            let size = dir.iter().map(|v| v * v).sum::<f32>().sqrt().max(1e-20);
-            dir.iter_mut().for_each(|v| *v /= size);
-            let mut next = [0f32; D];
-            for k in 0..D {
-                add::<D, FMA>(&mut next, dir[k], &c[k]);
-            }
-            l = (0..D).map(|j| next[j] * dir[j]).sum::<f32>();
-            // The last round only measures.
-            p[0] = dir;
-            dir = next;
+        let through = |m: &[[f32; D]; D], v: &[f32; D]| {
+            let mut to = [0f32; D];
+            (0..N).for_each(|k| add::<D, FMA>(&mut to, v[k], &m[k]));
+            to
+        };
+        let unit = |v: [f32; D]| {
+            let size = dot::<D, FMA>(&v, &v).sqrt().max(1e-20);
+            v.map(|v| v / size)
+        };
+        let most = (0..N).fold(0, |a, i| if p[i][i] > p[a][a] { i } else { a });
+        let mut dir = unit(p[most]);
+        for _ in 0..4 {
+            dir = unit(through(&p, &dir));
         }
-        let dir = p[0];
+        let l = dot::<D, FMA>(&through(c, &dir), &dir);
         if !(l > edge) {
             break;
         }
-        let gain = 1.0 - 1.0 / l;
-        for i in 0..D {
-            add::<D, FMA>(&mut out[i], gain * dir[i], &dir);
+        for i in 0..N {
             add::<D, FMA>(&mut c[i], -l * dir[i], &dir);
         }
+        out.dirs[out.n] = dir;
+        out.gain[out.n] = 1.0 - 1.0 / l;
+        out.n += 1;
     }
     out
 }
 
 /// Is every variance in `c` below `edge`? Then `edge - c` is positive and has a Cholesky factor.
 #[inline(always)]
-fn below<const D: usize, const FMA: bool>(c: &[[f32; D]; D], edge: f32) -> bool {
+fn below<const N: usize, const D: usize, const FMA: bool>(c: &[[f32; D]; D], edge: f32) -> bool {
     let mut a = [[0f32; D]; D];
-    for i in 0..D {
+    for i in 0..N {
         for j in 0..D {
             a[i][j] = -c[i][j];
         }
         a[i][i] += edge;
     }
-    for i in 0..D {
+    for i in 0..N {
         if !(a[i][i] > 0.0) {
             return false;
         }
         let row = a[i];
-        for r in i + 1..D {
+        for r in i + 1..N {
             let f = row[r] / row[i];
             add::<D, FMA>(&mut a[r], -f, &row);
         }

@@ -16,6 +16,8 @@ pub(crate) struct Curve {
     /// How far below the stabilised value of `x` (knots as in `up`) the mean of the stabilised
     /// noisy values of `x` lies: the curve bends, so averages on this scale come out low.
     sag: Vec<f32>,
+    /// [`Curve::from_mean`] for noise of deviation 1, knots as in `down`.
+    mean: Vec<f32>,
     /// Slopes past either end.
     first: f32,
     last: f32,
@@ -57,7 +59,7 @@ impl Curve {
             let t = ((u - up[k]) / (up[k + 1] - up[k])).clamp(0.0, 1.0);
             down.push(x((k as f32 + t) as f64) as f32);
         }
-        let mut c = Curve { first: slope(0.0) as f32, last: slope(TOP as f64) as f32, up, down, sag: Vec::new() };
+        let mut c = Curve { first: slope(0.0) as f32, last: slope(TOP as f64) as f32, up, down, sag: Vec::new(), mean: Vec::new() };
         // Mean over normal noise, by the midpoint rule out to five deviations.
         let weights: Vec<(f32, f32)> = (0..40)
             .map(|i| (i as f32 + 0.5) / 4.0 - 5.0)
@@ -71,6 +73,7 @@ impl Curve {
                 c.to(x) - weights.iter().map(|(z, w)| w * c.to(x + z * sd)).sum::<f32>() / total
             })
             .collect();
+        c.mean = (0..=N).map(|i| c.solve(c.up[N] * i as f32 / N as f32, 1.0)).collect();
         Some(c)
     }
 
@@ -88,6 +91,13 @@ impl Curve {
     /// The signal whose noisy values average to `u`; `size` is the noise's deviation on this
     /// scale (1 for a single frame).
     pub(crate) fn from_mean(&self, u: f32, size: f32) -> f32 {
+        if size == 1.0 && u > 0.0 && u < self.up[N] {
+            return self.look(&self.mean, u);
+        }
+        self.solve(u, size)
+    }
+
+    fn solve(&self, u: f32, size: f32) -> f32 {
         let mut x = self.from(u);
         for _ in 0..6 {
             x = self.from(u + self.sag(x, size));
@@ -115,9 +125,14 @@ impl Curve {
         if u >= max {
             return TOP + (u - max) / self.last;
         }
-        let t = u / max * N as f32;
+        self.look(&self.down, u)
+    }
+
+    /// Between two knots of a table over stabilised values.
+    fn look(&self, table: &[f32], u: f32) -> f32 {
+        let t = u / self.up[N] * N as f32;
         let i = (t as usize).min(N - 1);
-        self.down[i] + (self.down[i + 1] - self.down[i]) * (t - i as f32)
+        table[i] + (table[i + 1] - table[i]) * (t - i as f32)
     }
 }
 

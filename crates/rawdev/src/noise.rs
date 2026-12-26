@@ -13,6 +13,9 @@ use rayon::prelude::*;
 
 /// Block side in photosites: a multiple of both colour patterns.
 const BLOCK: usize = 24;
+/// Photosites that tell the noise as well as a whole frame does; a larger one is measured in
+/// blocks and lines spread evenly over it.
+const ENOUGH: usize = 4_000_000;
 /// Second difference in two directions: noise gain of [-1 2 -1]⊗[-1 2 -1] is 6.
 const W: [f32; 3] = [-1.0, 2.0, -1.0];
 /// Σ of the filter's squared autocorrelation: neighbouring answers share photosites, so a
@@ -131,13 +134,14 @@ fn blocks(m: &Mosaic, reach: isize) -> [Vec<Block>; 3] {
         let (dx, dy) = (a * u.0 + b * v.0, a * u.1 + b * v.1);
         *o = (dy * w as isize + dx, W[i / 3] * W[i % 3] / 6.0);
     }
+    let every = (w * h).div_ceil(ENOUGH).max(1);
     // A camera that cuts at black piles values up on its lowest one; their scatter is not noise.
     let floor = m.data.iter().copied().filter(|v| v.is_finite()).fold(f32::INFINITY, f32::min);
     let rows: Vec<Vec<(usize, Block)>> = (0..h.div_ceil(BLOCK))
         .into_par_iter()
         .map(|by| {
             let mut out = Vec::new();
-            for bx in 0..w.div_ceil(BLOCK) {
+            for bx in (0..w.div_ceil(BLOCK)).filter(|bx| (bx + 3 * by) % every == 0) {
                 let (x0, y0) = ((bx * BLOCK).max(margin), (by * BLOCK).max(margin));
                 let (x1, y1) = (
                     ((bx + 1) * BLOCK).min(w.saturating_sub(margin)),
@@ -393,15 +397,17 @@ fn shared_offsets(m: &Mosaic, model: &NoiseModel, rows: bool) -> (Vec<f32>, f32)
     let step = if matches!(m.cfa, Cfa::Bayer(_)) { 2 } else { 6 };
     let (lines, len) = if rows { (m.height, m.width) } else { (m.width, m.height) };
     let at = |l: usize, i: usize| if rows { l * m.width + i } else { i * m.width + l };
+    // Whole periods of the pattern, so that every colour is met.
+    let every = 1 + ((lines * len / ENOUGH) as f32).sqrt() as usize;
     let found: Vec<(f32, f32)> = (0..lines)
         .into_par_iter()
         .map(|l| {
-            if l < step || l + step >= lines {
+            if l < step || l + step >= lines || l / step % every != 0 {
                 return (0.0, f32::NAN);
             }
             // Dark photosites only: banding is an offset, and there it is largest beside noise.
             let (mut sum, mut noise, mut n) = (0f64, 0f64, 0usize);
-            for i in 0..len {
+            for i in (0..len).filter(|i| i / step % every == 0) {
                 let (a, b, c) = (m.data[at(l - step, i)], m.data[at(l, i)], m.data[at(l + step, i)]);
                 let mean = (a + b + c) / 3.0;
                 let v = 1.5 * model.variance(if rows { m.cfa.at(i, l) } else { m.cfa.at(l, i) }, mean);
@@ -412,7 +418,7 @@ fn shared_offsets(m: &Mosaic, model: &NoiseModel, rows: bool) -> (Vec<f32>, f32)
                     n += 1;
                 }
             }
-            if n < 64 || n < len / 4 {
+            if n < 64 || n < len / every / 4 {
                 return (0.0, f32::NAN);
             }
             ((sum / n as f64) as f32, (noise / (n * n) as f64) as f32)

@@ -97,7 +97,7 @@ pub fn opens_alike(a: Option<&str>, b: Option<&str>, new_engine: u32) -> bool {
 
 /// What the Develop badge shows for a photo. Serialized with a `source` tag so the frontend
 /// switches on one field. Which variants a build constructs depends on the `raw` feature
-/// (`NoDecoder` only without it, `Raw`/`Unsupported` only with it) — the enum is the
+/// (`NoDecoder` only without it, `Raw`/`Unsupported`/`Failed` only with it) — the enum is the
 /// contract, so the per-configuration dead-variant lint is silenced rather than split.
 #[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq, serde::Serialize)]
@@ -144,6 +144,9 @@ pub enum DevelopSource {
     /// A RAW the decoder does not support (yet): the Darkroom keeps working on the camera
     /// preview and says so.
     Unsupported { camera: Option<String>, reason: String },
+    /// A RAW the decoder knows, whose picture could not be made: a version saved by another
+    /// revision of the engine, a burst frame that is gone, a damaged file, no memory for it.
+    Failed { reason: String },
     /// Not a RAW: the file's own pixels are its full quality.
     Jpeg,
     /// The `raw` feature is compiled out of this build.

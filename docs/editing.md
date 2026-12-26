@@ -403,11 +403,14 @@ engine**, which forks "<name> (RAW)" with the framing copied and tone and look r
   lock is a leaf in the `commands::jobs` lock order. Each of those transitions is forced in
   `develop::session::tests` and `commands::jobs::tests`. The event
   `develop:source` carries the state — `preview` (preparing), `raw` with the **token**
-  `w:<photo>:<generation>`, `unsupported` with the camera, `jpeg`, `nodecoder`.
+  `w:<photo>:<generation>`, `unsupported` with the camera, `failed` with the reason, `jpeg`,
+  `nodecoder`.
 - **Decoder.** LibRaw, vendored as a pinned submodule and compiled in (`raw` feature; LGPL-2.1,
   see `MODULE_LICENSING.md`). Every call runs under the crash marker: a file that took the
   process down twice is skipped and Develop stays on its preview, saying so. A camera
   newer than the decoder is *RAW not supported yet* on the bar, never a silent fallback.
+  A picture that could not be made (a burst frame gone, another revision of engine 3, no memory for
+  it) gives its reason there instead, and so does a version that cannot be drawn from the RAW.
 - **Caches, each bounded.** The `.rawf` **decode cache** keeps each decoded RAW on disk
   (uncompressed, keyed by file size, mtime and decoder version; Preferences › Darkroom sets
   its size, default 20 GB, oldest first out), so a second open is a read. The **resident

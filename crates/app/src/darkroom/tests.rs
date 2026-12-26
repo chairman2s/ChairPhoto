@@ -1270,6 +1270,43 @@ fn a_failed_render_is_marked_on_the_stage(cx: &mut TestAppContext) {
     assert!(rig.present("dk-render-failed", cx));
 }
 
+/// The badge says why, whether the RAW's picture could not be made or the version could not be
+/// drawn from it, and goes back to the source once a frame is drawn.
+#[cfg(feature = "raw")]
+#[gpui_kit::test]
+fn the_badge_says_why_a_version_cannot_be_drawn(cx: &mut TestAppContext) {
+    let rig = rig("dk-badge-why", 1, cx);
+    let photo = rig.ids[0];
+    let d = rig.darkroom(cx);
+    let badge = |cx: &mut TestAppContext| {
+        d.read_with(cx, |d, cx| {
+            let open = d.open.as_ref().unwrap();
+            open.badge(open.stage.read(cx).failure()).unwrap().label
+        })
+    };
+    let send = |job: u64, source: DevelopSource, cx: &mut TestAppContext| {
+        rig.app.state.send(CoreEvent::DevelopSource(DevelopSourceEvent { photo_id: photo, job, source }));
+        work(cx);
+        advance(cx, SETTLE);
+    };
+    let gone = "a1.ARW cannot be found, and this version was merged from it";
+    send(6, DevelopSource::Failed { reason: gone.into() }, cx);
+    assert_eq!(badge(cx), "camera preview · a1.ARW cannot be found, and this…");
+    assert!(rig.present("dk-source", cx));
+
+    send(7, resident_raw(photo), cx);
+    let raw = badge(cx);
+    assert!(raw.starts_with("RAW · "), "{raw}");
+    let key = JobKey::Edit(rig.last_edit_job());
+    rig.pool.finish(&key, Err("version made by RAW engine revision 5; this build has revision 6".into()));
+    cx.run_until_parked();
+    assert_eq!(badge(cx), "not drawn · version made by RAW engine revision 5…");
+    rig.slide(Control::Tone(ToneKey::Ev), 1.0, cx);
+    rig.pool.finish(&JobKey::Edit(rig.last_edit_job()), Ok(pixels(6, 4)));
+    cx.run_until_parked();
+    assert_eq!(badge(cx), raw, "drawn again");
+}
+
 /// **Forced interleaving** (map #92, Catalog identity). The core switches to a catalog whose
 /// photo and version carry the same ids, with `catalog:switched` withheld: the pending
 /// autosave fails closed and the new catalog's version is untouched. Then the event arrives:

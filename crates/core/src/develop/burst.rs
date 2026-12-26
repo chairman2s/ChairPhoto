@@ -99,8 +99,8 @@ fn the_same(frame: &BurstFrame, places: &[&Path], abort: &AtomicBool) -> Result<
     }
     let name = &frame.name;
     Err(match found {
-        true => format!("{name} is one of the frames this burst was merged from, and its file has changed since, so the version cannot be shown as it was made"),
-        false => format!("{name} is one of the frames this burst was merged from, and its file cannot be found, so the version cannot be shown as it was made"),
+        true => format!("{name} has changed since this version was merged from it, so the version cannot be shown as it was made"),
+        false => format!("{name} cannot be found, and this version was merged from it, so the version cannot be shown as it was made"),
     })
 }
 

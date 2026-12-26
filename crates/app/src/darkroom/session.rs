@@ -83,7 +83,7 @@
 //! written one at a time per key, in the order made (`Darkroom::write_in_order`), so a stale
 //! write can never land after a newer one in the catalog or on screen.
 
-use super::stage::{DarkroomStage, FrameMasses, FrameTier, SETTLE};
+use super::stage::{DarkroomStage, FrameMasses, FrameTier, StageFailure, SETTLE};
 use crate::image_store::{ClaimId, ImageStore, Submit};
 use crate::model::{AppModel, AppModelEvent};
 use crate::shell::state::{RowsLanded, ShellState, Surface};
@@ -93,7 +93,7 @@ use chairphoto_core::app::{with_catalog_as, AppState, CatalogIdentity, CoreEvent
 use chairphoto_core::catalog::{CoverPin, NewVersion, Photo, PhotoVersion, VersionHistory};
 use chairphoto_core::develop_source::{new_edit_engine, opens_alike, DevelopSource, DEFAULT_NEW_EDIT_ENGINE, NEW_EDIT_ENGINE_KEY};
 use chairphoto_core::plugins::edit::SourceToken;
-use chairphoto_model::darkroom::develop_source::{is_preparing, reduce_source, SourceState};
+use chairphoto_model::darkroom::develop_source::{badge_for, badge_for_undrawn, is_preparing, reduce_source, BadgeTone, SourceBadge, SourceState};
 use chairphoto_model::darkroom::filmstrip::{cover_look, nearest_first, window_around, CoverLook, STRIP_RADIUS};
 use chairphoto_model::darkroom::history::{describe_change, should_amend, LastStep};
 use chairphoto_model::darkroom::kelvin::{KelvinContext, WbPrefer, WB_SLIDER_KEY};
@@ -283,6 +283,22 @@ impl OpenPhoto {
         } else {
             self.source.engine
         }
+    }
+
+    /// The source badge: what the stage renders from, or why it cannot draw what is shown
+    /// (`failure`, the stage's). None before the source is known.
+    pub fn badge(&self, failure: Option<&StageFailure>) -> Option<SourceBadge> {
+        let source = self.source.source.as_ref()?;
+        Some(match failure {
+            _ if self.source.token.is_none() => badge_for(source),
+            _ if self.engine1_version => SourceBadge {
+                label: "camera preview · this version's engine".into(),
+                title: "This version was developed on the camera preview. It keeps rendering exactly as it was saved; the RAW is ready for a new version.".into(),
+                tone: BadgeTone::Warn,
+            },
+            Some(f) => badge_for_undrawn(&f.message),
+            None => badge_for(source),
+        })
     }
 
     /// The token renders name: none for an engine-1 version (it renders from the preview).
@@ -794,7 +810,7 @@ impl Darkroom {
             (Some(_), Some(DevelopSource::Raw { engine_note: Some(_), .. })) => true,
             (Some(stamp), _) => self.new_edit_engine.is_none_or(|n| stamp.engine == f64::from(n)),
             // The other record's image could not be made; this one's may.
-            (None, Some(DevelopSource::Unsupported { .. })) => false,
+            (None, Some(DevelopSource::Unsupported { .. } | DevelopSource::Failed { .. })) => false,
             // Another picture is being prepared, which on engine 3 can take minutes: it is not
             // waited for. (A photo opens before its versions are read, so this is common.)
             (None, source) if source.is_none() || is_preparing(source.as_ref()) => {

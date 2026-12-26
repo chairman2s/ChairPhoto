@@ -25,7 +25,7 @@ use chairphoto_core::image_pool::ImageKind;
 use chairphoto_model::darkroom::controls::{
     self as ctl, EffectKey, SliderDef, SplitKey, ToneKey, COLOR_SLIDERS, EFFECT_SLIDERS, SPLIT_SLIDERS, TONE_SLIDERS,
 };
-use chairphoto_model::darkroom::develop_source::{badge_for, BadgeTone};
+use chairphoto_model::darkroom::develop_source::{BadgeTone, SourceBadge};
 use chairphoto_model::darkroom::filmstrip::{step_target, KeyTarget, STRIP_LAYOUT};
 use chairphoto_model::darkroom::kelvin::{kelvin_to_slider, KelvinContext, WbShown, KELVIN_TINT_RANGE, SLIDER_STEPS};
 use chairphoto_model::darkroom::tone_strip::{self, ZONE_COUNT, ZONE_FILLS, ZONE_LABELS};
@@ -564,17 +564,7 @@ impl DarkroomView {
                     .test_support(),
             );
         if let Some(open) = open {
-            if let Some(source) = &open.source.source {
-                let (label, title, tone) = if open.engine1_version && open.source.token.is_some() {
-                    (
-                        "camera preview · this version's engine".to_string(),
-                        "This version was developed on the camera preview. It keeps rendering exactly as it was saved; the RAW is ready for a new version.".to_string(),
-                        BadgeTone::Warn,
-                    )
-                } else {
-                    let b = badge_for(source);
-                    (b.label, b.title, b.tone)
-                };
+            if let Some(SourceBadge { label, title, tone }) = open.badge(stage.and_then(|s| s.failure())) {
                 let color = match tone {
                     BadgeTone::Raw => colors.ok,
                     BadgeTone::Warn => colors.rating,

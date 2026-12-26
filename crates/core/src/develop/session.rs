@@ -365,7 +365,7 @@ fn prepare(
                 if !aborted() {
                     eprintln!("develop: decode of photo {photo_id} failed: {e}");
                     fail();
-                    emit(DevelopSource::Unsupported { camera: None, reason: e });
+                    emit(DevelopSource::Failed { reason: e });
                 }
                 return fail();
             }
@@ -385,7 +385,7 @@ fn prepare(
             Published::Resident => emit(with_token(probe, &token)),
             Published::OverBudget => {
                 fail();
-                emit(DevelopSource::Unsupported { camera: None, reason: "working image exceeds the memory budget".into() });
+                emit(DevelopSource::Failed { reason: "working image exceeds the memory budget".into() });
                 return;
             }
             Published::Superseded => return,
@@ -621,6 +621,30 @@ mod tests {
 
     fn token_of(claim: &JobClaim<DevelopStatus>, photo_id: i64) -> SourceToken {
         SourceToken::Working { photo_id, generation: claim.job }
+    }
+
+    /// A picture that cannot be made is `Failed` with its reason. The decoder knows the camera, so
+    /// it is not `Unsupported`.
+    #[test]
+    fn a_picture_that_cannot_be_made_is_a_failure_with_its_reason() {
+        struct Sources(std::sync::Mutex<Vec<DevelopSource>>);
+        impl crate::app::EventSink for Sources {
+            fn send(&self, e: CoreEvent) {
+                if let CoreEvent::DevelopSource(e) = e {
+                    self.0.lock().unwrap().push(e.source);
+                }
+            }
+        }
+        let _serial = serial();
+        let (state, dir) = state();
+        let seen = Arc::new(Sources(Default::default()));
+        assert!(state.set_events(seen.clone()));
+        let photo = ToPrepare { photo_id: 1, path: dir.join("gone.ARW"), look: None, record: None };
+        let claim = decode_claim(&state, 1);
+        prepare(claim, state.clone(), cat(&state), (photo, Want::Engine2), raw_probe(), false, Vec::new(), Prep { cache_budget_bytes: 0, preload: false, new_engine: 2 });
+        let seen = seen.0.lock().unwrap();
+        assert!(matches!(&seen[..], [DevelopSource::Failed { reason }] if !reason.is_empty()), "{seen:?}");
+        assert!(state.jobs.develop.status().unwrap().is_none(), "the slot is free");
     }
 
     /// The two RAW engines: the open photo asked for again with a record of the other engine

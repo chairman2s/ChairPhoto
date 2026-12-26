@@ -646,12 +646,12 @@ fn decode_export_source(
 ) -> Result<image::DynamicImage, String> {
     #[cfg(feature = "edit")]
     if has_edit {
-        // Engine 2 (docs/plans/raw-foundation): the same linear working image Develop
+        // Engines 2 and 3 (docs/editing.md): the same linear working image Develop
         // showed, through the same pipeline at full size — no tone matching.
-        if crate::plugins::edit::record_engine(edit_json) == 2 {
+        if crate::plugins::edit::renders_from_raw(edit_json) {
             #[cfg(feature = "raw")]
             {
-                return export_engine2(original, catalog, photo_id, edit_json);
+                return export_from_raw(original, catalog, photo_id, edit_json);
             }
             #[cfg(not(feature = "raw"))]
             {
@@ -669,12 +669,12 @@ fn decode_export_source(
     image::load_from_memory(&jpeg).map_err(|e| e.to_string())
 }
 
-/// An engine-2 export: the same working image the view renders (the Develop session's, or
+/// An export of a version that renders from the RAW: the same working image the view renders (the Develop session's, or
 /// one bounded offline load from the `.rawf` cache or the decoder) through the same
 /// pipeline at full size — no tone matching — then checked against the view at Fit and
 /// tallied (`plugins::edit::parity`). A failed check is logged, never a failed export.
 #[cfg(all(feature = "edit", feature = "raw"))]
-fn export_engine2(
+fn export_from_raw(
     original: &Path,
     catalog: CatalogIdentity,
     photo_id: i64,
@@ -682,7 +682,8 @@ fn export_engine2(
 ) -> Result<image::DynamicImage, String> {
     use crate::plugins::edit::{parity, render_image_opts, RenderOpts, RenderSource};
     let budget = crate::develop::cache::DEFAULT_BUDGET_GB * 1024 * 1024 * 1024;
-    let (token, image) = crate::develop::offline::working_image_for(catalog, photo_id, original, budget)?;
+    let want = crate::develop::Want::for_record(edit_json)?;
+    let (token, image) = crate::develop::offline::working_image_for(catalog, photo_id, original, &want, budget)?;
     let out = render_image_opts(
         RenderSource::Working { token: token.clone(), image: image.clone() },
         edit_json,
@@ -1345,7 +1346,7 @@ mod engine2_export_tests {
         let json = r#"{"engine":2,"display":"camera.2","cameraEv":-0.3,"tone":{"contrast":0.2}}"#;
         let _ = crate::plugins::edit::parity::take();
         let img = super::decode_export_source(path, crate::app::CatalogIdentity::unopened(1), 424242, json, true).unwrap();
-        let (token, image) = crate::develop::offline::working_image_for(crate::app::CatalogIdentity::unopened(1), 424242, path, 0).unwrap();
+        let (token, image) = crate::develop::offline::working_image_for(crate::app::CatalogIdentity::unopened(1), 424242, path, &crate::develop::Want::Engine2, 0).unwrap();
         let _ = token;
         assert_eq!((img.width(), img.height()), (image.width, image.height), "full size");
         let tally = crate::plugins::edit::parity::take();

@@ -1,13 +1,14 @@
 # Code map
 
-Where each feature's code lives across the three crates, and the symbol to start from. Use it
+Where each feature's code lives across the four crates, and the symbol to start from. Use it
 to find the file and the entry point; then let `codegraph explore "<symbol>"` (or the MCP
 `codegraph_explore`) return the source and callers. Each file opens with a `//!` comment that
 says what it owns. Read that before you read the file body.
 
 Paths are relative to `crates/`. `app/` = `crates/app/src/` (GPUI views), `model/` =
 `crates/model/src/` (pure UI logic), `core/` = `crates/core/src/`, and `core/app/` = the
-service bodies the UI calls through `AppState`.
+service bodies the UI calls through `AppState`. `rawdev/` = `crates/rawdev/src/`, the RAW engine
+(sensor data to linear picture, no I/O).
 
 **Historical names in comments.** Many `//!` comments cite a React/TypeScript source
 (`PhotoInspector.tsx`, `App.tsx`, `src/modules/...`). That is port provenance only: the
@@ -60,6 +61,7 @@ layer.
 | Inspector, culling signals | `inspector/`, `shell/inspector.rs` | — | `iptc.rs` | `photo_signals.rs`, `catalog/culling.rs` | — |
 | Loupe, compare, cull, duel, proof sheet | `loupe/` | `compare_duel.rs`, `darkroom/spreads.rs` | — | `media.rs` | — |
 | Darkroom (Develop) | `darkroom/` (`session.rs` `Darkroom`, `view.rs`, `stage.rs`) | `darkroom/`, `editing.rs`, `presets.rs` | `editing.rs` | `plugins/edit/` (render engine), `develop/`, `raw/`, `lens/`, `catalog/edits.rs` | `editing.md` |
+| RAW engine 3 | `darkroom/session.rs` (`follow_engine`), `preferences/editors.rs` (`set_engine`) | `editing.rs` (`RawStamp`), `darkroom/develop_source.rs` | `editing.rs` (`develop_open`) | `raw/mosaic.rs` (`decode_mosaic`), `develop/engine3.rs`, `develop/mod.rs` (`Want`), `develop/cache.rs`, `develop_source.rs` (`RawSettings`); `rawdev/lib.rs` (`develop`) | `editing.md` ("Engine 3") |
 | External editors, RapidRAW | `preferences/editors.rs` | — | — | `external_edit.rs`, `rapidraw.rs` | `editing.md` |
 | Tags, tag maintenance | `tags/` | `tag_tree.rs`, `tag_paste.rs` | `tags.rs` | `catalog/` (`tag_path.rs`, `terms.rs`, `groups.rs`, `autotags.rs`, `tag_maintenance.rs`), `xmp/keywords.rs` | `taxonomy.md` |
 | Albums, smart albums | `albums/` | — | — | `catalog/albums.rs`, `catalog/smart_albums.rs` | `smart-albums.md` |

@@ -124,12 +124,17 @@ pub fn develop_ticket(state: &AppState) -> DevelopTicket {
 /// a RAW or whose original is unreachable is simply not preloaded. A JPEG claims nothing; a
 /// previous photo's image is released by the next open or by [`develop_close`].
 ///
+/// `record` is the edit shown (`None`: the original). One that renders from the RAW gets the
+/// working image of its own engine; anything else gets what new edits are made with
+/// (`develop_source::NEW_EDIT_ENGINE_KEY`). A neighbour's is its Library face's.
+///
 /// `ticket` orders it among the session's calls ([`DevelopOrder`]): if a newer open or close
 /// took effect first, this one claims nothing and answers [`DEVELOP_SUPERSEDED`].
 pub fn develop_open(
     state: &AppState,
     from: Option<CatalogIdentity>,
     photo_id: i64,
+    record: Option<&str>,
     neighbours: &[i64],
     ticket: DevelopTicket,
 ) -> Result<DevelopSource, String> {
@@ -153,18 +158,22 @@ pub fn develop_open(
     let probe = probe_source(&path);
     #[cfg(all(feature = "raw", feature = "edit"))]
     {
-        let neighbours: Vec<(i64, PathBuf)> = neighbours
+        use crate::develop::session::ToPrepare;
+        let face = |id: i64| with_catalog_as(state, catalog, |c| c.cover_of(id)).ok().flatten().map(|(_, _, json)| json);
+        let neighbours: Vec<ToPrepare> = neighbours
             .iter()
             .copied()
             .filter(|&n| n != photo_id)
             .filter_map(|n| original_path(state, Some(catalog), n).ok().map(|p| (n, p)))
             .filter(|(_, p)| crate::scanner::is_raw(p))
+            .map(|(photo_id, path)| ToPrepare { photo_id, path, record: face(photo_id) })
             .collect();
-        crate::develop::session::open(state, ticket, catalog, photo_id, path, probe, neighbours)
+        let photo = ToPrepare { photo_id, path, record: record.map(str::to_string) };
+        crate::develop::session::open(state, ticket, catalog, photo, probe, neighbours)
     }
     #[cfg(not(all(feature = "raw", feature = "edit")))]
     {
-        let _ = (neighbours, catalog);
+        let _ = (record, neighbours, catalog);
         order.settle(ticket)?;
         Ok(probe)
     }
@@ -258,9 +267,10 @@ pub fn suggest_auto_tone(
     let path = original_path(state, from, photo_id)?;
     let rgb = if let Some(token) = parse_working_token(source)? {
         let image = crate::media::working_image(&token)?;
+        let as_shot = image.as_shot_record();
         crate::plugins::edit::render_proxy(
             crate::plugins::edit::RenderSource::Working { token, image },
-            base_json.unwrap_or(r#"{"engine":2}"#),
+            base_json.unwrap_or(&as_shot),
             1024,
             crate::plugins::edit::RenderOpts::default(),
         )?
@@ -627,13 +637,13 @@ mod tests {
         *state.catalog.lock().unwrap() = Some(a);
         let (older, newer) = (develop_ticket(&state), develop_ticket(&state));
         assert!(older < newer);
-        assert_eq!(develop_open(&state, None, photo, &[], newer).unwrap(), DevelopSource::Jpeg);
-        assert_eq!(develop_open(&state, None, photo, &[], older).unwrap_err(), DEVELOP_SUPERSEDED);
-        assert_eq!(develop_open(&state, None, photo, &[], newer).unwrap_err(), DEVELOP_SUPERSEDED, "once");
+        assert_eq!(develop_open(&state, None, photo, None, &[], newer).unwrap(), DevelopSource::Jpeg);
+        assert_eq!(develop_open(&state, None, photo, None, &[], older).unwrap_err(), DEVELOP_SUPERSEDED);
+        assert_eq!(develop_open(&state, None, photo, None, &[], newer).unwrap_err(), DEVELOP_SUPERSEDED, "once");
 
         let next = develop_ticket(&state);
         std::fs::remove_file(dir.join("a").join("p.jpg")).unwrap();
-        assert!(develop_open(&state, None, photo, &[], next).unwrap_err().starts_with("no reachable copy"));
+        assert!(develop_open(&state, None, photo, None, &[], next).unwrap_err().starts_with("no reachable copy"));
         assert!(state.jobs.develop_order.superseded(next).unwrap(), "an unreachable open still took its turn");
 
         let order = DevelopOrder::default();
@@ -659,7 +669,7 @@ mod tests {
         *state.catalog.lock().unwrap() = Some(b);
 
         assert_eq!(original_path(&state, Some(from), photo).unwrap_err(), CATALOG_CHANGED);
-        assert_eq!(develop_open(&state, Some(from), photo, &[], develop_ticket(&state)).unwrap_err(), CATALOG_CHANGED);
+        assert_eq!(develop_open(&state, Some(from), photo, None, &[], develop_ticket(&state)).unwrap_err(), CATALOG_CHANGED);
         #[cfg(feature = "edit")]
         {
             assert_eq!(zone_masses(&state, Some(from), photo, "{}", None).unwrap_err(), CATALOG_CHANGED);

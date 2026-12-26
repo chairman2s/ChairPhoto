@@ -644,14 +644,14 @@ mod tests {
     fn a_float_decode_round_trips_beside_the_integer_one() {
         let r = root("float");
         let (k, d) = (key("/photos/a.ARW|1|2", "dec"), floats(13, 7));
-        let made = RawSettings { rev: 1, denoise: 1.0 };
+        let made = RawSettings { rev: chairphoto_rawdev::REVISION, denoise: 1.0 };
         write_float_in(&r, &k, &made, &d).unwrap();
         assert!(read_in(&r, &k).is_none(), "never read as engine 2's");
         write_in(&r, &k, &decode(13, 7, 1)).unwrap();
         let back = read_float_in(&r, &k, &made).expect("a hit");
         assert_eq!((back.info, back.half, back.clipped), (d.info.clone(), d.half.clone(), d.clipped.clone()));
         assert_eq!(read_in(&r, &k).unwrap().rgb16, decode(13, 7, 1).rgb16);
-        for other in [RawSettings { rev: 2, ..made.clone() }, RawSettings { denoise: 0.5, ..made.clone() }] {
+        for other in [RawSettings { rev: made.rev + 1, ..made.clone() }, RawSettings { denoise: 0.5, ..made.clone() }] {
             assert!(read_float_in(&r, &k, &other).is_none(), "{other:?} is another picture");
         }
         // A file cut short by a byte is a miss.
@@ -666,7 +666,7 @@ mod tests {
     #[test]
     fn trimming_counts_both_engines_decodes() {
         let r = root("trim-both");
-        let made = RawSettings { rev: 1, denoise: 1.0 };
+        let made = RawSettings { rev: chairphoto_rawdev::REVISION, denoise: 1.0 };
         let keys: Vec<CacheKey> = (0..2).map(|i| key(&format!("/p{i}.ARW|1|1"), "dec")).collect();
         let mut files = Vec::new();
         for k in &keys {

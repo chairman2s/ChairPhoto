@@ -273,7 +273,7 @@ pub(super) mod tests {
                     let token = SourceToken::Working { photo_id: 1, generation: next() }; // never a cached base
                     render_proxy(RenderSource::Working { token, image: image.clone() }, &json, 1600, RenderOpts::default()).unwrap().to_rgb8()
                 };
-                let out = render(&three, r#""engine": 3, "raw": {"rev": 1, "denoise": 0}"#);
+                let out = render(&three, &format!(r#""engine": 3, "raw": {{"rev": {}, "denoise": 0}}"#, chairphoto_rawdev::REVISION));
                 let mut levels: Vec<u8> = map.pixels().zip(out.pixels()).filter(|(m, _)| m.0[0] >= 0.999).map(|(_, p)| p.0[1]).collect();
                 levels.sort_unstable();
                 let at = |q: f32| levels[((levels.len() - 1) as f32 * q) as usize];

@@ -24,10 +24,11 @@ pub mod types;
 pub use types::{Cfa, Linear, Mosaic};
 
 /// Which pictures this engine draws. A saved version carries the revision it was made with
-/// and is never drawn by another, so **any change to the pixels of an unchanged frame needs a
-/// new number** once engine 3 has shipped (and, from then on, the old revision's code kept).
-/// The core's decode cache is keyed by it too.
-pub const REVISION: u32 = 1;
+/// and is never drawn by another, and the core's decode cache is keyed by it. So **every push
+/// that changes the pixels of an unchanged frame needs a new number**. While engine 3 is a
+/// test version the old revision's code goes; afterwards it must stay drawable.
+/// 2: calibrated denoising, the trained networks.
+pub const REVISION: u32 = 2;
 
 /// What the caller may choose. `Default` is what a new photo gets.
 #[derive(Clone, Debug, PartialEq)]

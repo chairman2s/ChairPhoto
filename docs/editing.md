@@ -497,10 +497,11 @@ same pixels give the same picture
 - **The record** carries `"engine": 3` and `"raw"`, the settings that decided the pixels
   (`develop_source::RawSettings`): `rev`, the engine's revision, and `denoise` when it is not
   1. A working image renders only the record with its exact settings. A key this build does not
-  know, or another revision, is an error with a reason. **Any change to the pixels engine 3
-  makes from an unchanged file needs a new `chairphoto_rawdev::REVISION`** once versions have
-  been saved with it — the decode cache is keyed by it as well — and the old revision must then
-  still be drawable.
+  know, or another revision, is an error with a reason. **Every push that changes the pixels
+  engine 3 makes from an unchanged file bumps `chairphoto_rawdev::REVISION`** — the decode
+  cache is keyed by it as well, so without a bump an old picture would pass for the new
+  engine's. While engine 3 is a test version, versions saved with an older revision then stop
+  opening, and Preferences says so; once it is not, the old revision must stay drawable.
 - **Not clipped.** Colours outside sRGB have negative channels and rebuilt highlights are above
   1; exposure, white balance and geometry keep them, and the display transform brings them into
   range. So a value of 1 does not mean the sensor clipped: *◩ Clipping* reads a one-bit map

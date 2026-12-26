@@ -1338,13 +1338,14 @@ mod tests {
     }
 
     /// `img` as engine 3 would hand it over, the sensor clipped where `at` says.
+    #[cfg(feature = "raw")]
     fn by_engine3(img: std::sync::Arc<WorkingImage>, at: impl Fn(u32, u32) -> bool) -> std::sync::Arc<WorkingImage> {
         let mut img = img.clone_for_test();
         let mut bits = vec![0u8; (img.width * img.height).div_ceil(8) as usize];
         for i in (0..img.width * img.height).filter(|i| at(i % img.width, i / img.width)) {
             bits[i as usize / 8] |= 0x80 >> (i % 8);
         }
-        let settings = RawSettings { rev: 1, denoise: 1.0 };
+        let settings = RawSettings { rev: chairphoto_rawdev::REVISION, denoise: 1.0 };
         img.made_by = MadeBy::Engine3 { settings, clipped: std::sync::Arc::new(ClipMap { bits }) };
         std::sync::Arc::new(img)
     }
@@ -1355,6 +1356,7 @@ mod tests {
     #[test]
     #[cfg(feature = "raw")]
     fn a_camera_look_is_painted_from_the_record_alone() {
+        use chairphoto_rawdev::REVISION;
         use crate::develop::look;
         let mut taught = chairphoto_rawdev::colour::CameraLook::general();
         let general = look::pack(&taught).unwrap();
@@ -1364,7 +1366,7 @@ mod tests {
         let mut image = (*by_engine3(synthetic_working(1.2), |_, _| false)).clone_for_test();
         image.camera_look = Some(brighter.clone());
         let image = std::sync::Arc::new(image);
-        let record = |look: &str, more: &str| format!(r#"{{"engine": 3, "raw": {{"rev": 1}}, "display": "camera.3", "cameraLook": "{look}"{more}}}"#);
+        let record = |look: &str, more: &str| format!(r#"{{"engine": 3, "raw": {{"rev": {REVISION}}}, "display": "camera.3", "cameraLook": "{look}"{more}}}"#);
         let source = || RenderSource::Working { token: SourceToken::Working { photo_id: 53, generation: 1 }, image: image.clone() };
         let export = |json: &str| render_image_opts(source(), json, 0, RenderOpts::default()).map(|i| i.to_rgb8());
         let mean = |i: &RgbImage| i.as_raw().iter().map(|v| *v as f64).sum::<f64>() / i.as_raw().len() as f64;
@@ -1381,13 +1383,15 @@ mod tests {
         let view = render_proxy(source(), &edited, edge, RenderOpts::default()).unwrap().to_rgb8();
         assert_eq!(view, export(&edited).unwrap());
 
-        for bad in [r#"{"engine": 3, "raw": {"rev": 1}, "display": "camera.3"}"#.to_string(), record("2.abc", "")] {
+        for bad in [record("", "").replace(r#""cameraLook""#, r#""other""#), record("2.abc", "")] {
             assert!(export(&bad).unwrap_err().contains("camera look"), "no other rendering in its place");
         }
     }
 
     #[test]
+    #[cfg(feature = "raw")]
     fn an_engine3_record_renders_like_engine2_and_only_from_its_own_image() {
+        use chairphoto_rawdev::REVISION;
         let two = synthetic_working(1.2);
         let three = by_engine3(two.clone(), |_, _| false);
         let render = |img: &std::sync::Arc<WorkingImage>, json: &str, generation: u64| {
@@ -1395,14 +1399,15 @@ mod tests {
             render_proxy(RenderSource::Working { token, image: img.clone() }, json, 48, RenderOpts::default()).map(|i| i.to_rgb8())
         };
         let e2 = r#"{"engine": 2, "display": "camera.2", "tone": {"ev": 0.5}, "straighten": 2}"#;
-        let e3 = r#"{"engine": 3, "raw": {"rev": 1}, "display": "camera.2", "tone": {"ev": 0.5}, "straighten": 2}"#;
+        let record = |raw: &str| format!(r#"{{"engine": 3, "raw": {{"rev": {REVISION}{raw}}}, "display": "camera.2", "tone": {{"ev": 0.5}}, "straighten": 2}}"#);
+        let e3 = &record("");
         assert_eq!(render(&two, e2, 1).unwrap(), render(&three, e3, 2).unwrap());
         assert!(render(&three, e2, 2).unwrap_err().contains("engine-2 record"));
         assert!(render(&two, e3, 1).unwrap_err().contains("engine-3 record"));
-        assert!(render(&three, r#"{"engine": 3, "raw": {"rev": 1, "denoise": 0.5}}"#, 2).unwrap_err().contains("other RAW settings"));
+        assert!(render(&three, &record(r#", "denoise": 0.5"#), 2).unwrap_err().contains("other RAW settings"));
         // Engine 3 has one frame, the camera's: a "frame" beside its settings changes nothing.
         assert_eq!(render(&three, &e3.replacen('{', r#"{"frame": 2, "#, 1), 2).unwrap(), render(&three, e3, 2).unwrap());
-        assert!(render(&three, r#"{"engine": 3, "raw": {"rev": 1, "burst": []}}"#, 2).unwrap_err().contains("does not know"));
+        assert!(render(&three, &record(r#", "burst": []"#), 2).unwrap_err().contains("does not know"));
         assert!(render_proxy(RenderSource::PreviewJpeg(&proxy_jpeg(3)), e3, 48, RenderOpts::default()).is_err());
         assert_eq!(render(&three, &three.as_shot_record(), 2).unwrap(), render(&two, &two.as_shot_record(), 1).unwrap());
     }
@@ -1410,6 +1415,7 @@ mod tests {
     /// Engine 3's picture has negative channels and values above 1. Every stage of the
     /// pipeline takes them: geometry keeps them, and the display brings them into range.
     #[test]
+    #[cfg(feature = "raw")]
     fn unclamped_values_pass_through_every_stage() {
         let mut img = synthetic_working(6.0).clone_for_test();
         for (i, p) in img.linear.pixels_mut().enumerate() {
@@ -1433,7 +1439,7 @@ mod tests {
         .enumerate()
         {
             let token = SourceToken::Working { photo_id: 52, generation: i as u64 };
-            let out = render_proxy(RenderSource::Working { token, image: img.clone() }, &format!(r#"{{"engine": 3, {more}}}"#), 0, RenderOpts::default());
+            let out = render_proxy(RenderSource::Working { token, image: img.clone() }, &format!(r#"{{"engine": 3, "raw": {{"rev": {}}}, {more}}}"#, chairphoto_rawdev::REVISION), 0, RenderOpts::default());
             let out = out.unwrap().to_rgb8();
             // The bright patch stays bright and neutral; no channel wrapped round.
             let p = out.get_pixel(7, 20).0;
@@ -1445,10 +1451,11 @@ mod tests {
     /// above 1 is not marked unless the sensor clipped there, and a clipped pixel is marked
     /// however dark it was rebuilt.
     #[test]
+    #[cfg(feature = "raw")]
     fn engine3s_clip_overlay_reads_the_clip_map() {
         let img = by_engine3(synthetic_working(1.4), |x, _| x >= 48);
         let token = SourceToken::Working { photo_id: 53, generation: 1 };
-        let png = clip_overlay_png(token, img, r#"{"engine": 3}"#, 32).unwrap();
+        let png = clip_overlay_png(token, img, &format!(r#"{{"engine": 3, "raw": {{"rev": {}}}}}"#, chairphoto_rawdev::REVISION), 32).unwrap();
         let mask = image::load_from_memory(&png).unwrap().to_rgba8();
         assert_eq!(mask.get_pixel(2, 10).0[3], 0, "above 1, not clipped");
         assert_eq!(mask.get_pixel(30, 10).0, [255, 0, 255, 190]);

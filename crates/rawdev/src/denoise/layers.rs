@@ -54,6 +54,18 @@ impl Map {
     }
 
     /// The largest value of each 2×2 block, at half the size.
+    /// Four channels become the four pixels of one: twice the size, a quarter of the channels.
+    pub(crate) fn spread(&self) -> Map {
+        let mut out = Map::new(2 * self.w, 2 * self.h, self.c / 4);
+        for y in 0..out.h {
+            for x in 0..out.w {
+                let from = self.d[(y / 2 * self.w + x / 2) * self.stride..].iter().skip(y % 2 * 2 + x % 2).step_by(4);
+                out.at(x, y).iter_mut().zip(from).for_each(|(o, v)| *o = *v);
+            }
+        }
+        out
+    }
+
     pub(crate) fn halve(&self) -> Map {
         let mut out = Map::new(self.w / 2, self.h / 2, self.c);
         let s = self.stride;

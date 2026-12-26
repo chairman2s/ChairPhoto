@@ -8,6 +8,7 @@ use super::layers::{Conv, Map, Step};
 use super::{box_mean, utnet::half};
 use crate::Cfa;
 use rayon::prelude::*;
+use std::sync::OnceLock;
 
 /// Tile side in photosites (a multiple of 16 for Bayer and 24 for X-Trans) and what two
 /// neighbouring tiles share.
@@ -46,6 +47,15 @@ pub struct Small {
     double: [Conv; 2],
     /// Down at 1, 1/2; the bottom; up at 1/2, 1.
     blocks: [Vec<Block>; 5],
+}
+
+/// Weight files that ship with the engine, one per kind of sensor.
+const BUILT_IN: &[&[u8]] = &[];
+
+/// The network that comes with the engine for this pattern.
+pub fn built_in(cfa: &Cfa) -> Option<&'static Small> {
+    static NETS: OnceLock<Vec<Small>> = OnceLock::new();
+    NETS.get_or_init(|| BUILT_IN.iter().filter_map(|b| Small::read(b).ok()).collect()).iter().find(|n| n.suits(cfa))
 }
 
 /// What the network reads: a stabilised frame (noise 1), and for every photosite the
@@ -87,7 +97,7 @@ impl Small {
         let head = conv(Step::Same, 3, 2 * cells + 1, c[0])?;
         let tail = conv(Step::Same, 3, c[0], cells)?;
         let halve = [conv(Step::Halve, 2, c[0], c[1])?, conv(Step::Halve, 2, c[1], c[2])?];
-        let double = [conv(Step::Double, 2, c[2], c[1])?, conv(Step::Double, 2, c[1], c[0])?];
+        let double = [conv(Step::Same, 1, c[2], 4 * c[1])?, conv(Step::Same, 1, c[1], 4 * c[0])?];
         let mut blocks: [Vec<Block>; 5] = Default::default();
         for (l, b) in blocks.iter_mut().enumerate() {
             let k = c[[0, 1, 2, 1, 0][l]];
@@ -176,7 +186,8 @@ impl Small {
                 let to = x.at(i / s, y / s);
                 let v = (f.stable[at] - mean[at]) / 4.0;
                 to[k] = if v.is_finite() { v.clamp(-4.0, 4.0) } else { 0.0 };
-                to[s * s + k] = mean[at] / range;
+                // Rebuilt highlights go far above white, where it was never trained.
+                to[s * s + k] = (mean[at] / range).min(1.2);
                 if k == 0 {
                     to[2 * s * s] = 4.0 / range;
                 }
@@ -187,8 +198,8 @@ impl Small {
         let a = all(d0, self.head.run(&x).leak(0.0));
         let b = all(d1, self.halve[0].run(&a));
         let c = all(mid, self.halve[1].run(&b));
-        let b = all(u1, self.double[0].run(&c).add(&b));
-        let a = all(u0, self.double[1].run(&b).add(&a));
+        let b = all(u1, self.double[0].run(&c).spread().add(&b));
+        let a = all(u0, self.double[1].run(&b).spread().add(&a));
         let mut y = self.tail.run(&a);
         let mut out = vec![0f32; TILE * TILE];
         for (i, o) in out.iter_mut().enumerate() {
@@ -238,7 +249,7 @@ mod tests {
         let cells = if kind == 3 { 16usize } else { 36 };
         let size = |s: usize, i: u32, o: u32| s * (i * o) as usize + o as usize;
         let mut len = 9 * (2 * cells + 1) * 8 + 8 + 9 * 8 * cells + cells;
-        len += size(4, c[0], c[1]) + size(4, c[1], c[2]) + size(4, c[2], c[1]) + size(4, c[1], c[0]);
+        len += size(4, c[0], c[1]) + size(4, c[1], c[2]) + size(1, c[2], 4 * c[1]) + size(1, c[1], 4 * c[0]);
         for (l, k) in [(0, c[0]), (2, c[2]), (3, c[1])] {
             len += 2 * n[l] as usize * size(9, k, k);
         }

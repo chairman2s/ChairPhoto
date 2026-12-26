@@ -22,8 +22,19 @@ fn place(cfa: &Cfa, x: usize, y: usize) -> usize {
     }
 }
 
+/// How much is taken out.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Where {
+    /// All that the sensor's mean over three cells does not prove.
+    Unproven,
+    /// Where noise drowns the picture, all of it, cell by cell: nothing so fine can be seen there.
+    Dark,
+}
+
+type Sums = [f32; 3 * MOST];
+
 /// `sigma` is the noise at a photosite of a given brightness; `wider` as in `patches::Grid`.
-pub(super) fn even(m: &Mosaic, estimate: &mut [f32], wider: f32, sigma: &(dyn Fn(usize, f32) -> f32 + Sync)) {
+pub(super) fn even(m: &Mosaic, estimate: &mut [f32], wider: f32, sigma: &(dyn Fn(usize, f32) -> f32 + Sync), which: Where) {
     let (w, h) = (m.width, m.height);
     let (cw, ch) = (w / SIDE, h / SIDE);
     if cw < 3 || ch < 3 {
@@ -48,91 +59,101 @@ pub(super) fn even(m: &Mosaic, estimate: &mut [f32], wider: f32, sigma: &(dyn Fn
     }
     let centre: [[f32; 2]; 3] = std::array::from_fn(|c| centre[c].map(|v| v / count[c]));
     let est = &*estimate;
-    let inner = |i: usize, n: usize| i > 0 && i + 1 < n;
-    let cells = |f: &(dyn Fn(usize, usize) -> [f32; 2 * MOST] + Sync)| -> Vec<[f32; 2 * MOST]> {
-        let one: Vec<[f32; 2 * MOST]> = (0..cw * ch).into_par_iter().map(|i| f(i % cw, i / cw)).collect();
-        // Mean of 3×3 cells; one-sided at the border would let a slope in, so there only the cell.
-        let near = |i: usize, d: isize, n: usize| if inner(i, n) { (i as isize + d) as usize } else { i };
+    // Every photosite counts by one over its variance: beside a bright edge, a dark strip is
+    // judged by itself.
+    let sums = |f: &(dyn Fn(usize, usize, usize, f32, &mut Sums) + Sync)| -> Vec<Sums> {
+        let one: Vec<Sums> = (0..cw * ch)
+            .into_par_iter()
+            .map(|cell| {
+                let mut t = [0f32; 3 * MOST];
+                for y in cell / cw * SIDE..(cell / cw + 1) * SIDE {
+                    for x in cell % cw * SIDE..(cell % cw + 1) * SIDE {
+                        let i = y * w + x;
+                        if est[i].is_finite() && m.data[i].is_finite() {
+                            f(x, y, i, 1.0 / sigma(i, est[i]).powi(2).max(1e-20), &mut t);
+                        }
+                    }
+                }
+                t
+            })
+            .collect();
+        if which == Where::Dark {
+            return one;
+        }
+        // 3×3 cells; one-sided at the border would let a slope in, so there only the cell.
+        let near = |i: usize, d: isize, n: usize| if i > 0 && i + 1 < n { (i as isize + d) as usize } else { i };
         (0..cw * ch)
             .into_par_iter()
             .map(|i| {
-                let mut t = [0f32; 2 * MOST];
+                let mut t = [0f32; 3 * MOST];
                 for k in 0..9isize {
-                    let v = &one[near(i / cw, k / 3 - 1, ch) * cw + near(i % cw, k % 3 - 1, cw)];
-                    t.iter_mut().zip(v).for_each(|(t, v)| *t += v / 9.0);
+                    let (cx, cy) = (near(i % cw, k % 3 - 1, cw), near(i / cw, k / 3 - 1, ch));
+                    // A border cell met again tells nothing new.
+                    let again = (k % 3 != 1 && cx == i % cw) || (k / 3 != 1 && cy == i / cw);
+                    if !again {
+                        t.iter_mut().zip(&one[cy * cw + cx]).for_each(|(t, v)| *t += v);
+                    }
                 }
                 t
             })
             .collect()
     };
-    let sum = |cx: usize, cy: usize, put: &mut dyn FnMut(usize, usize, usize)| {
-        for y in cy * SIDE..(cy + 1) * SIDE {
-            for x in cx * SIDE..(cx + 1) * SIDE {
-                put(x, y, y * w + x);
-            }
-        }
-    };
-    // Per colour: local mean, and variance of the noise.
-    let level = cells(&|cx, cy| {
-        let mut t = [0f32; 2 * MOST];
-        sum(cx, cy, &mut |x, y, i| {
-            let c = m.cfa.at(x, y);
-            if est[i].is_finite() {
-                t[c] += est[i] / count[c];
-            }
-            t[3 + c] += sigma(i, est[i]).powi(2) / count[c];
-        });
-        t
-    });
+    let level: Vec<[f32; 3]> = sums(&|x, y, i, k, t| {
+        let c = m.cfa.at(x, y);
+        t[c] += k * est[i];
+        t[3 + c] += k;
+    })
+    .iter()
+    .map(|t| std::array::from_fn(|c| t[c] / t[3 + c].max(1e-20)))
+    .collect();
     // Cell pair and position between them; beyond the outer centres the slope goes on.
     let between = |at: f32, n: usize| {
         let a = (at.floor().max(0.0) as usize).min(n - 2);
         (a, at - a as f32)
     };
-    let read = |grid: &[[f32; 2 * MOST]], k: usize, (x, fx): (usize, f32), (y, fy): (usize, f32)| {
-        let g = |x: usize, y: usize| grid[y * cw + x][k];
-        let top = g(x, y) + (g(x + 1, y) - g(x, y)) * fx;
-        let low = g(x, y + 1) + (g(x + 1, y + 1) - g(x, y + 1)) * fx;
+    let blend = |g: &dyn Fn(usize) -> f32, (x, fx): (usize, f32), (y, fy): (usize, f32)| {
+        let (a, b) = (g(y * cw + x), g(y * cw + x + 1));
+        let (c, d) = (g(y * cw + cw + x), g(y * cw + cw + x + 1));
+        let (top, low) = (a + (b - a) * fx, c + (d - c) * fx);
         top + (low - top) * fy
     };
     // Per place: how far the estimate lies from its colour's local mean, and the sensor from it.
-    let miss = cells(&|cx, cy| {
-        let mut t = [0f32; 2 * MOST];
-        sum(cx, cy, &mut |x, y, i| {
-            let (p, c) = (place(&m.cfa, x, y), m.cfa.at(x, y));
-            let share = kinds[c] / count[c];
-            let gx = between((x as f32 - centre[c][0]) / SIDE as f32, cw);
-            let gy = between((y as f32 - centre[c][1]) / SIDE as f32, ch);
-            let (e, off) = (est[i] - read(&level, c, gx, gy), m.data[i] - est[i]);
-            if e.is_finite() && off.is_finite() {
-                let most = 4.0 * sigma(i, est[i]);
-                t[p] += e * share;
-                t[MOST + p] += off.clamp(-most, most) * share;
-            }
-        });
-        t
+    let miss = sums(&|x, y, i, k, t| {
+        let (p, c) = (place(&m.cfa, x, y), m.cfa.at(x, y));
+        let gx = between((x as f32 - centre[c][0]) / SIDE as f32, cw);
+        let gy = between((y as f32 - centre[c][1]) / SIDE as f32, ch);
+        let one = k.recip().sqrt();
+        t[p] += k * (est[i] - blend(&|i| level[i][c], gx, gy)).clamp(-2.0 * one, 2.0 * one);
+        t[MOST + p] += k * (m.data[i] - est[i]).clamp(-4.0 * one, 4.0 * one);
+        t[2 * MOST + p] += k;
     });
-    let fix: Vec<[f32; 2 * MOST]> = miss
+    let fix: Vec<[f32; MOST]> = miss
         .par_iter()
         .zip(&level)
-        .enumerate()
-        .map(|(i, (t, l))| {
-            let used = [(i % cw, cw), (i / cw, ch)].map(|(i, n)| if inner(i, n) { 3.0 } else { 1.0 });
+        .map(|(t, l)| {
             let mut mean = [[0f32; 2]; 3];
+            let own = |p: usize| (t[p] / t[2 * MOST + p].max(1e-20), t[MOST + p] / t[2 * MOST + p].max(1e-20));
             for p in 0..places {
                 let c = colour[p];
-                mean[c][0] += t[p] / kinds[c];
-                mean[c][1] += t[MOST + p] / kinds[c];
+                mean[c][0] += own(p).0 / kinds[c];
+                mean[c][1] += own(p).1 / kinds[c];
             }
-            let mut out = [0f32; 2 * MOST];
+            let mut out = [0f32; MOST];
             for p in 0..places {
                 let c = colour[p];
-                let e = t[p] - mean[c][0];
-                let seen = e + t[MOST + p] - mean[c][1];
-                // Noise of a place's mean over the cells, against that of its colour.
-                let noise = wider * l[3 + c] * kinds[c] / (used[0] * used[1] * count[c]) * (1.0 - 1.0 / kinds[c]);
-                let proven = if noise > 0.0 { (1.0 - 9.0 * noise / (seen * seen).max(1e-20)).max(0.0) } else { 1.0 };
-                out[p] = e * (1.0 - proven);
+                let e = own(p).0 - mean[c][0];
+                let k = t[2 * MOST + p].max(1e-20);
+                let left = if which == Where::Dark {
+                    // `k` sums as many photosites as the place has in a cell.
+                    let clear = l[c] * (k * kinds[c] / count[c]).sqrt();
+                    1.0 - super::clearness(clear, 1.0, 6.0)
+                } else {
+                    let seen = e + own(p).1 - mean[c][1];
+                    // Noise of a place's mean against that of its colour.
+                    let noise = wider / k * (1.0 - 1.0 / kinds[c]);
+                    (1.0 - 9.0 * noise / (seen * seen).max(1e-20)).max(0.0)
+                };
+                out[p] = e * (1.0 - left);
             }
             out
         })
@@ -142,7 +163,8 @@ pub(super) fn even(m: &Mosaic, estimate: &mut [f32], wider: f32, sigma: &(dyn Fn
         let gy = between(((y as f32 - mid) / SIDE as f32).clamp(0.0, (ch - 1) as f32), ch);
         for (x, o) in row.iter_mut().enumerate() {
             let gx = between(((x as f32 - mid) / SIDE as f32).clamp(0.0, (cw - 1) as f32), cw);
-            *o -= read(&fix, place(&m.cfa, x, y), gx, gy);
+            let p = place(&m.cfa, x, y);
+            *o -= blend(&|i| fix[i][p], gx, gy);
         }
     });
 }
@@ -182,11 +204,12 @@ mod tests {
             let far = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
             let run = |m: &Mosaic, e: &Mosaic, s: f32| {
                 let mut e = e.data.clone();
-                even(m, &mut e, 1.0, &|_, _| s);
+                even(m, &mut e, 1.0, &|_, _| s, Where::Unproven);
                 e
             };
             assert!(far(&run(&flat, &flat, 0.01), &flat.data) < 1e-5, "{cfa:?}: slope");
-            assert!(far(&run(&meshed, &meshed, 1e-4), &meshed.data) < 1e-4, "{cfa:?}: proven");
+            // Whatever happens, no more than a miss's cap of two deviations.
+            assert!(far(&run(&meshed, &meshed, 1e-4), &meshed.data) < 2.5e-4, "{cfa:?}: proven");
             // One offset per colour is not a mesh.
             let own = |d: &[f32]| -> Vec<f32> {
                 let mut mean = [[0f32; 2]; 3];

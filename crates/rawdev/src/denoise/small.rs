@@ -67,6 +67,8 @@ pub(crate) struct Input<'a> {
     pub stable: &'a [f32],
     pub range: f32,
     pub unit: Option<&'a [f32]>,
+    /// How much of the answer is wanted at each photosite.
+    pub share: &'a [f32],
 }
 
 impl Small {
@@ -128,7 +130,7 @@ impl Small {
         })
     }
 
-    /// The clean stabilised frame; `None` if it was trained for other sensors.
+    /// The clean stabilised frame wherever `share` is above 0; `None` if it was trained for other sensors.
     pub(crate) fn clean(&self, f: &Input) -> Option<Vec<f32>> {
         let (ox, oy) = self.origin(&f.cfa)?;
         let (w, h) = (f.width, f.height);
@@ -149,6 +151,12 @@ impl Small {
             let edge = (i.min(TILE as isize - 1 - i) - TRIM).max(0) as f32 + 0.5;
             (edge / (SHARED as isize - 2 * TRIM) as f32).min(1.0)
         };
+        // Patches do the rest: tiles where the answer has no share are skipped.
+        let wanted = |t: &(isize, isize)| {
+            let cut = |a: isize, n: usize| (a.max(0) as usize).min(n)..((a + TILE as isize).max(0) as usize).min(n);
+            cut(t.1, h).any(|y| f.share[y * w..][cut(t.0, w)].iter().any(|s| *s > 0.0))
+        };
+        let tiles: Vec<(isize, isize)> = tiles.into_iter().filter(wanted).collect();
         for some in tiles.chunks(rayon::current_num_threads().max(1)) {
             let done: Vec<Vec<f32>> = some.par_iter().map(|t| self.tile(f, &mean, *t, period)).collect();
             for ((tx, ty), noise) in some.iter().zip(done) {
@@ -278,14 +286,15 @@ mod tests {
             assert!(net.suits(&cfa));
             let (w, h) = (900, 100);
             let stable = normals(w * h, 5);
-            let f = Input { width: w, height: h, cfa, stable: &stable, range: 50.0, unit: None };
+            let all = vec![1.0; w * h];
+            let f = Input { width: w, height: h, cfa, stable: &stable, range: 50.0, unit: None, share: &all };
             let out = net.clean(&f).unwrap();
             assert!(out.iter().all(|v| v.is_finite()));
             // The same content seen by one tile only must give the same answer around x = 700,
             // where the full frame blends two.
             let cut = 300 / 12 * 12;
             let part: Vec<f32> = (0..h).flat_map(|y| stable[y * w + cut..(y + 1) * w].to_vec()).collect();
-            let g = Input { width: w - cut, height: h, cfa, stable: &part, range: 50.0, unit: None };
+            let g = Input { width: w - cut, height: h, cfa, stable: &part, range: 50.0, unit: None, share: &all };
             let one = net.clean(&g).unwrap();
             for y in 0..h {
                 for px in 640..760 {
@@ -293,6 +302,10 @@ mod tests {
                     assert!((a - b).abs() < 0.02, "{cfa:?} {px},{y}: {a} {b}");
                 }
             }
+            // Wanted in one corner only: the same there.
+            let share: Vec<f32> = (0..w * h).map(|i| if i % w < 40 && i / w < 40 { 1.0 } else { 0.0 }).collect();
+            let corner = net.clean(&Input { share: &share, ..f }).unwrap();
+            assert!((0..w * h).filter(|i| share[*i] > 0.0).all(|i| corner[i] == out[i]));
         }
         assert!(Small::read(&random(3)[..300]).is_err());
         assert!(!Small::read(&random(3)).unwrap().suits(&Cfa::XTrans(x)));

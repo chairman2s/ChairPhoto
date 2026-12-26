@@ -13,8 +13,9 @@
 //! # File format (little-endian)
 //!
 //! ```text
-//! magic    8  b"CPRAWF03"
+//! magic    8  b"CPRAWF04"
 //! width    u32 · height u32 · orientation u8 (EXIF 1–8)
+//! frames   8×u32 (the camera's rectangle, then the V1 one: x, y, w, h; `crate::framing`)
 //! cam_mul  4×f32 · pre_mul 4×f32 · rgb_cam 9×f32
 //! wbct     u8 rows + rows×4 f32 (K, R, G, B)
 //! lens     u32 len + JSON of `lens::LensCorrection` (len 0 = none)
@@ -31,18 +32,21 @@
 //! Everything here is best-effort: a cache that cannot be read or written just means a
 //! decode. It never fails an open.
 
+use crate::framing::{Frames, Rect};
 use crate::raw::LinearDecode;
 use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 
 /// Bumped when the file format or the decode contract changes (the decode contract lives in
-/// `raw::decode_linear`: bit depth, white balance, clipping, inset crop).
+/// `raw::decode_linear`: bit depth, white balance, clipping, the area and its frames).
 /// 2: `pre_mul` and the camera's white-balance table joined the header (Kelvin white
 /// balance); format-1 directories are unreachable and trimmed.
 /// 3: the camera's lens-correction tables joined the header, so a cache hit with the
 /// original unmounted still corrects (docs/plans/lens-corrections).
-const FORMAT: u32 = 3;
-const MAGIC: &[u8; 8] = b"CPRAWF03";
+/// 4: both frames of the picture joined the header and the pixels cover both: a format-3
+/// decode of a camera with a masked border was cut to the wrong rectangle.
+const FORMAT: u32 = 4;
+const MAGIC: &[u8; 8] = b"CPRAWF04";
 /// Far above any real table set (a few KB of JSON); a larger length is a damaged file.
 const MAX_LENS_JSON: usize = 256 * 1024;
 const EXT: &str = "rawf";
@@ -143,6 +147,10 @@ fn read_body(r: &mut impl Read, key: &CacheKey, file_len: u64) -> Option<LinearD
     let mut o = [0u8; 1];
     r.read_exact(&mut o).ok()?;
     let orientation = image::metadata::Orientation::from_exif(o[0])?;
+    let frames = Frames { camera: read_rect(r)?, v1: read_rect(r)? };
+    if !frames.fit(width, height) {
+        return None; // damaged: a miss, never pixels from outside the decode
+    }
     let mut cam_mul = [0f32; 4];
     for v in &mut cam_mul {
         *v = read_f32(r)?;
@@ -188,12 +196,12 @@ fn read_body(r: &mut impl Read, key: &CacheKey, file_len: u64) -> Option<LinearD
         return None; // another decoder, or an fnv collision: a miss, never other pixels
     }
     let n = (width as u64).checked_mul(height as u64)?.checked_mul(3)?;
-    let header = 8 + 4 + 4 + 1 + 16 + 16 + 36 + 1 + 16 * wbct.len() as u64 + 4 + lens_len as u64 + 2 + decoder.len() as u64 + 4 + stored_key.len() as u64;
+    let header = 8 + 4 + 4 + 1 + 32 + 16 + 16 + 36 + 1 + 16 * wbct.len() as u64 + 4 + lens_len as u64 + 2 + decoder.len() as u64 + 4 + stored_key.len() as u64;
     if header + n * 2 != file_len {
         return None; // truncated or padded: not a file this writer produced
     }
     let rgb16 = read_u16s(r, n as usize)?;
-    Some(LinearDecode { width, height, rgb16, orientation, cam_mul, pre_mul, rgb_cam, wbct, lens })
+    Some(LinearDecode { width, height, frames, rgb16, orientation, cam_mul, pre_mul, rgb_cam, wbct, lens })
 }
 
 /// Read `n` little-endian `u16`s. On a little-endian machine the file's bytes already are
@@ -244,6 +252,9 @@ fn read_u32(r: &mut impl Read) -> Option<u32> {
     r.read_exact(&mut b).ok()?;
     Some(u32::from_le_bytes(b))
 }
+fn read_rect(r: &mut impl Read) -> Option<Rect> {
+    Some(Rect { x: read_u32(r)?, y: read_u32(r)?, w: read_u32(r)?, h: read_u32(r)? })
+}
 fn read_f32(r: &mut impl Read) -> Option<f32> {
     read_u32(r).map(f32::from_bits)
 }
@@ -282,6 +293,11 @@ pub(crate) fn write_in(root: &Path, key: &CacheKey, d: &LinearDecode) -> Result<
         w.write_all(&d.width.to_le_bytes())?;
         w.write_all(&d.height.to_le_bytes())?;
         w.write_all(&[d.orientation.to_exif()])?;
+        for f in [d.frames.camera, d.frames.v1] {
+            for v in [f.x, f.y, f.w, f.h] {
+                w.write_all(&v.to_le_bytes())?;
+            }
+        }
         for v in d.cam_mul {
             w.write_all(&v.to_bits().to_le_bytes())?;
         }
@@ -423,6 +439,7 @@ mod tests {
         LinearDecode {
             width: w,
             height: h,
+            frames: Frames::whole(w, h),
             rgb16: (0..w * h * 3).map(|i| (i as u16).wrapping_mul(31).wrapping_add(seed)).collect(),
             orientation: Orientation::Rotate90,
             cam_mul: [2.1, 1.0, 1.6, 1.0],
@@ -498,6 +515,21 @@ mod tests {
         // No temp file is left behind.
         let dir = dir_for(&r, "0.22.0-test");
         assert!(std::fs::read_dir(&dir).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().ends_with(".tmp")));
+        std::fs::remove_dir_all(&r).ok();
+    }
+
+    /// Both frames ride in the header; ones that do not lie in the pixels are a miss.
+    #[test]
+    fn cache_roundtrip_keeps_the_frames_and_refuses_impossible_ones() {
+        let r = root("frames");
+        let frames = Frames { camera: Rect::whole(8, 5), v1: Rect { x: 3, y: 2, w: 6, h: 4 } };
+        let d = LinearDecode { frames, ..decode(9, 6, 2) };
+        let k = key("/photos/c.CR2|1|2", "dec");
+        write_in(&r, &k, &d).unwrap();
+        assert_eq!(read_in(&r, &k).expect("a hit").frames, frames);
+        let outside = Frames { v1: Rect { x: 4, y: 2, w: 6, h: 4 }, ..frames };
+        write_in(&r, &k, &LinearDecode { frames: outside, ..decode(9, 6, 2) }).unwrap();
+        assert!(read_in(&r, &k).is_none());
         std::fs::remove_dir_all(&r).ok();
     }
 

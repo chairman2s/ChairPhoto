@@ -583,6 +583,11 @@ pub struct VersionEdit {
     /// the camera preview, 2 = the scene-linear pipeline on the RAW ([`ENGINE_LINEAR`]).
     #[serde(default, skip_serializing_if = "Field::is_absent")]
     pub engine: Field<f64>,
+    /// Engine 2: which frame the geometry is drawn on. Absent or 1 = the one every version
+    /// had before the camera's rectangle was placed right (core's `framing`), 2 = the
+    /// camera's own ([`FRAME_CAMERA`]). A record keeps the frame it was made on.
+    #[serde(default, skip_serializing_if = "Field::is_absent")]
+    pub frame: Field<f64>,
     /// Engine 2's display transform ("srgb", "soft", "camera", "camera.2").
     #[serde(default, skip_serializing_if = "Field::is_absent")]
     pub display: Field<String>,
@@ -617,7 +622,7 @@ impl VersionEdit {
         macro_rules! take {
             ($($f:ident),*) => { $( out.$f = out.$f.overlaid(&over.$f); )* };
         }
-        take!(crop, tone, perspective, straighten, bw, split, grain, fade, vignette, lut, zones, engine, display, camera_ev, lens);
+        take!(crop, tone, perspective, straighten, bw, split, grain, fade, vignette, lut, zones, engine, frame, display, camera_ev, lens);
         for (k, v) in &over.extra {
             out.extra.insert(k.clone(), v.clone());
         }
@@ -658,15 +663,35 @@ pub const ENGINE_LINEAR: f64 = 2.0;
 /// The display transform new engine-2 records start with.
 pub const DEFAULT_LINEAR_DISPLAY: &str = "camera.2";
 
-/// `record` as an engine-2 record. One already made for engine 2 is returned as is; one
-/// becoming engine 2 now gets the default display transform (unless it names one) and
-/// this frame's camera match — only when non-zero and only for the default transform.
+/// The frame new engine-2 records are drawn on: the camera's own rectangle.
+pub const FRAME_CAMERA: f64 = 2.0;
+
+/// The frame engine-2 records without a `frame` are drawn on.
+pub const FRAME_V1: f64 = 1.0;
+
+/// The frame `record`'s geometry is drawn on, said aloud: an engine-2 record without a
+/// `frame` answers 1. For a record built from another's geometry alone — it has no engine
+/// stamp of its own, so [`as_linear_record`] would otherwise take it for a new one and put
+/// the same fractions on the other frame.
+pub fn frame_of(record: &VersionEdit) -> Field<f64> {
+    if is_linear(record) {
+        record.frame.or_set(FRAME_V1)
+    } else {
+        record.frame.clone()
+    }
+}
+
+/// `record` as an engine-2 record. One already made for engine 2 is returned as is — on the
+/// frame it was made on; one becoming engine 2 now is drawn on the camera's frame and gets
+/// the default display transform (each unless it names one), and this photo's camera match —
+/// only when non-zero and only for the default transform.
 pub fn as_linear_record(record: &VersionEdit, camera_ev: f64) -> VersionEdit {
     if is_linear(record) {
         return record.clone();
     }
     let mut out = VersionEdit {
         engine: Field::Set(ENGINE_LINEAR),
+        frame: record.frame.or_set(FRAME_CAMERA),
         // `record.display ?? DEFAULT`: a `null` display takes the default too.
         display: record.display.or_set(DEFAULT_LINEAR_DISPLAY.into()),
         ..record.clone()
@@ -684,7 +709,8 @@ pub fn is_linear(e: &VersionEdit) -> bool {
 
 /// A fresh engine-2 record from an engine-1 one: geometry (crop, perspective, straighten)
 /// copied, tone and look reset, the default display transform, and this frame's camera
-/// match when non-zero. Lens corrections are not copied (as in TS). A `null` framing
+/// match when non-zero. Engine-1 geometry was drawn on the camera's JPEG, so it is on the
+/// camera's frame. Lens corrections are not copied (as in TS). A `null` framing
 /// field is copied as `null`, as `crop: e.crop` did.
 pub fn for_linear_engine(e: &VersionEdit, camera_ev: f64) -> VersionEdit {
     VersionEdit {
@@ -692,6 +718,7 @@ pub fn for_linear_engine(e: &VersionEdit, camera_ev: f64) -> VersionEdit {
         perspective: e.perspective.clone(),
         straighten: e.straighten.clone(),
         engine: Field::Set(ENGINE_LINEAR),
+        frame: Field::Set(FRAME_CAMERA),
         display: Field::Set(DEFAULT_LINEAR_DISPLAY.into()),
         camera_ev: (camera_ev != 0.0).then_some(camera_ev).into(),
         ..VersionEdit::default()
@@ -995,24 +1022,43 @@ mod tests {
             })),
             0.0,
         );
-        assert_eq!(out, rec(json!({"crop": {"x": 0.1, "y": 0.1, "w": 0.8, "h": 0.8, "aspect": "1:1"}, "straighten": 2, "engine": 2, "display": "camera.2"})));
+        assert_eq!(out, rec(json!({"crop": {"x": 0.1, "y": 0.1, "w": 0.8, "h": 0.8, "aspect": "1:1"}, "straighten": 2, "engine": 2, "frame": 2, "display": "camera.2"})));
     }
 
     #[test]
     fn a_record_becoming_engine_2_gets_the_camera_look_an_engine_2_record_keeps_its_own() {
-        assert_eq!(as_linear_record(&rec(json!({"tone": {"ev": 0.5}})), 0.0), rec(json!({"tone": {"ev": 0.5}, "engine": 2, "display": "camera.2"})));
-        assert_eq!(as_linear_record(&rec(json!({"engine": 1, "fade": 0.1})), 0.0), rec(json!({"engine": 2, "fade": 0.1, "display": "camera.2"})));
+        assert_eq!(as_linear_record(&rec(json!({"tone": {"ev": 0.5}})), 0.0), rec(json!({"tone": {"ev": 0.5}, "engine": 2, "frame": 2, "display": "camera.2"})));
+        assert_eq!(as_linear_record(&rec(json!({"engine": 1, "fade": 0.1})), 0.0), rec(json!({"engine": 2, "frame": 2, "fade": 0.1, "display": "camera.2"})));
         // Saved before the default changed: no display means plain sRGB, forever.
         let old = parse_edit(Some(r#"{"engine":2,"fade":0.1}"#));
         assert_eq!(as_linear_record(&old, 0.0), old);
         assert_eq!(as_linear_record(&parse_edit(Some(r#"{"engine":2,"display":"soft"}"#)), 0.0).display.as_deref(), Some("soft"));
     }
 
+    /// The promise to versions saved before the camera's frame: nothing stamps them with it,
+    /// and a record rebuilt from their geometry says which frame that geometry is on.
+    #[test]
+    fn a_record_keeps_the_frame_it_was_made_on() {
+        for saved in [r#"{"engine":2,"display":"camera.2","crop":{"x":0.1,"y":0,"w":0.8,"h":1}}"#, r#"{"engine":2,"frame":2,"fade":0.1}"#] {
+            let r = parse_edit(Some(saved));
+            assert_eq!(as_linear_record(&r, -0.5), r);
+            let edited = VersionEdit { fade: Field::Set(0.4), ..r.clone() };
+            assert_eq!(as_linear_record(&edited, -0.5).frame, r.frame);
+        }
+        let frame = |json: &str| frame_of(&parse_edit(Some(json)));
+        assert_eq!(frame(r#"{"engine":2,"fade":0.1}"#), Field::Set(FRAME_V1));
+        assert_eq!(frame(r#"{"engine":2,"frame":null}"#), Field::Set(FRAME_V1));
+        assert_eq!(frame(r#"{"engine":2,"frame":2}"#), Field::Set(FRAME_CAMERA));
+        assert_eq!(frame("{}"), Field::Absent, "a new record: the stamp decides");
+        let rebuilt = VersionEdit { frame: frame_of(&parse_edit(Some(r#"{"engine":2}"#))), ..VersionEdit::default() };
+        assert_eq!(as_linear_record(&rebuilt, 0.0).frame, Field::Set(FRAME_V1), "not the new default");
+    }
+
     #[test]
     fn stamps_this_frames_camera_match_on_a_new_record_only_and_leaves_0_off() {
         assert_eq!(
             as_linear_record(&rec(json!({"fade": 0.1})), -1.6),
-            rec(json!({"fade": 0.1, "engine": 2, "display": "camera.2", "cameraEv": -1.6}))
+            rec(json!({"fade": 0.1, "engine": 2, "frame": 2, "display": "camera.2", "cameraEv": -1.6}))
         );
         assert_eq!(as_linear_record(&rec(json!({"fade": 0.1})), 0.0).camera_ev, Field::Absent);
         let saved = parse_edit(Some(r#"{"engine":2,"display":"camera","cameraEv":-0.5}"#));
@@ -1035,7 +1081,7 @@ mod tests {
         ));
         assert_eq!(
             for_linear_engine(&old, -1.6),
-            rec(json!({"crop": {"x": 0.1, "y": 0, "w": 0.8, "h": 1, "aspect": "4:5"}, "straighten": 1.2, "engine": 2, "display": "camera.2", "cameraEv": -1.6}))
+            rec(json!({"crop": {"x": 0.1, "y": 0, "w": 0.8, "h": 1, "aspect": "4:5"}, "straighten": 1.2, "engine": 2, "frame": 2, "display": "camera.2", "cameraEv": -1.6}))
         );
         assert_eq!(for_linear_engine(&old, 0.0).camera_ev, Field::Absent);
     }
@@ -1217,7 +1263,7 @@ mod tests {
             "fade": 0.1, "vignette": -0.2,
             "lut": {"file": "portra.cube", "amount": 0.8},
             "zones": [0, 0.1, 0, 0, 0, 0, 0, 0],
-            "engine": 2, "display": "camera.2", "cameraEv": -1.6,
+            "engine": 2, "frame": 2, "display": "camera.2", "cameraEv": -1.6,
             "lens": {"builtin": true},
         }));
         let written = full.to_json();

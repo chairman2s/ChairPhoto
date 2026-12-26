@@ -776,7 +776,7 @@ fn the_raw_source_moves_the_stage_and_stamps_the_record(cx: &mut TestAppContext)
     advance(cx, AUTOSAVE_QUIET);
     work(cx);
     let saved: Value = serde_json::from_str(&rig.catalog(|c| c.list_versions(photo).unwrap())[0].edit_json).unwrap();
-    assert_eq!((saved["engine"].clone(), saved["cameraEv"].clone()), (json!(2), json!(-0.5)));
+    assert_eq!((saved["engine"].clone(), saved["frame"].clone(), saved["cameraEv"].clone()), (json!(2), json!(2), json!(-0.5)));
 
     let d = rig.darkroom(cx);
     d.update(cx, |d, cx| d.set_clipping(true, cx));
@@ -784,6 +784,71 @@ fn the_raw_source_moves_the_stage_and_stamps_the_record(cx: &mut TestAppContext)
     let clip = rig.last_edit_job();
     assert!(clip.clip, "the clipping layer asks for the overlay");
     assert_eq!(clip.max_edge, FULL_EDGE);
+}
+
+/// A version saved before the camera's frame stays on the old one through everything the
+/// Darkroom does to it — the stage, the clipping layer, a duel or proof, an edit, "+ New
+/// version" — while "Reset", which starts over, takes the camera's.
+#[cfg(feature = "raw")]
+#[gpui_kit::test]
+fn a_version_of_the_old_frame_stays_on_it(cx: &mut TestAppContext) {
+    let rig = rig("dk-old-frame", 1, cx);
+    let photo = rig.ids[0];
+    let old = r#"{"engine":2,"display":"camera.2","cameraEv":-0.5,"straighten":1,"crop":{"x":0.1,"y":0.1,"w":0.8,"h":0.8}}"#;
+    let v1 = rig.catalog(|c| {
+        let id = c.create_version(photo, "Mine").unwrap();
+        c.set_version_edit(id, old).unwrap();
+        id
+    });
+    rig.darkroom(cx).update(cx, |d, cx| d.switch_version(Some(v1), cx));
+    work(cx);
+    let source = DevelopSource::Raw {
+        camera: "Canon EOS 5D Mark III".into(),
+        megapixels: 22.1,
+        bits: 16,
+        decoder: "0.22".into(),
+        token: Some(format!("w:{photo}:3")),
+        camera_ev: Some(-0.25),
+        as_shot_wb: None,
+        lens: None,
+    };
+    rig.app.state.send(CoreEvent::DevelopSource(DevelopSourceEvent { photo_id: photo, job: 3, source }));
+    cx.run_until_parked();
+    // The frame core renders a record on: absent is 1.
+    let frame = |json: &str| parse_edit(Some(json)).frame.get().unwrap_or(1.0);
+    assert_eq!(rig.last_edit_job().source, SourceToken::Working { photo_id: photo, generation: 3 });
+    assert_eq!(frame(&rig.last_edit_job().edit_json), 1.0, "the stage");
+
+    let d = rig.darkroom(cx);
+    d.update(cx, |d, cx| d.set_clipping(true, cx));
+    cx.run_until_parked();
+    let clip = rig.last_edit_job();
+    assert!(clip.clip);
+    assert_eq!(frame(&clip.edit_json), 1.0, "the clipping layer lies over the stage");
+
+    let encode = d.read_with(cx, |d, _| d.variant_source().unwrap().encode);
+    let working = d.read_with(cx, |d, _| d.open.as_ref().unwrap().working.clone());
+    let presets = chairphoto_model::presets::builtin_presets();
+    for c in chairphoto_model::darkroom::spreads::proof_spread(&working, &Default::default(), &presets, None) {
+        assert_eq!(frame(&encode(&c.record)), 1.0, "proof {}", c.label);
+    }
+
+    let saved = |id: i64| rig.catalog(|c| c.get_version(id).unwrap().unwrap().edit_json);
+    rig.slide(Control::Tone(ToneKey::Ev), 0.5, cx);
+    advance(cx, AUTOSAVE_QUIET);
+    work(cx);
+    assert_ne!(saved(v1), old, "the edit was saved");
+    assert_eq!(frame(&saved(v1)), 1.0, "an edit");
+    d.update(cx, |d, cx| d.new_version(cx));
+    work(cx);
+    let v2 = rig.version_id(cx).expect("the copy is open");
+    assert_ne!(v2, v1);
+    assert_eq!(frame(&saved(v2)), 1.0, "the copy: its crop is on the old frame");
+    d.update(cx, |d, cx| d.reset(cx));
+    advance(cx, AUTOSAVE_QUIET);
+    work(cx);
+    assert_eq!(frame(&saved(v2)), 2.0, "started over");
+    assert_eq!(frame(&saved(v1)), 1.0);
 }
 
 /// A failed render of the newest record is shown, not hidden behind the older frame.
@@ -1560,7 +1625,7 @@ fn develop_with_the_new_engine_forks_the_framing_onto_the_raw(cx: &mut TestAppCo
     let vs = rig.versions();
     let fork = vs.iter().find(|v| v.name == "Mine (RAW)").expect("the fork");
     let saved: Value = serde_json::from_str(&fork.edit_json).unwrap();
-    assert_eq!(saved, json!({"crop": {"x": 0.1, "y": 0.1, "w": 0.8, "h": 0.8}, "engine": 2, "display": "camera.2", "cameraEv": -0.5}));
+    assert_eq!(saved, json!({"crop": {"x": 0.1, "y": 0.1, "w": 0.8, "h": 0.8}, "engine": 2, "frame": 2, "display": "camera.2", "cameraEv": -0.5}));
     assert_eq!(rig.catalog(|c| c.get_version(v1).unwrap().unwrap().edit_json), old, "the engine-1 version is untouched");
     assert_eq!(rig.version_id(cx), Some(fork.id));
     assert!(!rig.darkroom(cx).read_with(cx, |d, _| d.open.as_ref().unwrap().engine1_version));

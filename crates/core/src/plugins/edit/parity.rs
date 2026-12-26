@@ -133,9 +133,8 @@ mod tests {
             image::Rgb([v, v * 0.9, v * 0.7])
         });
         Arc::new(WorkingImage {
-            width: 96,
-            height: 64,
-            linear,
+            frames: crate::framing::Frames::whole(96, 64),
+            area: linear,
             cam_mul: [1.0; 4],
             pre_mul: [1.0; 4],
             rgb_cam: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],

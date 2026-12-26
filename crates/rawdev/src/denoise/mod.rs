@@ -98,13 +98,26 @@ pub fn run_unless(m: &Mosaic, noise: &Noise, strength: f32, guess: Guess, stop: 
     if let Some(u) = &unit {
         stable.par_iter_mut().zip(u).for_each(|(v, u)| *v /= u);
     }
+    let seen = seen(m, &noise.model, unit.as_deref());
+    // Not on a clean photo, where a network would cost time for nothing one can see, and not
+    // where a burst was merged: it learnt the noise of single frames.
+    let allowed = |(i, seen): (usize, &f32)| {
+        let across = w.div_ceil(CELL);
+        let single = unit.as_ref().map_or(1.0, |u| u[i / across * CELL * w + i % across * CELL]);
+        patches::ramp(*seen, 3.0, 5.0) * patches::ramp(single, 0.5, 0.9)
+    };
+    let network = match guess {
+        Guess::Small(net) if net.suits(&m.cfa) => seen.iter().enumerate().map(allowed).collect(),
+        _ => Vec::new(),
+    };
     let grid = patches::Grid {
         width: w,
         height: m.height,
         steps: lattice(&m.cfa),
         shared: 1.0 + 2.0 * (noise.model.smoothed - 0.05).clamp(0.0, 0.5),
+        seen,
+        network,
         stop,
-        seen: seen(m, &noise.model, unit.as_deref()),
     };
     let stable = lift(&stable, &grid);
     let var = |i: usize, x: f32| {
@@ -194,8 +207,8 @@ pub fn run_unless(m: &Mosaic, noise: &Noise, strength: f32, guess: Guess, stop: 
     out.data = hold(&clean, &seen);
     // For patches only: a network knows colours that no test on the frame can prove.
     tint::quiet(m, &mut out.data, &var, mix);
-    if let Guess::Small(net) = guess {
-        let share: Vec<f32> = clear(&seen).par_iter().map(|c| share(*c)).collect();
+    if let (Guess::Small(net), true) = (guess, grid.network.iter().any(|n| *n > 0.0)) {
+        let share: Vec<f32> = clear(&seen).par_iter().enumerate().map(|(i, c)| share(*c) * grid.network(i % w, i / w)).collect();
         let input = small::Input {
             width: w,
             height: m.height,

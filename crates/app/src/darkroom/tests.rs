@@ -1058,6 +1058,7 @@ fn a_version_does_not_wait_for_the_originals_picture(cx: &mut TestAppContext) {
 /// A version made on the RAW while its image is prepared, which can take minutes: the stage
 /// asks for the camera's picture, not for the version (that would develop the RAW a second
 /// time, on the pool every other picture needs), and for the version once the image is there.
+#[cfg(feature = "raw")]
 #[gpui_kit::test]
 fn a_raw_version_shows_the_camera_picture_while_it_is_prepared(cx: &mut TestAppContext) {
     let rig = rig("dk-awaits-raw", 1, cx);

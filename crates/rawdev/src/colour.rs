@@ -113,9 +113,36 @@ fn curve_at(c: &[f64], x: f64) -> f64 {
     }
 }
 
-fn curve_slope(c: &[f64], x: f64) -> f64 {
-    let h = 1e-3 * (x.abs() + EPS);
-    (curve_at(c, x + h) - curve_at(c, x - h)) / (2.0 * h)
+/// The curve tabulated: 512 even steps in each octave of `x/ε + 1`, straight lines between.
+/// Finding the step takes the number's own exponent bits instead of a logarithm.
+#[derive(Clone)]
+struct Tone(std::sync::Arc<Vec<f64>>);
+
+const STEP_BITS: u32 = 9;
+
+impl Tone {
+    fn of(c: &[f64]) -> Tone {
+        let steps = 1usize << STEP_BITS;
+        let n = T_MAX.ceil() as usize * steps + 2;
+        Tone(std::sync::Arc::new((0..n).map(|i| curve_at(c, (((i / steps) as f64).exp2() * (1.0 + (i % steps) as f64 / steps as f64) - 1.0) * EPS)).collect()))
+    }
+
+    /// The curve and its slope at `x`.
+    #[inline]
+    fn at(&self, x: f64) -> (f64, f64) {
+        let v = x.abs() / EPS + 1.0;
+        let bits = v.to_bits();
+        let i = ((bits >> (52 - STEP_BITS)) - (1023u64 << STEP_BITS)) as usize;
+        if i + 2 >= self.0.len() {
+            return (1f64.copysign(x) * self.0[self.0.len() - 1], 0.0);
+        }
+        let rest = 52 - STEP_BITS;
+        let f = (bits & ((1u64 << rest) - 1)) as f64 / (1u64 << rest) as f64;
+        let rise = self.0[i + 1] - self.0[i];
+        // One step spans octave / 2^STEP_BITS.
+        let span = f64::from_bits((bits >> 52) << 52) * EPS / (1u64 << STEP_BITS) as f64;
+        ((self.0[i] + f * rise).copysign(x), rise / span)
+    }
 }
 
 /// Where a colour lies in the lattice. Red-ness and blue-ness are squeezed into −1..1, finer
@@ -170,6 +197,8 @@ struct Model {
     tilt: [[f64; 3]; 3],
     mid: f64,
     curve: Vec<f64>,
+    /// `curve`, tabulated; made again whenever it changes.
+    tone: Tone,
     shift: Vec<[f64; 3]>,
 }
 
@@ -181,7 +210,7 @@ impl Model {
         shift.resize(NODES, [0.0; 3]);
         settle_greys(&mut shift);
         let wide = |m: &[[f32; 3]; 3]| m.map(|r| r.map(|v| v as f64));
-        Model { m: wide(&l.matrix), tilt: wide(&l.matrix_light), mid: l.light as f64, curve, shift }
+        Model { m: wide(&l.matrix), tilt: wide(&l.matrix_light), mid: l.light as f64, tone: Tone::of(&curve), curve, shift }
     }
 
     /// How far a photo's light lies from the look's middle; no further than looks are taught.
@@ -204,7 +233,7 @@ impl Model {
     /// Encoded RGB before the colour shift; `x` already carries the exposure.
     #[inline]
     fn base(&self, x: [f64; 3]) -> [f64; 3] {
-        [0, 1, 2].map(|r| curve_at(&self.curve, self.m[r][0] * x[0] + self.m[r][1] * x[1] + self.m[r][2] * x[2]))
+        [0, 1, 2].map(|r| self.tone.at(self.m[r][0] * x[0] + self.m[r][1] * x[1] + self.m[r][2] * x[2]).0)
     }
 
     fn shift_at(&self, e: [f64; 3]) -> [f64; 3] {
@@ -526,7 +555,7 @@ pub struct FitOptions {
 
 impl Default for FitOptions {
     fn default() -> Self {
-        FitOptions { matrix: 0.02, matrix_light: 0.05, curve: 0.002, curve_smooth: 0.05, shift: 0.003, shift_smooth: 0.02 }
+        FitOptions { matrix: 0.003, matrix_light: 0.002, curve: 0.0003, curve_smooth: 0.005, shift: 0.00015, shift_smooth: 0.0005 }
     }
 }
 
@@ -576,7 +605,7 @@ impl Own {
 const MIN_AGREEMENT: f64 = 0.4;
 
 /// Pixel pairs taken from one photo.
-const SAMPLES: usize = 5000;
+const SAMPLES: usize = 3000;
 
 fn samples_of(m: &Matched) -> Vec<Sample> {
     let (w, h) = (m.width, m.height);
@@ -624,7 +653,10 @@ fn samples_of(m: &Matched) -> Vec<Sample> {
 /// Is this JPEG without colour, though the scene had some?
 fn is_monochrome(s: &[Sample]) -> bool {
     let chroma = |v: &[f64; 3]| v[0].max(v[1]).max(v[2]) - v[0].min(v[1]).min(v[2]);
-    s.iter().map(|s| s.w * chroma(&s.y)).sum::<f64>() < 0.012
+    let jpeg: f64 = s.iter().map(|s| s.w * chroma(&s.y)).sum();
+    // Against the brightest channel, so that the unknown exposure does not matter.
+    let scene: f64 = s.iter().map(|s| s.w * (chroma(&s.x) / s.x[0].max(s.x[1]).max(s.x[2]).max(1e-6)).min(1.0)).sum();
+    jpeg < 0.012 && scene > 0.12
 }
 
 /// Difference to the JPEG; none where both are at the same end of the range.
@@ -770,7 +802,7 @@ fn refine_own(model: &Model, own: &mut Own, s: &[Sample], scale: f64, mono: bool
         let g = [1.0, s.r2, s.r2 * s.r2];
         for c in 0..3 {
             let e = miss(p[c], s.y[c]);
-            let slope = curve_slope(&model.curve, lin[c]) * ln2;
+            let slope = model.tone.at(lin[c]).1 * ln2;
             let mut j = [0.0; N];
             for k in 0..3 {
                 j[k] = slope * lin[c] * g[k];
@@ -848,7 +880,7 @@ fn step_tone(model: &mut Model, prior: &Model, photos: &[Photo], o: &FitOptions)
                     let (i, bw) = curve_basis(lin[r]);
                     let sign = if lin[r] < 0.0 { -1.0 } else { 1.0 };
                     let mut idx = [(0usize, 0f64); 7];
-                    let slope = curve_slope(&model.curve, lin[r]);
+                    let slope = model.tone.at(lin[r]).1;
                     let mut n = 0;
                     if !ph.mono {
                         for (k, (row, col)) in OFF.iter().enumerate() {
@@ -926,6 +958,7 @@ fn step_tone(model: &mut Model, prior: &Model, photos: &[Photo], o: &FitOptions)
         model.curve[i] += b[11 + i][0].clamp(-0.2, 0.2);
     }
     rising(&mut model.curve);
+    model.tone = Tone::of(&model.curve);
 }
 
 /// Make the control points never fall (which makes the curve never fall), by the nearest
@@ -1127,6 +1160,7 @@ pub fn fit(photos: &[Matched], prior: &CameraLook, o: &FitOptions) -> (CameraLoo
     // Few JPEGs are certain about the last levels: well above display white, white is white.
     model.curve[CURVE - 4..].fill(1.0);
     rising(&mut model.curve);
+    model.tone = Tone::of(&model.curve);
     keep_tone_rising(&mut model);
     let believed: Vec<(f64, f64)> = set.iter().filter(|p| p.weight > 0.0).map(|p| (p.own.ev, p.weight)).collect();
     let baseline = if believed.is_empty() { prior.baseline_ev as f64 } else { median(believed) };
@@ -1166,6 +1200,16 @@ pub fn exposure(look: &CameraLook, photo: &Matched) -> Option<f32> {
     Some((find_ev(&Model::of(look).under(photo.light), &s, is_monochrome(&s), 2500) - look.baseline_ev as f64) as f32)
 }
 
+/// The look of one photo: `camera`, refined by the photo's own JPEG. It takes in what the
+/// camera's look cannot know — another picture style, the share of the tone mapping that was
+/// the same everywhere — and starts from [`CameraLook::general`] for a body never seen.
+/// Render it at `ev` 0: the photo's exposure is its baseline. `None` when the JPEG does not
+/// show the same picture; use `camera` as it is then.
+pub fn photo_look(camera: &CameraLook, photo: &Matched) -> Option<CameraLook> {
+    let (look, report) = fit(std::slice::from_ref(photo), camera, &FitOptions::default());
+    (!report[0].misaligned).then_some(look)
+}
+
 // ── Rendering ───────────────────────────────────────────────────────────────
 
 /// A look ready to paint with.
@@ -1203,7 +1247,43 @@ pub fn apply(look: &CameraLook, linear: &Linear, ev: f32, light: f32) -> Display
 impl CameraLook {
     /// How a typical camera renders: what a body never seen starts from.
     pub fn general() -> CameraLook {
-        CameraLook::plain()
+        static LOOK: std::sync::OnceLock<CameraLook> = std::sync::OnceLock::new();
+        LOOK.get_or_init(|| CameraLook::from_text(include_str!("colour_general.txt")).unwrap_or_else(CameraLook::plain)).clone()
+    }
+
+    /// Numbers only, one part a line: baseline and light, matrix, its change with the light,
+    /// curve, colour shift.
+    pub fn to_text(&self) -> String {
+        let line = |v: &[f32]| v.iter().map(|v| format!("{v:.5}").trim_end_matches('0').trim_end_matches('.').replace("-0.", "-.").to_string()).collect::<Vec<_>>().join(" ");
+        [
+            line(&[self.baseline_ev, self.light, self.photos as f32]),
+            line(self.matrix.as_flattened()),
+            line(self.matrix_light.as_flattened()),
+            line(&self.curve),
+            line(self.shift.as_flattened()),
+        ]
+        .join("\n")
+            + "\n"
+    }
+
+    /// What [`CameraLook::to_text`] wrote; `None` for anything else.
+    pub fn from_text(t: &str) -> Option<CameraLook> {
+        let mut l = t.lines().map(|l| l.split_whitespace().map(|v| v.parse::<f32>().ok().filter(|v| v.is_finite())).collect::<Option<Vec<f32>>>());
+        let head = l.next()??;
+        let (m, d, curve, shift) = (l.next()??, l.next()??, l.next()??, l.next()??);
+        if head.len() != 3 || m.len() != 9 || d.len() != 9 || curve.len() != CURVE || shift.len() != NODES * 3 {
+            return None;
+        }
+        let square = |v: &[f32]| [[v[0], v[1], v[2]], [v[3], v[4], v[5]], [v[6], v[7], v[8]]];
+        Some(CameraLook {
+            baseline_ev: head[0],
+            light: head[1],
+            photos: head[2] as u32,
+            matrix: square(&m),
+            matrix_light: square(&d),
+            curve,
+            shift: shift.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect(),
+        })
     }
 
     /// A plain starting point: no matrix, no colour shift, a filmic curve near sRGB in the
@@ -1223,6 +1303,208 @@ impl CameraLook {
             curve: curve.iter().map(|v| *v as f32).collect(),
             shift: vec![[0.0; 3]; NODES],
             photos: 0,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A made-up camera: a matrix, a contrasty curve and greens pushed toward blue.
+    fn camera(x: [f32; 3]) -> [f32; 3] {
+        let m = [[1.2, -0.15, -0.05], [-0.1, 1.15, -0.05], [0.0, -0.25, 1.25]];
+        let v = [0, 1, 2].map(|r: usize| (m[r][0] * x[0] + m[r][1] * x[1] + m[r][2] * x[2]).max(0.0));
+        let mut e = v.map(|v| encode(1.0 - (-1.3 * v * (1.0 + 0.3 * v)).exp()));
+        let green = (e[1] - e[0].max(e[2])).max(0.0);
+        e[1] -= 0.1 * green;
+        e[2] += 0.2 * green;
+        e.map(|v| v.clamp(0.0, 1.0))
+    }
+
+    /// Smooth random blobs of colour over four stops of light, `seed` picks the picture.
+    fn scene(seed: u32, ev: f32) -> (Linear, Display) {
+        let (w, h) = (240usize, 160usize);
+        let mut state = seed.wrapping_mul(0x9E37_79B9) | 1;
+        let mut rnd = || {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            (state >> 8) as f32 / 16_777_216.0
+        };
+        let blobs: Vec<[f32; 6]> = (0..60).map(|_| [rnd() * 240.0, rnd() * 160.0, 8.0 + 14.0 * rnd(), rnd(), rnd(), rnd()]).collect();
+        let mut lin = Vec::new();
+        let mut jpg = Vec::new();
+        for y in 0..h {
+            for x in 0..w {
+                let mut c = [0.18f32; 3];
+                for b in &blobs {
+                    let d = ((x as f32 - b[0]).powi(2) + (y as f32 - b[1]).powi(2)) / (b[2] * b[2]);
+                    let k = 1.0 / (1.0 + (4.0 * (d - 1.0)).exp());
+                    (0..3).for_each(|i| c[i] += k * (0.9 * b[3 + i] * b[3 + i] + 0.01 - c[i]));
+                }
+                let light = c.map(|v| v * (3.0 * x as f32 / w as f32 - 2.5).exp2());
+                jpg.extend(camera(light));
+                lin.extend(light.map(|v| v * (-1.0 - ev).exp2()));
+            }
+        }
+        (Linear { width: w, height: h, rgb: lin }, Display { width: w, height: h, rgb: jpg })
+    }
+
+    fn matched(seed: u32, ev: f32) -> Matched {
+        let (l, d) = scene(seed, ev);
+        match_photo(&l, &d).unwrap()
+    }
+
+    fn off(look: &CameraLook, m: &Matched, ev: f32) -> f32 {
+        let d = apply(look, &Linear { width: m.width, height: m.height, rgb: m.linear.clone() }, ev, m.light);
+        let e: Vec<f32> = d.rgb.iter().zip(&m.jpeg).filter(|(_, j)| !j.is_nan()).map(|(a, b)| (a - b).abs()).collect();
+        255.0 * e.iter().sum::<f32>() / e.len() as f32
+    }
+
+    #[test]
+    fn a_camera_is_learned_and_its_exposure_told_apart_from_each_photos() {
+        // One photo was exposed a stop brighter and pulled down in the camera.
+        let set: Vec<Matched> = (1..7).map(|s| matched(s, if s == 3 { -1.0 } else { 0.0 })).collect();
+        let (look, report) = fit(&set, &CameraLook::plain(), &FitOptions::default());
+        assert!((report[2].ev + 1.0).abs() < 0.05, "{report:?}");
+        assert!(report.iter().enumerate().all(|(i, r)| i == 2 || r.ev.abs() < 0.05), "{report:?}");
+        let own = photo_look(&look, &set[2]).unwrap();
+        assert!((own.baseline_ev - look.baseline_ev + 1.0).abs() < 0.1, "a photo's look holds its exposure");
+        assert!(off(&own, &set[2], 0.0) <= off(&look, &set[2], -1.0) + 0.05);
+        let new = matched(99, 0.0);
+        let (was, now) = (off(&CameraLook::plain(), &new, exposure(&CameraLook::plain(), &new).unwrap()), off(&look, &new, 0.0));
+        // Not zero: the made-up camera cuts colours outside sRGB off hard, a smooth look cannot.
+        assert!(now < 2.0 && now < 0.3 * was, "a photo it never saw: {was} -> {now} levels");
+    }
+
+    #[test]
+    fn the_table_is_the_curve() {
+        let c: Vec<f64> = CameraLook::plain().curve.iter().map(|v| *v as f64).collect();
+        let t = Tone::of(&c);
+        for i in 0..20_000 {
+            let x = (i as f64 * 0.001 - 15.0).exp2();
+            assert!((t.at(x).0 - curve_at(&c, x)).abs() < 1e-5, "{x}: {} {}", t.at(x).0, curve_at(&c, x));
+            assert_eq!(t.at(-x).0, -t.at(x).0);
+        }
+        assert_eq!(t.at(0.0).0, 0.0);
+    }
+
+    #[test]
+    fn greys_stay_grey_and_more_light_is_never_darker() {
+        let set: Vec<Matched> = (1..4).map(|s| matched(s, 0.0)).collect();
+        for look in [CameraLook::general(), fit(&set, &CameraLook::plain(), &FitOptions::default()).0] {
+            let p = Painter::new(&look, 0.0, f32::NAN);
+            let mut last = 0.0;
+            for i in 0..4000 {
+                let v = (i as f32 * 0.005 - 14.0).exp2();
+                let o = p.pixel([v; 3]);
+                assert!((o[0] - o[1]).abs() < 1e-5 && (o[2] - o[1]).abs() < 1e-5, "{v}: {o:?}");
+                assert!(o[1] >= last, "{v}");
+                assert!(o[1] - last < 1.0 / 255.0, "no step a screen can show: {v}");
+                last = o[1];
+            }
+            assert_eq!(p.pixel([0.0; 3]), [0.0; 3]);
+            assert!(last > 0.999, "white is white: {last}");
+            // Round the colour circle at several strengths of light: inputs a hair apart (about a
+            // 16-bit step) never land half a level apart, so nothing can band. A channel crossing
+            // zero beside two bright ones is steep in code values, as in any display encoding,
+            // but not in light.
+            for (light, sat) in [(0.02, 0.5), (0.2, 0.3), (0.2, 1.1), (1.0, 0.9), (4.0, 0.9)] {
+                let at = |i: f32| {
+                    let h = i * std::f32::consts::TAU / 3000.0;
+                    p.pixel([0.0, 2.094, 4.189].map(|o: f32| light * (1.0 + sat * (h + o).cos()) / 2.0))
+                };
+                for i in 0..3000 {
+                    let (a, b) = (at(i as f32), at(i as f32 + 0.05));
+                    let same = |c: usize| (a[c] - b[c]).abs() < 0.5 / 255.0 || (decode(a[c]) - decode(b[c])).abs() < 5e-4;
+                    assert!((0..3).all(same), "{light} {sat} at {i}: {a:?} {b:?}");
+                }
+            }
+            for c in [[1.0f32, 0.2, 0.1], [0.1, 0.8, 0.2], [0.05, 0.1, 1.0], [1.0, 0.6, 0.5], [1.0, 0.9, -0.1]] {
+                let mut last = 0.0;
+                for i in 0..160 {
+                    let k = (i as f32 * 0.1 - 12.0).exp2();
+                    let o = p.pixel(c.map(|v| v * k));
+                    let l = 0.2126 * o[0] + 0.7152 * o[1] + 0.0722 * o[2];
+                    assert!(l >= last - 2e-3, "{c:?} at {k}: {l} after {last}");
+                    last = l;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn odd_photos_do_not_spoil_the_look() {
+        let mut set: Vec<Matched> = (1..8).map(|s| matched(s, 0.0)).collect();
+        let clean = fit(&set, &CameraLook::plain(), &FitOptions::default()).0;
+        // One in black and white, one of another scene altogether, one with a red cast.
+        let (l, mut d) = scene(8, 0.0);
+        d.rgb.chunks_exact_mut(3).for_each(|p| p.fill(0.2126 * p[0] + 0.7152 * p[1] + 0.0722 * p[2]));
+        set.push(match_photo(&l, &d).unwrap());
+        set.push(match_photo(&scene(9, 0.0).0, &scene(10, 0.0).1).unwrap());
+        let (l, mut d) = scene(11, 0.0);
+        d.rgb.chunks_exact_mut(3).for_each(|p| p[1] *= 0.7);
+        set.push(match_photo(&l, &d).unwrap());
+        let (look, report) = fit(&set, &CameraLook::plain(), &FitOptions::default());
+        assert!(report[7].monochrome && report[8].misaligned && report[9].weight < 0.1, "{report:?}");
+        let new = matched(99, 0.0);
+        let (a, b) = (off(&clean, &new, 0.0), off(&look, &new, 0.0));
+        assert!(b < a + 0.4, "{a} -> {b}");
+    }
+
+    #[test]
+    fn a_trimmed_and_straightened_jpeg_is_found() {
+        let (l, d) = scene(5, 0.0);
+        // Show the inner 90 % with some barrel taken out.
+        let p = Warp { zoom: 1.0 / 0.9, dx: 0.01, dy: -0.01, barrel: 0.05 };
+        let mut out = Display { width: 240, height: 160, rgb: vec![0.0; 240 * 160 * 3] };
+        for y in 0..160 {
+            for x in 0..240 {
+                // Invert the warp by a few fixed-point steps.
+                let (mut sx, mut sy) = (x as f64, y as f64);
+                for _ in 0..30 {
+                    let (jx, jy) = p.jpeg_pixel(sx, sy, (240, 160), (240, 160));
+                    sx += 0.8 * (x as f64 - jx);
+                    sy += 0.8 * (y as f64 - jy);
+                }
+                for c in 0..3 {
+                    out.rgb[(y * 240 + x) * 3 + c] = sample(&d.rgb, 240, 160, 3, c, sx, sy).unwrap_or(0.0);
+                }
+            }
+        }
+        let m = match_photo(&l, &out).unwrap();
+        assert!(m.agreement > 0.9, "{}", m.agreement);
+        for (x, y) in [(120.0, 80.0), (40.0, 40.0), (200.0, 130.0)] {
+            let (a, b) = (p.jpeg_pixel(x, y, (240, 160), (240, 160)), m.warp.jpeg_pixel(x, y, (240, 160), (240, 160)));
+            assert!((a.0 - b.0).hypot(a.1 - b.1) < 0.6, "{a:?} {b:?} {:?}", m.warp);
+        }
+    }
+
+    #[test]
+    fn the_answer_does_not_depend_on_threads_and_odd_input_is_refused() {
+        let set: Vec<Matched> = (1..4).map(|s| matched(s, 0.0)).collect();
+        let run = |n| rayon::ThreadPoolBuilder::new().num_threads(n).build().unwrap().install(|| fit(&set, &CameraLook::general(), &FitOptions::default()));
+        assert_eq!(run(1), run(3));
+        let look = run(1).0;
+        let back = CameraLook::from_text(&look.to_text()).unwrap();
+        assert!(back.shift.iter().flatten().zip(look.shift.iter().flatten()).all(|(a, b)| (a - b).abs() < 1e-5));
+        assert_eq!((back.photos, CameraLook::from_text("1 2")), (look.photos, None));
+        let (look, report) = fit(&[], &CameraLook::general(), &FitOptions::default());
+        assert!(report.is_empty() && look.photos == 0);
+        let (l, mut d) = scene(1, 0.0);
+        d.rgb.truncate(10);
+        assert!(match_photo(&l, &d).is_err());
+        let black = Linear { width: 64, height: 64, rgb: vec![0.0; 64 * 64 * 3] };
+        let flat = Display { width: 64, height: 64, rgb: vec![f32::NAN; 64 * 64 * 3] };
+        let m = match_photo(&black, &flat).unwrap();
+        assert_eq!(exposure(&look, &m), None);
+        assert_eq!(photo_look(&look, &m), None);
+        let (_, r) = fit(&[m], &look, &FitOptions::default());
+        assert!(r[0].misaligned);
+        let p = Painter::new(&look, 3.0, f32::NAN);
+        for x in [[f32::NAN, 1.0, 1.0], [f32::INFINITY; 3], [-5.0, 1e9, 0.0]] {
+            assert!(p.pixel(x).iter().all(|v| (0.0..=1.0).contains(v)));
         }
     }
 }

@@ -8,13 +8,16 @@
 //! - `base`   what was rendered elsewhere: `ext=c2` or `ext=srgb`
 //! - `scenes` per body: teach on all scenes but `1/folds`, score the ones left out
 //! - `shoots` per body: teach on all shoots but one, score the one left out
+//!   With `own=1` each picture then refines that look by one of its halves, scored on the other.
+//! - `report` teach on everything but the pictures in `report_ids.txt`, score those
 //! - `unseen` the general look only, taught by the other bodies in `folds` groups
 //! - `alone`  the photo's own JPEG: taught by its left half, scored on its right, and back
 //! - `general OUT` write the general look taught by every photo in an ordinary style
 //!
 //! In every mode the photo's exposure is matched to its own JPEG, as the app does.
 //! `out=DIR` writes the pictures, `prior=plain|FILE` replaces the general look, `body=A,B`
-//! limits the bodies, `source=PREFIX` the pictures, `v=1` lists every picture.
+//! limits the bodies, `source=PREFIX` the pictures, `push=EV` renders with that much extra
+//! exposure (to look at), `v=1` lists every picture.
 
 use chairphoto_rawdev::colour::{apply, exposure, fit, CameraLook, Display, FitOptions, Matched, Warp};
 use chairphoto_rawdev::dump::{read_linear, write_linear};
@@ -90,9 +93,11 @@ fn de2000(a: [f64; 3], b: [f64; 3]) -> f64 {
     ((dl / sl).powi(2) + (dc / sc).powi(2) + (dhh / sh).powi(2) + rt * (dc / sc) * (dhh / sh)).max(0.0).sqrt()
 }
 
-/// Mean level error, mean, median and p90 dE2000.
-fn score(got: &[f32], want: &[f32], w: usize, h: usize) -> [f64; 4] {
+/// Mean level error, mean, median and p90 dE2000, and the mean level error where the JPEG is
+/// flat: away from edges, where sharpening, noise reduction and lens correction play no part.
+fn score(got: &[f32], want: &[f32], w: usize, h: usize) -> [f64; 5] {
     let (mut lv, mut n) = (0.0, 0.0);
+    let (mut fl, mut nf) = (0.0, 0.0);
     let mut de = Vec::new();
     for y in h / 10..h - h / 10 {
         for x in w / 10..w - w / 10 {
@@ -102,13 +107,19 @@ fn score(got: &[f32], want: &[f32], w: usize, h: usize) -> [f64; 4] {
             }
             let q = |v: &[f32]| [0, 1, 2].map(|c| (v[i + c] as f64 * 255.0).round().clamp(0.0, 255.0) / 255.0);
             let (a, b) = (q(got), q(want));
-            lv += (0..3).map(|c| (a[c] - b[c]).abs()).sum::<f64>() * 255.0;
+            let e = (0..3).map(|c| (a[c] - b[c]).abs()).sum::<f64>() * 255.0;
+            lv += e;
             n += 3.0;
+            let g = |j: usize| want[j] + want[j + 1] + want[j + 2];
+            if [i - 3, i + 3, i - w * 3, i + w * 3].iter().all(|j| (g(*j) - g(i)).abs() < 3.0 * 0.012) {
+                fl += e;
+                nf += 3.0;
+            }
             de.push(de2000(lab(a), lab(b)));
         }
     }
     de.sort_by(f64::total_cmp);
-    [lv / n, de.iter().sum::<f64>() / de.len() as f64, de[de.len() / 2], de[de.len() * 9 / 10]]
+    [lv / n, de.iter().sum::<f64>() / de.len() as f64, de[de.len() / 2], de[de.len() * 9 / 10], fl / f64::max(nf, 1.0)]
 }
 
 fn save(dir: &str, id: &str, ext: &str, w: usize, h: usize, rgb: Vec<f32>) {
@@ -117,26 +128,9 @@ fn save(dir: &str, id: &str, ext: &str, w: usize, h: usize, rgb: Vec<f32>) {
     write_linear(&mut std::io::BufWriter::new(f), &Linear { width: w, height: h, rgb }).unwrap();
 }
 
-fn render(look: &CameraLook, m: &Matched) -> (Display, f32) {
+fn render(look: &CameraLook, m: &Matched, push: f32) -> (Display, f32) {
     let ev = exposure(look, m).unwrap_or(0.0);
-    (apply(look, &Linear { width: m.width, height: m.height, rgb: m.linear.clone() }, ev, m.light), ev)
-}
-
-fn write_look(path: &str, l: &CameraLook) {
-    let v = |x: &[f32]| x.iter().map(|v| format!("{v:.5}")).collect::<Vec<_>>().join(" ");
-    let s = format!("{}\n{}\n{}\n{}\n", l.baseline_ev, v(l.matrix.as_flattened()), v(&l.curve), v(l.shift.as_flattened()));
-    std::fs::write(path, s).unwrap();
-}
-
-fn read_look(path: &str) -> CameraLook {
-    let t = std::fs::read_to_string(path).unwrap();
-    let mut l = t.lines().map(|l| l.split(' ').map(|v| v.parse::<f32>().unwrap()).collect::<Vec<_>>());
-    let ev = l.next().unwrap()[0];
-    let m = l.next().unwrap();
-    let curve = l.next().unwrap();
-    let shift = l.next().unwrap().chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect();
-    let general = CameraLook::plain();
-    CameraLook { baseline_ev: ev, matrix: [[m[0], m[1], m[2]], [m[3], m[4], m[5]], [m[6], m[7], m[8]]], curve, shift, ..general }
+    (apply(look, &Linear { width: m.width, height: m.height, rgb: m.linear.clone() }, ev + push, m.light), ev)
 }
 
 fn main() {
@@ -167,6 +161,7 @@ fn main() {
         pics.push(Pic { id: f[0].into(), body: f[2].into(), shoot: f[3].into(), common: f[7] == "1", m });
     }
     let wanted = |p: &Pic| only.as_ref().is_none_or(|o| o.contains(&p.body.as_str()));
+    let push = num("push", 0.0) as f32;
     // Everything a mode renders lands here: (picture, rendering, note).
     let mut done: Vec<(usize, Vec<f32>, String)> = Vec::new();
     let teach = |set: Vec<&Pic>, prior: &CameraLook| -> CameraLook {
@@ -177,9 +172,19 @@ fn main() {
         }
         fit(&m, prior, &o).0
     };
+    // Each half of a picture through a look taught by its other half, exposure included:
+    // nothing of a scored pixel's half is used.
+    let halves = |m: &Matched, prior: &CameraLook| -> Vec<f32> {
+        let (w, h) = (m.width, m.height);
+        let looks = [part(m, 0, w / 2), part(m, w / 2, w)].map(|m| fit(&[m], prior, &o).0);
+        let l = Linear { width: w, height: h, rgb: m.linear.clone() };
+        let (a, b) = (apply(&looks[1], &l, 0.0, m.light), apply(&looks[0], &l, 0.0, m.light));
+        (0..w * h * 3).map(|i| if (i / 3) % w < w / 2 { a.rgb[i] } else { b.rgb[i] }).collect()
+    };
+    let own = key.contains_key("own");
     let prior = match key.get("prior") {
         Some(&"plain") => CameraLook::plain(),
-        Some(p) => read_look(p),
+        Some(p) => CameraLook::from_text(&std::fs::read_to_string(p).unwrap()).expect("a look"),
         None => CameraLook::general(),
     };
     match mode.as_str() {
@@ -188,6 +193,23 @@ fn main() {
             for (i, p) in pics.iter().enumerate().filter(|(_, p)| wanted(p)) {
                 if let Some(l) = load(&format!("{dir}/m/{}.{ext}", p.id)) {
                     done.push((i, l.rgb, String::new()));
+                }
+            }
+        }
+        "report" => {
+            let ids = std::fs::read_to_string(format!("{dir}/report_ids.txt")).unwrap();
+            let kept: Vec<&str> = ids.lines().collect();
+            let mut looks: HashMap<&str, CameraLook> = HashMap::new();
+            for (i, p) in pics.iter().enumerate().filter(|(_, p)| wanted(p) && kept.contains(&p.id.as_str())) {
+                let look = looks.entry(&p.body).or_insert_with(|| {
+                    let set: Vec<&Pic> = pics.iter().filter(|q| q.body == p.body && !kept.contains(&q.id.as_str())).collect();
+                    if set.is_empty() { prior.clone() } else { teach(set, &prior) }
+                });
+                if own {
+                    done.push((i, halves(&p.m, look), String::new()));
+                } else {
+                    let (r, ev) = render(look, &p.m, push);
+                    done.push((i, r.rgb, format!("ev {ev:+.2} taught by {}", look.photos)));
                 }
             }
         }
@@ -211,7 +233,11 @@ fn main() {
                     let set: Vec<&Pic> = g.iter().filter(|i| !out.contains(i)).take(take).map(|i| &pics[*i]).collect();
                     let look = teach(set, &prior);
                     for i in out {
-                        let (r, ev) = render(&look, &pics[i].m);
+                        if own {
+                            done.push((i, halves(&pics[i].m, &look), String::new()));
+                            continue;
+                        }
+                        let (r, ev) = render(&look, &pics[i].m, push);
                         done.push((i, r.rgb, format!("ev {ev:+.2} taught by {}", look.photos)));
                     }
                 }
@@ -226,47 +252,46 @@ fn main() {
                 let out: Vec<&String> = bodies.iter().skip(k).step_by(n).collect();
                 let look = teach(pics.iter().filter(|p| p.common && !out.contains(&&p.body)).collect(), &CameraLook::plain());
                 for (i, p) in pics.iter().enumerate().filter(|(_, p)| out.contains(&&p.body)) {
-                    let (r, ev) = render(&look, &p.m);
+                    let (r, ev) = render(&look, &p.m, push);
                     done.push((i, r.rgb, format!("ev {ev:+.2}")));
                 }
             }
         }
         "alone" => {
             for (i, p) in pics.iter().enumerate().filter(|(_, p)| wanted(p)) {
-                let (w, h) = (p.m.width, p.m.height);
-                let halves = [part(&p.m, 0, w / 2), part(&p.m, w / 2, w)];
-                let looks: Vec<CameraLook> = halves.iter().map(|m| fit(std::slice::from_ref(m), &prior, &o).0).collect();
-                let l = Linear { width: w, height: h, rgb: p.m.linear.clone() };
-                // Exposure from the taught half too: nothing of the scored half is used.
-                let (a, b) = (apply(&looks[1], &l, 0.0, p.m.light), apply(&looks[0], &l, 0.0, p.m.light));
-                let rgb = (0..w * h * 3).map(|i| if (i / 3) % w < w / 2 { a.rgb[i] } else { b.rgb[i] }).collect();
-                done.push((i, rgb, String::new()));
+                done.push((i, halves(&p.m, &prior), String::new()));
             }
         }
         "general" => {
             let look = teach(pics.iter().filter(|p| p.common).collect(), &CameraLook::plain());
             println!("{} photos", look.photos);
-            write_look(&a[3], &look);
+            std::fs::write(&a[3], look.to_text()).unwrap();
             return;
         }
         _ => panic!("unknown mode"),
     }
-    let mut per: BTreeMap<&str, Vec<[f64; 4]>> = BTreeMap::new();
+    let mut per: BTreeMap<&str, Vec<[f64; 5]>> = BTreeMap::new();
     for (i, rgb, note) in &done {
         let p = &pics[*i];
+        // A black-and-white JPEG says nothing about colour; `mono=1` scores it all the same.
+        let coloured = p.m.jpeg.chunks_exact(3).filter(|c| !c[0].is_nan() && (c[0] - c[1]).abs().max((c[2] - c[1]).abs()) > 0.03).count();
+        if coloured * 200 < p.m.jpeg.len() / 3 && !key.contains_key("mono") {
+            println!("  left out, black-and-white JPEG: {}", p.id);
+            continue;
+        }
         let s = score(rgb, &p.m.jpeg, p.m.width, p.m.height);
         if key.contains_key("v") {
-            println!("  {:<44} {:<14} {:<10} level {:5.2}  dE mean {:5.2} median {:5.2} p90 {:5.2}  {note}", p.id, p.body, p.shoot, s[0], s[1], s[2], s[3]);
+            println!("  {:<44} {:<14} {:<10} level {:5.2}  dE mean {:5.2} median {:5.2} p90 {:5.2}  flat {:5.2}  {note}", p.id, p.body, p.shoot, s[0], s[1], s[2], s[3], s[4]);
         }
         per.entry(&p.body).or_default().push(s);
         if let Some(d) = key.get("out") {
             save(d, &p.id, "got", p.m.width, p.m.height, rgb.clone());
         }
     }
-    let mean = |v: &[[f64; 4]]| [0, 1, 2, 3].map(|k| v.iter().map(|s| s[k]).sum::<f64>() / v.len() as f64);
-    let show = |name: &str, v: &[[f64; 4]]| {
+    let mean = |v: &[[f64; 5]]| [0, 1, 2, 3, 4].map(|k| v.iter().map(|s| s[k]).sum::<f64>() / v.len() as f64);
+    let show = |name: &str, v: &[[f64; 5]]| {
         let m = mean(v);
-        println!("{name:<16} n {:3}  level {:5.2}  dE mean {:5.2} median {:5.2} p90 {:5.2}", v.len(), m[0], m[1], m[2], m[3]);
+        println!("{name:<16} n {:3}  level {:5.2}  dE mean {:5.2} median {:5.2} p90 {:5.2}  flat level {:5.2}", v.len(), m[0], m[1], m[2], m[3], m[4]);
     };
     if !key.contains_key("quiet") {
         per.iter().for_each(|(b, v)| show(b, v));

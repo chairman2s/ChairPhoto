@@ -93,6 +93,19 @@ pub fn write_linear(w: &mut impl Write, l: &Linear) -> Result<()> {
     put(w, &l.rgb)
 }
 
+pub fn read_linear(r: &mut impl Read) -> Result<Linear> {
+    let mut magic = [0u8; 4];
+    r.read_exact(&mut magic)?;
+    if &magic != b"CPL1" {
+        return Err(bad("not a linear dump"));
+    }
+    let (width, height) = (u32_of(r)? as usize, u32_of(r)? as usize);
+    if width.checked_mul(height).is_none_or(|n| n > 1 << 30) {
+        return Err(bad("implausible size"));
+    }
+    Ok(Linear { width, height, rgb: f32s(r, width * height * 3)? })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -6,6 +6,7 @@
 //! in [`types`].
 
 pub mod burst;
+pub mod colour;
 pub mod demosaic;
 pub mod denoise;
 pub mod dump;

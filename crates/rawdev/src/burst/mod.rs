@@ -60,7 +60,8 @@ pub struct Merged {
 /// them onto a point.
 pub struct MergedRgb {
     pub planes: Planes,
-    /// Variance of the noise left in each value of `planes`.
+    /// Variance of the noise left in each value of `planes`, had the guess been a demosaic of the
+    /// merged mosaic itself; a denoised one has less.
     pub variance: [Vec<f32>; 3],
 }
 
@@ -91,7 +92,7 @@ impl<'a> Burst<'a> {
         if (guess.width, guess.height) != (w, h) || guess.rgb.iter().any(|p| p.len() != w * h) {
             return Err("the picture and the burst differ in size".into());
         }
-        Ok(colour::refine(guess, self.rf, &self.noise, &self.lined, t))
+        Ok(colour::refine(guess, &self.merged, self.rf, &self.noise, &self.lined, t))
     }
 }
 

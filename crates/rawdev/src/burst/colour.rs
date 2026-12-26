@@ -10,7 +10,7 @@
 use super::align::{self, Along, Flow};
 use super::eight::{self, Eight, Plain};
 use super::kernel::{Kernel, Rows, REACH};
-use super::{spread, Lined, MergedRgb, Tuning};
+use super::{spread, Lined, Merged, MergedRgb, Tuning};
 use crate::demosaic::Planes;
 use crate::noise::NoiseModel;
 use crate::Mosaic;
@@ -19,12 +19,12 @@ use rayon::prelude::*;
 /// Rows worked on together.
 const BAND: usize = 48;
 
-pub fn refine(guess: &Planes, rf: &Mosaic, noise: &NoiseModel, lined: &[Lined], t: &Tuning) -> MergedRgb {
+pub fn refine(guess: &Planes, merged: &Merged, rf: &Mosaic, noise: &NoiseModel, lined: &[Lined], t: &Tuning) -> MergedRgb {
     let (w, h) = (rf.width, rf.height);
     let still = Flow::new(w / 2, h / 2, [0.0; 2]);
     let one = Lined { m: rf, gain: 1.0, flow: still, same: vec![1.0; (w / 2) * (h / 2)], noise: *noise };
     let frames = std::iter::once(&one).chain(lined).map(|l| (l, l.flow.turned())).collect();
-    let step = Step { guess, rf, noise, frames, kernel: Kernel::new(&rf.cfa, t.back), hold: t.hold, core: t.core, near: t.near as usize };
+    let step = Step { guess, merged, rf, noise, frames, kernel: Kernel::new(&rf.cfa, t.back), hold: t.hold, core: t.core, near: t.near as usize };
     let mut out = MergedRgb {
         planes: Planes { width: w, height: h, rgb: [0; 3].map(|_| vec![0f32; w * h]) },
         variance: [0; 3].map(|_| vec![0f32; w * h]),
@@ -38,6 +38,7 @@ pub fn refine(guess: &Planes, rf: &Mosaic, noise: &NoiseModel, lined: &[Lined], 
 
 struct Step<'a> {
     guess: &'a Planes,
+    merged: &'a Merged,
     rf: &'a Mosaic,
     noise: &'a NoiseModel,
     /// The reference first; each with its flow turned round.
@@ -122,12 +123,18 @@ impl Step<'_> {
         for (c, (rgb, variance)) in rgb.into_iter().zip(variance).enumerate() {
             let wb = self.rf.wb[c];
             let from = (first - top) * w;
-            for (((o, var), s), over) in rgb.iter_mut().zip(variance).zip(&sum[from..]).zip(&mean[from..]) {
+            for (i, (((o, var), s), over)) in rgb.iter_mut().zip(variance).zip(&sum[from..]).zip(&mean[from..]).enumerate() {
                 let [all, correction, noise] = s[c];
                 // The share of the correction that is picture and not noise.
                 let share = (1.0 - self.core / over.max(1e-6)).max(0.0);
                 *o = wb * (all + (share - 1.0) * correction);
-                *var = wb * wb * noise;
+                // Without a correction, the noise of the guess: what the merge left, in a colour
+                // made from its neighbours about half of it.
+                let (x, y) = (i % w, first + i / w);
+                let (own, p) = (self.rf.cfa.at(x, y), y * w + x);
+                let left = self.merged.variance[p] / self.noise.variance(own, self.merged.mosaic.data[p]);
+                let before = self.noise.variance(c, *o / wb) * left * if own == c { 1.0 } else { 0.5 };
+                *var = wb * wb * (before + share * (noise - before));
             }
         }
     }

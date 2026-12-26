@@ -143,15 +143,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let (n, f) = e.split_once('=').unwrap();
         cands.push((n.into(), cut(dump::read_mosaic(&mut BufReader::new(File::open(f)?))?, &crop)));
     }
+    let edge = if w.min(h) < 400 { 12 } else { 32 };
     // Per photosite: noise-normalised squared error, NaN where not scored.
     let err = |rgb: Vec<[f32; 3]>| -> (Vec<f32>, Vec<f32>) {
         let mut out = vec![(f32::NAN, 0f32); w * h];
         out.par_chunks_mut(w).enumerate().for_each(|(yy, row)| {
-            if yy < 32 || yy + 32 >= h { return; }
-            for x in 32..w - 32 {
+            if yy < edge || yy + edge >= h { return; }
+            for x in edge..w - edge {
                 let [u, v] = mv(x, yy);
                 let (px, py) = (x as f32 + u, yy as f32 + v);
-                if !(px >= 34.0 && py >= 34.0 && px < (w - 35) as f32 && py < (h - 35) as f32) { continue; }
+                let near = |v: f32, n: usize| !(v >= (edge + 2) as f32 && v < (n - edge - 3) as f32);
+                if near(px, w) || near(py, h) { continue; }
                 let (i, j) = (px as usize, py as usize);
                 let (kx, ky) = (cubic(px - i as f32), cubic(py - j as f32));
                 let c = y.cfa.at(x, yy);

@@ -266,27 +266,6 @@ fn shaken(length: f32) -> impl Fn(f32, f32, usize) -> f32 {
 }
 
 #[test]
-fn a_frame_that_shook_does_not_take_the_detail() {
-    let from = |light: &dyn Fn(f32, f32, usize) -> f32| -> Vec<Mosaic> {
-        (0..5).map(|i| if i == 0 { frame(BAYER, 0, SHIFTS[0], cloth) } else { frame(BAYER, i as u64, SHIFTS[i], light) }).collect()
-    };
-    let (sharp, soft) = (from(&cloth), from(&shaken(3.0)));
-    // Error of the developed picture: a denoiser takes the noise away and not the blur.
-    let left = |frames: &[Mosaic], t: &Tuning| {
-        let b = merge_with(frames, Some(0), t, &mut Lab::default()).unwrap();
-        let noise = crate::denoise::Noise { model: b.noise, map: Some(&b.merged.grain) };
-        let p = crate::finish(&mut b.merged.mosaic.clone(), Some(noise), &Options::default(), &|| false).unwrap();
-        let inside = (16..H - 16).flat_map(|y| (16..W - 16).map(move |x| (x, y)));
-        let e: f32 = inside.map(|(x, y)| (0..3).map(|c| (p.rgb[c][y * W + x] / b.rf.wb[c] - cloth(x as f32, y as f32, c)).powi(2)).sum::<f32>()).sum();
-        e / ((W - 32) * (H - 32)) as f32
-    };
-    let t = Tuning::default();
-    let [a, b, c, alone] = [left(&sharp, &t), left(&soft, &t), left(&soft, &Tuning { blur: 0.0, ..t.clone() }), left(&sharp[..1], &t)];
-    assert!(a < 0.9 * alone, "sharp frames {a}, one {alone}");
-    assert!(b < 0.6 * c && b < 1.02 * alone, "soft frames {b}, taken as sharp {c}, one {alone}");
-}
-
-#[test]
 fn noise_does_not_pass_for_sharpness() {
     let noisy = |seed: u64| {
         let mut m = frame(BAYER, seed, SHIFTS[seed as usize], scene);

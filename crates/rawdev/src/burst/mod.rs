@@ -378,8 +378,6 @@ pub struct Tuning {
     /// Differences over a wide area are left out when this many times their variance from noise,
     /// or as far as the frame shows such drift in general; never when this is negative.
     pub drift: f32,
-    /// How much less a frame counts that is less sharp than the reference, where there is detail.
-    pub blur: f32,
     /// How far [`Merged::grain`] goes from a photosite's own noise (0) to that of wide areas (1).
     pub coarse: f32,
     /// How many times its noise a photosite of the reference must be off, alone against the other
@@ -415,7 +413,6 @@ impl Tuning {
             "harm" => self.harm = v,
             "least" => self.least = v,
             "drift" => self.drift = v,
-            "blur" => self.blur = v,
             "robust" => self.robust = v > 0.0,
             "coarse" => self.coarse = v,
             "lone" => self.lone = v,
@@ -429,7 +426,7 @@ impl Tuning {
 
 impl Default for Tuning {
     fn default() -> Self {
-        Tuning { site: 0.8, back: 0.7, hold: 0.3, from: 0.4, to: 0.8, sure: 3.0, shake: 0.5, anchor: 0.6, near: 4.0, slack: 0.2, t0: 4.0, t1: 8.0, window: 1.5, doubt: 2.0, wide: 4.0, faint: 1.35, harm: 3.0, least: 0.2, drift: 10.0, blur: 100.0, robust: true, coarse: 0.125, lone: 5.0, across: 4.0, around: 0.4, fine: 2.0 }
+        Tuning { site: 0.8, back: 0.7, hold: 0.3, from: 0.4, to: 0.8, sure: 3.0, shake: 0.5, anchor: 0.6, near: 4.0, slack: 0.2, t0: 4.0, t1: 8.0, window: 1.5, doubt: 2.0, wide: 4.0, faint: 1.35, harm: 3.0, least: 0.2, drift: 10.0, robust: true, coarse: 0.125, lone: 5.0, across: 4.0, around: 0.4, fine: 2.0 }
     }
 }
 
@@ -496,8 +493,6 @@ fn merge_unless<'a>(
     let mut lined = Vec::new();
     let mut others = Others::new(rs.d.len());
     let mut judged = Vec::new();
-    let rd = detail(&guide(&rs, &noise, share));
-    let mut busy = vec![0f32; rs.d.len()];
     let mut mean = Mean { sum: vec![[0.0; 3]; rs.d.len()], n: vec![0.0; rs.d.len()] };
     let mut used = vec![Used::Reference; frames.len()];
     lab.flows.resize_with(frames.len(), || None);
@@ -546,9 +541,6 @@ fn merge_unless<'a>(
         if let Some(rest) = &seen.rest {
             others.add(&blur(&apart, rs.w, rs.h, &gaussian(NEAR)), rest, own.variance(1, 0.05) / noise.variance(1, 0.05).max(1e-14));
         }
-        if t.robust {
-            shared_detail(&rs, &rd, &apart, &noise, share_of_noise, &mut busy);
-        }
         lab.gains.push(gain);
         used[i] = Used::Merged(share);
         lined.push(Lined { m: f, gain, flow, same, noise: own, sharp: sharp[0] });
@@ -566,17 +558,10 @@ fn merge_unless<'a>(
         });
     }
     drop(others);
-    // A frame that shook more has the light and not the detail. Its share of the noise is taken
-    // out again by a denoiser, the detail it blurs is gone: it helps only where there is none.
-    let busy = blur(&busy.par_iter().map(|v| [*v / lined.len().max(1) as f32]).collect::<Vec<_>>(), rs.w, rs.h, &gaussian(2.0));
-    for (l, (i, _)) in lined.iter_mut().zip(&judged) {
-        let lost = t.blur * (1.0 - l.sharp).max(0.0).powi(2);
-        if lost > 0.0 {
-            l.same.par_iter_mut().zip(&busy).for_each(|(s, d)| *s /= 1.0 + lost * d[0].max(0.0));
-        }
+    for (l, (i, _)) in lined.iter().zip(&judged) {
         used[*i] = Used::Merged(l.same.iter().sum::<f32>() / l.same.len() as f32);
     }
-    drop((busy, judged));
+    drop(judged);
     go_on()?;
     let shapes = shapes(rf, &mean, &noise, t);
     let (clean, lone) = lone::settle(rf, &noise, &mut lined, &Kernel::new(&rf.cfa, t.site), t.lone);
@@ -741,15 +726,6 @@ fn kept(rg: &Plane, mg: &Plane, flow: &Flow, size: usize, quieter: f64, keep: &(
     let chance = 2.0 * (8.0 * a[0] / det).sqrt();
     let q = q.signum() * (q.abs() - chance).max(0.0);
     ((-q + (q * q + 4.0).sqrt()) / 2.0) as f32
-}
-
-/// Add to `sum` the fine detail that the reference (`rd`) and a frame `apart` from it both show,
-/// squared, in units of the reference's noise. Noise is in one of them only and averages out.
-fn shared_detail(r: &Small, rd: &[f32], apart: &[[f32; 3]], noise: &NoiseModel, share: [f32; 3], sum: &mut [f32]) {
-    let d = r.d.par_iter().zip(apart).map(|(r, a)| std::array::from_fn(|c| r[c] + a[c])).collect();
-    let md = detail(&guide(&Small { w: r.w, h: r.h, d }, noise, share));
-    // 1.25: what the detail filter makes of unit noise.
-    sum.par_iter_mut().zip(rd.par_iter().zip(&md)).for_each(|(s, (r, m))| *s += r * m / 1.25);
 }
 
 /// Per half-size pixel, how sure it is that the frame shows the same thing as the reference:

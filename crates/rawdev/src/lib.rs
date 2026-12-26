@@ -11,9 +11,17 @@ pub mod demosaic;
 pub mod denoise;
 pub mod dump;
 pub mod noise;
+pub mod half;
+pub mod ingest;
 pub mod types;
 
 pub use types::{Cfa, Linear, Mosaic};
+
+/// Which pictures this engine draws. A saved version carries the revision it was made with
+/// and is never drawn by another, so **any change to the pixels of an unchanged frame needs a
+/// new number** once engine 3 has shipped (and, from then on, the old revision's code kept).
+/// The core's decode cache is keyed by it too.
+pub const REVISION: u32 = 1;
 
 /// What the caller may choose. `Default` is what a new photo gets.
 #[derive(Clone, Debug, PartialEq)]

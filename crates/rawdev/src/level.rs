@@ -256,6 +256,20 @@ mod tests {
     }
 
     #[test]
+    fn a_dark_noisy_flat_patch_comes_out_of_the_engine_without_a_mesh() {
+        for cfa in CFAS {
+            let side = if matches!(cfa, Cfa::Bayer(_)) { 2 } else { 6 };
+            let m = dark(cfa, (480, 384), 0.0);
+            let out = crate::develop(&m, &crate::Options { denoise: 1.0, ..Default::default() }).unwrap();
+            for c in 0..3 {
+                let plane: Vec<f32> = out.rgb.iter().skip(c).step_by(3).copied().collect();
+                let (median, worst) = mesh(&plane, m.width, side, 48);
+                assert!(median < 0.025 && worst < 0.08, "{cfa:?} colour {c}: {median}, worst {worst}");
+            }
+        }
+    }
+
+    #[test]
     fn every_stage_keeps_each_colours_mean_on_a_dark_noisy_frame() {
         let close = |a: [f64; 3], b: [f64; 3], what: &str| {
             (0..3).for_each(|c| assert!((b[c] / a[c] - 1.0).abs() < 0.01, "{what} colour {c}: {} to {}", a[c], b[c]))

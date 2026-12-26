@@ -9,14 +9,15 @@
 //! version, so learning again never changes a saved version. Nothing leaves the machine and
 //! no photo is written to.
 //!
-//! Only photos whose JPEG is the camera's ordinary rendering teach (`metadata::style`): one made
-//! with in-camera tone mapping, even an automatic one, or in a creative or black-and-white
-//! style does not. A body always used that way keeps the general look, which each photo's own
-//! JPEG still refines.
+//! Photos whose JPEG is the camera's ordinary rendering teach (`metadata::style`). One made with
+//! a tone mapping the camera set by itself (DRO Auto and its like) helps out only when a body
+//! has too few of those; one with a chosen tone mapping, or in a creative or black-and-white
+//! style, never does. A body always used that way keeps the general look, which each photo's
+//! own JPEG still refines.
 //!
 //! It runs only while new edits use engine 3, and only for bodies that are due: not learned
-//! yet, learned by another revision of the engine, or learned from few photos when the
-//! library has since doubled.
+//! yet, learned by another revision of the engine, or learned from few ordinary photos when
+//! the library has since doubled.
 //!
 //! **Ownership** (`JobRegistry::camera_looks`): as `app::sharpness`. A newer claim or a catalog
 //! switch trips it; it stops before the next photo and stores nothing for the body it was on.
@@ -27,11 +28,11 @@
 use super::{AppState, CameraLookProgress, CoreEvent, EventSink as _};
 use crate::catalog::Catalog;
 use crate::develop::look;
+use crate::metadata::style::{self, Teachers};
 use chairphoto_rawdev::colour::{self, CameraLook, FitOptions, Matched};
 use chairphoto_rawdev::{highlights, ingest, Linear};
 use image::{DynamicImage, Rgb32FImage};
 use rusqlite::{params, Connection};
-use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -85,9 +86,16 @@ fn ensure_schema(conn: &Connection) -> rusqlite::Result<()> {
              -- Photos that taught it, and RAWs of the body the catalog held then.
              photos  INTEGER NOT NULL,
              held    INTEGER NOT NULL,
+             -- Those of `photos` whose JPEG was an ordinary one. NULL = learned before others
+             -- could teach.
+             ordinary INTEGER,
              PRIMARY KEY (make, model)
          );",
-    )
+    )?;
+    if conn.prepare("SELECT ordinary FROM cameralook__looks").is_err() {
+        conn.execute_batch("ALTER TABLE cameralook__looks ADD COLUMN ordinary INTEGER")?;
+    }
+    Ok(())
 }
 
 /// The learned look of the camera that took `photo_id`, packed. `None` until there is one.
@@ -136,7 +144,8 @@ struct Body {
 fn due(conn: &Connection) -> rusqlite::Result<Vec<Body>> {
     let raws = crate::scanner::RAW_EXTENSIONS.iter().map(|e| format!("'{e}'")).collect::<Vec<_>>().join(",");
     let mut q = conn.prepare(&format!(
-        "SELECT COALESCE(p.camera_make, '') AS make, p.camera_model AS model, COUNT(*) AS held, l.rev, l.photos, l.held
+        "SELECT COALESCE(p.camera_make, '') AS make, p.camera_model AS model, COUNT(*) AS held, l.rev, COALESCE(l.ordinary, l.photos), l.held,
+                l.look IS NULL AND l.ordinary IS NULL
          FROM photos p LEFT JOIN cameralook__looks l ON l.make = COALESCE(p.camera_make, '') AND l.model = p.camera_model
          WHERE p.trashed_at IS NULL AND p.camera_model <> '' AND lower(p.extension) IN ({raws})
          GROUP BY 1, 2 HAVING COUNT(*) >= {FEWEST} ORDER BY 3 DESC, 1, 2"
@@ -147,7 +156,9 @@ fn due(conn: &Connection) -> rusqlite::Result<Vec<Body>> {
             Some(rev) => Some((rev, r.get::<_, i64>(4)? as usize, r.get::<_, i64>(5)? as usize)),
             None => None,
         };
-        let due = before.is_none_or(|(rev, photos, held)| rev != chairphoto_rawdev::REVISION || (photos < WANTED && body.held >= 2 * held.max(1)));
+        // Given up on when a tone mapping set by the camera still ruled a photo out.
+        let anew: bool = r.get(6)?;
+        let due = anew || before.is_none_or(|(rev, ordinary, held)| rev != chairphoto_rawdev::REVISION || (ordinary < WANTED && body.held >= 2 * held.max(1)));
         Ok(due.then_some(body))
     })?;
     rows.filter_map(Result::transpose).collect()
@@ -203,13 +214,13 @@ fn matched(path: &Path, abort: &AtomicBool) -> Result<Matched, String> {
 /// `Err` when it was stopped or the catalog could not be read. A body finished before a stop
 /// stays learned.
 pub fn learn_claimed(state: &AppState, claim: &LooksClaim) -> Result<Vec<Learned>, String> {
-    learn_with(state, claim, &crate::metadata::style::ordinary, &matched)
+    learn_with(state, claim, &style::teachers, &matched)
 }
 
 fn learn_with(
     state: &AppState,
     claim: &LooksClaim,
-    ordinary: &dyn Fn(&[PathBuf], &AtomicBool) -> Option<HashSet<PathBuf>>,
+    fit_to_teach: &dyn Fn(&[PathBuf], &AtomicBool) -> Option<Teachers>,
     teacher: &dyn Fn(&Path, &AtomicBool) -> Result<Matched, String>,
 ) -> Result<Vec<Learned>, String> {
     // The catalog's location, read with the generation checked in the same lock hold.
@@ -235,33 +246,51 @@ fn learn_with(
         let ids = candidates(conn, &body).map_err(text)?;
         let total = ids.len().min(WANTED);
         let (mut photos, mut failed, mut away) = (Vec::new(), 0, 0);
-        'body: for some in ids.chunks(WANTED) {
+        // Reads one more teacher; whether there is any use in another.
+        let mut read = |photos: &mut Vec<Matched>, path: &Path| -> Result<bool, String> {
+            wait_for_the_darkroom(state, &claim.abort);
+            if claim.aborted() {
+                return Err(LOOKS_CANCELLED.into());
+            }
+            match teacher(path, &claim.abort) {
+                Ok(m) => photos.push(m),
+                Err(_) => failed += 1,
+            }
+            state.send(CoreEvent::CameraLookProgress(CameraLookProgress { camera: camera.clone(), done: photos.len(), total, job: claim.job }));
+            Ok(photos.len() < total && !(photos.is_empty() && failed >= HOPELESS))
+        };
+        let look_of = |photos: &[Matched]| {
+            let look = (photos.len() >= FEWEST).then(|| colour::fit(photos, &CameraLook::general(), &FitOptions::default()).0);
+            look.filter(|l| l.photos as usize >= FEWEST)
+        };
+        let mut go_on = true;
+        let mut auto = Vec::new();
+        for some in ids.chunks(WANTED) {
             let paths: Vec<PathBuf> = some.iter().filter_map(|id| sec.resolve_photo_path(*id).ok().flatten()).collect();
             away += some.len() - paths.len();
-            let Some(good) = ordinary(&paths, &claim.abort) else {
+            let Some(good) = fit_to_teach(&paths, &claim.abort) else {
                 if claim.aborted() {
                     return Err(LOOKS_CANCELLED.into());
                 }
                 eprintln!("camera looks: exiftool did not run, so no photo can be told fit to teach");
                 return Ok(done);
             };
-            for path in paths.iter().filter(|p| good.contains(*p)) {
-                wait_for_the_darkroom(state, &claim.abort);
-                if claim.aborted() {
-                    return Err(LOOKS_CANCELLED.into());
-                }
-                if photos.len() == total || (photos.is_empty() && failed >= HOPELESS) {
-                    break 'body;
-                }
-                match teacher(path, &claim.abort) {
-                    Ok(m) => photos.push(m),
-                    Err(_) => failed += 1,
-                }
-                state.send(CoreEvent::CameraLookProgress(CameraLookProgress { camera: camera.clone(), done: photos.len(), total, job: claim.job }));
+            for path in paths.iter().filter(|p| good.ordinary.contains(*p)) {
+                go_on = go_on && read(&mut photos, path)?;
             }
+            if !go_on {
+                break;
+            }
+            auto.extend(paths.into_iter().filter(|p| good.auto.contains(p)));
         }
-        let look = (photos.len() >= FEWEST).then(|| colour::fit(&photos, &CameraLook::general(), &FitOptions::default()).0);
-        let look = look.filter(|l| l.photos as usize >= FEWEST);
+        let ordinary = photos.len();
+        let mut look = look_of(&photos);
+        if look.is_none() && !auto.is_empty() {
+            for path in &auto {
+                go_on = go_on && read(&mut photos, path)?;
+            }
+            look = look_of(&photos);
+        }
         let packed = look.as_ref().and_then(look::pack);
         if claim.aborted() {
             return Err(LOOKS_CANCELLED.into());
@@ -271,8 +300,8 @@ fn learn_with(
         }
         let taught = look.as_ref().map_or(0, |l| l.photos);
         conn.execute(
-            "INSERT OR REPLACE INTO cameralook__looks(make, model, look, rev, photos, held) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![body.make, body.model, packed, chairphoto_rawdev::REVISION, taught, body.held as i64],
+            "INSERT OR REPLACE INTO cameralook__looks(make, model, look, rev, photos, held, ordinary) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![body.make, body.model, packed, chairphoto_rawdev::REVISION, taught, body.held as i64, ordinary as i64],
         )
         .map_err(text)?;
         if packed.is_some() {
@@ -353,7 +382,7 @@ mod tests {
     }
 
     fn run(state: &AppState, teacher: &dyn Fn(&Path) -> Result<Matched, String>) -> Result<Vec<Learned>, String> {
-        learn_with(state, &claim(state).unwrap(), &|paths, _| Some(paths.iter().cloned().collect()), &|p, _| teacher(p))
+        learn_with(state, &claim(state).unwrap(), &|paths, _| Some(Teachers { ordinary: paths.iter().cloned().collect(), ..Teachers::default() }), &|p, _| teacher(p))
     }
 
     /// Seeds by file, so a photo teaches the same whenever it is read.
@@ -438,7 +467,7 @@ mod tests {
             name.starts_with('A') && name.ends_with(['0', '2', '4', '6', '8'])
         };
         let learn = |some: bool| {
-            let pick = |paths: &[PathBuf], _: &AtomicBool| some.then(|| paths.iter().filter(|p| even_a(p)).cloned().collect());
+            let pick = |paths: &[PathBuf], _: &AtomicBool| some.then(|| Teachers { ordinary: paths.iter().filter(|p| even_a(p)).cloned().collect(), ..Teachers::default() });
             learn_with(&state, &claim(&state).unwrap(), &pick, &|p, _| {
                 assert!(even_a(p), "{p:?} was read");
                 teach(p)
@@ -447,6 +476,63 @@ mod tests {
         assert_eq!(learn(false).unwrap(), []);
         assert_eq!(learn(true).unwrap(), [Learned { camera: "Sony A".into(), photos: 6 }]);
         assert_eq!(with(&state, |c| due(c.conn()).unwrap().len()), 0);
+    }
+
+    /// Of `A`, `B`, …: the first `n` photos of each are ordinary, the rest tone mapped by the
+    /// camera itself. Answers what was learned and which photos were read.
+    fn learn_mixed(state: &AppState, n: usize) -> (Vec<Learned>, Vec<String>) {
+        let ordinary = |p: &PathBuf| p.file_stem().unwrap().to_string_lossy()[2..].parse::<usize>().unwrap() < n;
+        let sort = |paths: &[PathBuf], _: &AtomicBool| {
+            let (ordinary, auto) = paths.iter().cloned().partition(ordinary);
+            Some(Teachers { ordinary, auto })
+        };
+        let read = std::sync::Mutex::new(Vec::new());
+        let done = learn_with(state, &claim(state).unwrap(), &sort, &|p, _| {
+            read.lock().unwrap().push(p.file_stem().unwrap().to_string_lossy().into_owned());
+            teach(p)
+        });
+        let mut read = read.into_inner().unwrap();
+        read.sort();
+        (done.unwrap(), read)
+    }
+
+    #[test]
+    fn photos_the_camera_tone_mapped_teach_only_when_ordinary_ones_are_too_few() {
+        let (_dir, state) = setup("auto-spare", &[("A", 9)]);
+        let (done, read) = learn_mixed(&state, FEWEST);
+        assert_eq!((done[0].photos as usize, read.len()), (FEWEST, FEWEST), "enough without: {read:?}");
+
+        let (_dir, state) = setup("auto-needed", &[("A", 9)]);
+        let (done, read) = learn_mixed(&state, FEWEST - 1);
+        assert_eq!((done[0].photos, read.len()), (9, 9), "too few without: {read:?}");
+        assert_eq!(learn_mixed(&state, 0), (vec![], vec![]), "and not again");
+
+        // Many of them make do, but once the library has doubled, ordinary ones take over.
+        let (_dir, state) = setup("auto-then-ordinary", &[("A", WANTED + 4)]);
+        assert_eq!(learn_mixed(&state, 0).0[0].photos as usize, WANTED);
+        with(&state, |c| add(c, "A", WANTED + 4..2 * WANTED + 8));
+        let (done, read) = learn_mixed(&state, 20);
+        assert_eq!((done[0].photos, read.len()), (20, 20), "{read:?}");
+    }
+
+    /// A catalog from before: a body that got no look is tried once more, one that has a look
+    /// keeps it, and so does every version, which carries its own.
+    #[test]
+    fn a_body_given_up_on_under_the_older_rule_gets_another_chance() {
+        let (_dir, state) = setup("older-rule", &[("A", 6), ("B", 6)]);
+        with(&state, |c| {
+            c.conn().execute_batch(&format!(
+                "CREATE TABLE cameralook__looks (make TEXT NOT NULL, model TEXT NOT NULL, look TEXT, rev INTEGER NOT NULL,
+                     photos INTEGER NOT NULL, held INTEGER NOT NULL, PRIMARY KEY (make, model));
+                 INSERT INTO cameralook__looks VALUES ('Sony', 'A', NULL, {rev}, 0, 6), ('Sony', 'B', 'kept', {rev}, 6, 6);",
+                rev = chairphoto_rawdev::REVISION
+            ))
+        })
+        .unwrap();
+        let (done, read) = learn_mixed(&state, 0);
+        assert_eq!((done, read.len()), (vec![Learned { camera: "Sony A".into(), photos: 6 }], 6));
+        assert_eq!(look_of(&state, "B-000.ARW").as_deref(), Some("kept"));
+        assert_eq!(learn_mixed(&state, 0).1, Vec::<String>::new());
     }
 
     #[test]
@@ -470,7 +556,10 @@ mod tests {
             return;
         };
         let files: Vec<PathBuf> = std::fs::read_dir(dir).unwrap().flatten().map(|f| f.path()).collect();
-        let ordinary = crate::metadata::style::ordinary(&files, &AtomicBool::new(false)).unwrap();
+        let Teachers { mut ordinary, auto } = style::teachers(&files, &AtomicBool::new(false)).unwrap();
+        if ordinary.len() < FEWEST {
+            ordinary.extend(auto);
+        }
         let mut photos = Vec::new();
         for f in &files {
             let name = f.file_name().unwrap().to_string_lossy();

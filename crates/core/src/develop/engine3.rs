@@ -39,7 +39,7 @@ pub fn new_settings() -> RawSettings {
 pub fn check(settings: &RawSettings) -> Result<(), String> {
     if settings.rev != chairphoto_rawdev::REVISION {
         return Err(format!(
-            "this version was made with revision {} of the RAW engine; this build has revision {}",
+            "version made by RAW engine revision {}; this build has revision {}",
             settings.rev,
             chairphoto_rawdev::REVISION
         ));

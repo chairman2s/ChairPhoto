@@ -47,7 +47,7 @@
 //! deliberate actions inside one second on one stack; the alternative is a group id whose
 //! only job is to close that window.
 
-use super::{Catalog, Photo, Result};
+use super::{merged_versions_needing, Catalog, Photo, Result};
 use rusqlite::params;
 use serde::Serialize;
 
@@ -61,6 +61,9 @@ pub struct TrashSummary {
     pub cascaded: usize,
     /// Photos the caller named that were already in the trash.
     pub already: usize,
+    /// Merged versions of other photos that need one of those hidden now. They can still be
+    /// drawn: trashing leaves the files alone. Deleting them for good would end that.
+    pub needed: usize,
 }
 
 impl Catalog {
@@ -74,6 +77,7 @@ impl Catalog {
             return Ok(summary);
         }
         let at = now();
+        let mut hidden = Vec::new();
         let tx = self.conn.unchecked_transaction()?;
         for &id in photo_ids {
             // `Option<i64>` at the row level, not just at the statement level: a photo
@@ -100,13 +104,19 @@ impl Catalog {
                 params![at, at, id],
             )?;
             summary.trashed += 1;
+            hidden.push(id);
             // Children that are already in the trash keep the timestamp they went in with:
             // they were a separate decision and must survive restoring this master.
-            summary.cascaded += self.conn.execute(
+            let mut children = self.conn.prepare_cached(
                 "UPDATE photos SET trashed_at = ?1, updated_at = ?2
-                 WHERE stack_parent_id = ?3 AND trashed_at IS NULL",
-                params![at, at, id],
+                 WHERE stack_parent_id = ?3 AND trashed_at IS NULL RETURNING id",
             )?;
+            let children = children.query_map(params![at, at, id], |r| r.get(0))?.collect::<rusqlite::Result<Vec<i64>>>()?;
+            summary.cascaded += children.len();
+            hidden.extend(children);
+        }
+        if !hidden.is_empty() {
+            summary.needed = merged_versions_needing(&self.merged_versions()?, &hidden);
         }
         tx.commit()?;
         Ok(summary)

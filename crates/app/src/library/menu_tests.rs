@@ -7,7 +7,7 @@
 use crate::image_tests::FakePool;
 use crate::library::grid::LibraryView;
 use crate::library::grid_menu::GridMenu;
-use crate::library::photo_actions::{remove_confirm_body, SystemRevealer};
+use crate::library::photo_actions::{remove_confirm_body, remove_question, SystemRevealer};
 use crate::shell::state::StageView;
 use crate::storage::Runner;
 use super::storage_tests::{has_dialog, settle, work};
@@ -354,7 +354,43 @@ fn remove_from_catalog_asks_first_and_never_deletes_the_file(cx: &mut TestAppCon
     assert_eq!(status(app, cx), "Removed from catalog (files left untouched).");
     render(app, cx);
     assert_eq!(rows(app, cx), vec![r.ids[1]]);
-    assert_eq!(remove_confirm_body("a0.jpg"), "Remove \"a0.jpg\" from the catalog? This deletes its catalog entry (tags, rating, versions) but never deletes the file on disk or the NAS.");
+    assert_eq!(remove_confirm_body("a0.jpg", 0), "Remove \"a0.jpg\" from the catalog? This deletes its catalog entry (tags, rating, versions) but never deletes the file on disk or the NAS.");
+}
+
+/// A version of `of` merged from `frames`.
+fn merged_version(app: &App, of: i64, frames: &[i64]) {
+    with_catalog(app, |c| {
+        let frame = |id: &i64| serde_json::json!({"uuid": c.get_photo(*id).unwrap().uuid, "sha256": "0", "name": "x"});
+        let burst: Vec<_> = frames.iter().map(frame).collect();
+        let json = serde_json::json!({"engine": 3, "raw": {"rev": 1, "burst": burst}}).to_string();
+        c.create_version_with(of, "Merged", &json, chairphoto_core::catalog::NewVersion::Change).unwrap();
+    })
+}
+
+/// A frame of a merged version: the Remove confirm and the trash's status line say how many
+/// versions of other photos need it.
+#[gpui_kit::test]
+fn deleting_a_frame_says_how_many_merged_versions_need_it(cx: &mut TestAppContext) {
+    let r = rig("menu-merged", 5, cx);
+    let app = &r.app;
+    let ids = &r.ids;
+    merged_version(app, ids[0], &[ids[0], ids[1], ids[2]]);
+    merged_version(app, ids[3], &[ids[3], ids[1]]);
+    let ask = |id: i64| with_catalog(app, |c| remove_question(c, id, "a.jpg").unwrap());
+    let plain = remove_confirm_body("a.jpg", 0);
+    assert_eq!(ask(ids[4]), plain);
+    assert_eq!(ask(ids[0]), plain, "its own version is among those the text names already");
+    assert_eq!(ask(ids[2]), format!("{plain} 1 merged version of another photo needs this photo and cannot be developed again without it."));
+    assert_eq!(ask(ids[1]), format!("{plain} 2 merged versions of other photos need this photo and cannot be developed again without it."));
+
+    right_click(app, ids[1], cx);
+    click(app, "grid-menu-trash", cx);
+    assert_eq!(trashed(app), vec![ids[1]], "no question is asked: nothing is lost yet");
+    assert_eq!(status(app, cx), "Moved 1 to the trash. 2 merged versions still need what you moved: keep it in the trash.");
+    render(app, cx);
+    right_click(app, ids[4], cx);
+    click(app, "grid-menu-trash", cx);
+    assert_eq!(status(app, cx), "Moved 1 to the trash.");
 }
 
 // --- catalog switches -------------------------------------------------------------------
@@ -379,7 +415,7 @@ fn a_menu_left_open_across_a_switch_never_touches_the_new_catalog(cx: &mut TestA
     right_click(app, r.ids[0], cx); // the rows on screen are still A's
     click(app, "grid-menu-remove", cx);
     settle(app, cx);
-    click(app, "ok", cx);
+    assert!(!has_dialog(app, cx), "it already fails to read what the confirm says");
     assert!(exists(app, b_ids[0]), "B's photo was not removed");
     assert!(status(app, cx).ends_with(CATALOG_CHANGED));
 
@@ -408,8 +444,25 @@ fn a_menu_left_open_across_a_switch_never_touches_the_new_catalog(cx: &mut TestA
     assert!(menu(app, cx).is_none(), "catalog:switched closes the menu");
 }
 
+/// The Remove confirm open over A when the core switches to B, without the event: its OK fails
+/// closed and B's photo with the same id stays.
+#[gpui_kit::test]
+fn a_remove_confirm_answered_after_an_undelivered_switch_removes_nothing(cx: &mut TestAppContext) {
+    let r = rig("menu-confirm-late", 1, cx);
+    let app = &r.app;
+    let (b, b_ids, _) = catalog_with_files(&r.dir, "b", 1);
+    right_click(app, r.ids[0], cx);
+    click(app, "grid-menu-remove", cx);
+    settle(app, cx);
+    assert!(has_dialog(app, cx));
+    switch_to(app, b, false, cx);
+    click(app, "ok", cx);
+    assert!(exists(app, b_ids[0]), "B's photo was not removed");
+    assert!(status(app, cx).ends_with(CATALOG_CHANGED));
+}
+
 /// The Remove confirm opened over A: with the switch delivered it closes, and B's photo with
-/// the same id stays; without the event an OK fails closed (the other test above).
+/// the same id stays; without the event an OK fails closed (the test above).
 #[gpui_kit::test]
 fn a_remove_confirm_closes_when_the_catalog_switches(cx: &mut TestAppContext) {
     let r = rig("menu-confirm-switch", 1, cx);
@@ -424,6 +477,35 @@ fn a_remove_confirm_closes_when_the_catalog_switches(cx: &mut TestAppContext) {
     assert!(!has_dialog(app, cx), "the switch closed the confirm");
     assert!(exists(app, b_ids[0]));
     assert!(exists(app, r.ids[0]), "same id: B's photo");
+}
+
+/// **Forced interleaving.** The catalog switches between the click on Remove and the confirm,
+/// while the merged versions are counted. Delivered, no confirm opens; withheld, the count
+/// fails closed. Either way B's photo with the same id stays.
+#[gpui_kit::test]
+fn a_switch_before_the_remove_confirm_opens_asks_nothing(cx: &mut TestAppContext) {
+    for delivered in [true, false] {
+        let r = rig(if delivered { "menu-before-ev" } else { "menu-before" }, 1, cx);
+        let app = &r.app;
+        let (b, b_ids, _) = catalog_with_files(&r.dir, "b", 1);
+        let from = app.wired.shell.read_with(cx, |s, _| s.rows_from()).unwrap();
+        let root = app.wired.root.clone().unwrap();
+        // Not parked in between: the count has not run when the catalog switches.
+        cx.update_window(app.window(), |_, window, cx| {
+            root.update(cx, |r, cx| r.confirm_remove_photo(b_ids[0], "a0.jpg".into(), from, window, cx))
+        })
+        .unwrap();
+        core_switch(app, b);
+        if delivered {
+            root.update(cx, |r, _| r.remove_confirm = None); // what the switch's observer does
+        }
+        settle(app, cx);
+        assert!(!has_dialog(app, cx), "delivered: {delivered}");
+        assert!(exists(app, b_ids[0]));
+        if !delivered {
+            assert_eq!(status(app, cx), format!("Couldn't remove: {CATALOG_CHANGED}"));
+        }
+    }
 }
 
 /// The switch closes the Remove confirm by its own handle: with another dialog over it, that

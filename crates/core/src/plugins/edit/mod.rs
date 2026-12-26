@@ -425,6 +425,12 @@ pub fn render_proxy(
 /// Refuse a working image another engine made, or engine 3 with other settings: the record
 /// says what its pixels are, and these are not they.
 fn check_made_for(image: &WorkingImage, edit: &EditRecord) -> Result<(), String> {
+    // First, whether this build has any image for it: then that is the reason, not that the
+    // photo opened on another one.
+    #[cfg(feature = "raw")]
+    if edit.engine == 3 {
+        crate::develop::engine3::check(&RawSettings::from_record(edit.raw.as_ref())?)?;
+    }
     if image.engine() != edit.engine {
         return Err(format!("an engine-{} record cannot render from engine {}'s working image", edit.engine, image.engine()));
     }
@@ -1407,6 +1413,11 @@ mod tests {
         assert!(render(&three, &record(r#", "denoise": 0.5"#), 2).unwrap_err().contains("other RAW settings"));
         // Engine 3 has one frame, the camera's: a "frame" beside its settings changes nothing.
         assert_eq!(render(&three, &e3.replacen('{', r#"{"frame": 2, "#, 1), 2).unwrap(), render(&three, e3, 2).unwrap());
+        // Another revision's says so, whichever image the photo opened on.
+        for (image, generation) in [(&two, 1), (&three, 2)] {
+            let next = e3.replace(&format!(r#""rev": {REVISION}"#), &format!(r#""rev": {}"#, REVISION + 1));
+            assert!(render(image, &next, generation).unwrap_err().starts_with("version made by RAW engine revision"));
+        }
         assert!(render(&three, &record(r#", "neural": 1"#), 2).unwrap_err().contains("does not know"));
         // A merged burst's record is never drawn from the single frame's image.
         let burst = r#", "burst": [{"uuid": "a", "sha256": "0", "name": "a"}, {"uuid": "b", "sha256": "1", "name": "b"}]"#;

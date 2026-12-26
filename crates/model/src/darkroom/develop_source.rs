@@ -26,7 +26,7 @@ pub enum BadgeTone {
 pub struct SourceBadge {
     /// Short text for the bar.
     pub label: String,
-    /// Hover text with the detail (decoder version, the reason a RAW is unsupported).
+    /// Hover text with the detail (decoder version, why a RAW is not used).
     pub title: String,
     pub tone: BadgeTone,
 }
@@ -75,6 +75,12 @@ pub fn badge_for(s: &DevelopSource) -> SourceBadge {
             format!("The bundled decoder cannot open this file yet ({reason}). Develop works on the camera's preview."),
             BadgeTone::Warn,
         ),
+        // Not the decoder's doing, so not "not supported yet": the reason is the news.
+        DevelopSource::Failed { reason } => badge(
+            format!("camera preview · {}", in_short(reason)),
+            format!("The RAW could not be developed: {reason}. The camera's preview is all there is to show."),
+            BadgeTone::Warn,
+        ),
         DevelopSource::Jpeg => {
             badge("JPEG · 8-bit", "Not a RAW: the file's own pixels are its full quality.", BadgeTone::Plain)
         }
@@ -84,6 +90,24 @@ pub fn badge_for(s: &DevelopSource) -> SourceBadge {
             BadgeTone::Warn,
         ),
     }
+}
+
+/// The badge while the RAW is there and the version shown cannot be drawn from it.
+pub fn badge_for_undrawn(reason: &str) -> SourceBadge {
+    badge(
+        format!("not drawn · {}", in_short(reason)),
+        format!("The RAW is ready, but this cannot be drawn from it: {reason}."),
+        BadgeTone::Warn,
+    )
+}
+
+/// `reason` for the bar: cut after a word when it would make the badge longer than its longest
+/// other label, which would push the buttons beside it away. The hover text has it whole.
+fn in_short(reason: &str) -> String {
+    const MOST: usize = 40;
+    let Some((end, _)) = reason.char_indices().nth(MOST) else { return reason.to_string() };
+    let cut = reason[..end].rfind(' ').filter(|c| *c > 0).unwrap_or(end);
+    format!("{}…", reason[..cut].trim_end_matches([',', ';', ' ']))
 }
 
 /// One decimal, trailing zero dropped: 66.45 → "66.5", 33.0 → "33", 9.62 → "9.6"
@@ -253,6 +277,25 @@ mod tests {
         assert!(b.title.contains("Unsupported file format"));
         assert_eq!(b.tone, BadgeTone::Warn);
         assert_eq!(badge_for(&unsupported(None, "x")).label, "camera preview · RAW not supported yet");
+    }
+
+    #[test]
+    fn a_raw_that_could_not_be_developed_says_why_not_that_it_is_unsupported() {
+        let failed = |reason: &str| badge_for(&DevelopSource::Failed { reason: reason.into() });
+        let b = failed("working image exceeds the memory budget");
+        assert_eq!((b.label.as_str(), b.tone), ("camera preview · working image exceeds the memory budget", BadgeTone::Warn));
+        // What is wrong comes first in core's sentences, so the cut leaves it on the bar.
+        let gone = "3251.ARW cannot be found, and this version was merged from it, so the version cannot be shown as it was made";
+        let b = failed(gone);
+        assert_eq!(b.label, "camera preview · 3251.ARW cannot be found, and this…");
+        assert!(b.title.contains(gone));
+        assert_eq!(failed("version made by RAW engine revision 5; this build has revision 6").label, "camera preview · version made by RAW engine revision 5…");
+        let b = badge_for_undrawn("version made by RAW engine revision 5; this build has revision 6");
+        assert_eq!((b.label.as_str(), b.tone), ("not drawn · version made by RAW engine revision 5…", BadgeTone::Warn));
+        // One long word, and none on a character boundary.
+        assert_eq!(failed(&"é".repeat(80)).label, format!("camera preview · {}…", "é".repeat(40)));
+        let state = reduce_source(SourceState::default(), &DevelopSource::Failed { reason: "x".into() }, Some(5), 5);
+        assert_eq!((state.token, state.engine), (None, 1));
     }
 
     #[test]

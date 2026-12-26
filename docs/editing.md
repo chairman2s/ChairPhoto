@@ -403,11 +403,14 @@ engine**, which forks "<name> (RAW)" with the framing copied and tone and look r
   lock is a leaf in the `commands::jobs` lock order. Each of those transitions is forced in
   `develop::session::tests` and `commands::jobs::tests`. The event
   `develop:source` carries the state — `preview` (preparing), `raw` with the **token**
-  `w:<photo>:<generation>`, `unsupported` with the camera, `jpeg`, `nodecoder`.
+  `w:<photo>:<generation>`, `unsupported` with the camera, `failed` with the reason, `jpeg`,
+  `nodecoder`.
 - **Decoder.** LibRaw, vendored as a pinned submodule and compiled in (`raw` feature; LGPL-2.1,
   see `MODULE_LICENSING.md`). Every call runs under the crash marker: a file that took the
   process down twice is skipped and Develop stays on its preview, saying so. A camera
   newer than the decoder is *RAW not supported yet* on the bar, never a silent fallback.
+  A picture that could not be made (a burst frame gone, another revision of engine 3, no memory for
+  it) gives its reason there instead, and so does a version that cannot be drawn from the RAW.
 - **Caches, each bounded.** The `.rawf` **decode cache** keeps each decoded RAW on disk
   (uncompressed, keyed by file size, mtime and decoder version; Preferences › Darkroom sets
   its size, default 20 GB, oldest first out), so a second open is a read. The **resident
@@ -552,8 +555,11 @@ new edits use engine 3: for the selection (grid menu, bench, More menu) and for 
 - **Opening it again** reads the cache, else merges the same frames again, to the same bytes
   (`a_burst_is_made_again_from_the_frames_it_needed`). A frame that cannot be found, or whose file
   has changed, is an error that names it; the version is never drawn from fewer frames. So **deleting
-  a used frame ends the version once its picture leaves the cache**; export it first. The same goes
-  for a `.chairphoto` bundle that carries only the reference photo.
+  a used frame ends the version once its picture leaves the cache**; export it first. So does
+  removing it from the catalog, which is where its file is looked up. Both confirmations name the
+  number of merged versions of other photos that need what goes (`catalog/merged.rs`). Moving a
+  frame to the trash ends nothing, and its status line says how many versions still need it. The same
+  goes for a `.chairphoto` bundle that carries only the reference photo.
 - A merge is never started ahead of time for a neighbour, and its duration does not count for
   `engine3::worth_ahead`.
 
@@ -578,12 +584,16 @@ leaves greys alone) and the fit.
   that match their JPEG, spread over the body's dates, compares them at a small size without a
   demosaic (`ingest::reduced`), and stores one look per body in the catalog
   (`cameralook__looks`). A body is learned again after an engine revision, or when its library
-  has doubled and it had fewer than 36. The job stops before the next photo on a newer start or
+  has doubled and fewer than 36 ordinary photos taught it. The job stops before the next photo on a newer start or
   a catalog switch, and waits while the Darkroom prepares a photo. It writes to no photo and
-  sends nothing anywhere. **Only ordinary JPEGs teach** (`metadata::style`): none with in-camera
-  tone mapping, "Auto" included (Sony's DRO Auto, Canon's Auto Lighting Optimizer and Nikon's
-  Active D-Lighting are some bodies' defaults), and none in a creative or black-and-white style.
-  A body always used that way keeps the general look, refined per photo as above.
+  sends nothing anywhere. **Ordinary JPEGs teach** (`metadata::style`): none with a tone
+  mapping the photographer chose, and none in a creative or black-and-white style. Tone mapping
+  the camera sets by itself (Sony's DRO Auto, Canon's Auto Lighting Optimizer at Standard,
+  Nikon's Active D-Lighting Auto: some bodies' defaults) is second choice: those photos teach
+  only when a body has fewer than 4 usable ordinary ones, and then they fill up to the 36. On 22
+  photos of an A7C, all with DRO Auto, a look taught by its other shoots came within 2.3 levels
+  (of 255) of the camera's JPEG, the general look within 3.8. A body with neither kind keeps the
+  general look, refined per photo as above.
 - **Highlights** above display white roll off along the look's own curve, which ends 4 stops
   above it; pulling exposure down brings rebuilt highlights back. Strongly coloured
   light beyond white fades to white by a smooth law (`colour_kept`), so it has no hard edge.

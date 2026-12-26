@@ -749,6 +749,48 @@ fn trash_thumbnails_fill_their_tile(cx: &mut TestAppContext) {
     .unwrap();
 }
 
+/// The typed confirmation names the merged versions of other photos that need the targets, and
+/// follows the selection. It stays inside the dialog.
+#[gpui_kit::test]
+fn the_trash_confirmation_names_the_merged_versions_that_need_a_photo(cx: &mut TestAppContext) {
+    let dir = TempDir::new("trash-merged");
+    let app = start(cx);
+    let ids = catalog_with_trash(&app, &dir, cx);
+    {
+        let guard = app.state.catalog.lock().unwrap();
+        let c = guard.as_ref().unwrap();
+        let file = c.root().join("2026/kept.ARW");
+        std::fs::write(&file, b"raw").unwrap();
+        let kept = c.upsert_photo(&file, None, 10, 3).unwrap().id;
+        let frame = |id: i64| serde_json::json!({"uuid": c.get_photo(id).unwrap().uuid, "sha256": "0", "name": "x"});
+        let json = serde_json::json!({"engine": 3, "raw": {"rev": 1, "burst": [frame(kept), frame(ids[0])]}}).to_string();
+        c.create_version_with(kept, "Merged", &json, chairphoto_core::catalog::NewVersion::Change).unwrap();
+    }
+    click(&app, "browser-trash", cx);
+    let StorageDialog::Trash(trash) = dialog(&app, cx) else { panic!("the trash") };
+    work(cx);
+    let shown = |cx: &mut TestAppContext| {
+        cx.update_window(app.window(), |_, window, cx| {
+            window.render_frame(cx);
+            let line = window.try_find("trash-needed").map(|l| l.bounds());
+            if let Some(line) = line {
+                let (dialog, delete) = (window.find("dialog").bounds(), window.find("trash-confirm-delete").bounds());
+                assert!(line.left() >= dialog.left() && line.right() <= dialog.right() && line.bottom() <= delete.top(), "{line:?} {dialog:?} {delete:?}");
+            }
+            line.is_some()
+        })
+        .unwrap()
+    };
+    let needed = |cx: &mut TestAppContext| trash.read_with(cx, |t, _| t.needed());
+    assert!(!shown(cx), "nothing is asked yet");
+    click(&app, "trash-delete", cx);
+    assert_eq!(needed(cx).as_deref(), Some("1 merged version of another photo needs one or more of these photos and cannot be developed again without them."));
+    assert!(shown(cx));
+    trash.update(cx, |t, cx| t.toggle(ids[1], cx));
+    assert_eq!(needed(cx), None, "the frame is not selected");
+    assert!(!shown(cx));
+}
+
 /// Restore needs no confirmation; Delete needs `delete` typed — a near miss deletes nothing,
 /// Escape cancels the confirmation without closing the dialog, and Enter on the word deletes
 /// and reports.

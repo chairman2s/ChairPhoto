@@ -59,9 +59,9 @@ pub struct Merged {
     pub mosaic: Mosaic,
     /// Variance of the noise left in each photosite, in `mosaic.data` units squared.
     pub variance: Vec<f32>,
-    /// The same noise as it shows over wider areas, given as the variance of photosites that
-    /// would each have their own: what a denoiser has to be told. It is the larger one, because
-    /// neighbours that gathered from the same photosites are off together.
+    /// The noise to tell a denoiser. `variance` is what a photosite has by itself; over wider areas
+    /// more is left, because neighbours share it. A denoiser that looks at patches needs a little of
+    /// that: with none it leaves blotches in the dark, with all of it the detail goes too.
     pub grain: Vec<f32>,
     pub report: Report,
 }
@@ -376,6 +376,8 @@ pub struct Tuning {
     pub drift: f32,
     /// How much less a frame counts that is less sharp than the reference, where there is detail.
     pub blur: f32,
+    /// How far [`Merged::grain`] goes from a photosite's own noise (0) to that of wide areas (1).
+    pub coarse: f32,
     /// How strongly detail across an edge narrows the kernel, and in every direction.
     pub across: f32,
     pub around: f32,
@@ -408,6 +410,7 @@ impl Tuning {
             "drift" => self.drift = v,
             "blur" => self.blur = v,
             "robust" => self.robust = v > 0.0,
+            "coarse" => self.coarse = v,
             "across" => self.across = v,
             "around" => self.around = v,
             "fine" => self.fine = v,
@@ -418,7 +421,7 @@ impl Tuning {
 
 impl Default for Tuning {
     fn default() -> Self {
-        Tuning { site: 0.8, back: 0.7, hold: 0.3, from: 0.4, to: 0.8, sure: 3.0, shake: 0.5, anchor: 0.6, near: 4.0, slack: 0.2, t0: 4.0, t1: 8.0, window: 1.5, doubt: 2.0, wide: 4.0, faint: 1.35, harm: 3.0, least: 0.2, drift: 10.0, blur: 100.0, robust: true, across: 4.0, around: 0.4, fine: 2.0 }
+        Tuning { site: 0.8, back: 0.7, hold: 0.3, from: 0.4, to: 0.8, sure: 3.0, shake: 0.5, anchor: 0.6, near: 4.0, slack: 0.2, t0: 4.0, t1: 8.0, window: 1.5, doubt: 2.0, wide: 4.0, faint: 1.35, harm: 3.0, least: 0.2, drift: 10.0, blur: 100.0, robust: true, coarse: 0.125, across: 4.0, around: 0.4, fine: 2.0 }
     }
 }
 
@@ -1004,7 +1007,7 @@ fn shapes(rf: &Mosaic, mean: &Small, noise: &NoiseModel, t: &Tuning) -> Vec<[f32
 /// over wider areas ([`Merged::grain`]), and the weight that the photosite itself has in each.
 fn add(rf: &Mosaic, noise: &NoiseModel, lined: &[Lined], shapes: &[[f32; 3]], t: &Tuning) -> [Vec<f32>; 4] {
     let (w, h) = (rf.width, rf.height);
-    let sum = Sum { rf, noise, lined, shapes, kernel: Kernel::new(&rf.cfa, t.site) };
+    let sum = Sum { rf, noise, lined, shapes, kernel: Kernel::new(&rf.cfa, t.site), coarse: t.coarse };
     let [mut data, mut variance, mut grain, mut weight] = [(); 4].map(|_| vec![0f32; w * h]);
     let rows = data.par_chunks_mut(w).zip(variance.par_chunks_mut(w)).zip(grain.par_chunks_mut(w)).zip(weight.par_chunks_mut(w));
     rows.enumerate().for_each(|(y, (((data, variance), grain), weight))| sum.row(y, [data, variance, grain, weight]));
@@ -1018,6 +1021,7 @@ struct Sum<'a> {
     lined: &'a [Lined<'a>],
     shapes: &'a [[f32; 3]],
     kernel: Kernel,
+    coarse: f32,
 }
 
 impl Sum<'_> {
@@ -1039,7 +1043,7 @@ impl Sum<'_> {
 
     #[inline(always)]
     fn row_any<V: Eight>(&self, y: usize, out: [&mut [f32]; 4]) {
-        let Sum { rf, noise, lined, shapes, kernel } = self;
+        let Sum { rf, noise, lined, shapes, kernel, coarse } = self;
         let [data, variance, grain, weight] = out;
         let (w, h) = (rf.width, rf.height);
         let along: Vec<_> = lined.iter().map(|l| l.flow.row((y as f32 - 0.5) / 2.0)).collect();
@@ -1074,7 +1078,7 @@ impl Sum<'_> {
             data[x] = a / b;
             weight[x] = 1.0 / b;
             let one = noise.variance(own, a / b) / (b * b);
-            (variance[x], grain[x]) = (one * left, one * wide);
+            (variance[x], grain[x]) = (one * left, one * (left + coarse * (wide - left)));
         }
     }
 }

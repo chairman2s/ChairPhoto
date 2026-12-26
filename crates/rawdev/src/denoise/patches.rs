@@ -9,15 +9,17 @@
 use rayon::prelude::*;
 
 /// Lattice steps of the colour pattern, and the picture's size.
-pub(crate) struct Grid {
+pub(crate) struct Grid<'a> {
     pub width: usize,
     pub height: usize,
     pub steps: [(isize, isize); 2],
     /// How much further than independent noise this camera's noise can look like a pattern (≥ 1).
     pub shared: f32,
+    /// Read before each band; once it says so the answer is unusable.
+    pub stop: crate::Stop<'a>,
 }
 
-impl Grid {
+impl Grid<'_> {
     /// Second least and second greatest value among the nearest photosites of the same colour:
     /// a range that one wild neighbour cannot stretch.
     pub(crate) fn around(&self, d: &[f32], x: usize, y: usize) -> (f32, f32) {
@@ -129,9 +131,15 @@ fn groups<const P: usize, const D: usize>(
     let bands: Vec<&[usize]> = ys.chunks(8).collect();
     // A few bands at a time, added in order: the same bytes for any number of threads.
     for some in bands.chunks(16) {
+        if (g.stop)() {
+            break;
+        }
         let done: Vec<(usize, Vec<f32>, Vec<f32>)> = some
             .par_iter()
             .map(|rows| {
+                if (g.stop)() {
+                    return (0, Vec::new(), Vec::new());
+                }
                 let job = Band { noisy, guide, task, g, near: &near, keep, reach: reach as usize, rows, xs: &xs };
                 job.run::<P, D>()
             })
@@ -149,7 +157,7 @@ struct Band<'a> {
     noisy: &'a [f32],
     guide: &'a [f32],
     task: Task,
-    g: &'a Grid,
+    g: &'a Grid<'a>,
     near: &'a [(isize, isize)],
     keep: usize,
     reach: usize,

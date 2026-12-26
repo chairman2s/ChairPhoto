@@ -355,6 +355,7 @@ fn prepare(
             return fail();
         }
         let t = std::time::Instant::now();
+        let first = super::offline::SessionLoad::begin();
         let (mut image, from) = match load_image(&path, &want, &abort, prep.cache_budget_bytes) {
             Ok(d) => d,
             Err(e) => {
@@ -366,6 +367,7 @@ fn prepare(
                 return fail();
             }
         };
+        drop(first);
         if aborted() {
             return fail();
         }
@@ -419,6 +421,9 @@ pub(crate) fn preload_neighbours(
         }
         if !matches!(crate::raw::probe(npath), crate::raw::RawSupport::Supported(_)) {
             continue;
+        }
+        if want.engine3().is_some_and(|s| !super::engine3::worth_ahead(&super::cache::root(), npath, &s)) {
+            continue; // it is developed when it is opened
         }
         let t = std::time::Instant::now();
         let Ok((mut image, from)) = load_image(npath, &want, &abort, prep.cache_budget_bytes) else { continue };

@@ -514,6 +514,15 @@ same pixels give the same picture
   Library face. Switching to a version of the other RAW engine (or stepping to it in history)
   prepares its image; until it is there the stage has no RAW, as when a photo opens
   (`Darkroom::follow_engine`).
+- **Time.** A first develop can take a minute or more, nearly all of it in the denoiser. The
+  Darkroom shows the camera's preview at once and its badge says it is preparing. Opening another
+  photo stops the running develop between two blocks (`chairphoto_rawdev::develop_unless`), and a
+  neighbour is prepared ahead only if it is in the cache or the last develop took at most
+  4 seconds (`engine3::worth_ahead`).
+  A version seen elsewhere (Library loupe, Duel, export) is developed on its own
+  (`develop/offline.rs`), gives way to the Darkroom's photo, and does not hold up other pictures
+  (`image_pool::while_waiting`). A thumbnail never starts a develop: the grid shows the camera's
+  until the version was opened or exported on this computer.
 - **Reserved.** Burst merging and a neural stage each have their
   place described in `develop/engine3.rs`. Each adds a field to `RawSettings`, so it is stamped
   on the version and versions saved before it stay as they are.

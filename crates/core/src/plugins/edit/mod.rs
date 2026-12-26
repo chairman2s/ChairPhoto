@@ -89,6 +89,10 @@ struct EditRecord {
     /// shown on the Exposure slider. Absent = 0, so older records render as they did.
     #[serde(default, rename = "cameraEv")]
     camera_ev: f32,
+    /// The look [`linear::CAMERA_LOOK_DISPLAY`] paints with, whole (`develop::look::pack`).
+    #[serde(default, rename = "cameraLook")]
+    #[cfg_attr(not(feature = "raw"), allow(dead_code))]
+    camera_look: Option<String>,
     /// Engine 2: lens corrections from the camera's own tables (docs/plans/lens-corrections).
     /// Absent = none, so every version saved before renders as it did.
     #[serde(default)]
@@ -648,8 +652,12 @@ fn finish_linear(
     let wb = linear::wb_matrix(&wb, &image.cam_mul, &image.pre_mul, &image.rgb_cam, &image.wbct)?;
     linear::apply_exposure_linear(&mut lin, edit.tone.ev, wb);
     t.mark("linear_exposure");
-    let transform = linear::DisplayTransform::from_record(edit.display.as_deref());
-    let mut rgb = linear::to_display(&lin, transform, linear::BASELINE_EV + edit.camera_ev);
+    let mut rgb = if edit.display.as_deref() == Some(linear::CAMERA_LOOK_DISPLAY) {
+        paint_camera_look(&lin, edit, image)?
+    } else {
+        let transform = linear::DisplayTransform::from_record(edit.display.as_deref());
+        linear::to_display(&lin, transform, linear::BASELINE_EV + edit.camera_ev)
+    };
     t.mark("display");
     let lut = edit.lut.as_ref().and_then(|l| {
         crate::app::luts_dir()
@@ -660,6 +668,19 @@ fn finish_linear(
     look::apply_look_with(&mut rgb, edit, lut.as_deref(), false);
     t.mark("look");
     Ok(rgb)
+}
+
+/// The display step of a record that carries its camera's look. A missing or unreadable look
+/// is an error: another rendering in its place would change a saved version.
+#[cfg(feature = "raw")]
+fn paint_camera_look(lin: &Rgb32FImage, edit: &EditRecord, image: &WorkingImage) -> Result<RgbImage, String> {
+    let text = edit.camera_look.as_deref().ok_or("this version's camera look is missing")?;
+    Ok(crate::develop::look::paint(lin, &crate::develop::look::unpack(text)?, edit.camera_ev, &image.cam_mul))
+}
+
+#[cfg(not(feature = "raw"))]
+fn paint_camera_look(_: &Rgb32FImage, _: &EditRecord, _: &WorkingImage) -> Result<RgbImage, String> {
+    Err("this build cannot render a camera look: it has no RAW support".into())
 }
 
 fn parse_record(edit_json: &str) -> Result<EditRecord, String> {
@@ -1143,6 +1164,7 @@ fn tests_support_working(w: u32, h: u32) -> WorkingImage {
         wbct: Vec::new(),
         decoder: "bench",
         camera_ev: None,
+        camera_look: None,
         lens: None,
     }
 }
@@ -1264,6 +1286,7 @@ mod tests {
             wbct: Vec::new(),
             decoder: "test",
             camera_ev: None,
+            camera_look: None,
             #[cfg(feature = "raw")]
             lens: None,
         })
@@ -1331,6 +1354,40 @@ mod tests {
     /// picture. And neither record is ever drawn from the other's image, nor engine 3's from
     /// one developed with other settings.
     #[test]
+    #[cfg(feature = "raw")]
+    fn a_camera_look_is_painted_from_the_record_alone() {
+        use crate::develop::look;
+        let mut taught = chairphoto_rawdev::colour::CameraLook::general();
+        let general = look::pack(&taught).unwrap();
+        taught.baseline_ev += 1.0;
+        let brighter = look::pack(&taught).unwrap();
+        // What the photo's image would stamp on a new edit now is not what a saved one uses.
+        let mut image = (*by_engine3(synthetic_working(1.2), |_, _| false)).clone_for_test();
+        image.camera_look = Some(brighter.clone());
+        let image = std::sync::Arc::new(image);
+        let record = |look: &str, more: &str| format!(r#"{{"engine": 3, "raw": {{"rev": 1}}, "display": "camera.3", "cameraLook": "{look}"{more}}}"#);
+        let source = || RenderSource::Working { token: SourceToken::Working { photo_id: 53, generation: 1 }, image: image.clone() };
+        let export = |json: &str| render_image_opts(source(), json, 0, RenderOpts::default()).map(|i| i.to_rgb8());
+        let mean = |i: &RgbImage| i.as_raw().iter().map(|v| *v as f64).sum::<f64>() / i.as_raw().len() as f64;
+
+        let saved = export(&record(&general, "")).unwrap();
+        let other = export(&record(&brighter, "")).unwrap();
+        assert!(mean(&other) > mean(&saved) + 5.0, "each record paints with its own look");
+        // A look a stop brighter is the exposure slider a stop up: the slider works in light.
+        let slider = export(&record(&general, r#", "tone": {"ev": 1.0}"#)).unwrap();
+        assert!(slider.as_raw().iter().zip(other.as_raw()).all(|(a, b)| a.abs_diff(*b) <= 1));
+        // The view at full size is the export.
+        let edge = image.width.max(image.height);
+        let edited = record(&general, r#", "tone": {"ev": -0.7, "contrast": 0.3}, "straighten": 2"#);
+        let view = render_proxy(source(), &edited, edge, RenderOpts::default()).unwrap().to_rgb8();
+        assert_eq!(view, export(&edited).unwrap());
+
+        for bad in [r#"{"engine": 3, "raw": {"rev": 1}, "display": "camera.3"}"#.to_string(), record("2.abc", "")] {
+            assert!(export(&bad).unwrap_err().contains("camera look"), "no other rendering in its place");
+        }
+    }
+
+    #[test]
     fn an_engine3_record_renders_like_engine2_and_only_from_its_own_image() {
         let two = synthetic_working(1.2);
         let three = by_engine3(two.clone(), |_, _| false);
@@ -1344,6 +1401,8 @@ mod tests {
         assert!(render(&three, e2, 2).unwrap_err().contains("engine-2 record"));
         assert!(render(&two, e3, 1).unwrap_err().contains("engine-3 record"));
         assert!(render(&three, r#"{"engine": 3, "raw": {"rev": 1, "denoise": 0.5}}"#, 2).unwrap_err().contains("other RAW settings"));
+        // Engine 3 has one frame, the camera's: a "frame" beside its settings changes nothing.
+        assert_eq!(render(&three, &e3.replacen('{', r#"{"frame": 2, "#, 1), 2).unwrap(), render(&three, e3, 2).unwrap());
         assert!(render(&three, r#"{"engine": 3, "raw": {"rev": 1, "burst": []}}"#, 2).unwrap_err().contains("does not know"));
         assert!(render_proxy(RenderSource::PreviewJpeg(&proxy_jpeg(3)), e3, 48, RenderOpts::default()).is_err());
         assert_eq!(render(&three, &three.as_shot_record(), 2).unwrap(), render(&two, &two.as_shot_record(), 1).unwrap());

@@ -25,6 +25,8 @@ pub mod chairframe;
 pub mod flickr;
 pub mod bundles;
 pub mod cache;
+#[cfg(all(feature = "raw", feature = "edit"))]
+pub mod camera_looks;
 #[cfg(feature = "collage")]
 pub mod collage;
 pub mod events;

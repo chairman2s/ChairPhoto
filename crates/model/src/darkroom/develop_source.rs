@@ -112,6 +112,8 @@ pub struct SourceState {
     pub raw: Field<serde_json::Value>,
     /// The resident RAW's camera match, in EV (0 when unmeasured or not on the RAW).
     pub camera_ev: f64,
+    /// The look a new engine-3 record is stamped with, instead of the match.
+    pub camera_look: Option<String>,
     /// The resident RAW's as-shot light, for Kelvin white balance.
     pub as_shot_wb: Option<AsShotWb>,
     /// The resident RAW's lens tables (none off the RAW or when the camera wrote none).
@@ -123,14 +125,14 @@ pub struct SourceState {
 impl Default for SourceState {
     /// `INITIAL_SOURCE`: the camera preview, engine 1, nothing known yet.
     fn default() -> Self {
-        SourceState { token: None, engine: 1, raw: Field::Absent, camera_ev: 0.0, as_shot_wb: None, lens: None, source: None }
+        SourceState { token: None, engine: 1, raw: Field::Absent, camera_ev: 0.0, camera_look: None, as_shot_wb: None, lens: None, source: None }
     }
 }
 
 impl SourceState {
     /// What a record starting on the resident RAW is stamped with; `None` on the preview.
     pub fn stamp(&self) -> Option<RawStamp> {
-        (self.engine >= 2).then(|| RawStamp { engine: self.engine.into(), raw: self.raw.clone(), camera_ev: self.camera_ev })
+        (self.engine >= 2).then(|| RawStamp { engine: self.engine.into(), raw: self.raw.clone(), camera_ev: self.camera_ev, camera_look: self.camera_look.clone() })
     }
 }
 
@@ -141,13 +143,14 @@ pub fn reduce_source(prev: SourceState, e: &DevelopSource, event_photo_id: Optio
     if event_photo_id.is_some_and(|id| id != photo_id) {
         return prev;
     }
-    if let DevelopSource::Raw { token: Some(token), camera_ev, as_shot_wb, engine, raw_settings, lens, .. } = e {
+    if let DevelopSource::Raw { token: Some(token), camera_ev, camera_look, as_shot_wb, engine, raw_settings, lens, .. } = e {
         if !token.is_empty() {
             return SourceState {
                 token: Some(token.clone()),
                 engine: *engine,
                 raw: raw_settings.as_ref().and_then(|s| serde_json::to_value(s).ok()).into(),
                 camera_ev: camera_ev.map(js_compat::f32_as_js).unwrap_or(0.0),
+                camera_look: camera_look.clone(),
                 as_shot_wb: as_shot_wb.map(|[k, t]| AsShotWb { kelvin: js_compat::f32_as_js(k), tint: js_compat::f32_as_js(t) }),
                 lens: lens.clone(),
                 source: Some(e.clone()),
@@ -170,6 +173,7 @@ mod tests {
             decoder: "x".into(),
             token: Some("w:5:3".into()),
             camera_ev: None,
+            camera_look: None,
             as_shot_wb: None,
             engine: 2,
             raw_settings: None,
@@ -205,6 +209,7 @@ mod tests {
             decoder: "0.22.0-Devel".into(),
             token: None,
             camera_ev: None,
+            camera_look: None,
             as_shot_wb: None,
             engine: 2,
             raw_settings: None,

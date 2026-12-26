@@ -76,6 +76,10 @@ pub enum DevelopSource {
         token: Option<String>,
         #[serde(rename = "cameraEv", skip_serializing_if = "Option::is_none")]
         camera_ev: Option<f32>,
+        /// Engine 3: the look new edits of this photo are stamped with (`develop::look`),
+        /// instead of `camera_ev`. Opaque here.
+        #[serde(rename = "cameraLook", skip_serializing_if = "Option::is_none")]
+        camera_look: Option<String>,
         /// The as-shot light as Kelvin and tint (`linear::as_shot_kelvin`), when the
         /// camera gives what Kelvin white balance needs — the Kelvin slider's home.
         #[serde(rename = "asShotWb", skip_serializing_if = "Option::is_none")]
@@ -124,6 +128,7 @@ pub fn probe_source(path: &std::path::Path) -> DevelopSource {
             decoder: crate::raw::decoder_version().to_string(),
             token: None,
             camera_ev: None,
+            camera_look: None,
             as_shot_wb: None,
             engine: 2,
             raw_settings: None,

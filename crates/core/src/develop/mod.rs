@@ -30,6 +30,7 @@
 
 pub mod cache;
 pub mod engine3;
+pub mod look;
 pub mod offline;
 pub mod session;
 #[cfg(test)]
@@ -278,6 +279,7 @@ pub(crate) fn test_image(w: u32, h: u32) -> Arc<WorkingImage> {
         wbct: Vec::new(),
         decoder: "test",
         camera_ev: None,
+        camera_look: None,
         lens: None,
     })
 }

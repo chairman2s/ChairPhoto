@@ -92,7 +92,7 @@ chairframe = ["dep:reqwest", "dep:jpeg-encoder", "dep:moxcms", "dep:icu_normaliz
 # open a Sony ILCE-7RM6; the pinned snapshot can). Needs a C++ compiler, zlib and a working
 # clang/libclang (bindgen) at build time; no system LibRaw. `git submodule update --init`
 # after cloning. Build without it: `--no-default-features --features ai,edit`.
-raw = ["dep:chairphoto-rawdev"]
+raw = ["dep:base64", "dep:chairphoto-rawdev"]
 # Test-only, a pure compile gate (no extra deps): exposes the slideshow module's frame-root
 # override (`app::slideshow::test_hooks::set_test_frame_root`) outside `#[cfg(test)]`, so a
 # *consumer*

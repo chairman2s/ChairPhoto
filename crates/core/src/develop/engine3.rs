@@ -7,22 +7,19 @@
 //!
 //! # Room for what comes next
 //!
-//! Three later stages have their place here. Each is part of what the pixels are, so each
+//! Two later stages have their place here. Each is part of what the pixels are, so each
 //! adds a field to [`RawSettings`] — absent on every record saved before it — and is thereby
 //! stamped on the version, part of the cache key, and refused by a build that lacks it.
 //!
-//! - **A learned look per camera.** Computed in the background from the user's own files
-//!   (each RAW against the JPEG its camera made), stored as immutable rows of a prefixed
-//!   table (`rawlook__looks`). It is a display-side
-//!   colour change, applied after this image by the engine-2/3 pipeline
-//!   (`plugins::edit::finish_linear`, where `display` is applied), so it does not belong in
-//!   the cache key: the record names the row, and re-learning writes a new row.
 //! - **Merging a burst.** The app action that merges a stack hands the other frames' photo
 //!   UUIDs to the settings; [`develop`] unpacks each with `decode_mosaic` and gives the
 //!   engine the list. The cache key then needs each frame's file identity too.
 //! - **A neural stage.** `chairphoto-rawdev` has no model runtime and stays without one: the
 //!   core would run it through `plugins/onnx.rs`, between unpacking and [`develop`]'s call,
 //!   on the [`Mosaic`](chairphoto_rawdev::Mosaic); the settings name the model by its hash.
+//!
+//! The camera's look (`develop::look`) is not one of them: it is painted after this image, so
+//! it is on the record beside the settings and not in the cache key.
 
 use super::cache::{self, CacheKey, FloatDecode};
 use crate::develop_source::RawSettings;
@@ -141,12 +138,13 @@ fn image_from(d: FloatDecode, settings: &RawSettings) -> WorkingImage {
         wbct: info.wbct,
         decoder: crate::raw::decoder_version(),
         camera_ev: None,
+        camera_look: None,
         lens: info.lens,
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::develop::Want;
     use crate::raw::PictureInfo;
@@ -192,7 +190,7 @@ mod tests {
     }
 
     /// Real RAWs, one after another, with a decode cache of the test's own.
-    fn corpus(test: &str, mut f: impl FnMut(&Path, &str)) {
+    pub(in crate::develop) fn corpus(test: &str, mut f: impl FnMut(&Path, &str)) {
         let Ok(dir) = std::env::var("CHAIRPHOTO_RAW_CORPUS") else {
             println!("SKIPPED: {test} — set CHAIRPHOTO_RAW_CORPUS");
             return;
@@ -208,7 +206,7 @@ mod tests {
     }
 
     /// Without noise reduction: what these tests check does not depend on it.
-    fn plain() -> RawSettings {
+    pub(in crate::develop) fn plain() -> RawSettings {
         RawSettings { denoise: 0.0, ..new_settings() }
     }
 

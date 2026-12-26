@@ -143,6 +143,7 @@ mod tests {
             wbct: Vec::new(),
             decoder: "test",
             camera_ev: None,
+            camera_look: None,
             #[cfg(feature = "raw")]
             lens: None,
         })

@@ -469,7 +469,8 @@ engine**, which forks "<name> (RAW)" with the framing copied and tone and look r
 `crates/rawdev` (`chairphoto-rawdev`) turns sensor data into a scene-linear picture. It is
 pure code — no file access, no dependency but rayon, the same bytes for any thread count —
 and is compiled with the `raw` feature. Everything after the working image (exposure, white
-balance, display transform, look, geometry, export) is engine 2's pipeline, unchanged; the
+balance, look, geometry, export) is engine 2's pipeline, with one more display transform
+(["The camera's look"](#the-cameras-look)); the
 same pixels give the same picture
 (`an_engine3_record_renders_like_engine2_and_only_from_its_own_image`).
 
@@ -505,16 +506,48 @@ same pixels give the same picture
   range. So a value of 1 does not mean the sensor clipped: *◩ Clipping* reads a one-bit map
   made from the sensor data (`edit::ClipMap`).
 - **Cache.** Half floats plus the clip map, in a directory of their own beside engine 2's
-  (`rawf4e3-…`; `develop::cache`), under the same size limit. A fresh develop goes through the
+  (`rawfe1-…`; `develop::cache`), under the same size limit. A fresh develop goes through the
   same half floats, so it equals the cache hit after it.
 - **Which image a photo opens with** (`develop::Want`): the shown version's engine and settings;
   for the Original or an engine-1 version, what new edits use; for a preloaded neighbour, its
   Library face. Switching to a version of the other RAW engine (or stepping to it in history)
   prepares its image; until it is there the stage has no RAW, as when a photo opens
   (`Darkroom::follow_engine`).
-- **Reserved.** The learned look per camera, burst merging and a neural stage each have their
+- **Reserved.** Burst merging and a neural stage each have their
   place described in `develop/engine3.rs`. Each adds a field to `RawSettings`, so it is stamped
   on the version and versions saved before it stay as they are.
+
+#### The camera's look
+
+Engine 3's new edits start from how the camera that took the photo renders its own JPEGs, in
+place of engine 2's one `camera.2` transform and its exposure match. `rawdev/colour.rs` holds
+the model (a colour matrix that follows the light, one tone curve, a smooth colour shift that
+leaves greys alone) and the fit.
+
+- **On the record**: `"display": "camera.3"` and `"cameraLook"`, the whole look packed in about
+  4 KB of text (`develop::look::pack`), so the version needs nothing else to be drawn. Learning
+  again never changes it, and a merge, a `.chairphoto` bundle, a copy of the version and an
+  export carry it as they carry any settings. A missing or unreadable look is an error, never
+  another rendering. Presets leave it out: it belongs to the photo. Its prefix names the layout
+  and the maths that paint from it; changing either needs a new prefix with the old code kept.
+- **Where it comes from**: the camera's learned look, or `CameraLook::general()` for a body not
+  learned yet, refined by this photo's own JPEG (`look::of_photo`), which also settles the
+  exposure. Measured when the working image is prepared.
+- **Learning** (`app::camera_looks`): a background job at catalog open and when engine 3 is
+  chosen, only while new edits use engine 3. For each body with at least 4 RAWs it reads up to 36
+  that match their JPEG, spread over the body's dates, compares them at a small size without a
+  demosaic (`ingest::reduced`), and stores one look per body in the catalog
+  (`cameralook__looks`). A body is learned again after an engine revision, or when its library
+  has doubled and it had fewer than 36. The job stops before the next photo on a newer start or
+  a catalog switch, and waits while the Darkroom prepares a photo. It writes to no photo and
+  sends nothing anywhere. **Only ordinary JPEGs teach** (`metadata::style`): none with in-camera
+  tone mapping, "Auto" included (Sony's DRO Auto, Canon's Auto Lighting Optimizer and Nikon's
+  Active D-Lighting are some bodies' defaults), and none in a creative or black-and-white style.
+  A body always used that way keeps the general look, refined per photo as above.
+- **Highlights** above display white roll off along the look's own curve, which ends 4 stops
+  above it; pulling exposure down brings rebuilt highlights back.
+- Not learned per picture style: photos in another style than most lose their weight in the
+  fit, and the refinement by the photo's own JPEG takes in what differs.
 
 `crates/core/tests/engine_golden.rs` holds hashes of engine-1 and engine-2 renders written by
 the code before engine 3 existed; it must keep passing without regenerating them.

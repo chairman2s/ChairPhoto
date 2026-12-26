@@ -588,12 +588,16 @@ pub struct VersionEdit {
     /// stamped: they say how the RAW was developed, and nothing here changes them.
     #[serde(default, skip_serializing_if = "Field::is_absent")]
     pub raw: Field<Value>,
-    /// Engines 2 and 3: the display transform ("srgb", "soft", "camera", "camera.2").
+    /// Engines 2 and 3: the display transform ("srgb", "soft", "camera", "camera.2", "camera.3").
     #[serde(default, skip_serializing_if = "Field::is_absent")]
     pub display: Field<String>,
     /// Engines 2 and 3: the camera-match exposure offset, in EV. Absent = 0.
     #[serde(default, rename = "cameraEv", skip_serializing_if = "Field::is_absent")]
     pub camera_ev: Field<f64>,
+    /// Engine 3: the camera look the [`CAMERA_LOOK_DISPLAY`] transform paints with, whole and
+    /// opaque (core's `develop::look`). Belongs to the photo, like the camera match.
+    #[serde(default, rename = "cameraLook", skip_serializing_if = "Field::is_absent")]
+    pub camera_look: Field<String>,
     /// Engines 2 and 3: lens corrections. Belongs to the photo, not the look.
     #[serde(default, skip_serializing_if = "Field::is_absent")]
     pub lens: Field<Lens>,
@@ -622,7 +626,7 @@ impl VersionEdit {
         macro_rules! take {
             ($($f:ident),*) => { $( out.$f = out.$f.overlaid(&over.$f); )* };
         }
-        take!(crop, tone, perspective, straighten, bw, split, grain, fade, vignette, lut, zones, engine, raw, display, camera_ev, lens);
+        take!(crop, tone, perspective, straighten, bw, split, grain, fade, vignette, lut, zones, engine, raw, display, camera_ev, camera_look, lens);
         for (k, v) in &over.extra {
             out.extra.insert(k.clone(), v.clone());
         }
@@ -671,11 +675,32 @@ pub struct RawStamp {
     pub raw: Field<Value>,
     /// In EV; 0 is left off the record.
     pub camera_ev: f64,
+    /// The camera's look for this frame; it takes the camera match's place.
+    pub camera_look: Option<String>,
 }
 
 impl RawStamp {
     pub fn engine2(camera_ev: f64) -> Self {
-        RawStamp { engine: ENGINE_LINEAR, raw: Field::Absent, camera_ev }
+        RawStamp { engine: ENGINE_LINEAR, raw: Field::Absent, camera_ev, camera_look: None }
+    }
+
+    /// `record`, just put on this stamp's engine, with the display transform it starts on: the
+    /// camera's look when there is one, else the default transform and the camera match (left
+    /// off when 0). A record that already names a transform keeps it and gets neither.
+    fn with_display(&self, mut record: VersionEdit) -> VersionEdit {
+        if record.display.value().is_some_and(|d| d != DEFAULT_LINEAR_DISPLAY) {
+            return record;
+        }
+        if let Some(look) = &self.camera_look {
+            record.display = Field::Set(CAMERA_LOOK_DISPLAY.into());
+            record.camera_look = Field::Set(look.clone());
+        } else {
+            record.display = Field::Set(DEFAULT_LINEAR_DISPLAY.into());
+            if self.camera_ev != 0.0 {
+                record.camera_ev = Field::Set(self.camera_ev);
+            }
+        }
+        record
     }
 
     /// Whether `record` renders from the image this stamp describes: a record with no engine
@@ -688,24 +713,17 @@ impl RawStamp {
 /// The display transform new records on the RAW start with.
 pub const DEFAULT_LINEAR_DISPLAY: &str = "camera.2";
 
+/// The display transform of a record that carries its camera's look ([`VersionEdit::camera_look`]).
+pub const CAMERA_LOOK_DISPLAY: &str = "camera.3";
+
 /// `record` as one that renders from the RAW. One that already does is returned as is,
-/// whatever engine it names; one becoming so now gets `stamp`'s engine, the default display transform (unless it names one) and
-/// this frame's camera match — only when non-zero and only for the default transform.
+/// whatever engine it names; one becoming so now gets `stamp`'s engine and, unless it names a
+/// display transform of its own, the stamp's look or camera match.
 pub fn as_linear_record(record: &VersionEdit, stamp: &RawStamp) -> VersionEdit {
     if is_linear(record) {
         return record.clone();
     }
-    let mut out = VersionEdit {
-        engine: Field::Set(stamp.engine),
-        raw: stamp.raw.clone(),
-        // `record.display ?? DEFAULT`: a `null` display takes the default too.
-        display: record.display.or_set(DEFAULT_LINEAR_DISPLAY.into()),
-        ..record.clone()
-    };
-    if stamp.camera_ev != 0.0 && out.display.as_deref() == Some(DEFAULT_LINEAR_DISPLAY) {
-        out.camera_ev = Field::Set(stamp.camera_ev);
-    }
-    out
+    stamp.with_display(VersionEdit { engine: Field::Set(stamp.engine), raw: stamp.raw.clone(), ..record.clone() })
 }
 
 /// Whether a record belongs to an engine that renders from the RAW.
@@ -714,20 +732,17 @@ pub fn is_linear(e: &VersionEdit) -> bool {
 }
 
 /// A fresh record on the RAW from an engine-1 one: geometry (crop, perspective, straighten)
-/// copied, tone and look reset, the default display transform, and this frame's camera
-/// match when non-zero. Lens corrections are not copied (as in TS). A `null` framing
+/// copied, tone and look reset, and the stamp's camera look or camera match. Lens corrections are not copied (as in TS). A `null` framing
 /// field is copied as `null`, as `crop: e.crop` did.
 pub fn for_linear_engine(e: &VersionEdit, stamp: &RawStamp) -> VersionEdit {
-    VersionEdit {
+    stamp.with_display(VersionEdit {
         crop: e.crop.clone(),
         perspective: e.perspective.clone(),
         straighten: e.straighten.clone(),
         engine: Field::Set(stamp.engine),
         raw: stamp.raw.clone(),
-        display: Field::Set(DEFAULT_LINEAR_DISPLAY.into()),
-        camera_ev: (stamp.camera_ev != 0.0).then_some(stamp.camera_ev).into(),
         ..VersionEdit::default()
-    }
+    })
 }
 
 /// Whether a saved version belongs to engine 1: no stamp of an engine that renders from the RAW, and it holds something
@@ -1035,7 +1050,7 @@ mod tests {
     /// one engine never becomes the other's.
     #[test]
     fn a_record_becoming_engine_3_gets_its_settings_and_a_saved_one_keeps_its_engine() {
-        let three = RawStamp { engine: ENGINE_RAWDEV, raw: Field::Set(json!({"rev": 1})), camera_ev: -0.5 };
+        let three = RawStamp { engine: ENGINE_RAWDEV, raw: Field::Set(json!({"rev": 1})), camera_ev: -0.5, camera_look: None };
         let made = as_linear_record(&rec(json!({"fade": 0.1})), &three);
         assert_eq!(made, rec(json!({"fade": 0.1, "engine": 3, "raw": {"rev": 1}, "display": "camera.2", "cameraEv": -0.5})));
         assert!(made.to_json().contains(r#""engine":3"#), "an integer, as core reads it");
@@ -1278,7 +1293,7 @@ mod tests {
         assert!(is_bw(&written));
         let forked = for_linear_engine(&full, &RawStamp::engine2(-1.6)).to_json();
         assert_eq!(record_engine(&forked), 2, "{forked}");
-        let three = RawStamp { engine: ENGINE_RAWDEV, raw: Field::Set(json!({"rev": 1, "denoise": 0.5})), camera_ev: 0.0 };
+        let three = RawStamp { engine: ENGINE_RAWDEV, raw: Field::Set(json!({"rev": 1, "denoise": 0.5})), camera_ev: 0.0, camera_look: None };
         let written = as_linear_record(&rec(json!({"tone": {"ev": 0.5}})), &three).to_json();
         assert_eq!(record_engine(&written), 3, "{written}");
         assert_eq!(chairphoto_core::plugins::edit::record_raw_settings(&written).unwrap().denoise, 0.5);
@@ -1295,5 +1310,28 @@ mod tests {
         assert_eq!(parse_edit(Some("not json")), VersionEdit::default());
         assert_eq!(parse_edit(Some("null")), VersionEdit::default());
         assert_eq!(parse_edit(Some("")), VersionEdit::default());
+    }
+
+    /// The camera look is stamped whole where the camera match would be, and stays on the record.
+    #[test]
+    fn a_new_engine3_record_carries_its_camera_look() {
+        let stamp = RawStamp {
+            engine: ENGINE_RAWDEV,
+            raw: Field::Set(json!({"rev": 1})),
+            camera_ev: -0.5,
+            camera_look: Some("1.abc".into()),
+        };
+        let made = as_linear_record(&rec(json!({"fade": 0.1})), &stamp);
+        assert_eq!(made, rec(json!({"fade": 0.1, "engine": 3, "raw": {"rev": 1}, "display": "camera.3", "cameraLook": "1.abc"})));
+        let forked = for_linear_engine(&rec(json!({"straighten": 2, "fade": 0.1})), &stamp);
+        assert_eq!(forked, rec(json!({"straighten": 2, "engine": 3, "raw": {"rev": 1}, "display": "camera.3", "cameraLook": "1.abc"})));
+        // Learned anew since: the saved record keeps what it was made with.
+        let later = RawStamp { camera_look: Some("1.def".into()), ..stamp.clone() };
+        assert_eq!(as_linear_record(&made, &later), made);
+        assert!(later.fits(&made), "the look is not part of the working image");
+        // A record that names its transform gets neither look nor match.
+        let named = as_linear_record(&rec(json!({"display": "srgb"})), &stamp);
+        assert_eq!((named.camera_look, named.camera_ev), (Field::Absent, Field::Absent));
+        assert_eq!(parse_edit(Some(&made.to_json())), made);
     }
 }

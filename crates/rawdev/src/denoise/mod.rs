@@ -44,12 +44,13 @@ const CELL: usize = 12;
 /// Where the first estimate of the clean mosaic comes from.
 #[derive(Clone, Copy, Default)]
 pub enum Guess<'a> {
-    /// The built-in network if it reads this sensor's pattern, else patches.
+    /// `Small` with the built-in weights for this sensor's pattern, else patches.
     #[default]
     BuiltIn,
-    /// Look-alike patches of the frame itself: no training, several times slower.
+    /// Look-alike patches of the frame itself: no training.
     Patches,
-    /// The engine's own network, if it was trained for this sensor pattern, else patches.
+    /// Patches, giving way to the engine's own network where noise drowns the picture
+    /// ([`share`]). Patches alone if it was not trained for this sensor pattern.
     Small(&'a small::Small),
     /// A clean mosaic from elsewhere, in `Mosaic::data` units ([`network::estimate`]).
     Given(&'a [f32]),
@@ -115,33 +116,51 @@ pub fn run_with(m: &Mosaic, noise: &Noise, strength: f32, guess: Guess) -> Mosai
             };
             Some(e.par_iter().enumerate().map(put).collect::<Vec<f32>>())
         }
-        Guess::Small(net) => net.clean(&small::Input {
+        _ => None,
+    };
+    let given = first.is_some();
+    let mut clean = match first {
+        Some(e) => patches::recover(&stable, &e, &grid),
+        None => patches::denoise(&stable, &grid),
+    };
+    // Averages over patches lie a little below their value's place on the scale, where the curve
+    // bends; the network answers with the place itself.
+    let from = |i: usize, v: f32, averaged: bool| {
+        let (u, curve) = (unit.as_ref().map_or(1.0, |u| u[i]), &curves[m.cfa.at(i % w, i / w)]);
+        if averaged { curve.from_mean(v * u, u / hard) } else { curve.from(v * u) }
+    };
+    let mut light: Vec<f32> = clean.par_iter().enumerate().map(|(i, v)| from(i, *v, true)).collect();
+    if let (Guess::Small(net), false) = (guess, given) {
+        let share: Vec<f32> = box_mean(&light, w, m.height, CELL / 2)
+            .par_iter()
+            .enumerate()
+            .map(|(i, l)| share(l / sigma(i, *l)))
+            .collect();
+        let input = small::Input {
             width: w,
             height: m.height,
             cfa: m.cfa,
             stable: &stable,
             range: curves[1].to(1.0),
             unit: unit.as_deref(),
-        }),
-        _ => None,
-    };
-    // The network answers with the clean value's place on the scale; averages over patches lie a
-    // little below theirs, where the curve bends.
-    let averaged = !matches!((&first, guess), (Some(_), Guess::Small(_)));
-    let clean = match (first, guess) {
-        // Trained on the sensor's own noise, it leaves too little behind to be worth the search.
-        (Some(e), Guess::Small(_)) => e,
-        (Some(e), _) => patches::recover(&stable, &e, &grid),
-        (None, _) => patches::denoise(&stable, &grid),
-    };
+            share: &share,
+        };
+        if let Some(e) = net.clean(&input) {
+            light.par_iter_mut().zip(&mut clean).enumerate().for_each(|(i, (l, c))| {
+                let there = from(i, e[i], false);
+                if share[i] > 0.0 && there.is_finite() {
+                    *l += (there - *l) * share[i];
+                    *c += (e[i] - *c) * share[i];
+                }
+            });
+        }
+    }
     let back = doubt(&stable, &clean, &grid);
     let mix = strength.min(1.0);
     let mut out = m.clone();
     out.data.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
         for (x, o) in row.iter_mut().enumerate() {
             let i = y * w + x;
-            let u = unit.as_ref().map_or(1.0, |u| u[i]);
-            let curve = &curves[m.cfa.at(x, y)];
             // How much of the way from the sensor's value to the estimate, in linear light, where
             // a mixture of two unbiased values is unbiased.
             let mut way = (1.0 - back[i]) * mix;
@@ -154,7 +173,7 @@ pub fn run_with(m: &Mosaic, noise: &Noise, strength: f32, guess: Guess) -> Mosai
                     way *= limit(moved) / moved;
                 }
             }
-            let to = if averaged { curve.from_mean(clean[i] * u, u / hard) } else { curve.from(clean[i] * u) };
+            let to = light[i];
             if way > 0.0 && to.is_finite() {
                 *o = if o.is_finite() { *o + (to - *o) * way } else { to };
             }
@@ -163,6 +182,20 @@ pub fn run_with(m: &Mosaic, noise: &Noise, strength: f32, guess: Guess) -> Mosai
     out.data = level(m, &out.data, &sigma);
     even::even(m, &mut out.data, grid.shared, &sigma);
     out
+}
+
+/// The network's part in a mixture with patches, by the local signal over its noise. Learnt from
+/// 13 crops of real pairs by five cameras: patches hold fine detail better wherever they can see
+/// it, the network knows what pictures look like where they cannot. The turning point is the
+/// same for every camera and ISO.
+fn share(clear: f32) -> f32 {
+    const ALL: f32 = 0.7;
+    const NONE: f32 = 16.0;
+    // Black and below: nothing to see at all.
+    if !(clear > ALL) {
+        return 1.0;
+    }
+    ((NONE / clear).ln() / (NONE / ALL).ln()).max(0.0)
 }
 
 /// Raise lone values around and below black to the least their neighbours allow. Photon noise

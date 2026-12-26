@@ -221,7 +221,7 @@ impl Band<'_> {
                         like.push(take::<P, D>(guide, w, px, py));
                     }
                 }
-                let trust = if task == Task::Residual { keep_shared(&mut group, 1.6 * g.shared) } else { shrink(&mut group, (task == Task::Again).then_some(&like[..]), 1.3 * g.shared) };
+                let trust = if task == Task::Residual { keep_shared(&mut group, 1.6 * g.shared) } else { shrink(&mut group, (task == Task::Again).then_some(&like[..])) };
                 for (f, p) in found.iter().zip(&group) {
                     let at = f.1 as usize - y0 * w;
                     for r in 0..P {
@@ -249,7 +249,7 @@ fn take<const P: usize, const D: usize>(d: &[f32], w: usize, x: usize, y: usize)
 /// Replace each patch by its most likely clean value given the group; returns how much the
 /// result is worth against overlapping groups (one over the noise left in it).
 #[inline(always)]
-fn shrink<const D: usize>(group: &mut [[f32; D]], pilot: Option<&[[f32; D]]>, wider: f32) -> f32 {
+fn shrink<const D: usize>(group: &mut [[f32; D]], pilot: Option<&[[f32; D]]>) -> f32 {
     let n = group.len() as f32;
     let mean = |set: &[[f32; D]]| {
         let mut m = [0f32; D];
@@ -273,7 +273,7 @@ fn shrink<const D: usize>(group: &mut [[f32; D]], pilot: Option<&[[f32; D]]>, wi
         }
     }
     cov.iter_mut().flatten().for_each(|v| *v /= n);
-    let filter = if pilot.is_some() { wiener(&mut cov) } else { clip(&mut cov, n, wider) };
+    let filter = if pilot.is_some() { wiener(&mut cov) } else { clip(&mut cov, n, 1.0) };
     let left: f32 = (0..D).map(|i| filter[i][i]).sum::<f32>() + D as f32 / n;
     for p in group.iter_mut() {
         let mut d = *p;

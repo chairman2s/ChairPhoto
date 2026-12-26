@@ -435,8 +435,16 @@ class Samples:
             m = self.models[0][i]
         else:
             i = int(rng.integers(len(self.alone)))
-            clean = unpack(self.cut(rng, [self.alone[i]])[0])
-            gain = max(10 ** rng.uniform(-4.6, -1.7), 6 * self.models[1][i]["gain"][1])
+            own = self.models[1][i]["gain"][1]
+            if len(self.pattern) == 2 and rng.random() < 0.5:
+                # A third of the size on the same pattern (the corners of every 3x3 block share its
+                # colour): texture as sharp as from cameras without a blur filter, which the data lacks.
+                a = unpack(self.alone[i])
+                a = (a[0::3, 0::3] + a[2::3, 0::3] + a[0::3, 2::3] + a[2::3, 2::3]) / 4
+                clean, own = self.cut(rng, [np.pad(a, ((0, SIDE + 2 - len(a)),) * 2, "reflect")])[0], own / 4
+            else:
+                clean = unpack(self.cut(rng, [self.alone[i]])[0])
+            gain = max(10 ** rng.uniform(-4.6, -1.7), 6 * own)
             read = gain * gain * 10 ** rng.uniform(-0.5, 1.5) * 0.5
             clean = np.clip(clean * np.exp(rng.uniform(-1.2, 0.5)) * np.exp(rng.normal(0, 0.2, 3))[cc], -0.01, 1.2)
             m = dict(gain=[gain] * 3, read=[read] * 3, prnu=float(rng.choice([0, 3e-5, 1e-4])), smoothed=0.0)

@@ -2,8 +2,8 @@
 
 `denoise_bayer.bin` holds the weights of the small network in
 `src/denoise/small.rs`: 1.16 million, as half floats, for channels 48/96/128. The kit in
-`crates/rawdev/train/` trains the same design at half these widths (`--size small`), which is how
-these weights began; they were then widened and trained on, with more scenes, outside the kit.
+`crates/rawdev/train/` trains the same design from the same sources (`--size small`). These weights
+themselves began at half the widths and were then widened and trained on by a script outside it.
 
 They were trained on **RawNIND**, the Raw Natural Image Noise Dataset, by **Benoit Brummer and
 Christophe De Vleeschouwer** (UCLouvain), <https://doi.org/10.14428/DVN/DEQCIM>, licensed

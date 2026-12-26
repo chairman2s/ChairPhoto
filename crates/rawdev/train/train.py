@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 """Train the RAW engine's denoising network on a GPU, from public photos only. See README.md.
 
-  python train.py data                          download, crop and calibrate (about 28 GB fetched, 5 GB kept)
+  python train.py data                          download, crop and calibrate (about 36 GB fetched, 7 GB kept)
   python train.py train --kind bayer  --hours 4 train; run the same line again to resume
   python train.py score --kind bayer            export the weights and score them in the engine
   python train.py all --hours 10                everything, one after the other
+  python train.py all --kind xtrans --size small --hours 3     one network only
 
 No photo of yours is read: the only inputs are the files `data` downloads.
 """
-import argparse, hashlib, json, math, os, re, signal, struct, subprocess, sys, time, urllib.request
+import argparse, hashlib, html, json, math, os, re, signal, struct, subprocess, sys, time, urllib.parse, urllib.request
 from pathlib import Path
 
 import cv2
@@ -20,6 +21,8 @@ SERVER = "https://dataverse.uclouvain.be/api"
 DATASET = "doi:10.14428/DVN/DEQCIM"  # RawNIND, CC BY-SA 4.0
 FLAGS_FILE = 30027  # dataset.yaml: which scenes its authors reserve for tests
 
+CC0_LIST = "https://raw.pixls.us/json/getrepository.php?set=all"  # one RAW file or more of nearly every camera
+
 BAYER = np.array([[0, 1], [1, 2]])
 XTRANS = np.array([[1, 1, 0, 1, 1, 2], [1, 1, 2, 1, 1, 0], [2, 0, 1, 0, 2, 1],
                    [1, 1, 2, 1, 1, 0], [1, 1, 0, 1, 1, 2], [0, 2, 1, 2, 0, 1]])
@@ -28,7 +31,7 @@ KINDS = {"bayer": ("Bayer", BAYER, 4, 3), "xtrans": ("X-Trans", XTRANS, 6, 4)}  
 # Channels per level; residual blocks down 1, down 2, bottom, up 2, up 1. "small" is what the
 # app runs on a processor, "large" wants a GPU there too.
 SIZES = {
-    "small": {"bayer": ((24, 48, 64), (1, 1, 2, 1, 1)), "xtrans": ((40, 64, 96), (1, 1, 2, 1, 1))},
+    "small": {"bayer": ((48, 96, 128), (1, 1, 2, 1, 1)), "xtrans": ((56, 96, 128), (1, 1, 2, 1, 1))},
     "large": {"bayer": ((48, 96, 192), (2, 2, 6, 2, 2)), "xtrans": ((72, 128, 192), (2, 2, 6, 2, 2))},
 }
 SIDE, BATCH, CROP = 240, 16, 384
@@ -59,6 +62,13 @@ BODIES = ("DMC-GH1", "DMC-GH2", "DMC-G1", "EOS 550D", "EOS REBEL T2i", "EOS Kiss
           "EOS Kiss M", "EOS M100", "EOS M6", "ILCE-7CM2", "ILCE-7CR")
 
 
+# The same by the names raw.pixls.us gives them, with the cameras development looks at.
+KEPT_BACK = re.compile(
+    r"\b(GH1|GH2|G1|500D|550D|D60|10D|M50|M100|M6|Rebel T1i|Rebel T2i|Kiss X3|Kiss X4|5D Mark II|5D Mark III|6D|7D|R5|R6|D40"
+    r"|Z ?6|Z ?8|X-T1|X-T5|E-M1 ?Mark ?II|E-M5|E-M5 ?Mark ?III|PEN-F|A7C|A7C ?II|A7CR|A7 ?IV|A7R ?III|ILCE-7C\w*|ILCE-7M4"
+    r"|ILCE-7RM3A?)\b", re.I)
+
+
 def allowed_body(path):
     """The model stands as plain text near the start of every RAW file."""
     with open(path, "rb") as f:
@@ -72,15 +82,15 @@ def may_train(scene, flags):
     return even and scene not in flags and scene not in RESERVED | SEEN and not re.search(r"TEST|C500D|^D60-|LucieB|Pen-pile", scene)
 
 
-def fetch(url, to, md5=None):
+def fetch(url, to, md5=None, sha256=None):
     for wait in (2, 5, 15, 60, 120, None):
         try:
-            h = hashlib.md5()
+            h = hashlib.sha256() if sha256 else hashlib.md5()
             with urllib.request.urlopen(url, timeout=120) as r, open(str(to) + ".part", "wb") as f:
                 while b := r.read(1 << 20):
                     h.update(b)
                     f.write(b)
-            if md5 and h.hexdigest() != md5:
+            if (md5 or sha256) and h.hexdigest() != (sha256 or md5):
                 raise OSError("wrong checksum")
             os.replace(str(to) + ".part", to)
             return to
@@ -292,6 +302,68 @@ def crop_scene(work, kind, scene, files):
     print(f"{kind} {scene}: ISO {isos}, {len(pairs)} pairs", flush=True)
 
 
+def more_cameras(work):
+    """One RAW file per camera from raw.pixls.us, those published under CC0 only: (name, address, SHA-256)."""
+    p = work / "cameras.json"
+    if not p.exists():
+        fetch(CC0_LIST, p)
+    models = {}
+    for row in json.loads(p.read_text())["data"]:
+        text = " ".join(map(str, row))
+        url = re.search(r"href='(https://raw\.pixls\.us/getfile\.php/[^']*?)'>", text)
+        size, sha = re.search(r"\(([\d.]+)MB\)", text), re.search(r"Checksum'>([0-9a-f]{64})", text)
+        if (url and size and sha and "publicdomain/zero" in text and 4 < float(size[1]) < 70
+                and not KEPT_BACK.search(f"{row[1]} {url[1]}")
+                and not re.search("sraw|mraw|pixel ?shift|high ?res|phone|dng", text, re.I)):
+            models.setdefault((row[0], row[1]), []).append((float(size[1]), url[1], sha[1]))
+    for key in sorted(models, key=lambda k: hashlib.sha1(repr(k).encode()).hexdigest()):
+        _, url, sha = min(models[key], key=lambda q: abs(q[0] - 22))
+        yield re.sub(r"\W+", "_", "_".join(key)), urllib.parse.quote(html.unescape(url), safe=":/%"), sha
+
+
+def crop_camera(work, name, url, sha):
+    """Up to 12 crops of one photo, if the engine calls it clean and calm; the RAW file is deleted again."""
+    out, p = work / "more" / f"{name}.npz", work / "raw" / "camera.raw"
+    if out.exists():
+        return "there"
+    why, crops, kind, m, d = "", np.zeros((0, CROP, CROP), np.uint16), "", None, None
+    try:
+        fetch(url, p, sha256=sha)
+    except OSError as e:
+        return f"not fetched ({e})"  # tried again next time
+    try:
+        if allowed_body(p):
+            d, cfa, _ = read_raw(p)
+    except Exception as e:
+        why = f"unreadable ({e})"
+    p.unlink()
+    for k, (_, pattern, *_) in KINDS.items():
+        n = len(pattern)
+        if d is not None and d.ndim == 2 and len(cfa) == n and cfa.max() < 3:
+            for y, x in ((y, x) for y in range(n) for x in range(n)):
+                if not kind and (np.roll(cfa, (-y, -x), (0, 1)) == pattern).all():
+                    kind, d = k, d[y:, x:]
+    if kind and min(d.shape) > CROP + 6:
+        rng, spots = np.random.default_rng(int(sha[:8], 16)), []
+        for _ in range(300):
+            y, x = (int(rng.integers(0, (s - CROP) // 6)) * 6 for s in d.shape)
+            g = d[y:y + CROP, x:x + CROP]
+            if (g > 0.95).mean() <= 0.02 and g.mean() >= 0.004:
+                spots.append((float(g.std() / (g.mean() + 1e-3)), y, x))
+            if len(spots) == 24:
+                break
+        spots = [max(a, b) if rng.random() < 0.7 else a for a, b in zip(spots[::2], spots[1::2])]
+        if len(spots) >= 4:
+            cut = np.stack([d[y:y + CROP, x:x + CROP] for _, y, x in spots])
+            m = measure(work, cut, KINDS[kind][1])
+            if 1e-7 < m["gain"][1] < 1.5e-4 and m["read"][1] <= 1e-5:
+                crops = pack(cut)
+    why = why or ("" if len(crops) else "not a clean photo of a known pattern")
+    np.savez(str(out) + ".tmp.npz", crops=crops, kind=kind, model=json.dumps(m))
+    os.replace(str(out) + ".tmp.npz", out)
+    return why or f"{kind}, {len(crops)} crops"
+
+
 def crop_dev(work, name, clean, noisy):
     """The scored crop: the busiest 1536x1024 window, the clean frame moved and levelled onto the noisy one."""
     out = work / "dev" / name
@@ -341,8 +413,8 @@ def crop_dev(work, name, clean, noisy):
     print(f"dev {name}: moved {sx:.2f}, {sy:.2f}", flush=True)
 
 
-def data(work):
-    for d in ("raw", "crops", "dev"):
+def data(work, kinds=tuple(KINDS), cameras=None):
+    for d in ("raw", "crops", "dev", "more"):
         (work / d).mkdir(parents=True, exist_ok=True)
     scenes, flags = index(work)
     files = {f["sha1"][:10]: f for v in scenes.values() for f in v}
@@ -350,15 +422,21 @@ def data(work):
         crop_dev(work, name, files[clean], files[noisy])
     for f in (work / "raw").iterdir():
         f.unlink()
-    todo = sorted((k, s) for k, (t, *_) in KINDS.items() for (u, s) in scenes if u == t and may_train(s, flags))
+    todo = sorted((k, s) for k in kinds for (u, s) in scenes if u == KINDS[k][0] and may_train(s, flags))
     size = sum(f["size"] for k, s in todo for part in chosen(scenes[KINDS[k][0], s]) for f in part)
     print(f"{len(todo)} scenes, {size / 1e9:.1f} GB to download in all")
     for i, (k, s) in enumerate(todo):
         print(f"[{i + 1}/{len(todo)}]", end=" ", flush=True)
         crop_scene(work, k, s, scenes[KINDS[k][0], s])
         print(flush=True)
-    for k in KINDS:
+    # Bayer cameras for both kinds: too few X-Trans ones exist.
+    todo = list(more_cameras(work))[:cameras]
+    for i, camera in enumerate(todo):
+        print(f"[{i + 1}/{len(todo)}] {camera[0]}: {crop_camera(work, *camera)}", flush=True)
+    for k in kinds:
         gather(work, k)
+    for k in KINDS:
+        gather_more(work, k)
 
 
 def gather(work, kind):
@@ -375,6 +453,20 @@ def gather(work, kind):
             models[1] += m[1]
     (work / f"{kind}.json").write_text(json.dumps(models))
     print(f"{kind}: {len(models[0])} pairs, {len(models[1])} clean crops")
+
+
+def gather_more(work, kind):
+    models = []
+    with open(work / f"{kind}.more", "wb") as out:
+        for f in sorted((work / "more").glob("*.npz")):
+            z = np.load(f)
+            if str(z["kind"]) == kind and len(z["crops"]):
+                m = json.loads(str(z["model"]))
+                for a in z["crops"]:
+                    out.write(a.tobytes())
+                    models.append(dict(gain=m["gain"], light=float(np.median(unpack(a)))))
+    (work / f"{kind}.more.json").write_text(json.dumps(models))
+    print(f"{kind}: {len(models)} clean crops from other cameras")
 
 
 # ---------------------------------------------------------------- samples
@@ -397,12 +489,18 @@ class Curve:
 
 
 class Samples:
-    """Two thirds real pairs, one third clean crops with calibrated noise at any strength."""
+    """Half real pairs, most of them dark. The rest are clean crops with noise made to measure: mostly
+    of the many cameras, dark, with the noise the real dark pairs have; some at any strength."""
 
     def __init__(self, work, kind):
         self.pattern = KINDS[kind][1]
         self.pairs_file, self.alone_file = str(work / f"{kind}.pairs"), str(work / f"{kind}.alone")
         self.models = json.loads((work / f"{kind}.json").read_text())
+        # Signal over noise at a tenth of white: about ISO 6400 and up of the scenes there are.
+        level = [0.1 / math.sqrt(0.1 * m["gain"][1] + m["read"][1]) for m in self.models[0]]
+        self.dark = np.flatnonzero(np.array(level) < (9 if len(self.pattern) == 2 else 20))
+        self.more_files = {k: str(work / f"{k}.more") for k in KINDS}
+        self.more_models = {k: json.loads((work / f"{k}.more.json").read_text()) for k in KINDS}
         self.pairs = None
 
     def __iter__(self):
@@ -411,6 +509,7 @@ class Samples:
         rng = np.random.default_rng([int(time.time()), info.id if info else 0])
         self.pairs = np.memmap(self.pairs_file, np.uint16, "r").reshape(-1, 2, CROP, CROP)
         self.alone = np.memmap(self.alone_file, np.uint16, "r").reshape(-1, CROP, CROP)
+        self.more = {k: np.memmap(f, np.uint16, "r").reshape(-1, CROP, CROP) for k, f in self.more_files.items() if self.more_models[k]}
         cv2.setNumThreads(1)
         while True:
             yield self.one(rng)
@@ -427,21 +526,68 @@ class Samples:
         images = [a[y:y + SIDE, x:x + SIDE] for a in images]
         return [a.T for a in images] if n == 2 and rng.random() < 0.5 else images
 
+    def third(self, a):
+        """A third of the size on the same Bayer pattern (the corners of every 3x3 block share its
+        colour): texture as sharp as from cameras without a blur filter, which the data lacks."""
+        a = (a[0::3, 0::3] + a[2::3, 0::3] + a[0::3, 2::3] + a[2::3, 2::3]) / 4
+        return np.pad(a, ((0, max(0, SIDE + 2 - len(a))),) * 2, "reflect")
+
+    def as_xtrans(self, a):
+        """A Bayer crop at a third of the size in the X-Trans pattern: in a 3x3 block the photosites
+        of each colour have the same centre."""
+        n = len(a) // 3
+        a, b = a[:3 * n, :3 * n], tiled(BAYER, 3 * n, 3 * n)
+        blocks = lambda v: v.reshape(n, 3, n, 3).sum((1, 3))
+        planes = np.stack([blocks(a * (b == c)) / blocks((b == c) * 1.0) for c in range(3)])
+        side = -(-(SIDE + 6) // 6) * 6
+        if n < side:
+            planes = np.pad(planes, ((0, 0), (0, side - n), (0, side - n)), "reflect")
+        planes = planes[:, :planes.shape[1] // 6 * 6, :planes.shape[1] // 6 * 6]
+        return np.choose(tiled(XTRANS, *planes.shape[1:]), planes).astype(np.float32)
+
+    def dark_photo(self, rng, cc):
+        """Noise as measured on the real pairs at ISO 25,600 and up: gain 0.002 to 0.013, read noise
+        about the gain squared, faint rows and columns, neighbours a little alike, hot photosites."""
+        bayer = len(self.pattern) == 2
+        kind = "bayer" if bayer or "xtrans" not in self.more or ("bayer" in self.more and rng.random() < 0.75) else "xtrans"
+        i = int(rng.integers(len(self.more[kind])))
+        a, own = unpack(self.more[kind][i]), self.more_models[kind][i]
+        if not bayer and kind == "bayer":
+            a = self.as_xtrans(a)
+        elif bayer and rng.random() < 0.4:
+            a = self.third(a)
+        clean = self.cut(rng, [a])[0]
+        dim = min(math.exp(rng.normal(math.log(0.015), 0.8)) / max(own["light"], 2e-3), 1.0)
+        clean = np.clip(clean * dim * np.exp(rng.normal(0, 0.12, 3))[cc], -0.01, 1.2)
+        # The photo's own noise must stay far below what is added.
+        gain = max(10 ** rng.uniform(-2.8, -1.75), 12 * own["gain"][1] * dim)
+        read = gain * gain * math.exp(rng.normal(0, 0.6))
+        z = rng.poisson(np.maximum(clean, 0) / gain) * gain - clean + rng.normal(0, math.sqrt(read), clean.shape)
+        alike, step = (rng.uniform(0, 0.05), 2) if bayer else (rng.uniform(0, 0.012), 1)
+        for axis in (0, 1):
+            z = z + alike * (np.roll(z, step, axis) + np.roll(z, -step, axis))
+        deviation = math.sqrt(read + 0.02 * gain)
+        z += rng.normal(0, deviation * rng.uniform(0, 0.03), (SIDE, 1)) + rng.normal(0, deviation * rng.uniform(0, 0.015), (1, SIDE))
+        if rng.random() < 0.5:
+            hot = rng.random(z.shape) < 10 ** rng.uniform(-5, -3.3)
+            z = np.where(hot, z + deviation * rng.uniform(3, 25, z.shape), z)
+        # The engine's reading of such a frame is off by a few per cent, and names the shared part.
+        wrong = math.exp(rng.normal(0, 0.06)) * (1 + 2 * alike * alike) ** 2 / (1 + min(max(4 * alike - 0.05, 0), 1))
+        return clean + z, clean, dict(gain=[gain * wrong] * 3, read=[read * wrong] * 3, prnu=0.0, smoothed=4 * alike)
+
     def one(self, rng):
         cc = tiled(self.pattern, SIDE, SIDE)
-        if rng.random() < 0.67 or not len(self.alone):
-            i = int(rng.integers(len(self.pairs)))
+        if len(self.pairs) and (rng.random() < (0.5 if self.more else 0.67) or not len(self.alone)):
+            i = int(rng.choice(self.dark) if len(self.dark) and rng.random() < 0.9 else rng.integers(len(self.pairs)))
             noisy, clean = (unpack(a) for a in self.cut(rng, [self.pairs[i, 0], self.pairs[i, 1]]))
             m = self.models[0][i]
+        elif self.more and rng.random() < 0.8:
+            noisy, clean, m = self.dark_photo(rng, cc)
         else:
             i = int(rng.integers(len(self.alone)))
             own = self.models[1][i]["gain"][1]
             if len(self.pattern) == 2 and rng.random() < 0.5:
-                # A third of the size on the same pattern (the corners of every 3x3 block share its
-                # colour): texture as sharp as from cameras without a blur filter, which the data lacks.
-                a = unpack(self.alone[i])
-                a = (a[0::3, 0::3] + a[2::3, 0::3] + a[0::3, 2::3] + a[2::3, 2::3]) / 4
-                clean, own = self.cut(rng, [np.pad(a, ((0, SIDE + 2 - len(a)),) * 2, "reflect")])[0], own / 4
+                clean, own = self.cut(rng, [self.third(unpack(self.alone[i]))])[0], own / 4
             else:
                 clean = unpack(self.cut(rng, [self.alone[i]])[0])
             gain = max(10 ** rng.uniform(-4.6, -1.7), 6 * own)
@@ -682,22 +828,25 @@ def main():
     a = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     a.add_argument("do", choices=["data", "train", "score", "all"])
     a.add_argument("--work", type=Path, default=HERE / "work", help="downloads, checkpoints and results")
-    a.add_argument("--kind", choices=list(KINDS), default="bayer")
-    a.add_argument("--size", choices=list(SIZES), default="large")
-    a.add_argument("--hours", type=float, default=4, help="training time; for `all`, of all four networks together")
+    a.add_argument("--kind", choices=list(KINDS), help="`data` and `all`: both if not given; else bayer")
+    a.add_argument("--size", choices=list(SIZES), help="`all`: both if not given; else large")
+    a.add_argument("--hours", type=float, default=4, help="training time; for `all`, of all its networks together")
+    a.add_argument("--cameras", type=int, default=420, help="how many cameras to try from raw.pixls.us, about 22 MB each")
     a.add_argument("--vram", type=float, default=9.5, help="most GPU memory to take, in GB")
     a.add_argument("--steps", type=int, help="stop after so many steps (for a trial)")
     o = a.parse_args()
     o.work.mkdir(parents=True, exist_ok=True)
     if o.do in ("data", "all"):
-        data(o.work)
+        data(o.work, [o.kind] if o.kind else tuple(KINDS), o.cameras)
     if o.do == "train":
-        train(o.work, o.kind, o.size, o.hours, o.vram, o.steps)
+        train(o.work, o.kind or "bayer", o.size or "large", o.hours, o.vram, o.steps)
     if o.do == "score":
-        score(o.work, o.kind, o.size)
+        score(o.work, o.kind or "bayer", o.size or "large")
     if o.do == "all":
-        for kind, size, share in (("bayer", "large", 0.4), ("xtrans", "large", 0.35), ("bayer", "small", 0.125), ("xtrans", "small", 0.125)):
-            if not train(o.work, kind, size, o.hours * share, o.vram, o.steps):
+        plan = (("bayer", "large", 0.3), ("xtrans", "large", 0.3), ("bayer", "small", 0.2), ("xtrans", "small", 0.2))
+        plan = [p for p in plan if o.kind in (None, p[0]) and o.size in (None, p[1])]
+        for kind, size, share in plan:
+            if not train(o.work, kind, size, o.hours * share / sum(p[2] for p in plan), o.vram, o.steps):
                 return
             score(o.work, kind, size)
 

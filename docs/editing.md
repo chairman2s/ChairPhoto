@@ -546,7 +546,8 @@ leaves greys alone) and the fit.
   Active D-Lighting are some bodies' defaults), and none in a creative or black-and-white style.
   A body always used that way keeps the general look, refined per photo as above.
 - **Highlights** above display white roll off along the look's own curve, which ends 4 stops
-  above it; pulling exposure down brings rebuilt highlights back.
+  above it; pulling exposure down brings rebuilt highlights back. Strongly coloured
+  light beyond white fades to white by a smooth law (`colour_kept`), so it has no hard edge.
 - Not learned per picture style: photos in another style than most lose their weight in the
   fit, and the refinement by the photo's own JPEG takes in what differs.
 

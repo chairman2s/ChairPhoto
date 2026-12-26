@@ -161,7 +161,7 @@ mod tests {
             image::Rgb([v * (y as f32 / 48.0) - 0.01, v, v * (2.0 - y as f32 / 48.0)])
         });
         let hash = |ev: f32| format!("{:x}", Sha256::digest(paint(&img, &look, ev, &[2.0, 1.0, 1.7, 1.0]).as_raw()))[..16].to_string();
-        assert_eq!([hash(0.0), hash(-1.5)], ["ba914da5b63b3511", "2493b9275a74c42e"]);
+        assert_eq!([hash(0.0), hash(-1.5)], ["8848b223c2d19730", "4375e812fbbb6d4a"]);
     }
 
     /// Real RAWs, on engine 3's picture: how far three renderings are from the camera's JPEG, in

@@ -33,8 +33,8 @@ pub use types::{Cfa, Linear, Mosaic};
 /// 2: calibrated denoising, the trained networks. 3: the faster denoiser. 4: texture is no
 /// longer taken for noise. 5: a small network helps in the dark. 6: bursts weigh
 /// unequal sharpness and give up when nothing is gained; very dark photos get their full noise
-/// removal.
-pub const REVISION: u32 = 6;
+/// removal. 7: a burst counts every steady frame in full and leaves fewer dots.
+pub const REVISION: u32 = 7;
 
 /// What the caller may choose. `Default` is what a new photo gets.
 #[derive(Clone, Debug, PartialEq)]

@@ -653,7 +653,10 @@ fn samples_of(m: &Matched) -> Vec<Sample> {
 /// Is this JPEG without colour, though the scene had some?
 fn is_monochrome(s: &[Sample]) -> bool {
     let chroma = |v: &[f64; 3]| v[0].max(v[1]).max(v[2]) - v[0].min(v[1]).min(v[2]);
-    s.iter().map(|s| s.w * chroma(&s.y)).sum::<f64>() < 0.012
+    let jpeg: f64 = s.iter().map(|s| s.w * chroma(&s.y)).sum();
+    // Against the brightest channel, so that the unknown exposure does not matter.
+    let scene: f64 = s.iter().map(|s| s.w * (chroma(&s.x) / s.x[0].max(s.x[1]).max(s.x[2]).max(1e-6)).min(1.0)).sum();
+    jpeg < 0.012 && scene > 0.12
 }
 
 /// Difference to the JPEG; none where both are at the same end of the range.
@@ -1197,6 +1200,16 @@ pub fn exposure(look: &CameraLook, photo: &Matched) -> Option<f32> {
     Some((find_ev(&Model::of(look).under(photo.light), &s, is_monochrome(&s), 2500) - look.baseline_ev as f64) as f32)
 }
 
+/// The look of one photo: `camera`, refined by the photo's own JPEG. It takes in what the
+/// camera's look cannot know — another picture style, the share of the tone mapping that was
+/// the same everywhere — and starts from [`CameraLook::general`] for a body never seen.
+/// Render it at `ev` 0: the photo's exposure is its baseline. `None` when the JPEG does not
+/// show the same picture; use `camera` as it is then.
+pub fn photo_look(camera: &CameraLook, photo: &Matched) -> Option<CameraLook> {
+    let (look, report) = fit(std::slice::from_ref(photo), camera, &FitOptions::default());
+    (!report[0].misaligned).then_some(look)
+}
+
 // ── Rendering ───────────────────────────────────────────────────────────────
 
 /// A look ready to paint with.
@@ -1356,6 +1369,9 @@ mod tests {
         let (look, report) = fit(&set, &CameraLook::plain(), &FitOptions::default());
         assert!((report[2].ev + 1.0).abs() < 0.05, "{report:?}");
         assert!(report.iter().enumerate().all(|(i, r)| i == 2 || r.ev.abs() < 0.05), "{report:?}");
+        let own = photo_look(&look, &set[2]).unwrap();
+        assert!((own.baseline_ev - look.baseline_ev + 1.0).abs() < 0.1, "a photo's look holds its exposure");
+        assert!(off(&own, &set[2], 0.0) <= off(&look, &set[2], -1.0) + 0.05);
         let new = matched(99, 0.0);
         let (was, now) = (off(&CameraLook::plain(), &new, exposure(&CameraLook::plain(), &new).unwrap()), off(&look, &new, 0.0));
         // Not zero: the made-up camera cuts colours outside sRGB off hard, a smooth look cannot.
@@ -1390,6 +1406,21 @@ mod tests {
             }
             assert_eq!(p.pixel([0.0; 3]), [0.0; 3]);
             assert!(last > 0.999, "white is white: {last}");
+            // Round the colour circle at several strengths of light: inputs a hair apart (about a
+            // 16-bit step) never land half a level apart, so nothing can band. A channel crossing
+            // zero beside two bright ones is steep in code values, as in any display encoding,
+            // but not in light.
+            for (light, sat) in [(0.02, 0.5), (0.2, 0.3), (0.2, 1.1), (1.0, 0.9), (4.0, 0.9)] {
+                let at = |i: f32| {
+                    let h = i * std::f32::consts::TAU / 3000.0;
+                    p.pixel([0.0, 2.094, 4.189].map(|o: f32| light * (1.0 + sat * (h + o).cos()) / 2.0))
+                };
+                for i in 0..3000 {
+                    let (a, b) = (at(i as f32), at(i as f32 + 0.05));
+                    let same = |c: usize| (a[c] - b[c]).abs() < 0.5 / 255.0 || (decode(a[c]) - decode(b[c])).abs() < 5e-4;
+                    assert!((0..3).all(same), "{light} {sat} at {i}: {a:?} {b:?}");
+                }
+            }
             for c in [[1.0f32, 0.2, 0.1], [0.1, 0.8, 0.2], [0.05, 0.1, 1.0], [1.0, 0.6, 0.5], [1.0, 0.9, -0.1]] {
                 let mut last = 0.0;
                 for i in 0..160 {
@@ -1468,6 +1499,7 @@ mod tests {
         let flat = Display { width: 64, height: 64, rgb: vec![f32::NAN; 64 * 64 * 3] };
         let m = match_photo(&black, &flat).unwrap();
         assert_eq!(exposure(&look, &m), None);
+        assert_eq!(photo_look(&look, &m), None);
         let (_, r) = fit(&[m], &look, &FitOptions::default());
         assert!(r[0].misaligned);
         let p = Painter::new(&look, 3.0, f32::NAN);

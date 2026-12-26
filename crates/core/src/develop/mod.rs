@@ -103,7 +103,7 @@ impl Want {
     }
 
     /// The settings engine 3 would develop it with first, if it is asked at all.
-    fn engine3(&self) -> Option<RawSettings> {
+    pub(crate) fn engine3(&self) -> Option<RawSettings> {
         match self {
             Want::Engine3(s) | Want::Burst(s, _) => Some(s.clone()),
             Want::New { engine3: true } => Some(engine3::new_settings()),

@@ -83,6 +83,18 @@ impl RawSettings {
     }
 }
 
+/// Whether a photo showing the record `a` and one showing `b` (`None`: the Original) open on the
+/// same picture of the RAW, when new edits are made with `new_engine`.
+pub fn opens_alike(a: Option<&str>, b: Option<&str>, new_engine: u32) -> bool {
+    #[cfg(all(feature = "raw", feature = "edit"))]
+    return crate::develop::Want::for_open(a, new_engine).engine3() == crate::develop::Want::for_open(b, new_engine).engine3();
+    #[cfg(not(all(feature = "raw", feature = "edit")))]
+    {
+        let _ = (a, b, new_engine);
+        true
+    }
+}
+
 /// What the Develop badge shows for a photo. Serialized with a `source` tag so the frontend
 /// switches on one field. Which variants a build constructs depends on the `raw` feature
 /// (`NoDecoder` only without it, `Raw`/`Unsupported` only with it) — the enum is the

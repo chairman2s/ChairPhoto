@@ -91,7 +91,7 @@ use crate::storage::Runner;
 use chairphoto_core::app::editing::{self, DevelopTicket};
 use chairphoto_core::app::{with_catalog_as, AppState, CatalogIdentity, CoreEvent};
 use chairphoto_core::catalog::{CoverPin, NewVersion, Photo, PhotoVersion, VersionHistory};
-use chairphoto_core::develop_source::{new_edit_engine, DevelopSource, NEW_EDIT_ENGINE_KEY};
+use chairphoto_core::develop_source::{new_edit_engine, opens_alike, DevelopSource, DEFAULT_NEW_EDIT_ENGINE, NEW_EDIT_ENGINE_KEY};
 use chairphoto_core::plugins::edit::SourceToken;
 use chairphoto_model::darkroom::develop_source::{is_preparing, reduce_source, SourceState};
 use chairphoto_model::darkroom::filmstrip::{cover_look, nearest_first, window_around, CoverLook, STRIP_RADIUS};
@@ -213,6 +213,8 @@ pub struct OpenPhoto {
     pub source: SourceState,
     /// The engine the develop session was last asked to prepare for (`raw_engine`).
     asked_for: Option<(Field<f64>, Field<serde_json::Value>)>,
+    /// The record that open named (`None`: the Original).
+    asked_record: Option<String>,
     /// The version was made on engine 1 (the camera preview): it keeps rendering there.
     pub engine1_version: bool,
     pub stage: Entity<DarkroomStage>,
@@ -261,6 +263,11 @@ impl OpenPhoto {
             true => (self.working.engine.clone(), self.working.raw.clone()),
             false => (Field::Absent, Field::Absent),
         }
+    }
+
+    /// The version shown, as the session is asked to prepare it; none for the Original.
+    fn shown_record(&self) -> Option<String> {
+        self.version_id.is_some().then(|| self.working.to_json())
     }
 
     /// What a record starting now is stamped with: nothing on the preview.
@@ -574,6 +581,7 @@ impl Darkroom {
             history: None,
             source: SourceState::default(),
             asked_for: None,
+            asked_record: None,
             engine1_version,
             stage,
             clip_stage: None,
@@ -762,7 +770,8 @@ impl Darkroom {
         self.session_held = true;
         open.asked_for = Some(open.raw_engine());
         // The Original starts new versions: no record, so what new edits are made with.
-        let record = open.version_id.is_some().then(|| open.working.to_json());
+        let record = open.shown_record();
+        open.asked_record = record.clone();
         self.session_call(SessionCall::Open { seq, from, photo_id, record, neighbours }, cx);
     }
 
@@ -786,7 +795,13 @@ impl Darkroom {
             (Some(stamp), _) => self.new_edit_engine.is_none_or(|n| stamp.engine == f64::from(n)),
             // The other record's image could not be made; this one's may.
             (None, Some(DevelopSource::Unsupported { .. })) => false,
-            // Not a RAW, or still preparing: the answer comes back here (`on_source`).
+            // Another picture is being prepared, which on engine 3 can take minutes: it is not
+            // waited for. (A photo opens before its versions are read, so this is common.)
+            (None, source) if source.is_none() || is_preparing(source.as_ref()) => {
+                let engine = self.new_edit_engine.unwrap_or(DEFAULT_NEW_EDIT_ENGINE);
+                opens_alike(open.asked_record.as_deref(), open.shown_record().as_deref(), engine)
+            }
+            // Not a RAW: the answer comes back here (`on_source`).
             (None, _) => true,
         };
         if fits {
@@ -860,7 +875,10 @@ impl Darkroom {
             },
             move |this, result, cx| {
                 if let Ok((wb, timing, overlay, presets, print, engine, luts)) = result {
-                    this.new_edit_engine = Some(new_edit_engine(engine.as_deref()));
+                    let engine = Some(new_edit_engine(engine.as_deref()));
+                    if std::mem::replace(&mut this.new_edit_engine, engine) != engine {
+                        this.follow_engine(cx);
+                    }
                     let writing = this.setting_writes.get(PRINT_ON_LOUPE_KEY).is_some_and(|w| w.running);
                     if this.print_clicks == print_clicks && !writing {
                         // Default on (React: `v !== "0"`).

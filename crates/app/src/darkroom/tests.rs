@@ -1005,6 +1005,49 @@ fn a_new_edit_beside_a_merged_burst_starts_from_one_frame(cx: &mut TestAppContex
     assert_eq!(new["raw"], json!({"rev": 1}));
 }
 
+/// A photo opens before its versions are read, so its Original is what the session is first asked
+/// for. When the version turns out to need another picture, that is asked for at once, not after
+/// the first one is made: on engine 3 that can take minutes. One that needs the same picture
+/// restarts nothing.
+#[cfg(all(feature = "raw", feature = "edit"))]
+#[gpui_kit::test]
+fn a_version_does_not_wait_for_the_originals_picture(cx: &mut TestAppContext) {
+    use chairphoto_core::develop_source::NEW_EDIT_ENGINE_KEY;
+    let mut raw = json!(chairphoto_core::develop::engine3::new_settings());
+    raw["burst"] = json!([{"uuid": "a", "sha256": "0", "name": "a"}, {"uuid": "b", "sha256": "1", "name": "b"}]);
+    let burst = &*json!({"engine": 3, "raw": raw, "display": "camera.2"}).to_string();
+    let two = r#"{"tone":{"ev":0.5},"engine":2,"display":"camera.2"}"#;
+    for (name, new_engine, json, opens) in [("burst", "3", burst, 2), ("two", "3", two, 2), ("same", "2", two, 1)] {
+        let rig = rig(&format!("dk-no-wait-{name}"), 1, cx);
+        let photo = rig.ids[0];
+        rig.catalog(|c| {
+            c.set_setting(NEW_EDIT_ENGINE_KEY, new_engine).unwrap();
+            c.create_version_with(photo, "V", json, chairphoto_core::catalog::NewVersion::Change).unwrap()
+        });
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = asked.clone();
+        let calls = super::session::DevelopCalls {
+            open: Arc::new(move |_: &_, _, _, _, record: Option<&str>, _: &[i64]| {
+                log.lock().unwrap().push(record.map(str::to_string));
+                Ok(DevelopSource::Preview { preparing: true })
+            }),
+            close: Arc::new(|_, _| Ok(())),
+        };
+        rig.app.wired.shell.update(cx, |s, cx| s.show_library(cx));
+        work(cx);
+        rig.darkroom(cx).update(cx, |d, _| d.set_develop_calls(calls));
+        rig.app.wired.shell.update(cx, |s, cx| {
+            s.set_active_version(None, cx);
+            s.open_develop(cx)
+        });
+        work(cx);
+        let asked = asked.lock().unwrap().clone();
+        assert_eq!(asked.len(), opens, "{name}: {asked:?}");
+        let last = asked.last().unwrap();
+        assert_eq!(last.is_some(), opens == 2, "{name}: {asked:?}");
+    }
+}
+
 /// A version made on the RAW while its image is prepared, which can take minutes: the stage
 /// asks for the camera's picture, not for the version (that would develop the RAW a second
 /// time, on the pool every other picture needs), and for the version once the image is there.

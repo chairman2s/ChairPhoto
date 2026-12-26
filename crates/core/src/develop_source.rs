@@ -2,6 +2,55 @@
 //! camera preview, a RAW the vendored decoder identifies, or one of the honest exceptions.
 //! Ungated — a build without the `raw` feature still answers, with `NoDecoder`.
 
+/// Settings key: the engine a **new** RAW edit is made with, `"2"` or `"3"` (Preferences ›
+/// Darkroom). Only that: a saved version is always drawn by the engine on its record. Not the
+/// old `develop.rawEngine`, which chose something else and may still be stored.
+pub const NEW_EDIT_ENGINE_KEY: &str = "develop.newEditEngine";
+/// The engine new RAW edits use when the user has not chosen.
+pub const DEFAULT_NEW_EDIT_ENGINE: u32 = 2;
+
+/// The engine [`NEW_EDIT_ENGINE_KEY`]'s stored value means.
+pub fn new_edit_engine(stored: Option<&str>) -> u32 {
+    match stored.map(str::trim) {
+        Some("2") => 2,
+        Some("3") => 3,
+        _ => DEFAULT_NEW_EDIT_ENGINE,
+    }
+}
+
+/// How engine 3 developed a picture: the `raw` block of an engine-3 record. Everything that
+/// decides the working image's pixels is here, so a saved version can always be told apart
+/// from what the engine would make today; a block this build does not fully know is refused,
+/// never drawn approximately.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RawSettings {
+    /// The engine's revision (`chairphoto_rawdev::REVISION`).
+    pub rev: u32,
+    /// Noise reduction: 1 = the calibrated amount, 0 = off.
+    #[serde(default = "one", skip_serializing_if = "is_one")]
+    pub denoise: f32,
+}
+
+fn one() -> f32 {
+    1.0
+}
+
+fn is_one(v: &f32) -> bool {
+    *v == 1.0
+}
+
+impl RawSettings {
+    /// The settings an engine-3 record holds; without a `raw` block, the first revision's.
+    pub fn from_record(raw: Option<&serde_json::Value>) -> Result<RawSettings, String> {
+        match raw {
+            None | Some(serde_json::Value::Null) => Ok(RawSettings { rev: 1, denoise: 1.0 }),
+            Some(v) => serde_json::from_value(v.clone())
+                .map_err(|e| format!("this version was made with RAW settings this build does not know ({e})")),
+        }
+    }
+}
+
 /// What the Develop badge shows for a photo. Serialized with a `source` tag so the frontend
 /// switches on one field. Which variants a build constructs depends on the `raw` feature
 /// (`NoDecoder` only without it, `Raw`/`Unsupported` only with it) — the enum is the
@@ -31,6 +80,14 @@ pub enum DevelopSource {
         /// camera gives what Kelvin white balance needs — the Kelvin slider's home.
         #[serde(rename = "asShotWb", skip_serializing_if = "Option::is_none")]
         as_shot_wb: Option<[f32; 2]>,
+        /// The engine that made the resident working image, which new edits are stamped with:
+        /// 2, or 3 with its settings. Before that, 2.
+        engine: u32,
+        #[serde(rename = "rawSettings", skip_serializing_if = "Option::is_none")]
+        raw_settings: Option<RawSettings>,
+        /// Why this RAW is on engine 2 although new edits are set to use engine 3.
+        #[serde(rename = "engineNote", skip_serializing_if = "Option::is_none")]
+        engine_note: Option<String>,
         /// Which lens corrections the camera wrote into this file, once the working image
         /// is resident (docs/plans/lens-corrections) — what the Darkroom's Lens switch offers.
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -68,6 +125,9 @@ pub fn probe_source(path: &std::path::Path) -> DevelopSource {
             token: None,
             camera_ev: None,
             as_shot_wb: None,
+            engine: 2,
+            raw_settings: None,
+            engine_note: None,
             lens: None,
         },
         RawSupport::Unsupported { camera, reason } => DevelopSource::Unsupported { camera, reason },
@@ -94,6 +154,26 @@ mod tests {
         })
         .unwrap();
         assert!(json.starts_with(r#"{"source":"unsupported","camera":"ILCE-7RM6""#), "{json}");
+    }
+
+    #[test]
+    fn the_new_edit_engine_is_2_or_3_and_the_default_otherwise() {
+        assert_eq!((new_edit_engine(Some("2")), new_edit_engine(Some(" 3 "))), (2, 3));
+        for other in [None, Some(""), Some("1"), Some("4"), Some("on")] {
+            assert_eq!(new_edit_engine(other), DEFAULT_NEW_EDIT_ENGINE);
+        }
+    }
+
+    #[test]
+    fn raw_settings_round_trip_and_refuse_what_this_build_does_not_know() {
+        let read = |j: &str| RawSettings::from_record(Some(&serde_json::from_str(j).unwrap()));
+        let plain = RawSettings { rev: 1, denoise: 1.0 };
+        assert_eq!(serde_json::to_string(&plain).unwrap(), r#"{"rev":1}"#);
+        assert_eq!(read(r#"{"rev":1}"#).unwrap(), plain);
+        assert_eq!(RawSettings::from_record(None).unwrap(), plain);
+        assert_eq!(read(r#"{"rev":2,"denoise":0.5}"#).unwrap(), RawSettings { rev: 2, denoise: 0.5 });
+        assert!(read(r#"{"rev":1,"neural":"x"}"#).unwrap_err().contains("does not know"));
+        assert!(read(r#"{"denoise":1}"#).is_err(), "a block without a revision says nothing");
     }
 
     /// Runs only with a real RAW at `CHAIRPHOTO_RAW_FIXTURE`: prints the exact payload the

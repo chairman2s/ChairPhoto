@@ -6,7 +6,7 @@
 //! Renders are cached on disk, keyed by the original (path, mtime, size) and the exact
 //! settings, so a thumbnail is rendered once per look: a changed cover or a changed file is
 //! a new key. Engine-1 versions render from the 2048 px preview proxy (tens of ms);
-//! engine-2 versions render from the RAW working image — the `.rawf` decode cache when it
+//! engine-2 and engine-3 versions render from the RAW working image — the `.rawf` decode cache when it
 //! holds the file, else a LibRaw decode (under its crash marker) that also fills that
 //! cache. Any failure is an `Err`, and the caller falls back to the plain thumbnail.
 
@@ -45,7 +45,7 @@ fn cache_path(root: &Path, path: &Path, edit_json: &str) -> Result<PathBuf, Stri
 
 /// The cover thumbnail JPEG for `path` rendered with `edit_json`: from the disk cache, or
 /// rendered and cached. Not rotated — the caller applies the user rotation like it does
-/// for the plain thumbnail. `photo_id` is `catalog`'s (#259: an engine-2 cover reuses only
+/// for the plain thumbnail. `photo_id` is `catalog`'s (#259: a cover drawn from the RAW reuses only
 /// that catalog's resident decode).
 pub fn cover_thumb(
     path: &Path,
@@ -83,25 +83,26 @@ fn cover_thumb_in(
 }
 
 fn render(path: &Path, catalog: crate::app::CatalogIdentity, photo_id: i64, edit_json: &str) -> Result<Vec<u8>, String> {
-    if super::record_engine(edit_json) == 2 {
-        return render_engine2(path, catalog, photo_id, edit_json);
+    if super::renders_from_raw(edit_json) {
+        return render_from_raw(path, catalog, photo_id, edit_json);
     }
     let preview = crate::thumbnails::preview_bytes(path)?;
     super::render_jpeg(&preview, edit_json, COVER_EDGE)
 }
 
 #[cfg(feature = "raw")]
-fn render_engine2(path: &Path, catalog: crate::app::CatalogIdentity, photo_id: i64, edit_json: &str) -> Result<Vec<u8>, String> {
+fn render_from_raw(path: &Path, catalog: crate::app::CatalogIdentity, photo_id: i64, edit_json: &str) -> Result<Vec<u8>, String> {
     use super::{render_image_opts, RenderOpts, RenderSource};
     let budget = crate::develop::cache::DEFAULT_BUDGET_GB * 1024 * 1024 * 1024;
     // The session's image when it holds this catalog's photo, else one bounded offline load.
-    let (token, image) = crate::develop::offline::working_image_for(catalog, photo_id, path, budget)?;
+    let want = crate::develop::Want::for_record(edit_json)?;
+    let (token, image) = crate::develop::offline::working_image_for(catalog, photo_id, path, &want, budget)?;
     let out = render_image_opts(RenderSource::Working { token, image }, edit_json, COVER_EDGE, RenderOpts::default())?;
     super::encode_jpeg(&out, 85)
 }
 
 #[cfg(not(feature = "raw"))]
-fn render_engine2(_path: &Path, _catalog: crate::app::CatalogIdentity, _photo_id: i64, _edit_json: &str) -> Result<Vec<u8>, String> {
+fn render_from_raw(_path: &Path, _catalog: crate::app::CatalogIdentity, _photo_id: i64, _edit_json: &str) -> Result<Vec<u8>, String> {
     Err("this cover was developed on the RAW engine, which this build lacks".into())
 }
 

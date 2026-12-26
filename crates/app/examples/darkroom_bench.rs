@@ -82,7 +82,7 @@ fn source_for(state: &AppState, photo: i64) -> SourceToken {
         return SourceToken::Preview;
     }
     let from = catalog_identity(state).ok();
-    if let Err(e) = editing::develop_open(state, from, photo, &[], editing::develop_ticket(state)) {
+    if let Err(e) = editing::develop_open(state, from, photo, None, &[], editing::develop_ticket(state)) {
         println!("  photo {photo}: develop open failed ({e}); the preview path");
         return SourceToken::Preview;
     }

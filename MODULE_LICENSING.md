@@ -67,7 +67,7 @@ The RAW engine's denoiser carries the weights of a small network
 (`crates/rawdev/denoise_bayer.bin`), trained for ChairPhoto on **RawNIND**, the Raw Natural
 Image Noise Dataset by Benoit Brummer and Christophe De Vleeschouwer
 (<https://doi.org/10.14428/DVN/DEQCIM>), CC BY-SA 4.0, which names the GNU GPL version 3 as a
-compatible licence. The full notice is `crates/rawdev/DENOISE-WEIGHTS.md`; the package installs
+compatible licence, and on CC0 photos from raw.pixls.us. The full notice is `crates/rawdev/DENOISE-WEIGHTS.md`; the package installs
 it next to ChairPhoto's own license (`packaging/PKGBUILD`).
 
 The lens-correction reader (`crates/core/src/lens/`) is ported from **RAWmakase**

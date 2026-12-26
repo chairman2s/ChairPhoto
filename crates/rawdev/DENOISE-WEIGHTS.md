@@ -1,7 +1,9 @@
 # Denoise weights
 
 `denoise_bayer.bin` holds the weights of the small network in
-`src/denoise/small.rs`, trained for ChairPhoto with the kit in `crates/rawdev/train/` (`--size small`).
+`src/denoise/small.rs`: 1.16 million, as half floats, for channels 48/96/128. The kit in
+`crates/rawdev/train/` trains the same design at half these widths (`--size small`), which is how
+these weights began; they were then widened and trained on, with more scenes, outside the kit.
 
 They were trained on **RawNIND**, the Raw Natural Image Noise Dataset, by **Benoit Brummer and
 Christophe De Vleeschouwer** (UCLouvain), <https://doi.org/10.14428/DVN/DEQCIM>, licensed
@@ -12,4 +14,8 @@ in this repository. CC BY-SA 4.0 names the GNU GPL version 3 as a compatible lic
 the weights are distributed with ChairPhoto under GPL-3.0-only. (A reading of the licences, not
 legal advice.)
 
-Which scenes were used and which were left out: `may_train` in `crates/rawdev/train/train.py`.
+Further clean scenes come from **raw.pixls.us** (<https://raw.pixls.us>), only files published there
+under CC0: one photo each from 263 cameras with a Bayer sensor, given noise like that of the real
+pairs at ISO 25,600 and up.
+
+Which scenes of RawNIND were used and which were left out: `may_train` in `crates/rawdev/train/train.py`.

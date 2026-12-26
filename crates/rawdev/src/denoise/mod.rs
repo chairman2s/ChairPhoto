@@ -208,7 +208,11 @@ pub fn run_unless(m: &Mosaic, noise: &Noise, strength: f32, guess: Guess, stop: 
     // For patches only: a network knows colours that no test on the frame can prove.
     tint::quiet(m, &mut out.data, &var, mix);
     if let (Guess::Small(net), true) = (guess, grid.network.iter().any(|n| *n > 0.0)) {
-        let share: Vec<f32> = clear(&seen).par_iter().enumerate().map(|(i, c)| share(*c) * grid.network(i % w, i / w)).collect();
+        let part = |(i, c): (usize, &f32)| {
+            let (x, y) = (i % w, i / w);
+            share(*c) * heavy(grid.seen(x, y)) * grid.network(x, y)
+        };
+        let share: Vec<f32> = clear(&seen).par_iter().enumerate().map(part).collect();
         let input = small::Input {
             width: w,
             height: m.height,
@@ -237,9 +241,17 @@ pub fn run_unless(m: &Mosaic, noise: &Noise, strength: f32, guess: Guess, stop: 
 /// The network's part in a mixture with patches, by the local signal over its noise. Learnt from
 /// 13 crops of real pairs by five cameras: patches hold fine detail better wherever they can see
 /// it, the network knows what pictures look like where they cannot. The turning point is the
-/// same for every camera and ISO. Never more than half: two different guesses err less together.
+/// same for every camera and ISO. Never more than half, but for [`heavy`]: two different guesses
+/// err less together.
 fn share(clear: f32) -> f32 {
     clearness(clear, 0.7, 16.0).min(0.5)
+}
+
+/// Where the noise is as strong as in photos taken in the dark the network is the better guess of
+/// the two, and gets up to 30 % more: 0.65 at most. Of 13 crops of real pairs, those of brighter
+/// scenes lie at 6 to 11, those in the dark at 11 to 65.
+fn heavy(seen: f32) -> f32 {
+    1.0 + 0.3 * patches::ramp(seen, 12.0, 18.0)
 }
 
 /// 1 where the signal is less than `all` times its noise, 0 where it is more than `none` times,

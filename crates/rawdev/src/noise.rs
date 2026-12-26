@@ -418,6 +418,9 @@ fn settle(points: &[(usize, f32, f32, f32)], scale: &[f32; 3], floor: f32, gain:
             // `gain` is one electron, and no camera's read noise passes some 35 of them; more is
             // texture. Not a ban: a frame that is all black shows no photon noise at all.
             let err = if c[0] > 1200.0 * c[1] * c[1] { 4.0 * err } else { err };
+            // Photosites differ in sensitivity by 1 % or so, never by 3; more is texture, which
+            // would bend the curve down in the dark.
+            let err = if c[2] > 1e-3 { 4.0 * err } else { err };
             if best.is_none_or(|b| err < b.0) {
                 best = Some((err, c));
             }

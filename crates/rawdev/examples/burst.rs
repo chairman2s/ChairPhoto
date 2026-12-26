@@ -1,0 +1,40 @@
+//! `burst OUT.cpm [--rgb OUT.cpl] [--ref N] IN.cpm...`: merge dumped frames, for scoring.
+//! Prints seconds and peak memory of the merge (reading and writing excluded).
+
+use chairphoto_rawdev::{burst, dump, Linear};
+use std::fs::File;
+use std::io::{BufReader, BufWriter};
+
+fn status(key: &str) -> String {
+    let s = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    s.lines().find_map(|l| l.strip_prefix(key)).unwrap_or("?").trim().to_string()
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut a: Vec<String> = std::env::args().skip(1).collect();
+    let mut option = |name: &str| {
+        a.iter().position(|s| s == name).map(|i| {
+            a.remove(i);
+            a.remove(i)
+        })
+    };
+    let (rgb, reference) = (option("--rgb"), option("--ref"));
+    let reference = reference.map(|r| r.parse()).transpose()?;
+    let [output, inputs @ ..] = a.as_slice() else {
+        return Err("usage: burst OUT.cpm [--rgb OUT.cpl] [--ref N] IN.cpm...".into());
+    };
+    let mut frames = Vec::new();
+    for f in inputs {
+        frames.push(dump::read_mosaic(&mut BufReader::new(File::open(f)?))?);
+    }
+    let before = status("VmRSS:");
+    let t = std::time::Instant::now();
+    let (m, full) = burst::merge_rgb(&frames, reference)?;
+    println!("{:.2} s, frames {before}, peak {}, {:?}", t.elapsed().as_secs_f64(), status("VmHWM:"), m.report);
+    dump::write_mosaic(&mut BufWriter::new(File::create(output)?), &m.mosaic)?;
+    if let Some(p) = rgb {
+        let l = Linear { width: full.width, height: full.height, rgb: full.rgb };
+        dump::write_linear(&mut BufWriter::new(File::create(p)?), &l)?;
+    }
+    Ok(())
+}

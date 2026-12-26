@@ -1,0 +1,7 @@
+# The versions this kit was tried with (Python 3.13, processor only). For an RTX 30 card take the
+# CUDA build of the same torch version from https://pytorch.org.
+numpy==2.5.5
+opencv-python-headless==5.1.0.95
+rawpy==0.28.0
+torch==2.16.0
+onnx==1.24.0

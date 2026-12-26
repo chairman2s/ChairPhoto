@@ -184,7 +184,7 @@ pub fn open(
 ) -> Result<DevelopSource, String> {
     let prep = prep_settings(state);
     let photo_id = photo.photo_id;
-    let want = Want::for_open(photo.record.as_deref(), prep.new_engine);
+    let want = Want::for_open(photo.record.as_deref(), prep.new_engine).with_frames(|| photo.record.as_deref().map(|r| super::burst::frames_as(state, catalog, r)).unwrap_or_default());
     let ids: Vec<i64> = if prep.preload { neighbours.iter().map(|n| n.photo_id).collect() } else { Vec::new() };
     let claimed = state.jobs.develop_order.apply(ticket, || claim(state, catalog, photo_id, &want, probe.clone(), &ids))?;
     let Some(claimed) = claimed else {
@@ -286,10 +286,13 @@ pub(crate) fn load_image(
     cache_budget_bytes: u64,
 ) -> Result<(WorkingImage, &'static str), String> {
     let root = super::cache::root();
-    let engine3 = |s: &crate::develop_source::RawSettings| super::engine3::load(&root, path, s, abort, cache_budget_bytes);
+    let engine3 = |s: &crate::develop_source::RawSettings| super::engine3::load(&root, path, s, &[], abort, cache_budget_bytes);
     let mut instead = None;
     match want {
         Want::Engine3(settings) => return engine3(settings).map_err(|e| e.to_string()),
+        Want::Burst(settings, frames) => {
+            return super::engine3::load(&root, path, settings, frames, abort, cache_budget_bytes).map_err(|e| e.to_string())
+        }
         Want::New { engine3: true } => match engine3(&super::engine3::new_settings()) {
             Ok(done) => return Ok(done),
             Err(e) if abort.load(Ordering::Relaxed) => return Err(e.to_string()),
@@ -521,7 +524,7 @@ pub(crate) fn publish(
 
 /// Measure what new edits of this frame need to look as its camera made it: engine 2's
 /// exposure offset, or the look engine 3's records carry. `look`: the camera's, if learned.
-fn match_camera(path: &std::path::Path, image: &mut WorkingImage, look: Option<&str>) {
+pub(crate) fn match_camera(path: &std::path::Path, image: &mut WorkingImage, look: Option<&str>) {
     if matches!(image.made_by, MadeBy::Engine2 { .. }) {
         image.camera_ev = measure_camera_ev(path, image);
         return;

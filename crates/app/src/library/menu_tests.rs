@@ -12,6 +12,8 @@ use crate::shell::state::StageView;
 use crate::storage::Runner;
 use super::storage_tests::{has_dialog, settle, work};
 use crate::tests::{click, core_switch, deliver_switch, press, start_with_pool, status, App, TempDir};
+#[cfg(all(feature = "raw", feature = "edit"))]
+use chairphoto_core::app::with_catalog_identified;
 use chairphoto_core::app::{AppState, CoreEvent, EventSink as _, CATALOG_CHANGED};
 use chairphoto_core::catalog::{Catalog, PickState, StorageStatus, VolumeKind};
 use chairphoto_core::image_pool::{ImageKind, JobKey};
@@ -671,4 +673,155 @@ fn bulk_keys_and_tag_targets_act_on_the_visible_selection_only(cx: &mut TestAppC
     assert_eq!(m[1], (3, PickState::Pick, "Green".into()));
     assert_eq!((m[2].0, m[2].1), (0, PickState::None), "hidden photo 3 was not marked");
     assert_eq!((m[3].0, m[3].1), (0, PickState::None), "hidden photo 4 was not marked");
+}
+
+// --- Merge burst ------------------------------------------------------------------------
+
+/// The app on a catalog of `names`, one moment, new edits on engine 3.
+#[cfg(all(feature = "raw", feature = "edit"))]
+fn burst_rig(tag: &str, names: &[&str], cx: &mut TestAppContext) -> Rig {
+    let r = rig(tag, 0, cx);
+    let ids = with_catalog(&r.app, |c| add_burst(c, &r.root, names));
+    r.app.wired.model.update(cx, |m, cx| m.raw_engine_changed(cx));
+    cx.run_until_parked();
+    render(&r.app, cx);
+    work(cx);
+    Rig { ids, ..r }
+}
+
+#[cfg(all(feature = "raw", feature = "edit"))]
+fn add_burst(c: &Catalog, root: &Path, names: &[&str]) -> Vec<i64> {
+    c.set_setting(chairphoto_core::develop_source::NEW_EDIT_ENGINE_KEY, "3").unwrap();
+    let add = |(i, name): (usize, &&str)| {
+        let f = root.join("2026").join(name);
+        std::fs::write(&f, format!("no raw {i}")).unwrap();
+        let id = c.upsert_photo(&f, None, 10, 12).unwrap().id;
+        c.conn().execute("UPDATE photos SET capture_time = ?1, phash = 7 WHERE id = ?2", (format!("2026-01-01T10:00:0{i}"), id)).unwrap();
+        id
+    };
+    names.iter().enumerate().map(add).collect()
+}
+
+#[cfg(all(feature = "raw", feature = "edit"))]
+fn on_screen(app: &App, id: &'static str, cx: &mut TestAppContext) -> bool {
+    render(app, cx);
+    cx.update_window(app.window(), |_, window, _| window.try_find(id).is_some()).unwrap()
+}
+
+/// "Merge burst" is there for two selected RAWs while new edits use engine 3, in the menu and on
+/// the bench, and not for one RAW and a JPEG, nor with engine 2. What the core refuses is said on
+/// the status line, and the bench is free again.
+#[cfg(all(feature = "raw", feature = "edit"))]
+#[gpui_kit::test]
+fn merge_burst_is_offered_for_raws_on_engine_3(cx: &mut TestAppContext) {
+    let r = burst_rig("merge-offer", &["a0.ARW", "a1.ARW", "a2.jpg"], cx);
+    let app = &r.app;
+    mouse(app, r.ids[0], MouseButton::Left, Modifiers::default(), cx);
+    ctrl_click(app, r.ids[2], cx);
+    right_click(app, r.ids[2], cx);
+    assert!(!menu(app, cx).unwrap().merge, "a JPEG is no frame");
+    press(app, "escape", cx);
+    mouse(app, r.ids[0], MouseButton::Left, Modifiers::default(), cx);
+    ctrl_click(app, r.ids[1], cx);
+    assert!(on_screen(app, "bench-merge", cx));
+    // In reach at the smallest window too (`window_min_size`), beside the count.
+    for (w, h) in [(960., 600.), (1400., 900.)] {
+        cx.simulate_window_resize(app.window(), gpui_kit::size(gpui_kit::px(w), gpui_kit::px(h)));
+        render(app, cx);
+        cx.update_window(app.window(), |_, window, _| {
+            let merge = window.find("bench-merge").bounds();
+            let count = window.find("bench-count").bounds();
+            assert!(merge.left() >= count.right() && merge.right() < gpui_kit::px(w) && merge.bottom() < gpui_kit::px(h), "{w}: {merge:?}");
+        })
+        .unwrap();
+    }
+    right_click(app, r.ids[1], cx);
+    click(app, "grid-menu-merge", cx);
+    assert!(app.wired.shell.read_with(cx, |s, _| s.jobs.burst_merge.is_some()));
+    // A second one does not throw the first away.
+    app.wired.storage.update(cx, |s, cx| {
+        let (job, from) = (s.burst_merge, with_catalog_identified(&app.state, |_| Ok(())).unwrap().0);
+        s.merge_burst(r.ids[..2].to_vec(), from, cx);
+        assert_eq!(s.burst_merge, job);
+    });
+    work(cx);
+    assert!(status(app, cx).starts_with("a0.ARW cannot be merged:"), "{}", status(app, cx));
+    assert!(app.wired.shell.read_with(cx, |s, _| s.jobs.burst_merge.is_none()));
+
+    with_catalog(app, |c| c.set_setting(chairphoto_core::develop_source::NEW_EDIT_ENGINE_KEY, "2").unwrap());
+    app.wired.model.update(cx, |m, cx| m.raw_engine_changed(cx));
+    cx.run_until_parked();
+    assert!(!on_screen(app, "bench-merge", cx));
+    right_click(app, r.ids[1], cx);
+    assert!(!menu(app, cx).unwrap().merge);
+}
+
+/// The bench follows this merge's progress only, and its Cancel trips the core's job.
+#[cfg(all(feature = "raw", feature = "edit"))]
+#[gpui_kit::test]
+fn the_bench_follows_a_merge_and_cancels_it(cx: &mut TestAppContext) {
+    use chairphoto_core::app::{burst_merge::MERGE_CANCELLED, BurstMergeProgress};
+    let r = burst_rig("merge-bench", &["a0.ARW", "a1.ARW"], cx);
+    let app = &r.app;
+    mouse(app, r.ids[0], MouseButton::Left, Modifiers::default(), cx);
+    ctrl_click(app, r.ids[1], cx);
+    render(app, cx);
+    click(app, "bench-merge", cx);
+    let job = app.wired.storage.read_with(cx, |s, _| s.burst_merge.unwrap().0);
+    let label = |cx: &mut TestAppContext| app.wired.shell.read_with(cx, |s, _| s.jobs.bench_progress().map(|p| p.label));
+    for (read, of, says) in [(1, job, "Reading frame 2 of 2…"), (0, job + 1, "Reading frame 2 of 2…"), (2, job, "Merging 2 frames…")] {
+        app.state.send(CoreEvent::BurstMergeProgress(BurstMergeProgress { read, frames: 2, job: of }));
+        cx.run_until_parked();
+        assert_eq!(label(cx).as_deref(), Some(says));
+    }
+    render(app, cx);
+    click(app, "bench-cancel-merge", cx);
+    assert_eq!(label(cx).as_deref(), Some("Cancelling the merge…"));
+    work(cx);
+    assert_eq!((status(app, cx), label(cx)), (MERGE_CANCELLED.to_string(), None));
+}
+
+/// **Forced interleaving.** The core opens a catalog with the same ids while the menu, or the
+/// "Stack bursts" dialog, is open: the merge is bound to the catalog its rows came from and
+/// reaches nothing in the other; delivered, the event drops the merge and frees the bench.
+#[cfg(all(feature = "raw", feature = "edit"))]
+#[gpui_kit::test]
+fn a_merge_never_reaches_another_catalog(cx: &mut TestAppContext) {
+    for from_dialog in [false, true] {
+        for delivered in [false, true] {
+            let names = ["a0.ARW", "a1.ARW"];
+            let r = burst_rig(&format!("merge-switch-{from_dialog}-{delivered}"), &names, cx);
+            let app = &r.app;
+            mouse(app, r.ids[0], MouseButton::Left, Modifiers::default(), cx);
+            ctrl_click(app, r.ids[1], cx);
+            let button: gpui_kit::SharedString = if from_dialog {
+                cx.update_window(app.window(), |_, window, cx| {
+                    window.dispatch_action(Box::new(crate::shell::actions::ProposeStacks), cx)
+                })
+                .unwrap();
+                cx.run_until_parked();
+                render(app, cx);
+                let d = app.wired.root.as_ref().unwrap().read_with(cx, |root, _| root.stacks.as_ref().map(|(d, _)| d.clone())).unwrap();
+                let group = d.read_with(cx, |d, _| d.result.as_ref().unwrap().proposals[0].keeper_id);
+                format!("merge-{group}").into()
+            } else {
+                right_click(app, r.ids[1], cx);
+                "grid-menu-merge".into()
+            };
+            let (other, _, root) = catalog_with_files(&r.dir, "b", 0);
+            assert_eq!(add_burst(&other, &root, &names), r.ids);
+            core_switch(app, other);
+            cx.update_window(app.window(), |_, window, cx| window.click(button, cx)).unwrap();
+            cx.run_until_parked();
+            if delivered {
+                deliver_switch(app, cx);
+            }
+            work(cx);
+            if !delivered {
+                assert_eq!(status(app, cx), CATALOG_CHANGED);
+            }
+            assert!(app.wired.shell.read_with(cx, |s, _| s.jobs.burst_merge.is_none()));
+            assert!(app.wired.storage.read_with(cx, |s, _| s.burst_merge.is_none()));
+        }
+    }
 }

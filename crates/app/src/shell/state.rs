@@ -211,6 +211,17 @@ pub struct Jobs {
     pub export_photos: Option<ExportTrack>,
     /// The bundle export the bench follows, likewise.
     pub export_bundle: Option<ExportTrack>,
+    /// The burst being merged (`burst_merge:progress` of this job): frames read of all of them.
+    /// Set and cleared by `StorageState::merge_burst`.
+    pub burst_merge: Option<ExportTrack>,
+    /// Its cancel was asked for; it stops at the end of the step it is in.
+    pub burst_merge_stops: bool,
+}
+
+/// Whether photos of these paths and stack counts may be frames of one burst.
+pub fn mergeable<'a>(photos: impl Iterator<Item = (&'a str, i64)>) -> bool {
+    let raws = photos.filter(|(path, _)| chairphoto_core::scanner::is_raw(std::path::Path::new(path)));
+    raws.map(|(_, stacked)| 1 + stacked.max(0)).sum::<i64>() >= 2
 }
 
 /// An export the bench follows: its job id and its last `(done, total)`.
@@ -240,6 +251,15 @@ impl Jobs {
                 return Some(Progress { label, done: t.done, total: (t.total > 0).then_some(t.total) });
             }
         }
+        if let Some(t) = &self.burst_merge {
+            let label = match t.total {
+                _ if self.burst_merge_stops => "Cancelling the merge…".into(),
+                0 => "Merging the burst…".into(),
+                n if t.done < n => format!("Reading frame {} of {n}…", t.done + 1),
+                n => format!("Merging {n} frames…"),
+            };
+            return Some(Progress { label, done: t.done, total: (t.done < t.total).then_some(t.total) });
+        }
         if let Some((phase, done, total)) = &self.card_scan {
             let label = crate::storage::card_scan_line(phase, *done, *total);
             return Some(Progress { label, done: *done, total: (phase == "metadata" && *total > 0).then_some(*total) });
@@ -264,6 +284,11 @@ impl Jobs {
         None
     }
 
+    /// Whether [`Self::bench_progress`] shows the merge of a burst.
+    pub fn shows_burst_merge(&self) -> bool {
+        self.burst_merge.is_some() && self.import.is_none() && self.export_photos.is_none() && self.export_bundle.is_none()
+    }
+
     /// Fold one core event in. Returns whether anything changed.
     pub fn on_core_event(&mut self, event: &CoreEvent) -> bool {
         match event {
@@ -278,6 +303,11 @@ impl Jobs {
                     _ => return false,
                 }
             }
+            #[cfg(all(feature = "raw", feature = "edit"))]
+            CoreEvent::BurstMergeProgress(p) => match &mut self.burst_merge {
+                Some(t) if t.job == p.job => (t.done, t.total) = (p.read, p.frames),
+                _ => return false,
+            },
             CoreEvent::CardScanProgress(p) if self.card_scan_job == Some(p.job) => {
                 self.card_scan = Some((p.phase.clone(), p.done, p.total))
             }
@@ -1448,6 +1478,18 @@ impl ShellState {
     #[cfg(test)]
     pub(crate) fn burst_owner(&self) -> (u64, u64) {
         (self.burst_job, self.catalog_generation)
+    }
+    /// [`AppModel::merges_bursts`].
+    pub fn merges_bursts(&self, cx: &gpui_kit::App) -> bool {
+        self.model.read(cx).merges_bursts()
+    }
+
+    /// The selected photos "Merge burst" would take, if there are any: two RAWs, or a stack that
+    /// may hold them. Only ones the rows list, as Move to trash.
+    pub fn burst_targets(&self) -> Option<Vec<i64>> {
+        let selection = self.library.selection();
+        mergeable(selection.photos.iter().map(|p| (p.path.as_str(), p.stack_count)))
+            .then(|| selection.photos.iter().map(|p| p.id).collect())
     }
 
     /// What the whole-view tools (burst analysis, stack proposals) act on: the selection,

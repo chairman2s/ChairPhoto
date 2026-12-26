@@ -657,7 +657,7 @@ mod tests {
             // Weighted by what each area of a frame is worth, so close to the plain mean only.
             let got = mean(&merged.mosaic);
             assert!((0..3).all(|c| (got[c] - of[c]).abs() < 0.03), "{cfa:?} burst: {got:?} {of:?}");
-            let noise = Noise { model, map: Some(&merged.variance) };
+            let noise = Noise { model, map: Some(&merged.grain) };
             same("denoised burst", got, mean(&run(&merged.mosaic, &noise, 1.0)));
         }
     }

@@ -227,7 +227,7 @@ mod tests {
         assert!(!badge_for(&raw()).label.contains("engine"), "the default needs no mention");
         let three = raw_with(|s| {
             if let DevelopSource::Raw { engine, raw_settings, .. } = s {
-                (*engine, *raw_settings) = (3, Some(RawSettings { rev: 1, denoise: 1.0 }));
+                (*engine, *raw_settings) = (3, Some(RawSettings { rev: 1, denoise: 1.0, burst: Vec::new() }));
             }
         });
         assert_eq!(badge_for(&three).label, "RAW · 16-bit · 66.5 MP · engine 3");

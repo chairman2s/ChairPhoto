@@ -19,6 +19,11 @@ fn scene(x: f32, y: f32, c: usize) -> f32 {
     (0.2 + 0.05 * v) * [0.7, 1.0, 0.6][c]
 }
 
+/// The same with texture that motion blur takes away.
+fn textured(x: f32, y: f32, c: usize) -> f32 {
+    scene(x, y, c) + 0.03 * ((x * 1.1).sin() + (y * 0.9 + x * 0.4).sin())
+}
+
 struct Rng(u64);
 
 impl Rng {
@@ -131,11 +136,11 @@ fn a_brighter_frame_is_scaled_to_the_reference() {
 
 #[test]
 fn frames_that_do_not_belong_are_left_out() {
-    let mut frames = burst(BAYER);
-    frames[1] = frame(BAYER, 1, SHIFTS[1], |x, y, c| 0.1 * scene(x, y, c));
+    let mut frames: Vec<Mosaic> = SHIFTS.iter().enumerate().map(|(i, s)| frame(BAYER, i as u64, *s, textured)).collect();
+    frames[1] = frame(BAYER, 1, SHIFTS[1], |x, y, c| 0.1 * textured(x, y, c));
     frames[2] = frame(BAYER, 2, [0.0; 2], |x, y, c| scene(y * 1.7 + 40.0, 300.0 - x * 0.6, c) * if x > y { 1.5 } else { 0.6 });
     // Motion blur of nine pixels.
-    frames[3] = frame(BAYER, 3, [0.0; 2], |x, y, c| (-4..5).map(|d| scene(x + d as f32, y, c)).sum::<f32>() / 9.0);
+    frames[3] = frame(BAYER, 3, [0.0; 2], |x, y, c| (-4..5).map(|d| textured(x + d as f32, y + 0.7 * d as f32, c)).sum::<f32>() / 9.0);
     frames[4].camera = "Another".into();
     let m = merge(&frames, None).unwrap();
     let r = &m.report;
@@ -221,12 +226,157 @@ fn a_frame_laid_down_wrong_is_drawn_back_to_the_reference() {
     let mut data: Vec<f32> = (0..W * H).map(|p| truth(p) + 0.25 * (rf.data[p] - truth(p)) + if p % W > W / 2 { 6.0 * one(p).sqrt() } else { 0.0 }).collect();
     let mut variance: Vec<f32> = (0..W * H).map(|p| one(p) / 16.0).collect();
     let before = data.clone();
-    let trust = trust::weigh(rf, &noise, &mut data, &mut variance, &vec![0.25; W * H], &t);
+    let trust = trust::weigh(rf, &noise, &mut data, [&mut variance, &mut vec![0.0; W * H]], &vec![0.25; W * H], &t);
     let at = |x: usize| trust.share[H / 4 * (W / 2) + x / 2];
     assert!(at(W / 4) > 0.9 && at(3 * W / 4) < 0.1, "{} {}", at(W / 4), at(3 * W / 4));
     let p = H / 2 * W + 3 * W / 4;
     assert!((data[p] - rf.data[p]).abs() < 0.1 * (before[p] - rf.data[p]).abs());
     assert!(variance[p] > 0.8 * one(p));
+}
+
+#[test]
+fn a_rejected_frame_leaves_no_mark() {
+    let smeared = |x: f32, y: f32, c: usize| (0..9).map(|i| textured(x + i as f32 - 4.0, y + 0.7 * (i as f32 - 4.0), c)).sum::<f32>() / 9.0;
+    let elsewhere = |x: f32, y: f32, c: usize| [0.7, 1.0, 0.6][c] * if (x * 0.07).sin() * (y * 0.13).sin() > 0.0 { 0.3 } else { 0.1 };
+    for cfa in [BAYER, XTRANS] {
+        // Shaken unlike one another, so that a frame laid down by its neighbour's movement shows.
+        let [r, a, b] = [0, 3, 4].map(|i| frame(cfa, i as u64, SHIFTS[i], textured));
+        let alone = [r.clone(), a.clone(), b.clone()];
+        for (why, bad) in [("blurred", frame(cfa, 9, SHIFTS[1], smeared)), ("another scene", frame(cfa, 9, SHIFTS[1], elsewhere))] {
+            let with = [r.clone(), bad.clone(), a.clone(), bad, b.clone()];
+            let (m, rgb) = merge_rgb(&with, Some(0)).unwrap();
+            let (n, rgb_alone) = merge_rgb(&alone, Some(0)).unwrap();
+            let kept: Vec<Used> = m.report.frames.iter().filter(|u| **u != Used::Rejected(why)).cloned().collect();
+            assert_eq!(kept, n.report.frames, "{cfa:?} {why}: {:?}", m.report);
+            assert_eq!(kept.len(), 3);
+            assert!(m.mosaic.data == n.mosaic.data && m.variance == n.variance, "{cfa:?} {why}");
+            assert!(rgb.planes.rgb == rgb_alone.planes.rgb, "{cfa:?} {why}: colour");
+        }
+    }
+}
+
+/// [`textured`], coarse enough for red and blue to follow it from photosite to photosite.
+fn cloth(x: f32, y: f32, c: usize) -> f32 {
+    scene(x, y, c) + 0.02 * ((x * 0.8).sin() + (y * 0.7 + x * 0.3).sin())
+}
+
+/// `cloth` smeared over `length` photosites along the diagonal.
+fn shaken(length: f32) -> impl Fn(f32, f32, usize) -> f32 {
+    move |x, y, c| (0..9).map(|i| (i as f32 / 8.0 - 0.5) * length).map(|d| cloth(x + d, y + 0.7 * d, c)).sum::<f32>() / 9.0
+}
+
+#[test]
+fn a_frame_that_shook_does_not_take_the_detail() {
+    let from = |light: &dyn Fn(f32, f32, usize) -> f32| -> Vec<Mosaic> {
+        (0..5).map(|i| if i == 0 { frame(BAYER, 0, SHIFTS[0], cloth) } else { frame(BAYER, i as u64, SHIFTS[i], light) }).collect()
+    };
+    let (sharp, soft) = (from(&cloth), from(&shaken(3.0)));
+    // Error of the developed picture: a denoiser takes the noise away and not the blur.
+    let left = |frames: &[Mosaic], t: &Tuning| {
+        let b = merge_with(frames, Some(0), t, &mut Lab::default()).unwrap();
+        let noise = crate::denoise::Noise { model: b.noise, map: Some(&b.merged.grain) };
+        let p = crate::finish(&mut b.merged.mosaic.clone(), Some(noise), &Options::default(), &|| false).unwrap();
+        let inside = (16..H - 16).flat_map(|y| (16..W - 16).map(move |x| (x, y)));
+        let e: f32 = inside.map(|(x, y)| (0..3).map(|c| (p.rgb[c][y * W + x] / b.rf.wb[c] - cloth(x as f32, y as f32, c)).powi(2)).sum::<f32>()).sum();
+        e / ((W - 32) * (H - 32)) as f32
+    };
+    let t = Tuning::default();
+    let [a, b, c, alone] = [left(&sharp, &t), left(&soft, &t), left(&soft, &Tuning { blur: 0.0, ..t.clone() }), left(&sharp[..1], &t)];
+    assert!(a < 0.9 * alone, "sharp frames {a}, one {alone}");
+    assert!(b < 0.6 * c && b < 1.02 * alone, "soft frames {b}, taken as sharp {c}, one {alone}");
+}
+
+#[test]
+fn noise_does_not_pass_for_sharpness() {
+    let noisy = |seed: u64| {
+        let mut m = frame(BAYER, seed, SHIFTS[seed as usize], scene);
+        let clean = |p: usize| scene((p % W) as f32 - SHIFTS[seed as usize][0], (p / W) as f32 - SHIFTS[seed as usize][1], BAYER.at(p % W, p / W));
+        m.data.iter_mut().enumerate().for_each(|(p, v)| *v = clean(p) + 5.0 * (*v - clean(p)));
+        Mosaic { iso: Some(20_000.0), ..m }
+    };
+    let clean = frame(BAYER, 0, SHIFTS[0], scene);
+    for frames in [vec![clean.clone(), noisy(1)], vec![noisy(1), clean.clone()], vec![noisy(1), noisy(2), clean.clone(), noisy(3)]] {
+        let at = frames.iter().position(|f| f.iso == clean.iso);
+        assert_eq!(Some(sharpest(&frames)), at);
+    }
+}
+
+#[test]
+fn detail_the_merge_found_is_not_denoised_away() {
+    // So much noise that a single frame hardly shows the cloth.
+    let noisy = |i: usize| {
+        let clean = |p: usize| cloth((p % W) as f32 - SHIFTS[i][0], (p / W) as f32 - SHIFTS[i][1], BAYER.at(p % W, p / W));
+        let mut m = frame(BAYER, i as u64, SHIFTS[i], cloth);
+        m.data.iter_mut().enumerate().for_each(|(p, v)| *v = clean(p) + 9.0 * (*v - clean(p)));
+        m
+    };
+    let frames: Vec<Mosaic> = (0..6).map(noisy).collect();
+    // The share of the fine cloth in the developed picture.
+    let kept = |t: &Tuning| {
+        let b = merge_with(&frames, Some(0), t, &mut Lab::default()).unwrap();
+        let noise = crate::denoise::Noise { model: b.noise, map: Some(&b.merged.grain) };
+        let p = crate::finish(&mut b.merged.mosaic.clone(), Some(noise), &Options::default(), &|| false).unwrap();
+        let (mut both, mut all) = (0.0, 0.0);
+        for (x, y) in (16..H - 16).flat_map(|y| (16..W - 16).map(move |x| (x, y))) {
+            let fine = cloth(x as f32, y as f32, 1) - scene(x as f32, y as f32, 1);
+            both += fine * (p.rgb[1][y * W + x] - scene(x as f32, y as f32, 1));
+            all += fine * fine;
+        }
+        both / all
+    };
+    let (now, all) = (kept(&Tuning::default()), kept(&Tuning { coarse: 1.0, ..Tuning::default() }));
+    assert!(now > 1.2 * all, "{now} of the detail is left, {all} with all the coarse noise");
+}
+
+#[test]
+fn sharpness_is_seen_through_strong_noise() {
+    // Three times the noise of the other tests.
+    let noisy = |seed, shift, f: &dyn Fn(f32, f32, usize) -> f32| {
+        let mut m = frame(BAYER, seed, shift, |x, y, c| f(x, y, c));
+        let clean = |p: usize| f((p % W) as f32 - shift[0], (p / W) as f32 - shift[1], BAYER.at(p % W, p / W));
+        m.data.iter_mut().enumerate().for_each(|(p, v)| *v = clean(p) + 3.0 * (*v - clean(p)));
+        m
+    };
+    let frames = [noisy(1, SHIFTS[0], &cloth), noisy(2, SHIFTS[1], &cloth), noisy(3, SHIFTS[2], &shaken(6.0)), noisy(4, SHIFTS[3], &shaken(8.0))];
+    let b = merge_with(&frames, Some(0), &Tuning { least: 0.0, ..Tuning::default() }, &mut Lab::default()).unwrap();
+    let sharp: Vec<f32> = b.lined.iter().map(|l| l.sharp).collect();
+    assert!((sharp[0] - 1.0).abs() < 0.1, "{sharp:?}");
+    assert!(sharp[1..].iter().all(|s| *s < 0.85), "{sharp:?}");
+    // And the sharpest is the reference when nobody says which.
+    let [a, b, c, d] = frames;
+    let r = sharpest(&[d, c, b, a]);
+    assert!(r >= 2, "{r}");
+}
+
+#[test]
+fn a_burst_that_loses_is_given_up() {
+    let merged = |r: &Report| r.frames.iter().any(|u| matches!(u, Used::Merged(_)));
+    let good: Vec<Mosaic> = (0..6).map(|i| frame(BAYER, i as u64, [0.0; 2], cloth)).collect();
+    // The same, with ripples in all but the first that are not in the scene, unlike one another.
+    let rippled = |(i, f): (usize, &Mosaic)| {
+        let wave = |p: usize| if i == 0 { 0.0 } else { 0.03 * ((p % W) as f32 * (0.28 + 0.07 * i as f32)).sin() };
+        Mosaic { data: f.data.iter().enumerate().map(|(p, v)| v + wave(p)).collect(), ..f.clone() }
+    };
+    let bad: Vec<Mosaic> = good.iter().enumerate().map(rippled).collect();
+    // Believing every frame, so that nothing else stands between them and the picture.
+    let believing = Tuning { robust: false, ..Tuning::default() };
+    for (frames, gains) in [(good, true), (bad, false)] {
+        let b = merge_with(&frames, Some(0), &believing, &mut Lab::default()).unwrap();
+        assert!(merged(&b.merged.report));
+        let b = b.if_it_gains(&Options::default(), &|| false).unwrap();
+        assert_eq!(merged(&b.merged.report), gains, "{:?}", b.merged.report);
+        assert!(gains || b.merged.mosaic.data == frames[0].data);
+    }
+}
+
+#[test]
+fn a_merge_stops_when_told() {
+    let frames = burst(BAYER);
+    for after in 0..7 {
+        let asked = std::sync::atomic::AtomicUsize::new(0);
+        let stop = || asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= after;
+        assert_eq!(Burst::new_unless(&frames, Some(0), &stop).err().as_deref(), Some(crate::STOPPED), "{after}");
+    }
 }
 
 /// Flat dim light in noise as strong as itself, and `add` on a few photosites of the reference.

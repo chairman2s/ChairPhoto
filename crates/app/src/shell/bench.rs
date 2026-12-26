@@ -152,17 +152,56 @@ impl RootView {
                                 .test_support(),
                         )
                     })
+                    .when(shell.jobs.shows_burst_merge(), |d| {
+                        d.child(
+                            div()
+                                .id("bench-cancel-merge")
+                                .mt(px(4.))
+                                .text_size(TEXT_META)
+                                .text_color(colors.dim)
+                                .cursor_pointer()
+                                .hover(|s| s.text_color(colors.txt))
+                                .child("Cancel merge")
+                                .on_click(|_, window, cx| {
+                                    window.dispatch_action(Box::new(crate::shell::actions::CancelMergeBurst), cx)
+                                })
+                                .test_support(),
+                        )
+                    })
                     .test_support()
                     .into_any_element()
             }
             None => div()
                 .child(
                     div()
-                        .id("bench-count")
+                        .flex()
+                        .gap(px(8.))
                         .text_size(TEXT_META)
-                        .text_color(colors.dim)
-                        .child(count_line(total, selected))
-                        .test_support(),
+                        .child(
+                            div()
+                                .id("bench-count")
+                                .min_w_0()
+                                .truncate()
+                                .text_color(colors.dim)
+                                .child(count_line(total, selected))
+                                .test_support(),
+                        )
+                        // Here, where its progress and its answer appear, and not among the
+                        // pile's buttons: a narrow window cuts those off.
+                        .when(model.merges_bursts() && shell.burst_targets().is_some(), |d| {
+                            d.child(
+                                div()
+                                    .id("bench-merge")
+                                    .flex_none()
+                                    .ml_auto()
+                                    .text_color(colors.accent)
+                                    .cursor_pointer()
+                                    .hover(|s| s.text_color(colors.txt))
+                                    .child("Merge burst")
+                                    .on_click(|_, window, cx| window.dispatch_action(Box::new(MergeBurst), cx))
+                                    .test_support(),
+                            )
+                        }),
                 )
                 .when(!model.status.is_empty(), |d| {
                     d.child(
@@ -171,10 +210,13 @@ impl RootView {
                             .mt(px(3.))
                             .text_size(TEXT_META)
                             .text_color(colors.mute)
-                            .whitespace_nowrap()
-                            .overflow_hidden()
+                            .line_clamp(3)
                             .text_ellipsis()
                             .child(model.status.clone())
+                            .tooltip({
+                                let whole = model.status.clone();
+                                move |window, cx| gpui_kit::component::tooltip::Tooltip::new(whole.clone()).build(window, cx)
+                            })
                             .test_support(),
                     )
                 })

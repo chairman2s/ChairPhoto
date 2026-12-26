@@ -143,6 +143,8 @@ pub struct StorageState {
     pub last_dialog: Option<super::open::StorageDialog>,
     /// The job learning the cameras' looks (`app::camera_looks`) and the epoch it started in.
     pub camera_looks: Option<(u64, u64)>,
+    /// The burst being merged (`app::burst_merge`), likewise.
+    pub burst_merge: Option<(u64, u64)>,
     /// The epoch whose launch reconcile check ran (React's on-`ready` `checkReconcile`).
     launch_checked: Option<u64>,
     _model_events: Subscription,
@@ -186,6 +188,7 @@ impl StorageState {
             last_dialog: None,
             launch_checked: None,
             camera_looks: None,
+            burst_merge: None,
             _model_events,
             _engine_changes,
         }
@@ -251,7 +254,8 @@ impl StorageState {
                 if let Some(abort) = self.cache_abort.take() {
                     abort.store(true, std::sync::atomic::Ordering::Relaxed);
                 }
-                self.camera_looks = None; // the switch tripped it
+                self.camera_looks = None; // the switch tripped both
+                self.burst_merge = None;
                 self.sharpness = None;
                 if let Some(abort) = self.sharpness_abort.take() {
                     abort.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -500,6 +504,78 @@ impl StorageState {
 
     #[cfg(not(all(feature = "raw", feature = "edit")))]
     pub fn start_camera_looks(&mut self, _: &mut Context<Self>) {}
+
+    /// Merge the RAWs among `photos` of catalog `from` into a new version of the sharpest
+    /// (`app::burst_merge`), in the background. One at a time: a second start is refused, so it
+    /// does not throw away minutes of the first.
+    #[cfg(all(feature = "raw", feature = "edit"))]
+    pub fn merge_burst(&mut self, photos: Vec<i64>, from: chairphoto_core::app::CatalogIdentity, cx: &mut Context<Self>) {
+        use chairphoto_core::app::burst_merge;
+        if self.burst_merge.is_some() {
+            return self.status("A burst is being merged already; wait for it, or cancel it.".into(), cx);
+        }
+        let claim = match burst_merge::claim(&self.app) {
+            Ok(c) => c,
+            Err(e) => return self.status(e, cx),
+        };
+        let token = (claim.job, self.epoch);
+        self.burst_merge = Some(token);
+        self.set_bench_merge(Some(claim.job), cx);
+        let state = self.app.clone();
+        let rx = Runner::get(cx).run(move || burst_merge::merge_claimed(&state, &claim, from, &photos));
+        cx.spawn(async move |this, cx| {
+            let result = rx.await.unwrap_or_else(|_| Err("Merging the burst failed: the worker stopped".into()));
+            this.update(cx, |s, cx| {
+                if s.burst_merge != Some(token) {
+                    return; // a catalog switch stopped it
+                }
+                s.burst_merge = None;
+                s.set_bench_merge(None, cx);
+                match result {
+                    Ok(done) => {
+                        s.status(done.sentence, cx);
+                        if done.saved.is_some() {
+                            s.invalidate(cx); // the photo has a version more, and shows it
+                        }
+                    }
+                    Err(e) => s.status(e, cx),
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    #[cfg(not(all(feature = "raw", feature = "edit")))]
+    pub fn merge_burst(&mut self, _: Vec<i64>, _: chairphoto_core::app::CatalogIdentity, cx: &mut Context<Self>) {
+        self.status("This build cannot merge bursts.".into(), cx);
+    }
+
+    /// Stop the merge. Its result still arrives, and says that nothing was saved.
+    pub fn cancel_burst_merge(&mut self, cx: &mut Context<Self>) {
+        #[cfg(all(feature = "raw", feature = "edit"))]
+        if self.burst_merge.is_some() {
+            match chairphoto_core::app::burst_merge::cancel(&self.app) {
+                Ok(()) => self.shell.update(cx, |s, cx| {
+                    s.jobs.burst_merge_stops = true;
+                    cx.notify();
+                }),
+                Err(e) => self.status(format!("Cancel failed: {e}"), cx),
+            }
+        }
+        #[cfg(not(all(feature = "raw", feature = "edit")))]
+        let _ = cx;
+    }
+
+    /// Put the bench on merge `job` (its `burst_merge:progress` events move it), or clear it.
+    #[cfg(all(feature = "raw", feature = "edit"))]
+    fn set_bench_merge(&self, job: Option<u64>, cx: &mut Context<Self>) {
+        self.shell.update(cx, |s, cx| {
+            s.jobs.burst_merge = job.map(crate::shell::state::ExportTrack::new);
+            s.jobs.burst_merge_stops = false;
+            cx.notify();
+        });
+    }
 
     /// Settle the legacy sharpness scores of the open catalog (#262) in the background. A
     /// newer start trips the one before it.

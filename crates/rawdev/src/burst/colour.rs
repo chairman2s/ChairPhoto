@@ -23,7 +23,7 @@ pub fn refine(guess: &Planes, merged: &Merged, rf: &Mosaic, noise: &NoiseModel, 
     let (w, h) = (rf.width, rf.height);
     let news = news(lined, t.shake);
     let still = Flow::new(w / 2, h / 2, [0.0; 2]);
-    let one = Lined { m: rf, gain: 1.0, flow: still, same: vec![1.0; (w / 2) * (h / 2)], noise: *noise };
+    let one = Lined { m: rf, gain: 1.0, flow: still, same: vec![1.0; (w / 2) * (h / 2)], noise: *noise, sharp: 1.0 };
     let frames = std::iter::once(&one).chain(lined).map(|l| (l, l.flow.turned())).collect();
     let step = Step { guess, merged, rf, noise, frames, kernel: Kernel::new(&rf.cfa, t.back), hold: t.hold, near: t.near as usize, from: t.from, to: t.to, sure: t.sure, anchor: t.anchor, news };
     let mut out = MergedRgb {

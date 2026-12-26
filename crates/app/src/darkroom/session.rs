@@ -91,7 +91,7 @@ use crate::storage::Runner;
 use chairphoto_core::app::editing::{self, DevelopTicket};
 use chairphoto_core::app::{with_catalog_as, AppState, CatalogIdentity, CoreEvent};
 use chairphoto_core::catalog::{CoverPin, NewVersion, Photo, PhotoVersion, VersionHistory};
-use chairphoto_core::develop_source::{new_edit_engine, DevelopSource, NEW_EDIT_ENGINE_KEY};
+use chairphoto_core::develop_source::{new_edit_engine, opens_alike, DevelopSource, DEFAULT_NEW_EDIT_ENGINE, NEW_EDIT_ENGINE_KEY};
 use chairphoto_core::plugins::edit::SourceToken;
 use chairphoto_model::darkroom::develop_source::{is_preparing, reduce_source, SourceState};
 use chairphoto_model::darkroom::filmstrip::{cover_look, nearest_first, window_around, CoverLook, STRIP_RADIUS};
@@ -100,7 +100,7 @@ use chairphoto_model::darkroom::kelvin::{KelvinContext, WbPrefer, WB_SLIDER_KEY}
 use chairphoto_model::darkroom::render_timing::{RENDER_TIMING_KEY, RENDER_TIMING_SUMMARY_KEY};
 use chairphoto_model::darkroom::stage_json::stage_json_for;
 use chairphoto_model::darkroom::geometry::OVERLAY_KEY;
-use chairphoto_model::editing::{as_linear_record, is_linear, is_engine1_version, parse_edit, CropOverlay, Field, RawStamp, VersionEdit};
+use chairphoto_model::editing::{as_linear_record, is_burst, is_linear, is_engine1_version, parse_edit, CropOverlay, Field, RawStamp, VersionEdit};
 use chairphoto_model::presets::{parse_user_presets, DevelopPreset, USER_PRESETS_KEY};
 use gpui_kit::{AppContext as _, Context, Entity, Subscription, Task};
 use std::collections::{HashMap, VecDeque};
@@ -213,6 +213,8 @@ pub struct OpenPhoto {
     pub source: SourceState,
     /// The engine the develop session was last asked to prepare for (`raw_engine`).
     asked_for: Option<(Field<f64>, Field<serde_json::Value>)>,
+    /// The record that open named (`None`: the Original).
+    asked_record: Option<String>,
     /// The version was made on engine 1 (the camera preview): it keeps rendering there.
     pub engine1_version: bool,
     pub stage: Entity<DarkroomStage>,
@@ -261,6 +263,11 @@ impl OpenPhoto {
             true => (self.working.engine.clone(), self.working.raw.clone()),
             false => (Field::Absent, Field::Absent),
         }
+    }
+
+    /// The version shown, as the session is asked to prepare it; none for the Original.
+    fn shown_record(&self) -> Option<String> {
+        self.version_id.is_some().then(|| self.working.to_json())
     }
 
     /// What a record starting now is stamped with: nothing on the preview.
@@ -574,6 +581,7 @@ impl Darkroom {
             history: None,
             source: SourceState::default(),
             asked_for: None,
+            asked_record: None,
             engine1_version,
             stage,
             clip_stage: None,
@@ -762,7 +770,8 @@ impl Darkroom {
         self.session_held = true;
         open.asked_for = Some(open.raw_engine());
         // The Original starts new versions: no record, so what new edits are made with.
-        let record = open.version_id.is_some().then(|| open.working.to_json());
+        let record = open.shown_record();
+        open.asked_record = record.clone();
         self.session_call(SessionCall::Open { seq, from, photo_id, record, neighbours }, cx);
     }
 
@@ -779,12 +788,20 @@ impl Darkroom {
         let fits = match (open.source.stamp(), &open.source.source) {
             (Some(stamp), _) if is_linear(&open.working) => stamp.fits(&open.working),
             // A record that will start on the RAW starts on the engine chosen for new edits —
-            // engine 2, where that one was tried and could not take the file.
+            // engine 2, where that one was tried and could not take the file — and on this photo
+            // alone, not on the burst the version left was merged from.
+            (Some(stamp), _) if stamp.is_burst() => false,
             (Some(_), Some(DevelopSource::Raw { engine_note: Some(_), .. })) => true,
             (Some(stamp), _) => self.new_edit_engine.is_none_or(|n| stamp.engine == f64::from(n)),
             // The other record's image could not be made; this one's may.
             (None, Some(DevelopSource::Unsupported { .. })) => false,
-            // Not a RAW, or still preparing: the answer comes back here (`on_source`).
+            // Another picture is being prepared, which on engine 3 can take minutes: it is not
+            // waited for. (A photo opens before its versions are read, so this is common.)
+            (None, source) if source.is_none() || is_preparing(source.as_ref()) => {
+                let engine = self.new_edit_engine.unwrap_or(DEFAULT_NEW_EDIT_ENGINE);
+                opens_alike(open.asked_record.as_deref(), open.shown_record().as_deref(), engine)
+            }
+            // Not a RAW: the answer comes back here (`on_source`).
             (None, _) => true,
         };
         if fits {
@@ -858,7 +875,10 @@ impl Darkroom {
             },
             move |this, result, cx| {
                 if let Ok((wb, timing, overlay, presets, print, engine, luts)) = result {
-                    this.new_edit_engine = Some(new_edit_engine(engine.as_deref()));
+                    let engine = Some(new_edit_engine(engine.as_deref()));
+                    if std::mem::replace(&mut this.new_edit_engine, engine) != engine {
+                        this.follow_engine(cx);
+                    }
                     let writing = this.setting_writes.get(PRINT_ON_LOUPE_KEY).is_some_and(|w| w.running);
                     if this.print_clicks == print_clicks && !writing {
                         // Default on (React: `v !== "0"`).
@@ -991,8 +1011,20 @@ impl Darkroom {
     }
 
     /// "Reset": back to as shot — every adjustment cleared, framing included.
+    /// A merged burst stays merged: the frames are what the version is, not an adjustment.
     pub fn reset(&mut self, cx: &mut Context<Self>) {
-        self.apply(VersionEdit::default(), Some("Reset"), cx);
+        let blank = match self.open.as_ref().map(|o| &o.working) {
+            Some(w) if is_burst(w) => VersionEdit {
+                engine: w.engine.clone(),
+                raw: w.raw.clone(),
+                display: w.display.clone(),
+                camera_look: w.camera_look.clone(),
+                camera_ev: w.camera_ev.clone(),
+                ..VersionEdit::default()
+            },
+            _ => VersionEdit::default(),
+        };
+        self.apply(blank, Some("Reset"), cx);
     }
 
     /// The record the stage shows changed: a fast frame now (throttled), the full one after

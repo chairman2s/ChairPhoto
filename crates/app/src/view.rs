@@ -31,7 +31,7 @@ use crate::image_store::{ClaimId, ImageStore};
 use crate::inspector::PhotoInspector;
 use crate::library::grid::LibraryView;
 use crate::library::grid_menu::PhotoCommand;
-use crate::library::stacks::{Closed, StackDialog};
+use crate::library::stacks::{Closed, MergeGroup, StackDialog};
 use crate::loupe::compare::{CompareMode, MODE_PREF};
 use crate::loupe::compare_view::CompareView;
 use crate::loupe::cull::{CullEnded, CullView};
@@ -462,6 +462,10 @@ impl RootView {
             this.library.read(cx).focus_handle().clone().focus(window, cx);
             cx.notify();
         });
+        let merge = cx.subscribe_in(&dialog, window, |this, _, m: &MergeGroup, window, cx| {
+            this.run_photo_command(&PhotoCommand::MergeBurst { ids: m.photos.clone(), from: m.from }, window, cx)
+        });
+        merge.detach();
         self.stacks = Some((dialog, closed));
         cx.notify();
     }
@@ -682,6 +686,14 @@ impl Render for RootView {
             .on_action(cx.listener(|this, _: &BackUpSelection, _, cx| this.back_up_selection(cx)))
             .on_action(cx.listener(|this, _: &AnalyseBurst, _, cx| this.shell.update(cx, |s, cx| s.analyse_burst(cx))))
             .on_action(cx.listener(|this, _: &ProposeStacks, window, cx| this.open_stack_proposals(window, cx)))
+            .on_action(cx.listener(|this, _: &MergeBurst, window, cx| {
+                let shell = this.shell.read(cx);
+                let Some((ids, from)) = shell.burst_targets().zip(shell.rows_from()) else {
+                    return this.model.update(cx, |m, cx| m.set_status("Select two or more RAW photos of one burst to merge them.", cx));
+                };
+                this.run_photo_command(&PhotoCommand::MergeBurst { ids, from }, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &CancelMergeBurst, _, cx| this.storage.update(cx, |s, cx| s.cancel_burst_merge(cx))))
             // Albums and export (#115).
             .on_action(cx.listener(|this, _: &ExportSelection, window, cx| this.open_export(window, cx)))
             .on_action(cx.listener(|this, _: &CancelExport, _, cx| this.exports.update(cx, |e, cx| e.cancel(cx))))

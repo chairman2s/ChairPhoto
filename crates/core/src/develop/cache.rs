@@ -650,7 +650,7 @@ mod tests {
     fn a_float_decode_round_trips_beside_the_integer_one() {
         let r = root("float");
         let (k, d) = (key("/photos/a.ARW|1|2", "dec"), floats(13, 7));
-        let made = RawSettings { rev: chairphoto_rawdev::REVISION, denoise: 1.0 };
+        let made = crate::develop::engine3::new_settings();
         write_float_in(&r, &k, &made, &d).unwrap();
         assert!(read_in(&r, &k).is_none(), "never read as engine 2's");
         assert!(has_float_in(&r, &k, &made) && !has_float_in(&r, &k, &RawSettings { denoise: 0.5, ..made.clone() }));
@@ -673,7 +673,7 @@ mod tests {
     #[test]
     fn trimming_counts_both_engines_decodes() {
         let r = root("trim-both");
-        let made = RawSettings { rev: chairphoto_rawdev::REVISION, denoise: 1.0 };
+        let made = crate::develop::engine3::new_settings();
         let keys: Vec<CacheKey> = (0..2).map(|i| key(&format!("/p{i}.ARW|1|1"), "dec")).collect();
         let mut files = Vec::new();
         for k in &keys {

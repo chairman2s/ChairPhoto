@@ -29,18 +29,29 @@ pub fn offset(m: &Mosaic) -> f32 {
 /// Take what each frame shows off it, and return that. Frames of one burst differ, by a whole
 /// count at worst. Where most of them show an offset clearly, the rest are believed too.
 pub fn settle(frames: &mut [Mosaic]) -> Vec<f32> {
+    settle_seen(frames).1
+}
+
+/// [`settle`], with what was seen, for [`offsets`] of a part of the frames.
+pub(crate) fn settle_seen(frames: &mut [Mosaic]) -> (Vec<Option<Found>>, Vec<f32>) {
     let seen: Vec<Option<Found>> = frames.iter().map(look).collect();
-    let clear = seen.iter().flatten().filter(|f| f.clear).count();
-    let most = 2 * clear > seen.len();
-    let offsets: Vec<f32> = seen.iter().map(|f| f.as_ref().filter(|f| f.clear || most).map_or(0.0, |f| f.offset)).collect();
+    let offsets = offsets(&seen);
     for (m, &offset) in frames.iter_mut().zip(&offsets).filter(|(_, o)| **o != 0.0) {
         // What clipped stays clipped.
         m.data.par_iter_mut().filter(|v| **v < 0.99).for_each(|v| *v -= offset);
     }
-    offsets
+    (seen, offsets)
 }
 
-struct Found {
+/// What [`settle`] takes off frames that look like this.
+pub(crate) fn offsets(seen: &[Option<Found>]) -> Vec<f32> {
+    let clear = seen.iter().flatten().filter(|f| f.clear).count();
+    let most = 2 * clear > seen.len();
+    seen.iter().map(|f| f.as_ref().filter(|f| f.clear || most).map_or(0.0, |f| f.offset)).collect()
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Found {
     offset: f32,
     clear: bool,
 }

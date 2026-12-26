@@ -176,6 +176,12 @@ pub(crate) fn read_float_in(root: &Path, file: &CacheKey, settings: &RawSettings
     Some(FloatDecode { info, half, clipped })
 }
 
+/// Whether [`read_float_in`] has a file to read; it may still turn out damaged.
+pub(crate) fn has_float_in(root: &Path, file: &CacheKey, settings: &RawSettings) -> bool {
+    let key = file.developed_with(settings);
+    file_in(&float_dir_for(root, &key.decoder), &key).is_file()
+}
+
 /// The clip map's length for a picture of `n` pixels.
 fn clip_bytes(n: u64) -> u64 {
     n.div_ceil(8)
@@ -647,6 +653,7 @@ mod tests {
         let made = RawSettings { rev: chairphoto_rawdev::REVISION, denoise: 1.0 };
         write_float_in(&r, &k, &made, &d).unwrap();
         assert!(read_in(&r, &k).is_none(), "never read as engine 2's");
+        assert!(has_float_in(&r, &k, &made) && !has_float_in(&r, &k, &RawSettings { denoise: 0.5, ..made.clone() }));
         write_in(&r, &k, &decode(13, 7, 1)).unwrap();
         let back = read_float_in(&r, &k, &made).expect("a hit");
         assert_eq!((back.info, back.half, back.clipped), (d.info.clone(), d.half.clone(), d.clipped.clone()));

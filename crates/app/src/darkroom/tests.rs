@@ -960,6 +960,42 @@ fn the_shown_versions_engine_decides_the_raw_prepared(cx: &mut TestAppContext) {
     paired(&rig.edit_jobs());
 }
 
+/// A version made on the RAW while its image is prepared, which can take minutes: the stage
+/// asks for the camera's picture, not for the version (that would develop the RAW a second
+/// time, on the pool every other picture needs), and for the version once the image is there.
+#[gpui_kit::test]
+fn a_raw_version_shows_the_camera_picture_while_it_is_prepared(cx: &mut TestAppContext) {
+    let rig = rig("dk-awaits-raw", 1, cx);
+    let photo = rig.ids[0];
+    let json = r#"{"tone":{"ev":0.5},"engine":2,"display":"camera.2"}"#;
+    let version = rig.catalog(|c| c.create_version_with(photo, "Two", json, chairphoto_core::catalog::NewVersion::Change).unwrap());
+    let calls = super::session::DevelopCalls {
+        open: Arc::new(|_: &_, _, _, _, _: Option<&str>, _: &[i64]| Ok(DevelopSource::Preview { preparing: true })),
+        close: Arc::new(|_, _| Ok(())),
+    };
+    rig.darkroom(cx).update(cx, |d, _| d.set_develop_calls(calls));
+    rig.app.wired.shell.update(cx, |s, cx| s.show_library(cx));
+    work(cx);
+    rig.app.wired.shell.update(cx, |s, cx| s.open_develop(cx));
+    work(cx);
+    let d = rig.darkroom(cx);
+    d.update(cx, |d, cx| d.switch_version(Some(version), cx));
+    work(cx);
+    advance(cx, super::stage::SETTLE);
+    work(cx);
+    let of_version = |jobs: Vec<EditJob>| jobs.into_iter().filter(|j| parse_edit(Some(&j.edit_json)).engine.get().is_some()).collect::<Vec<_>>();
+    assert!(!rig.edit_jobs().is_empty());
+    assert!(of_version(rig.edit_jobs()).is_empty(), "nothing renders the version yet");
+
+    rig.app.state.send(CoreEvent::DevelopSource(DevelopSourceEvent { photo_id: photo, job: 7, source: resident_raw(photo) }));
+    work(cx);
+    advance(cx, super::stage::SETTLE);
+    work(cx);
+    let asked = of_version(rig.edit_jobs());
+    assert!(!asked.is_empty(), "now it does");
+    assert!(asked.iter().all(|j| matches!(j.source, SourceToken::Working { .. })));
+}
+
 /// The Runner's workers may take what is queued now newest first: run it so, then the rest.
 fn work_newest_first_then_rest(cx: &mut TestAppContext) {
     cx.update(|cx| Runner::get(cx).run_pending_reversed());

@@ -69,6 +69,8 @@ pub(crate) struct Input<'a> {
     pub unit: Option<&'a [f32]>,
     /// How much of the answer is wanted at each photosite.
     pub share: &'a [f32],
+    /// Read before each round of tiles.
+    pub stop: crate::Stop<'a>,
 }
 
 impl Small {
@@ -158,6 +160,9 @@ impl Small {
         };
         let tiles: Vec<(isize, isize)> = tiles.into_iter().filter(wanted).collect();
         for some in tiles.chunks(rayon::current_num_threads().max(1)) {
+            if (f.stop)() {
+                return None;
+            }
             let done: Vec<Vec<f32>> = some.par_iter().map(|t| self.tile(f, &mean, *t, period)).collect();
             for ((tx, ty), noise) in some.iter().zip(done) {
                 for y in 0..TILE as isize {
@@ -287,14 +292,14 @@ mod tests {
             let (w, h) = (900, 100);
             let stable = normals(w * h, 5);
             let all = vec![1.0; w * h];
-            let f = Input { width: w, height: h, cfa, stable: &stable, range: 50.0, unit: None, share: &all };
+            let f = Input { width: w, height: h, cfa, stable: &stable, range: 50.0, unit: None, share: &all, stop: &|| false };
             let out = net.clean(&f).unwrap();
             assert!(out.iter().all(|v| v.is_finite()));
             // The same content seen by one tile only must give the same answer around x = 700,
             // where the full frame blends two.
             let cut = 300 / 12 * 12;
             let part: Vec<f32> = (0..h).flat_map(|y| stable[y * w + cut..(y + 1) * w].to_vec()).collect();
-            let g = Input { width: w - cut, height: h, cfa, stable: &part, range: 50.0, unit: None, share: &all };
+            let g = Input { width: w - cut, height: h, cfa, stable: &part, range: 50.0, unit: None, share: &all, stop: &|| false };
             let one = net.clean(&g).unwrap();
             for y in 0..h {
                 for px in 640..760 {

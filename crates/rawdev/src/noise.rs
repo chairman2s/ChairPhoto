@@ -648,6 +648,33 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn printed_patterns_are_not_noise() {
+        // A test chart: squares of strong, fine patterns, one in eight of them plain. The noise once read
+        // from a Canon 5D Mark II's was a hundred times too much, and the photo was smoothed flat.
+        let truth = NoiseModel { gain: [1.4e-5; 3], read: [2e-7; 3], ..NoiseModel::none() };
+        for cfa in [Cfa::Bayer([0, 1, 1, 2]), XTRANS] {
+            let (w, h) = (1536, 1152);
+            let (mut m, _) = scene(cfa, w, h, &NoiseModel::none(), 1);
+            let noise = normals(w * h, 11);
+            for i in 0..w * h {
+                let (x, y) = (i % w, i / w);
+                let square = y / 192 * 8 + x / 192;
+                let any = |k: usize| (square * 40503 + k).wrapping_mul(2654435761) % 65536;
+                let light = 0.02 + 0.18 * any(1) as f32 / 65536.0;
+                let fine = 0.35 * (1.3 * any(2) as f32 / 65536.0).exp();
+                let print = if square * 5 % 8 == 3 { 0.0 } else { (x as f32 * fine).sin() * (y as f32 * fine).cos() };
+                let v = light * (1.0 + 0.6 * print);
+                m.data[i] = v + noise[i] * truth.variance(1, v).sqrt();
+            }
+            let got = NoiseModel::measure(&m);
+            for x in [0.03, 0.1, 0.18] {
+                let r = got.variance(1, x) / truth.variance(1, x);
+                assert!((0.8..1.3).contains(&r), "{cfa:?} at {x}: {r} ({got:?})");
+            }
+        }
+    }
+
+    #[test]
     fn odd_frames_do_not_panic() {
         let (mut m, _) = scene(XTRANS, 17, 19, &NoiseModel::none(), 1);
         NoiseModel::measure(&m);

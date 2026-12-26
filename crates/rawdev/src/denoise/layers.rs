@@ -249,6 +249,11 @@ fn kernel<const FMA: bool, const N: usize>(
     c_in: usize,
     bias: &[f32; LANE],
 ) -> [[f32; LANE]; N] {
+    #[cfg(target_arch = "x86_64")]
+    if FMA {
+        // SAFETY: only `Conv::run_fma` asks for FMA, after asking the processor.
+        return unsafe { kernel_fma(w, from, base, gap, taps, c_in, bias) };
+    }
     let mut acc = [*bias; N];
     for (t, tap) in taps.iter().enumerate() {
         let w = &w[t * c_in * LANE..(t + 1) * c_in * LANE];
@@ -265,6 +270,41 @@ fn kernel<const FMA: bool, const N: usize>(
         }
     }
     acc
+}
+
+/// [`kernel`] to the bit, but certain to keep its sums in registers: the compiler puts them
+/// back into memory after every weight, which takes half as long again.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn kernel_fma<const N: usize>(
+    w: &[f32],
+    from: &[f32],
+    base: usize,
+    gap: usize,
+    taps: &[usize],
+    c_in: usize,
+    bias: &[f32; LANE],
+) -> [[f32; LANE]; N] {
+    use std::arch::x86_64::{_mm256_broadcast_ss, _mm256_fmadd_ps, _mm256_loadu_ps, _mm256_storeu_ps};
+    let mut acc = [[_mm256_loadu_ps(bias.as_ptr()), _mm256_loadu_ps(bias.as_ptr().add(8))]; N];
+    for (t, tap) in taps.iter().enumerate() {
+        // SAFETY: these two slices are checked here and cover every read below.
+        let w = &w[t * c_in * LANE..(t + 1) * c_in * LANE];
+        let src = &from[base + tap..base + tap + (N - 1) * gap + c_in];
+        for i in 0..c_in {
+            let (lo, hi) = (_mm256_loadu_ps(w.as_ptr().add(i * LANE)), _mm256_loadu_ps(w.as_ptr().add(i * LANE + 8)));
+            for (n, a) in acc.iter_mut().enumerate() {
+                let v = _mm256_broadcast_ss(src.get_unchecked(n * gap + i));
+                *a = [_mm256_fmadd_ps(v, lo, a[0]), _mm256_fmadd_ps(v, hi, a[1])];
+            }
+        }
+    }
+    let mut out = [[0f32; LANE]; N];
+    for (o, a) in out.iter_mut().zip(acc) {
+        _mm256_storeu_ps(o.as_mut_ptr(), a[0]);
+        _mm256_storeu_ps(o.as_mut_ptr().add(8), a[1]);
+    }
+    out
 }
 
 #[cfg(test)]

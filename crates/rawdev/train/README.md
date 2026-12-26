@@ -52,5 +52,11 @@ each file); all scenes scored during development.
 The development score uses nine frames of six of those last scenes, so it can be compared with the
 numbers in the commit messages, but it is not a final verdict: choices were made by looking at it.
 
+**Values below black are kept**, here and in the engine. In a dark photo up to half of all
+photosites read below the black level by chance; cutting them at zero makes the shadows brighter and
+tinted, and a network trained or run on cut values cannot take that back. Crops are stored down to
+5 % of full scale below black. The same goes for comparing with other networks: feed them what their
+own program feeds them.
+
 Two thirds of the samples are real pairs; the rest are clean crops with noise added at strengths no
 pair covers. No synthetic noise enters a score.

@@ -39,13 +39,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let plain = demosaic::interpolate(&b.merged.mosaic);
     save("merged", plain.to_linear(&k))?;
     save("full", b.full_colour(&plain)?.planes.to_linear(&k))?;
-    let c = clean(&b.merged.mosaic, Some(&b.merged.variance));
+    let c = clean(&b.merged.mosaic, Some(&b.merged.grain));
     save("clean", c.to_linear(&k))?;
     save("both", b.full_colour(&c)?.planes.to_linear(&k))?;
     // MAP=k,...: the variance map times k, to see whether the denoiser is told the right amount.
+    // It is then the way from the variance (0) to the grain (1).
     for k_map in std::env::var("MAP").unwrap_or_default().split(',').filter(|s| !s.is_empty()) {
         let by: f32 = k_map.parse()?;
-        let map: Vec<f32> = b.merged.variance.iter().map(|v| v * by).collect();
+        let map: Vec<f32> = b.merged.variance.iter().zip(&b.merged.grain).map(|(v, g)| v + by * (g - v)).collect();
         save(&format!("m{k_map}"), b.full_colour(&clean(&b.merged.mosaic, Some(&map)))?.planes.to_linear(&k))?;
     }
     let mut lab = burst::Lab::default();
@@ -64,12 +65,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // A setting of the merge itself needs a merge of its own.
         let b = burst::merge_with(&frames, Some(reference), &t, &mut lab)?;
         println!("{name}: {:?}", b.merged.report);
-        let c = clean(&b.merged.mosaic, Some(&b.merged.variance));
+        let c = clean(&b.merged.mosaic, Some(&b.merged.grain));
         save(&format!("x{name}"), c.to_linear(&k))?;
         save(&format!("y{name}"), b.full_colour_with(&c, &t)?.planes.to_linear(&k))?;
         lab.gains.clear();
     }
-    let v = Mosaic { data: b.merged.variance.clone(), ..b.merged.mosaic.clone() };
+    let v = Mosaic { data: b.merged.grain.clone(), ..b.merged.mosaic.clone() };
     dump::write_mosaic(&mut BufWriter::new(File::create(format!("{prefix}-variance.cpm"))?), &v)?;
     dump::write_mosaic(&mut BufWriter::new(File::create(format!("{prefix}-mosaic.cpm"))?), &b.merged.mosaic)?;
     Ok(())

@@ -22,8 +22,8 @@ pub struct Trust {
 }
 
 /// Judge the merge `data`, and draw it back to the reference where it is no better.
-/// `own` is the weight of the reference's own photosite in each value.
-pub fn weigh(rf: &Mosaic, noise: &NoiseModel, data: &mut [f32], variance: &mut [f32], own: &[f32], t: &Tuning) -> Trust {
+/// `variance` and `grain` as in [`Merged`](super::Merged); `own` is the weight of the reference's own photosite in each value.
+pub fn weigh(rf: &Mosaic, noise: &NoiseModel, data: &mut [f32], [variance, grain]: [&mut [f32]; 2], own: &[f32], t: &Tuning) -> Trust {
     let (w, h) = (rf.width / 2, rf.height / 2);
     // Per half-size pixel, in units of the reference's noise: the difference squared, what noise
     // alone would make of it, what of the reference's noise it takes away, and the difference
@@ -68,16 +68,17 @@ pub fn weigh(rf: &Mosaic, noise: &NoiseModel, data: &mut [f32], variance: &mut [
     });
     let drift = Drift::new(rf, noise, data, own, variance, &share, t.drift);
     let mean = share.chunks(w).map(|r| r.iter().map(|v| *v as f64).sum::<f64>()).sum::<f64>() / (w * h).max(1) as f64;
-    let rows = data.par_chunks_mut(rf.width).zip(variance.par_chunks_mut(rf.width));
-    rows.enumerate().for_each(|(y, (data, variance))| {
-        for (x, (d, v)) in data.iter_mut().zip(variance).enumerate() {
+    let rows = data.par_chunks_mut(rf.width).zip(variance.par_chunks_mut(rf.width)).zip(grain.par_chunks_mut(rf.width));
+    rows.enumerate().for_each(|(y, ((data, variance), grain))| {
+        for (x, ((d, v), g)) in data.iter_mut().zip(variance).zip(grain).enumerate() {
             let s = share[(y / 2).min(h - 1) * w + (x / 2).min(w - 1)];
             let (c, p) = (rf.cfa.at(x, y), y * rf.width + x);
             let one = noise.variance(c, *d);
             let e = *d - rf.data[p] - drift.at(x, y, c) * one.sqrt();
             *d = rf.data[p] + s * e;
             // Both parts hold the reference's own noise, `own` of it in common.
-            *v = s * s * *v + (1.0 - s) * (1.0 - s) * one + 2.0 * s * (1.0 - s) * own[p] * one;
+            let rest = (1.0 - s) * (1.0 - s) * one + 2.0 * s * (1.0 - s) * own[p] * one;
+            (*v, *g) = (s * s * *v + rest, s * s * *g + rest);
         }
     });
     Trust { share, mean: mean as f32 }

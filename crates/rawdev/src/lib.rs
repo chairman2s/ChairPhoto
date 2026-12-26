@@ -92,12 +92,12 @@ pub fn develop_burst_unless(
     });
     black::settle(&mut frames);
     go_on()?;
-    let b = burst::Burst::new(&frames, reference)?;
+    let b = burst::Burst::new_unless(&frames, reference, stop)?;
     go_on()?;
     let mut merged = b.merged.mosaic.clone();
     let noise = (options.denoise > 0.0).then(|| denoise::Noise {
         model: noise::NoiseModel::measure(&frames[b.merged.report.reference]),
-        map: Some(&b.merged.variance),
+        map: Some(&b.merged.grain),
     });
     let planes = b.full_colour(&finish(&mut merged, noise, options, stop)?)?.planes;
     go_on()?;

@@ -110,7 +110,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let full = b.full_colour_with(&demosaic::interpolate(&b.merged.mosaic), &t)?;
         if std::env::var("DENOISE").is_ok() {
             // The denoiser between the merge and the demosaic, without and with the correction.
-            let map = denoise::Noise { model: NoiseModel::measure(rf), map: Some(&b.merged.variance) };
+            // MIX: how far from the variance (0) to the grain (1).
+            let by: f32 = std::env::var("MIX").map_or(1.0, |v| v.parse().unwrap());
+            let map: Vec<f32> = b.merged.variance.iter().zip(&b.merged.grain).map(|(v, g)| v + by * (g - v)).collect();
+            let map = denoise::Noise { model: NoiseModel::measure(rf), map: Some(&map) };
             let p = demosaic::interpolate(&denoise::run(&b.merged.mosaic, &map, 1.0));
             pics.push((format!("{n} clean"), camera(&p, rf.wb)));
             pics.push((format!("{n} cleanfull"), camera(&b.full_colour_with(&p, &t)?.planes, rf.wb)));

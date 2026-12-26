@@ -19,6 +19,11 @@ fn scene(x: f32, y: f32, c: usize) -> f32 {
     (0.2 + 0.05 * v) * [0.7, 1.0, 0.6][c]
 }
 
+/// The same with texture that motion blur takes away.
+fn textured(x: f32, y: f32, c: usize) -> f32 {
+    scene(x, y, c) + 0.03 * ((x * 1.1).sin() + (y * 0.9 + x * 0.4).sin())
+}
+
 struct Rng(u64);
 
 impl Rng {
@@ -131,11 +136,11 @@ fn a_brighter_frame_is_scaled_to_the_reference() {
 
 #[test]
 fn frames_that_do_not_belong_are_left_out() {
-    let mut frames = burst(BAYER);
-    frames[1] = frame(BAYER, 1, SHIFTS[1], |x, y, c| 0.1 * scene(x, y, c));
+    let mut frames: Vec<Mosaic> = SHIFTS.iter().enumerate().map(|(i, s)| frame(BAYER, i as u64, *s, textured)).collect();
+    frames[1] = frame(BAYER, 1, SHIFTS[1], |x, y, c| 0.1 * textured(x, y, c));
     frames[2] = frame(BAYER, 2, [0.0; 2], |x, y, c| scene(y * 1.7 + 40.0, 300.0 - x * 0.6, c) * if x > y { 1.5 } else { 0.6 });
     // Motion blur of nine pixels.
-    frames[3] = frame(BAYER, 3, [0.0; 2], |x, y, c| (-4..5).map(|d| scene(x + d as f32, y, c)).sum::<f32>() / 9.0);
+    frames[3] = frame(BAYER, 3, [0.0; 2], |x, y, c| (-4..5).map(|d| textured(x + d as f32, y + 0.7 * d as f32, c)).sum::<f32>() / 9.0);
     frames[4].camera = "Another".into();
     let m = merge(&frames, None).unwrap();
     let r = &m.report;
@@ -221,12 +226,43 @@ fn a_frame_laid_down_wrong_is_drawn_back_to_the_reference() {
     let mut data: Vec<f32> = (0..W * H).map(|p| truth(p) + 0.25 * (rf.data[p] - truth(p)) + if p % W > W / 2 { 6.0 * one(p).sqrt() } else { 0.0 }).collect();
     let mut variance: Vec<f32> = (0..W * H).map(|p| one(p) / 16.0).collect();
     let before = data.clone();
-    let trust = trust::weigh(rf, &noise, &mut data, &mut variance, &vec![0.25; W * H], &t);
+    let trust = trust::weigh(rf, &noise, &mut data, [&mut variance, &mut vec![0.0; W * H]], &vec![0.25; W * H], &t);
     let at = |x: usize| trust.share[H / 4 * (W / 2) + x / 2];
     assert!(at(W / 4) > 0.9 && at(3 * W / 4) < 0.1, "{} {}", at(W / 4), at(3 * W / 4));
     let p = H / 2 * W + 3 * W / 4;
     assert!((data[p] - rf.data[p]).abs() < 0.1 * (before[p] - rf.data[p]).abs());
     assert!(variance[p] > 0.8 * one(p));
+}
+
+#[test]
+fn a_rejected_frame_leaves_no_mark() {
+    let smeared = |x: f32, y: f32, c: usize| (0..9).map(|i| textured(x + i as f32 - 4.0, y + 0.7 * (i as f32 - 4.0), c)).sum::<f32>() / 9.0;
+    let elsewhere = |x: f32, y: f32, c: usize| [0.7, 1.0, 0.6][c] * if (x * 0.07).sin() * (y * 0.13).sin() > 0.0 { 0.3 } else { 0.1 };
+    for cfa in [BAYER, XTRANS] {
+        // Shaken unlike one another, so that a frame laid down by its neighbour's movement shows.
+        let [r, a, b] = [0, 3, 4].map(|i| frame(cfa, i as u64, SHIFTS[i], textured));
+        let alone = [r.clone(), a.clone(), b.clone()];
+        for (why, bad) in [("blurred", frame(cfa, 9, SHIFTS[1], smeared)), ("another scene", frame(cfa, 9, SHIFTS[1], elsewhere))] {
+            let with = [r.clone(), bad.clone(), a.clone(), bad, b.clone()];
+            let (m, rgb) = merge_rgb(&with, Some(0)).unwrap();
+            let (n, rgb_alone) = merge_rgb(&alone, Some(0)).unwrap();
+            let kept: Vec<Used> = m.report.frames.iter().filter(|u| **u != Used::Rejected(why)).cloned().collect();
+            assert_eq!(kept, n.report.frames, "{cfa:?} {why}: {:?}", m.report);
+            assert_eq!(kept.len(), 3);
+            assert!(m.mosaic.data == n.mosaic.data && m.variance == n.variance, "{cfa:?} {why}");
+            assert!(rgb.planes.rgb == rgb_alone.planes.rgb, "{cfa:?} {why}: colour");
+        }
+    }
+}
+
+#[test]
+fn a_merge_stops_when_told() {
+    let frames = burst(BAYER);
+    for after in 0..7 {
+        let asked = std::sync::atomic::AtomicUsize::new(0);
+        let stop = || asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= after;
+        assert_eq!(Burst::new_unless(&frames, Some(0), &stop).err().as_deref(), Some(crate::STOPPED), "{after}");
+    }
 }
 
 /// Flat dim light in noise as strong as itself, and `add` on a few photosites of the reference.

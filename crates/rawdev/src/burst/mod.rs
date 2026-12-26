@@ -26,7 +26,7 @@ mod trust;
 
 use crate::demosaic::{self, Planes};
 use crate::noise::NoiseModel;
-use crate::{Cfa, Mosaic};
+use crate::{Cfa, Mosaic, Stop};
 use align::{Flow, Plane};
 use eight::{Eight, Plain};
 use kernel::{Kernel, Rows};
@@ -58,6 +58,10 @@ pub struct Merged {
     pub mosaic: Mosaic,
     /// Variance of the noise left in each photosite, in `mosaic.data` units squared.
     pub variance: Vec<f32>,
+    /// The same noise as it shows over wider areas, given as the variance of photosites that
+    /// would each have their own: what a denoiser has to be told. It is the larger one, because
+    /// neighbours that gathered from the same photosites are off together.
+    pub grain: Vec<f32>,
     pub report: Report,
 }
 
@@ -82,7 +86,13 @@ pub struct Burst<'a> {
 impl<'a> Burst<'a> {
     /// Merge `frames` onto `reference` (the sharpest frame when `None`).
     pub fn new(frames: &'a [Mosaic], reference: Option<usize>) -> Result<Burst<'a>, String> {
-        merge_with(frames, reference, &Tuning::default(), &mut Lab::default())
+        Burst::new_unless(frames, reference, &|| false)
+    }
+
+    /// [`Burst::new`], given up with [`STOPPED`](crate::STOPPED) soon after `stop` says so: it is
+    /// asked once per frame and before each step on all of them.
+    pub fn new_unless(frames: &'a [Mosaic], reference: Option<usize>, stop: Stop) -> Result<Burst<'a>, String> {
+        merge_unless(frames, reference, &Tuning::default(), &mut Lab::default(), stop)
     }
 
     /// Correct `guess`, a demosaic of the merged mosaic, by what every frame's own photosites
@@ -403,7 +413,8 @@ struct Lined<'a> {
 #[doc(hidden)]
 #[derive(Default)]
 pub struct Lab {
-    flows: Vec<Flow>,
+    /// By the frame's place in the burst: a rejected frame must not hand its own to the next.
+    flows: Vec<Option<Flow>>,
     pub gains: Vec<f32>,
 }
 
@@ -414,6 +425,17 @@ pub fn merge_with<'a>(
     t: &Tuning,
     lab: &mut Lab,
 ) -> Result<Burst<'a>, String> {
+    merge_unless(frames, reference, t, lab, &|| false)
+}
+
+fn merge_unless<'a>(
+    frames: &'a [Mosaic],
+    reference: Option<usize>,
+    t: &Tuning,
+    lab: &mut Lab,
+    stop: Stop,
+) -> Result<Burst<'a>, String> {
+    let go_on = || if stop() { Err(crate::STOPPED.to_string()) } else { Ok(()) };
     if frames.is_empty() {
         return Err("no frames to merge".into());
     }
@@ -438,7 +460,9 @@ pub fn merge_with<'a>(
     let mut judged = Vec::new();
     let mut mean = Mean { sum: vec![[0.0; 3]; rs.d.len()], n: vec![0.0; rs.d.len()] };
     let mut used = vec![Used::Reference; frames.len()];
+    lab.flows.resize_with(frames.len(), || None);
     for (i, f) in frames.iter().enumerate().filter(|(i, _)| *i != r) {
+        go_on()?;
         if !same_camera(f, rf) {
             used[i] = Used::Rejected("another camera or crop");
             continue;
@@ -458,11 +482,8 @@ pub fn merge_with<'a>(
             s.brighten(gain);
             pyr = align::pyramid(guide(&s, &noise, share));
         }
-        if lab.flows.len() <= lined.len() {
-            lab.flows.push(align::align(&rp, &pyr, shift));
-        }
+        let flow = lab.flows[i].get_or_insert_with(|| align::align(&rp, &pyr, shift)).clone();
         drop(pyr);
-        let flow = lab.flows[lined.len()].clone();
         let fine = exposure_fine(&rs, &s, &flow);
         s.brighten(fine);
         gain *= fine;
@@ -476,9 +497,14 @@ pub fn merge_with<'a>(
             used[i] = Used::Rejected("another scene");
             continue;
         }
-        if t.robust && sharpness(&rs, &s, &flow, &same, &noise, share_of_noise) < 0.6 {
-            used[i] = Used::Rejected("blurred");
-            continue;
+        if t.robust {
+            let sharp = |by| sharpness(&rs, &s, &flow, &same, &noise, share_of_noise, by);
+            // Less noise looks like blur, and frames of one burst can differ in it by a sixth:
+            // look again before a frame is given up.
+            if sharp(1.0) < 0.6 && sharp(noisier(&rs, f, gain, &noise)) < 0.6 {
+                used[i] = Used::Rejected("blurred");
+                continue;
+            }
         }
         mean.add(&rs, &apart, &same);
         if let Some(rest) = &seen.rest {
@@ -502,11 +528,13 @@ pub fn merge_with<'a>(
         });
     }
     drop(others);
+    go_on()?;
     let shapes = shapes(rf, &mean, &noise, t);
-    let (mut mosaic, mut variance, own) = add(rf, &noise, &lined, &shapes, t);
+    let [mut mosaic, mut variance, mut grain, own] = add(rf, &noise, &lined, &shapes, t);
     drop(shapes);
+    go_on()?;
     if t.robust {
-        let trust = trust::weigh(rf, &noise, &mut mosaic, &mut variance, &own, t);
+        let trust = trust::weigh(rf, &noise, &mut mosaic, [&mut variance, &mut grain], &own, t);
         if !lined.is_empty() && trust.mean < 0.25 {
             // Hardly anywhere better than the reference: then the reference it is.
             used.iter_mut().filter(|u| matches!(u, Used::Merged(_))).for_each(|u| *u = Used::Rejected("no better than the reference alone"));
@@ -515,6 +543,7 @@ pub fn merge_with<'a>(
             for (y, v) in variance.chunks_mut(rf.width).enumerate() {
                 v.iter_mut().enumerate().for_each(|(x, v)| *v = noise.variance(rf.cfa.at(x, y), rf.data[y * rf.width + x]));
             }
+            grain.copy_from_slice(&variance);
         }
         for l in &mut lined {
             l.same.par_iter_mut().zip(&trust.share).for_each(|(s, t)| *s *= t);
@@ -524,7 +553,7 @@ pub fn merge_with<'a>(
     let light = lined.iter().map(|l| l.same.iter().sum::<f32>() / l.same.len() as f32 * noise.variance(1, 0.05) / l.noise.variance(1, 0.05));
     let light = 1.0 + light.sum::<f32>();
     let report = Report { reference: r, frames: used, light };
-    let merged = Merged { mosaic: Mosaic { data: mosaic, ..rf.clone() }, variance, report };
+    let merged = Merged { mosaic: Mosaic { data: mosaic, ..rf.clone() }, variance, grain, report };
     Ok(Burst { merged, rf, noise, lined })
 }
 
@@ -599,7 +628,7 @@ fn detail(p: &Plane) -> Vec<f32> {
 ///
 /// With r = s + n and m = b·s + n′, `⟨r²⟩ − ⟨m²⟩ = (1 − b²)⟨s²⟩` and `⟨r·m⟩ = b⟨s²⟩`: the
 /// noise, equally strong in both, drops out and leaves b.
-fn sharpness(r: &Small, m: &Small, flow: &Flow, same: &[f32], noise: &NoiseModel, share: [f32; 3]) -> f32 {
+fn sharpness(r: &Small, m: &Small, flow: &Flow, same: &[f32], noise: &NoiseModel, share: [f32; 3], noisier: f32) -> f32 {
     let (rg, mg) = (guide(r, noise, share).half(), guide(m, noise, share).half());
     let half = Flow { d: flow.d.iter().map(|v| v.map(|v| v / 2.0)).collect(), ..flow.clone() };
     let (rd, md) = (detail(&rg), Plane { w: mg.w, h: mg.h, d: detail(&mg) });
@@ -631,11 +660,25 @@ fn sharpness(r: &Small, m: &Small, flow: &Flow, same: &[f32], noise: &NoiseModel
     if rm <= 0.02 * rr {
         return 1.0; // Nothing but noise at this scale: no detail to lose.
     }
+    // What the reference does not share with the frame is noise, and the frame's own is so much more.
+    let mm = mm - (noisier as f64 - 1.0) * (rr - rm).max(0.0);
     // Two frames' noise is alike to a few per cent only. In the dark that is more than all the
     // detail there is, and must not pass for blur.
     let less = (rr - mm).signum() * ((rr - mm).abs() - 0.05 * rr).max(0.0);
     let q = less / rm; // (1 − b²) / b
     ((-q + (q * q + 4.0).sqrt()) / 2.0) as f32
+}
+
+/// The noise of frame `m` over the reference's, at the reference's brightness. Not far from one:
+/// where all is texture, some of that is in it, and blur takes that away as well.
+fn noisier(r: &Small, m: &Mosaic, gain: f32, noise: &NoiseModel) -> f32 {
+    let own = NoiseModel::measure(m);
+    let (mut sum, mut n) = (0f64, 0f64);
+    for v in r.d.iter().step_by(101).map(|v| v[1]).filter(|v| v.is_finite()) {
+        sum += (own.variance(1, v / gain) * gain * gain / noise.variance(1, v).max(1e-14)) as f64;
+        n += 1.0;
+    }
+    if n > 0.0 { ((sum / n) as f32).clamp(0.8, 1.25) } else { 1.0 }
 }
 
 /// Per half-size pixel, how sure it is that the frame shows the same thing as the reference:
@@ -898,15 +941,15 @@ fn shapes(rf: &Mosaic, mean: &Small, noise: &NoiseModel, t: &Tuning) -> Vec<[f32
     out
 }
 
-/// The reference's photosites with what the other frames say about them, their variance, and the
-/// weight that the photosite itself has in each.
-fn add(rf: &Mosaic, noise: &NoiseModel, lined: &[Lined], shapes: &[[f32; 3]], t: &Tuning) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+/// The reference's photosites with what the other frames say about them, their variance, that
+/// over wider areas ([`Merged::grain`]), and the weight that the photosite itself has in each.
+fn add(rf: &Mosaic, noise: &NoiseModel, lined: &[Lined], shapes: &[[f32; 3]], t: &Tuning) -> [Vec<f32>; 4] {
     let (w, h) = (rf.width, rf.height);
     let sum = Sum { rf, noise, lined, shapes, kernel: Kernel::new(&rf.cfa, t.site) };
-    let (mut data, mut variance, mut weight) = (vec![0f32; w * h], vec![0f32; w * h], vec![0f32; w * h]);
-    let rows = data.par_chunks_mut(w).zip(variance.par_chunks_mut(w)).zip(weight.par_chunks_mut(w));
-    rows.enumerate().for_each(|(y, ((data, variance), weight))| sum.row(y, data, variance, weight));
-    (data, variance, weight)
+    let [mut data, mut variance, mut grain, mut weight] = [(); 4].map(|_| vec![0f32; w * h]);
+    let rows = data.par_chunks_mut(w).zip(variance.par_chunks_mut(w)).zip(grain.par_chunks_mut(w)).zip(weight.par_chunks_mut(w));
+    rows.enumerate().for_each(|(y, (((data, variance), grain), weight))| sum.row(y, [data, variance, grain, weight]));
+    [data, variance, grain, weight]
 }
 
 /// Everything the sum reads.
@@ -919,25 +962,26 @@ struct Sum<'a> {
 }
 
 impl Sum<'_> {
-    fn row(&self, y: usize, data: &mut [f32], variance: &mut [f32], weight: &mut [f32]) {
+    fn row(&self, y: usize, out: [&mut [f32]; 4]) {
         #[cfg(target_arch = "x86_64")]
         if std::arch::is_x86_feature_detected!("avx2") {
             // SAFETY: the processor has just been asked. No fused multiply-add: every machine
             // must give the same bytes.
-            return unsafe { self.row_avx2(y, data, variance, weight) };
+            return unsafe { self.row_avx2(y, out) };
         }
-        self.row_any::<Plain>(y, data, variance, weight)
+        self.row_any::<Plain>(y, out)
     }
 
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2")]
-    fn row_avx2(&self, y: usize, data: &mut [f32], variance: &mut [f32], weight: &mut [f32]) {
-        self.row_any::<eight::Avx>(y, data, variance, weight)
+    fn row_avx2(&self, y: usize, out: [&mut [f32]; 4]) {
+        self.row_any::<eight::Avx>(y, out)
     }
 
     #[inline(always)]
-    fn row_any<V: Eight>(&self, y: usize, data: &mut [f32], variance: &mut [f32], weight: &mut [f32]) {
+    fn row_any<V: Eight>(&self, y: usize, out: [&mut [f32]; 4]) {
         let Sum { rf, noise, lined, shapes, kernel } = self;
+        let [data, variance, grain, weight] = out;
         let (w, h) = (rf.width, rf.height);
         let along: Vec<_> = lined.iter().map(|l| l.flow.row((y as f32 - 0.5) / 2.0)).collect();
         for x in 0..w {
@@ -945,7 +989,7 @@ impl Sum<'_> {
             let shape = shapes[half];
             let own = rf.cfa.at(x, y);
             // The photosite itself: its own value counts once, each frame's answer up to once.
-            let (mut a, mut b, mut left) = (rf.data[y * w + x], 1f32, 1f32);
+            let (mut a, mut b, mut left, mut wide) = (rf.data[y * w + x], 1f32, 1f32, 1f32);
             for (l, along) in lined.iter().zip(&along) {
                 let same = spread(&l.same, w / 2, h / 2, x, y);
                 if same <= 0.0 {
@@ -963,11 +1007,15 @@ impl Sum<'_> {
                     a += f * l.gain * g[0] / g[1];
                     b += f;
                     left += f * f * worse * g[2] / (g[1] * g[1]);
+                    // Each of the frame's photosites goes, in parts, into as many answers as an
+                    // answer has photosites: over a wide area nothing is gained by that.
+                    wide += f * f * worse;
                 }
             }
             data[x] = a / b;
             weight[x] = 1.0 / b;
-            variance[x] = noise.variance(own, a / b) * left / (b * b);
+            let one = noise.variance(own, a / b) / (b * b);
+            (variance[x], grain[x]) = (one * left, one * wide);
         }
     }
 }

@@ -426,7 +426,7 @@ impl Tuning {
 
 impl Default for Tuning {
     fn default() -> Self {
-        Tuning { site: 0.8, back: 0.7, hold: 0.3, from: 0.4, to: 0.8, sure: 3.0, shake: 0.5, anchor: 0.6, near: 4.0, slack: 0.2, t0: 4.0, t1: 8.0, window: 1.5, doubt: 2.0, wide: 4.0, faint: 1.35, harm: 3.0, least: 0.2, drift: 10.0, robust: true, coarse: 0.125, lone: 5.0, across: 4.0, around: 0.4, fine: 2.0 }
+        Tuning { site: 0.8, back: 0.7, hold: 0.3, from: 0.4, to: 0.8, sure: 3.0, shake: 0.5, anchor: 0.6, near: 4.0, slack: 0.2, t0: 4.0, t1: 8.0, window: 1.5, doubt: 2.0, wide: 4.0, faint: 1.35, harm: 3.0, least: 0.2, drift: 10.0, robust: true, coarse: 0.25, lone: 5.0, across: 4.0, around: 0.4, fine: 2.0 }
     }
 }
 

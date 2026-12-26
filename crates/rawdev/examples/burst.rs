@@ -1,7 +1,7 @@
-//! `burst OUT.cpm [--rgb OUT.cpl] [--ref N] IN.cpm...`: merge dumped frames, for scoring.
+//! `burst OUT.cpm [--rgb OUT.cpl] [--variance OUT.cpm] [--ref N] IN.cpm...`: merge dumped frames, for scoring.
 //! Prints seconds and peak memory of the merge (reading and writing excluded).
 
-use chairphoto_rawdev::{burst, dump, Linear};
+use chairphoto_rawdev::{burst, dump, Linear, Mosaic};
 use std::fs::File;
 use std::io::{BufReader, BufWriter};
 
@@ -18,10 +18,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             a.remove(i)
         })
     };
-    let (rgb, reference) = (option("--rgb"), option("--ref"));
+    let (rgb, variance, reference) = (option("--rgb"), option("--variance"), option("--ref"));
     let reference = reference.map(|r| r.parse()).transpose()?;
     let [output, inputs @ ..] = a.as_slice() else {
-        return Err("usage: burst OUT.cpm [--rgb OUT.cpl] [--ref N] IN.cpm...".into());
+        return Err("usage: burst OUT.cpm [--rgb OUT.cpl] [--variance OUT.cpm] [--ref N] IN.cpm...".into());
     };
     let mut frames = Vec::new();
     for f in inputs {
@@ -35,6 +35,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(p) = rgb {
         let l = Linear { width: full.width, height: full.height, rgb: full.rgb };
         dump::write_linear(&mut BufWriter::new(File::create(p)?), &l)?;
+    }
+    if let Some(p) = variance {
+        let v = Mosaic { data: m.variance, ..m.mosaic };
+        dump::write_mosaic(&mut BufWriter::new(File::create(p)?), &v)?;
     }
     Ok(())
 }

@@ -10,6 +10,7 @@ mod layers;
 pub mod network;
 mod patches;
 pub mod small;
+mod tint;
 pub mod utnet;
 mod vst;
 
@@ -180,22 +181,28 @@ pub fn run_with(m: &Mosaic, noise: &Noise, strength: f32, guess: Guess) -> Mosai
         }
     });
     out.data = level(m, &out.data, &sigma);
-    even::even(m, &mut out.data, grid.shared, &sigma);
+    even::even(m, &mut out.data, grid.shared, &sigma, even::Where::Unproven);
+    even::even(m, &mut out.data, grid.shared, &sigma, even::Where::Dark);
+    tint::quiet(m, &mut out.data, grid.shared, &sigma);
     out
 }
 
 /// The network's part in a mixture with patches, by the local signal over its noise. Learnt from
 /// 13 crops of real pairs by five cameras: patches hold fine detail better wherever they can see
 /// it, the network knows what pictures look like where they cannot. The turning point is the
-/// same for every camera and ISO.
+/// same for every camera and ISO. Never more than half: two different guesses err less together.
 fn share(clear: f32) -> f32 {
-    const ALL: f32 = 0.7;
-    const NONE: f32 = 16.0;
+    clearness(clear, 0.7, 16.0).min(0.5)
+}
+
+/// 1 where the signal is less than `all` times its noise, 0 where it is more than `none` times,
+/// even steps of the logarithm between.
+fn clearness(clear: f32, all: f32, none: f32) -> f32 {
     // Black and below: nothing to see at all.
-    if !(clear > ALL) {
+    if !(clear > all) {
         return 1.0;
     }
-    ((NONE / clear).ln() / (NONE / ALL).ln()).max(0.0)
+    ((none / clear).ln() / (none / all).ln()).max(0.0)
 }
 
 /// Raise lone values around and below black to the least their neighbours allow. Photon noise
@@ -468,6 +475,50 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn a_black_frame_stays_black_through_every_stage() {
+        // Half of its values lie below zero; cutting them off anywhere would leave a grey veil.
+        let sigma = 0.013;
+        for cfa in [Cfa::Bayer([0, 1, 1, 2]), XTRANS] {
+            let mut frames: Vec<Mosaic> = (0..3)
+                .map(|k| {
+                    let mut m = scene(cfa, 288, 288, &NoiseModel::none(), 1).0;
+                    m.data = crate::noise::tests::normals(288 * 288, 40 + k).iter().map(|z| z * sigma).collect();
+                    m
+                })
+                .collect();
+            let mean = |m: &Mosaic| -> [f32; 3] {
+                let mut t = [[0f64; 2]; 3];
+                m.data.iter().enumerate().for_each(|(i, v)| {
+                    let c = cfa.at(i % 288, i / 288);
+                    t[c][0] += *v as f64;
+                    t[c][1] += 1.0;
+                });
+                t.map(|t| (t[0] / t[1]) as f32 / sigma)
+            };
+            let same = |what: &str, a: [f32; 3], b: [f32; 3]| {
+                assert!((0..3).all(|c| (a[c] - b[c]).abs() < 0.02), "{cfa:?} {what}: {a:?} {b:?}");
+            };
+            for f in &mut frames {
+                let before = mean(f);
+                crate::badpix::repair(f);
+                crate::highlights::rebuild(f);
+                same("bad pixels and highlights", before, mean(f));
+            }
+            let model = NoiseModel { gain: [1.2e-2; 3], read: [sigma * sigma; 3], ..NoiseModel::none() };
+            for guess in [Guess::Patches, Guess::BuiltIn] {
+                same("denoise", mean(&frames[0]), mean(&run_with(&frames[0], &Noise::frame(model), 1.0, guess)));
+            }
+            let merged = crate::burst::Burst::new(&frames, Some(0)).unwrap().merged;
+            let of = [0, 1, 2].map(|c| frames.iter().map(|f| mean(f)[c]).sum::<f32>() / 3.0);
+            // Weighted by what each area of a frame is worth, so close to the plain mean only.
+            let got = mean(&merged.mosaic);
+            assert!((0..3).all(|c| (got[c] - of[c]).abs() < 0.03), "{cfa:?} burst: {got:?} {of:?}");
+            let noise = Noise { model, map: Some(&merged.variance) };
+            same("denoised burst", got, mean(&run(&merged.mosaic, &noise, 1.0)));
         }
     }
 

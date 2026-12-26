@@ -145,6 +145,7 @@ fn mirror(i: isize, n: usize) -> usize {
     (if i > last { 2 * last - i } else { i }) as usize
 }
 
+/// Values below black stay: cut off, they would tell the network of light that is not there.
 fn packed(m: &Mosaic, tx: isize, ty: isize, side: usize) -> Vec<f32> {
     let mut t = vec![0f32; 4 * side * side];
     for (p, plane) in t.chunks_exact_mut(side * side).enumerate() {
@@ -152,7 +153,7 @@ fn packed(m: &Mosaic, tx: isize, ty: isize, side: usize) -> Vec<f32> {
             let yy = mirror(ty + (2 * y + p / 2) as isize, m.height);
             for (x, o) in row.iter_mut().enumerate() {
                 let v = m.data[yy * m.width + mirror(tx + (2 * x + p % 2) as isize, m.width)];
-                *o = if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
+                *o = if v.is_finite() { v.min(1.0) } else { 0.0 };
             }
         }
     }

@@ -1,4 +1,4 @@
-# The Rust half of ChairPhoto is a workspace of three crates (issues #95, #165):
+# The Rust half of ChairPhoto is a workspace of four crates (issues #95, #165):
 #
 # - `crates/core` (`chairphoto-core`) — catalog, import, XMP, decode, jobs, plugins' backends:
 #   everything the app *does*, with no UI toolkit.
@@ -8,11 +8,13 @@
 # - `crates/model` (`chairphoto-model`) — the UI's logic without any UI toolkit: library
 #   session/query, Darkroom editing rules, theme mapping (issues #102, #103). Sans-IO, so it is
 #   unit-tested without GPUI.
+# - `crates/rawdev` (`chairphoto-rawdev`) — the RAW engine: sensor data in, scene-linear
+#   picture out. Pure image code, so it builds and is scored on its own in seconds.
 #
 # The Tauri shell (`src-tauri`) and the React front end were removed at the GPUI cutover
 # (#165). Build output is `target/` at the repository root.
 [workspace]
-members = ["crates/core", "crates/model", "crates/app"]
+members = ["crates/core", "crates/model", "crates/app", "crates/rawdev"]
 resolver = "2"
 
 # The one version source (#167; packaging/README.md "Versioning"). Every member crate pulls
@@ -35,4 +37,7 @@ opt-level = 3
 opt-level = 3
 # The JPEG encoder of what is sent to the frames (crates/core, `chairframe` feature): its tests encode full frames.
 [profile.dev.package.jpeg-encoder]
+opt-level = 3
+# The RAW engine is number crunching through and through: unoptimized it is too slow to test.
+[profile.dev.package.chairphoto-rawdev]
 opt-level = 3

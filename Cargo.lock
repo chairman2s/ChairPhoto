@@ -1030,6 +1030,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "chairphoto-rawdev"
+version = "2026.10.0"
+dependencies = [
+ "rayon",
+]
+
+[[package]]
 name = "chromiumoxide"
 version = "0.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

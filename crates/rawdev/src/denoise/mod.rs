@@ -253,14 +253,16 @@ fn clearness(clear: f32, all: f32, none: f32) -> f32 {
 }
 
 /// How strongly the noise in each [`CELL`] would show on a screen: its deviation in steps of 1/255
-/// of an sRGB picture that was brightened by two stops, or as far as it goes without clipping.
+/// of an sRGB picture that was brightened by two stops, or by what brings its brightest parts to
+/// white if that is more: a photo taken in the dark will be. Never so far that the cell clips.
 /// About 1 for the cleanest cameras at base ISO, 10 and more at ISO 12800.
 fn seen(m: &Mosaic, model: &NoiseModel, unit: Option<&[f32]>) -> Vec<f32> {
     let (w, h) = (m.width, m.height);
-    (0..h.div_ceil(CELL) * w.div_ceil(CELL))
+    let across = w.div_ceil(CELL);
+    let means: Vec<f32> = (0..h.div_ceil(CELL) * across)
         .into_par_iter()
         .map(|i| {
-            let (x, y) = (i % w.div_ceil(CELL) * CELL, i / w.div_ceil(CELL) * CELL);
+            let (x, y) = (i % across * CELL, i / across * CELL);
             let (mut sum, mut n) = (0f32, 0f32);
             for row in y..(y + CELL).min(h) {
                 for v in &m.data[row * w + x..row * w + (x + CELL).min(w)] {
@@ -270,13 +272,21 @@ fn seen(m: &Mosaic, model: &NoiseModel, unit: Option<&[f32]>) -> Vec<f32> {
                     }
                 }
             }
-            let mean = (sum / n.max(1.0)).max(0.0);
-            let lift = (1.0 / mean).min(4.0);
-            let steep = if lift * mean < 0.0031 { 12.92 } else { 0.44 * (lift * mean).powf(-0.583) };
-            let noise = model.variance(1, mean).sqrt() * unit.map_or(1.0, |u| u[y * w + x]);
-            255.0 * lift * steep * noise
+            (sum / n.max(1.0)).max(0.0)
         })
-        .collect()
+        .collect();
+    // Of means, since single photosites in the dark are bright by noise alone.
+    let mut sorted = means.clone();
+    let place = sorted.len() * 99 / 100;
+    let bright = sorted.select_nth_unstable_by(place, f32::total_cmp).1.max(1e-4);
+    let most = (1.0 / bright).max(4.0);
+    let one = |(i, mean): (usize, &f32)| {
+        let lift = (1.0 / mean).min(most);
+        let steep = if lift * mean < 0.0031 { 12.92 } else { 0.44 * (lift * mean).powf(-0.583) };
+        let noise = model.variance(1, *mean).sqrt() * unit.map_or(1.0, |u| u[i / across * CELL * w + i % across * CELL]);
+        255.0 * lift * steep * noise
+    };
+    means.par_iter().enumerate().map(one).collect()
 }
 
 /// Raise lone values around and below black to the least their neighbours allow. Photon noise
@@ -446,6 +456,26 @@ mod tests {
 
     fn model(gain: f32, read: f32) -> NoiseModel {
         NoiseModel { gain: [gain; 3], read: [read; 3], ..NoiseModel::none() }
+    }
+
+    #[test]
+    fn noise_of_a_photo_taken_in_the_dark_counts_as_seen() {
+        // Some five electrons at its brightest: next to black after two stops, but nobody leaves
+        // it at that.
+        let model = NoiseModel { gain: [2e-4; 3], read: [1e-7; 3], ..NoiseModel::none() };
+        let cfa = Cfa::Bayer([0, 1, 1, 2]);
+        let (mut m, _) = scene(cfa, 240, 240, &NoiseModel::none(), 1);
+        let shown = |m: &Mosaic| {
+            let mut s = seen(m, &model, None);
+            s.sort_by(f32::total_cmp);
+            s[s.len() / 2]
+        };
+        let bright = shown(&m);
+        m.data.iter_mut().for_each(|v| *v *= 1e-3);
+        let dark = shown(&m);
+        assert!(dark > 10.0 && dark > 2.0 * bright, "{bright} {dark}");
+        m.data.fill(0.0);
+        assert!(shown(&m).is_finite());
     }
 
     #[test]

@@ -1,8 +1,9 @@
 //! One stage on its own, for the scoring tools: `stages bad IN.cpm` prints the photosites
 //! it calls defective; `stages hi IN.cpm OUT.cpm` rebuilds the highlights;
 //! `stages rgb IN.cpm OUT.cpl` interpolates and writes balanced camera RGB;
-//! `stages time IN.cpm` only times that.
-use chairphoto_rawdev::{badpix, demosaic, dump, highlights};
+//! `stages time IN.cpm` only times that; `stages means IN.cpm` prints how far each stage moves
+//! the mean of each colour, over the frame and in its darkest and brightest blocks.
+use chairphoto_rawdev::{badpix, demosaic, dump, highlights, Mosaic};
 
 /// Processor seconds this process has used (Linux; 0 elsewhere).
 fn cpu() -> f64 {
@@ -10,6 +11,49 @@ fn cpu() -> f64 {
     let f: Vec<&str> = s.rsplit(')').next().unwrap_or("").split_whitespace().collect();
     let tick = |i: usize| f.get(i).and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0);
     (tick(11) + tick(12)) / 100.0
+}
+
+/// Mean of each colour in every whole 72×72 block, from the values `get(colour, index, own)`
+/// gives, `own` being the photosite's colour.
+fn means(m: &Mosaic, get: impl Fn(usize, usize, usize) -> Option<f32>) -> Vec<[f64; 3]> {
+    let side = 72;
+    let mut out = Vec::new();
+    for by in 0..m.height / side {
+        for bx in 0..m.width / side {
+            let (mut sum, mut n) = ([0f64; 3], [0f64; 3]);
+            for y in by * side..(by + 1) * side {
+                for x in bx * side..(bx + 1) * side {
+                    let own = m.cfa.at(x, y);
+                    for c in 0..3 {
+                        if let Some(v) = get(c, y * m.width + x, own) {
+                            sum[c] += v as f64;
+                            n[c] += 1.0;
+                        }
+                    }
+                }
+            }
+            out.push([0, 1, 2].map(|c| sum[c] / n[c].max(1.0)));
+        }
+    }
+    out
+}
+
+/// The same from the balanced photosites that measured the colour.
+fn mosaic_means(m: &Mosaic) -> Vec<[f64; 3]> {
+    means(m, |c, i, own| (c == own).then(|| m.data[i] * m.wb[c]))
+}
+
+/// Change from `a` to `b` in percent, red green blue: whole frame, then the blocks from
+/// darkest to brightest in five equal parts.
+fn report(what: &str, a: &[[f64; 3]], b: &[[f64; 3]]) {
+    let mut order: Vec<usize> = (0..a.len()).collect();
+    order.sort_by(|&i, &j| a[i][1].total_cmp(&a[j][1]));
+    let part = |ids: &[usize]| {
+        let of = |v: &[[f64; 3]], c: usize| ids.iter().map(|&i| v[i][c]).sum::<f64>() / ids.len().max(1) as f64;
+        [0, 1, 2].map(|c| format!("{:+.2}", 100.0 * (of(b, c) / of(a, c) - 1.0))).join(" ") + &format!(" @{:.5}", of(a, 1))
+    };
+    let fifths: Vec<String> = order.chunks(order.len().div_ceil(5).max(1)).map(part).collect();
+    println!("{what:18} all {} | {}", part(&order), fifths.join(" | "));
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -50,7 +94,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             eprintln!();
         }
-        _ => return Err("usage: stages bad IN.cpm | stages hi IN.cpm OUT.cpm | stages rgb IN.cpm OUT.cpl | stages time IN.cpm".into()),
+        ["means", p] => {
+            let mut m = open(p)?;
+            let before = mosaic_means(&m);
+            let bad = badpix::repair(&mut m);
+            report(&format!("repair ({bad})"), &before, &mosaic_means(&m));
+            let repaired = mosaic_means(&m);
+            let n = highlights::rebuild(&mut m);
+            report(&format!("highlights ({n})"), &repaired, &mosaic_means(&m));
+            let rebuilt = mosaic_means(&m);
+            let rgb = demosaic::interpolate(&m).rgb;
+            let whole = means(&m, |c, i, _| Some(rgb[c][i]));
+            report("interpolation", &rebuilt, &whole);
+            report("all three", &before, &whole);
+        }
+        _ => return Err("usage: stages means IN.cpm | stages bad IN.cpm | stages hi IN.cpm OUT.cpm | stages rgb IN.cpm OUT.cpl | stages time IN.cpm".into()),
     }
     Ok(())
 }

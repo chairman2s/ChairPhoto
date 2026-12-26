@@ -1,17 +1,19 @@
 //! Demosaic: the two colours every photosite is missing.
 //!
-//! A very small trained net does it, one for Bayer and one for Fujifilm's X-Trans. Its output
-//! is a linear interpolation over a 10×10 window plus a correction from a few convolutions at
-//! half resolution, which is where the choice of direction, and the refusal of zipper, maze
-//! and false colour, was learned. It was trained on real photographs shrunk until every pixel
-//! had true red, green and blue, then thinned back to a mosaic.
+//! A very small trained net does it, one for Bayer and one for Fujifilm's X-Trans. A few
+//! convolutions at half resolution look at the structure around each quad and choose how to
+//! blend several linear interpolations over a 10×10 window, then add a small correction. That
+//! choice is where direction, and the refusal of zipper, maze and false colour, was learned.
+//! It was trained on real photographs shrunk until every pixel had true red, green and blue,
+//! then thinned back to a mosaic; `train/demosaic` makes it.
 //!
 //! What was measured is passed through untouched; only the missing colours are computed. The
 //! net works on a square-root scale, so exposure hardly matters to it and values above 1.0
-//! (rebuilt highlights) are ordinary input.
+//! (rebuilt highlights) are ordinary input. Averages taken on that scale are not averages of
+//! light, which shows where noise drowns the signal; [`crate::level`] puts that right.
 
 use crate::conv::{Pass, Weights, BLOCK};
-use crate::{Cfa, Linear, Mosaic};
+use crate::{level, Cfa, Linear, Mosaic};
 use rayon::prelude::*;
 use std::sync::OnceLock;
 
@@ -53,7 +55,11 @@ pub fn interpolate(m: &Mosaic) -> Planes {
         (0..side * side).all(|i| m.cfa.at(i % side + ox, i / side + oy) as u8 == home(i % side, i / side))
     });
     match place {
-        Some((ox, oy)) if m.width >= 16 && m.height >= 16 => net.run(m, (side - ox) % side, (side - oy) % side),
+        Some((ox, oy)) if m.width >= 16 && m.height >= 16 => {
+            let mut out = net.run(m, (side - ox) % side, (side - oy) % side);
+            level::hold(m, &mut out);
+            out
+        }
         _ => average(m),
     }
 }
@@ -96,12 +102,12 @@ fn decode_all(v: &mut [f32]) {
 /// Compile a loop twice and take the wide one where the CPU has it. No fused operations
 /// inside, so both give the same bits.
 macro_rules! wide {
-    ($name:ident, $body:ident) => {
-        fn $name(v: &mut [f32]) {
+    ($name:ident, $body:ident, $of:ty) => {
+        fn $name(v: $of) {
             #[cfg(target_arch = "x86_64")]
             {
                 #[target_feature(enable = "avx2")]
-                fn wide(v: &mut [f32]) {
+                fn wide(v: $of) {
                     $body(v)
                 }
                 if is_x86_feature_detected!("avx2") {
@@ -113,8 +119,50 @@ macro_rules! wide {
         }
     };
 }
-wide!(encode, encode_all);
-wide!(decode, decode_all);
+/// What one row of quads is blended from, eight outputs `stride` apart: the linear windows'
+/// answers (the first counts in full), then the features': a correction and the gates.
+struct Blend<'a> {
+    windows: &'a [f32],
+    features: &'a [f32],
+    extra: usize,
+    stride: usize,
+}
+
+/// `out = window 0 + correction + sum_k gate_k / (|gate_K| + SOFT) * window_k`. Dividing by the
+/// strength of the features makes the choice depend on their proportions, not on contrast.
+#[inline(always)]
+fn blend_all((out, b): (&mut [f32], &Blend)) {
+    let row = |v: &'_ [f32], i: usize, x: usize| -> [f32; BLOCK] { v[i * b.stride + x..][..BLOCK].try_into().unwrap() };
+    for x in (0..b.stride / BLOCK).map(|x| x * BLOCK) {
+        let strength = row(b.features, 8 + b.extra, x);
+        let mut gates = [[0f32; BLOCK]; MOST_EXTRA];
+        for (k, g) in gates.iter_mut().enumerate().take(b.extra) {
+            *g = row(b.features, 8 + k, x);
+            for (g, s) in g.iter_mut().zip(&strength) {
+                *g /= s.abs() + SOFT;
+            }
+        }
+        for o in 0..8 {
+            let (mut sum, fix) = (row(b.windows, o, x), row(b.features, o, x));
+            for (k, g) in gates.iter().enumerate().take(b.extra) {
+                let v = row(b.windows, 8 * (k + 1) + o, x);
+                for l in 0..BLOCK {
+                    sum[l] += g[l] * v[l];
+                }
+            }
+            for l in 0..BLOCK {
+                sum[l] += fix[l];
+            }
+            out[o * b.stride + x..][..BLOCK].copy_from_slice(&sum);
+        }
+    }
+}
+const SOFT: f32 = 0.05;
+const MOST_EXTRA: usize = 7;
+
+wide!(encode, encode_all, &mut [f32]);
+wide!(decode, decode_all, &mut [f32]);
+wide!(blend, blend_all, (&mut [f32], &Blend));
 
 /// One trained net. Layers work on quads (2×2 photosites); the first and last have a weight
 /// set for each of the `phases`² ways a quad can lie on the pattern (Bayer 1, X-Trans 3).
@@ -125,8 +173,12 @@ struct Net {
     skip_side: usize,
     first: Vec<Weights>,
     body: Vec<Weights>,
-    /// The last convolution (3×3 quads of every channel), then the linear window.
+    /// The last convolution, 3×3 quads of every channel: the correction, then the gates and
+    /// what they are measured against.
     last: Vec<Weights>,
+    /// The linear windows, eight outputs each: the one that always counts, then `extra` more.
+    windows: Vec<Weights>,
+    extra: usize,
 }
 
 /// Quads per tile, multiples of 3. A tile's rows sit in the processor's near caches, and the
@@ -145,12 +197,14 @@ impl Net {
         NET.get_or_init(|| Net::parse(include_bytes!("demosaic_xtrans.bin")))
     }
 
-    /// `u32` phases, channels, body layers, first and skip window sides; then `f32` weights in
-    /// the order first (weights, bias), body, last, skip, each `[phase][out][in][y][x]`.
+    /// `u32` phases, channels, body layers, first and linear window sides, extra windows; then
+    /// `f32` weights in the order first (weights, bias), body, last, windows, each
+    /// `[phase][out][in][y][x]`.
     fn parse(b: &[u8]) -> Net {
         let u = |i: usize| u32::from_le_bytes(b[i * 4..i * 4 + 4].try_into().unwrap()) as usize;
-        let (phases, c, depth, k1, ks) = (u(0), u(1), u(2), u(3), u(4));
-        let mut at = 5usize;
+        let (phases, c, depth, k1, ks, extra) = (u(0), u(1), u(2), u(3), u(4), u(5));
+        assert!(extra <= MOST_EXTRA);
+        let mut at = 6usize;
         let mut take = |n: usize| -> Vec<f32> {
             let v = (at..at + n).map(|i| f32::from_le_bytes(b[i * 4..i * 4 + 4].try_into().unwrap())).collect();
             at += n;
@@ -158,32 +212,24 @@ impl Net {
         };
         let sets = phases * phases;
         let (fw, fb) = (take(sets * c * k1 * k1), take(sets * c));
-        let first = (0..sets)
-            .map(|p| {
-                let n = c * k1 * k1;
-                Weights::new(k1 * k1, c, &fw[p * n..(p + 1) * n], Some(&fb[p * c..(p + 1) * c]))
-            })
-            .collect();
+        // One set of weights per phase, `n_in` rows in and `n_out` out.
+        let split = |n_in: usize, n_out: usize, w: &[f32], bias: Option<&[f32]>| -> Vec<Weights> {
+            let bias = |p: usize| bias.map(|b| &b[p * n_out..(p + 1) * n_out]);
+            (0..sets).map(|p| Weights::new(n_in, n_out, &w[p * n_in * n_out..][..n_in * n_out], bias(p))).collect()
+        };
+        let first = split(k1 * k1, c, &fw, Some(&fb));
         let body = (0..depth)
             .map(|_| {
                 let (w, bias) = (take(c * c * 9), take(c));
                 Weights::new(c * 9, c, &w, Some(&bias))
             })
             .collect();
-        let (lw, lb, sw) = (take(sets * 8 * c * 9), take(sets * 8), take(sets * 8 * ks * ks));
-        let last = (0..sets)
-            .map(|p| {
-                let mut w = Vec::new();
-                for o in 0..8 {
-                    let (i, j) = ((p * 8 + o) * c * 9, (p * 8 + o) * ks * ks);
-                    w.extend_from_slice(&lw[i..i + c * 9]);
-                    w.extend_from_slice(&sw[j..j + ks * ks]);
-                }
-                Weights::new(c * 9 + ks * ks, 8, &w, Some(&lb[p * 8..(p + 1) * 8]))
-            })
-            .collect();
+        let n_last = 8 + extra + 1;
+        let (lw, lb) = (take(sets * n_last * c * 9), take(sets * n_last));
+        let last = split(c * 9, n_last, &lw, Some(&lb));
+        let windows = split(ks * ks, 8 * (extra + 1), &take(sets * 8 * (extra + 1) * ks * ks), None);
         assert_eq!(at * 4, b.len(), "demosaic weights");
-        Net { phases, channels: c, first_side: k1, skip_side: ks, first, body, last }
+        Net { phases, channels: c, first_side: k1, skip_side: ks, first, body, last, windows, extra }
     }
 
     /// `(sx, sy)`: how far into the home pattern the frame's first photosite lies.
@@ -262,6 +308,8 @@ impl Net {
         }
         let n_out = (qx1 - qx0) as usize / self.phases;
         s.out.resize(self.phases * 8 * stride, 0.0);
+        s.fix.resize(16 * stride, 0.0);
+        s.linear.resize(8 * (self.extra + 1) * stride, 0.0);
         s.line.resize(2 * (qx1 - qx0) as usize, 0.0);
 
         // Where each column of a window falls in the split rows: (part, offset), per phase.
@@ -320,11 +368,18 @@ impl Net {
                 continue;
             }
             for f in 0..self.phases {
-                let k = &self.last[yy.rem_euclid(p) as usize * self.phases + f];
+                let set = yy.rem_euclid(p) as usize * self.phases + f;
+                let (k, kw) = (&self.last[set], &self.windows[set]);
                 let mut rows = Rows::with_capacity(k.inputs);
                 features(&s.rings[depth], (c, groups, stride, row_len), yy, &s.at_last[f * 3..][..3], &mut rows);
-                self.window(&s.input, part, (2 * yy - cs - top) as usize, &s.at_skip[f * self.skip_side..][..self.skip_side], &mut rows);
-                Pass::new(k, &rows, n_out, false, None).run(&mut s.out[f * 8 * stride..], stride);
+                let mut under = Rows::with_capacity(kw.inputs);
+                self.window(&s.input, part, (2 * yy - cs - top) as usize, &s.at_skip[f * self.skip_side..][..self.skip_side], &mut under);
+                let (last, windows) = (Pass::new(k, &rows, n_out, false, None), Pass::new(kw, &under, n_out, false, None));
+                for x in (0..n_out).step_by(STRIP) {
+                    last.piece(x..x + STRIP, &mut s.fix, stride);
+                    windows.piece(x..x + STRIP, &mut s.linear, stride);
+                }
+                blend((&mut s.out[f * 8 * stride..], &Blend { windows: &s.linear, features: &s.fix, extra: self.extra, stride }));
             }
             decode(&mut s.out);
 
@@ -399,6 +454,8 @@ struct Scratch {
     at_body: Vec<(usize, usize)>,
     at_last: Vec<(usize, usize)>,
     rings: Vec<Vec<f32>>,
+    fix: Vec<f32>,
+    linear: Vec<f32>,
     out: Vec<f32>,
     line: Vec<f32>,
 }

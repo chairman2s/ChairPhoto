@@ -15,6 +15,7 @@ pub mod dump;
 pub mod half;
 pub mod highlights;
 pub mod ingest;
+mod level;
 pub mod noise;
 #[cfg(test)]
 mod testing;

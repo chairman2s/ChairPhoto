@@ -300,6 +300,9 @@ fn the_bar_items_do_not_move_when_the_rendering_hint_clears(cx: &mut TestAppCont
             token: Some(format!("w:{photo}:7")),
             camera_ev: Some(-0.5),
             as_shot_wb: Some([5300.0, 2.0]),
+            engine: 2,
+            raw_settings: None,
+            engine_note: None,
             lens: None,
         },
     }));
@@ -523,6 +526,9 @@ fn a_restage_resets_the_masses_generation(cx: &mut TestAppContext) {
         token: Some(format!("w:{photo}:7")),
         camera_ev: Some(-0.5),
         as_shot_wb: Some([5300.0, 2.0]),
+        engine: 2,
+        raw_settings: None,
+        engine_note: None,
         lens: None,
     };
     rig.app.state.send(CoreEvent::DevelopSource(DevelopSourceEvent { photo_id: photo, job: 7, source: raw }));
@@ -843,6 +849,9 @@ fn resident_raw(photo_id: i64) -> DevelopSource {
         token: Some(format!("w:{photo_id}:1")),
         camera_ev: None,
         as_shot_wb: None,
+        engine: 2,
+        raw_settings: None,
+        engine_note: None,
         lens: None,
     }
 }
@@ -851,7 +860,7 @@ fn record_session_calls(rig: &Rig, cx: &mut TestAppContext) -> Arc<std::sync::Mu
     let log = Arc::new(std::sync::Mutex::new(SessionLog::default()));
     let (on_open, on_close) = (log.clone(), log.clone());
     let calls = super::session::DevelopCalls {
-        open: Arc::new(move |state, ticket, _, photo_id, _| {
+        open: Arc::new(move |state, ticket, _, photo_id, _, _| {
             on_open.lock().unwrap().ran.push(format!("open {photo_id}"));
             let claimed = state.jobs.develop_order.apply(ticket, || {
                 let mut l = on_open.lock().unwrap();
@@ -877,6 +886,75 @@ fn record_session_calls(rig: &Rig, cx: &mut TestAppContext) -> Arc<std::sync::Mu
     };
     rig.darkroom(cx).update(cx, |d, _| d.set_develop_calls(calls));
     log
+}
+
+/// The two RAW engines (docs/editing.md "Engine 3"): the version on the stage decides which
+/// image the session prepares. With engine 3 chosen for new edits, an engine-2 version opens
+/// on engine 2; the Original, which starts new versions, moves to engine 3 and its first
+/// change is stamped so; going back to the engine-2 version asks for engine 2 again. No frame
+/// is ever asked for that pairs one engine's record with the other's image.
+#[gpui_kit::test]
+fn the_shown_versions_engine_decides_the_raw_prepared(cx: &mut TestAppContext) {
+    use chairphoto_core::develop_source::{RawSettings, NEW_EDIT_ENGINE_KEY};
+    let rig = rig("dk-engines", 1, cx);
+    let photo = rig.ids[0];
+    let two = r#"{"tone":{"ev":0.5},"engine":2,"display":"camera.2"}"#;
+    let version = rig.catalog(|c| {
+        c.set_setting(NEW_EDIT_ENGINE_KEY, "3").unwrap();
+        c.create_version_with(photo, "Two", two, chairphoto_core::catalog::NewVersion::Change).unwrap()
+    });
+    // Core as it answers: the shown record's engine, else the one chosen. Generation 2 or 3
+    // names the engine that made the image.
+    let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = asked.clone();
+    let open = move |_: &_, _, _, photo_id: i64, record: Option<&str>, _: &[i64]| {
+        let named = parse_edit(record).engine.get();
+        log.lock().unwrap().push(named);
+        let mut source = resident_raw(photo_id);
+        if let DevelopSource::Raw { token, engine, raw_settings, .. } = &mut source {
+            *engine = named.map_or(3, |n| n as u32);
+            *token = Some(format!("w:{photo_id}:{engine}"));
+            *raw_settings = (*engine == 3).then_some(RawSettings { rev: 1, denoise: 1.0 });
+        }
+        Ok(source)
+    };
+    let calls = super::session::DevelopCalls { open: Arc::new(open), close: Arc::new(|_, _| Ok(())) };
+    rig.darkroom(cx).update(cx, |d, _| d.set_develop_calls(calls));
+    let paired = |jobs: &[EditJob]| {
+        for j in jobs {
+            if let SourceToken::Working { generation, .. } = j.source {
+                assert_eq!(parse_edit(Some(&j.edit_json)).engine.get(), Some(generation as f64), "{}", j.edit_json);
+            }
+        }
+    };
+    rig.app.wired.shell.update(cx, |s, cx| s.show_library(cx));
+    work(cx);
+    rig.app.wired.shell.update(cx, |s, cx| s.open_develop(cx));
+    work(cx);
+    let d = rig.darkroom(cx);
+    d.update(cx, |d, cx| d.switch_version(Some(version), cx));
+    work(cx);
+    assert_eq!(d.read_with(cx, |d, _| d.open.as_ref().unwrap().source.engine), 2);
+    assert_eq!(asked.lock().unwrap().last(), Some(&Some(2.0)));
+
+    d.update(cx, |d, cx| d.switch_version(None, cx));
+    work(cx);
+    assert_eq!(d.read_with(cx, |d, _| d.open.as_ref().unwrap().source.engine), 3, "the Original starts new edits");
+    rig.slide(Control::Tone(ToneKey::Ev), 1.0, cx);
+    advance(cx, AUTOSAVE_QUIET);
+    work(cx);
+    let versions = rig.catalog(|c| c.list_versions(photo).unwrap());
+    let new = versions.iter().find(|v| v.id != version).expect("the change made a version");
+    let saved: Value = serde_json::from_str(&new.edit_json).unwrap();
+    assert_eq!((&saved["engine"], &saved["raw"]), (&json!(3), &json!({"rev": 1})));
+    assert_eq!(versions.iter().find(|v| v.id == version).unwrap().edit_json, two, "the saved version is untouched");
+
+    let before = asked.lock().unwrap().len();
+    d.update(cx, |d, cx| d.switch_version(Some(version), cx));
+    work(cx);
+    assert_eq!(asked.lock().unwrap()[before..], [Some(2.0)], "asked once");
+    assert_eq!(d.read_with(cx, |d, _| d.open.as_ref().unwrap().source.engine), 2);
+    paired(&rig.edit_jobs());
 }
 
 /// The Runner's workers may take what is queued now newest first: run it so, then the rest.
@@ -1010,6 +1088,9 @@ fn the_raw_source_moves_the_stage_and_stamps_the_record(cx: &mut TestAppContext)
         token: Some(format!("w:{photo_id}:{generation}")),
         camera_ev: Some(-0.5),
         as_shot_wb: Some([5300.0, 2.0]),
+        engine: 2,
+        raw_settings: None,
+        engine_note: None,
         lens: None,
     };
     let send = |photo_id: i64, source: DevelopSource, cx: &mut TestAppContext| {
@@ -1747,6 +1828,9 @@ fn changes_during_a_switch_or_a_new_engine_fork_are_refused_not_dropped(cx: &mut
         token: Some(format!("w:{photo}:3")),
         camera_ev: Some(-0.5),
         as_shot_wb: None,
+        engine: 2,
+        raw_settings: None,
+        engine_note: None,
         lens: None,
     };
     rig.app.state.send(CoreEvent::DevelopSource(DevelopSourceEvent { photo_id: photo, job: 3, source }));
@@ -1804,6 +1888,9 @@ fn develop_with_the_new_engine_forks_the_framing_onto_the_raw(cx: &mut TestAppCo
         token: Some(format!("w:{photo}:3")),
         camera_ev: Some(-0.5),
         as_shot_wb: None,
+        engine: 2,
+        raw_settings: None,
+        engine_note: None,
         lens: None,
     };
     rig.app.state.send(CoreEvent::DevelopSource(DevelopSourceEvent { photo_id: photo, job: 3, source }));

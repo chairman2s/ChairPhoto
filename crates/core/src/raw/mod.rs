@@ -15,6 +15,9 @@ mod ffi {
     include!(concat!(env!("OUT_DIR"), "/libraw_bindings.rs"));
 }
 
+mod mosaic;
+pub use mosaic::{decode_mosaic, MosaicError, PictureInfo, RawMosaic};
+
 use image::{DynamicImage, RgbImage};
 use std::ffi::{CStr, CString};
 use std::path::Path;
@@ -32,6 +35,10 @@ use std::path::Path;
 pub const KIND_PROBE: &str = "libraw-probe";
 /// Crash-marker kind for a full decode (unpack + process), either bit depth.
 pub const KIND_DECODE: &str = "libraw-decode";
+/// Crash-marker kind for an unpack alone ([`decode_mosaic`]). Its own kind, because
+/// surviving it says nothing about LibRaw's processing; but a file it crashes on would crash
+/// a full decode in the same place, so that is skipped too.
+pub const KIND_UNPACK: &str = "libraw-unpack";
 
 /// The crash-marker subject for `path`: decoder version, path, size and mtime.
 pub fn crash_subject(path: &Path) -> String {
@@ -47,6 +54,11 @@ pub fn crash_subject(path: &Path) -> String {
         })
         .unwrap_or((0, 0));
     format!("{}|{}|{len}|{mtime}", decoder_version(), path.display())
+}
+
+/// [`crash_block_reason`] for a full decode, which unpacks first.
+fn decode_block_reason(subject: &str) -> Option<String> {
+    crash_block_reason(KIND_DECODE, subject).or_else(|| crash_block_reason(KIND_UNPACK, subject))
 }
 
 /// Why `path` is skipped, if it crashed the decoder too often under `kind`.
@@ -98,7 +110,7 @@ pub fn probe(path: &Path) -> RawSupport {
     // A file the full decode crashes on is reported here too, so Develop never starts a
     // session it knows will end the process.
     if let Some(reason) =
-        crash_block_reason(KIND_PROBE, &subject).or_else(|| crash_block_reason(KIND_DECODE, &subject))
+        crash_block_reason(KIND_PROBE, &subject).or_else(|| decode_block_reason(&subject))
     {
         return RawSupport::Unsupported { camera: None, reason };
     }
@@ -189,7 +201,7 @@ pub fn decode_linear(path: &Path, abort: &std::sync::atomic::AtomicBool) -> Resu
     let c_path = CString::new(path.to_string_lossy().as_bytes())
         .map_err(|_| "path contains a NUL byte".to_string())?;
     let subject = crash_subject(path);
-    if let Some(reason) = crash_block_reason(KIND_DECODE, &subject) {
+    if let Some(reason) = decode_block_reason(&subject) {
         return Err(reason);
     }
     let _crash_guard = crate::crash_marker::enter(KIND_DECODE, &subject, &path.to_string_lossy());
@@ -221,13 +233,7 @@ pub fn decode_linear(path: &Path, abort: &std::sync::atomic::AtomicBool) -> Resu
             // The daylight multipliers, read before processing: dcraw's scale step writes
             // the multipliers it used (here the camera's) back into `pre_mul`.
             let pre_mul = (*lr).color.pre_mul;
-            let wbct: Vec<[f32; 4]> = (*lr)
-                .color
-                .WBCT_Coeffs
-                .iter()
-                .filter(|r| r[0] > 0.0 && r[1] > 0.0 && r[2] > 0.0 && r[3] > 0.0)
-                .map(|r| [r[0], r[1], r[2], r[3]])
-                .collect();
+            let wbct = white_balance_table(&(*lr).color);
             (*lr).params.use_camera_wb = 1;
             (*lr).params.output_bps = 16;
             (*lr).params.output_color = 1; // sRGB / Rec.709 primaries
@@ -282,6 +288,12 @@ pub fn decode_linear(path: &Path, abort: &std::sync::atomic::AtomicBool) -> Resu
     })
 }
 
+/// The camera's own white-balance table, as [`LinearDecode::wbct`] documents it.
+fn white_balance_table(color: &ffi::libraw_colordata_t) -> Vec<[f32; 4]> {
+    let filled = color.WBCT_Coeffs.iter().filter(|r| r[..4].iter().all(|v| *v > 0.0));
+    filled.map(|r| [r[0], r[1], r[2], r[3]]).collect()
+}
+
 /// Copy LibRaw's 16-bit, 3-channel processed buffer out as native-endian `u16`s.
 unsafe fn copy_processed_image16(
     img: *mut ffi::libraw_processed_image_t,
@@ -334,7 +346,7 @@ pub fn decode_to_image(path: &Path) -> Result<DynamicImage, String> {
     let c_path = CString::new(path.to_string_lossy().as_bytes())
         .map_err(|_| "path contains a NUL byte".to_string())?;
     let subject = crash_subject(path);
-    if let Some(reason) = crash_block_reason(KIND_DECODE, &subject) {
+    if let Some(reason) = decode_block_reason(&subject) {
         return Err(reason);
     }
     let _crash_guard = crate::crash_marker::enter(KIND_DECODE, &subject, &path.to_string_lossy());

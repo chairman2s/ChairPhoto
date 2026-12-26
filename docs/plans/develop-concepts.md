@@ -217,7 +217,7 @@ warmer and the 120 photos around it follow.
   deleting the ribbon deletes only its derived versions. Geometry (crop, straighten,
   perspective) is never interpolated — framing is per photo, as in `spreads.rs`
   (`geometry_of`).
-- *Engine rules.* A version means one thing forever (`docs/editing.md` § Two engines): the
+- *Engine rules.* A version means one thing forever (`docs/editing.md` § The engines): the
   ribbon must refuse to blend an engine-1 keyframe into an engine-2 photo or vice versa, or
   fork as "Develop with the new engine" does. White balance blends in mireds, as the proof and
   duel warmth steps already do (`kelvin.rs`, `PROOF_WARMTH_MIREDS`).
@@ -324,7 +324,7 @@ fewer corrections, and the card shows how many recent predictions you accepted u
 - Cold start: with no history it predicts nothing useful. Fall back to today's auto-tone and
   say so on the card; measure how many lessons it takes to beat auto-tone.
 - Engine mixing: lessons from engine-1 records mean different numbers than engine-2 ones
-  (`docs/editing.md` § Two engines). Learn per engine, or only from engine 2.
+  (`docs/editing.md` § The engines). Learn per engine, or only from engine 2.
 - Taste drift and context: you may develop weddings and street differently. The
   nearest-neighbour design handles some of this by itself; whether it is enough is untested.
 - Duel pairs are relative and the duel steps are small and fixed (`spreads.rs`,

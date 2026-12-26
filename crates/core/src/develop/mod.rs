@@ -29,6 +29,7 @@
 //! one's, whatever a switch leaves behind.
 
 pub mod cache;
+pub mod engine3;
 pub mod offline;
 pub mod session;
 #[cfg(test)]
@@ -37,8 +38,59 @@ mod camera_fit;
 pub use session::working_image_from;
 
 use crate::app::CatalogIdentity;
-use crate::plugins::edit::{SourceToken, WorkingImage};
+use crate::develop_source::RawSettings;
+use crate::plugins::edit::{MadeBy, SourceToken, WorkingImage};
 use std::sync::{Arc, Mutex};
+
+/// Which working image a render or an open needs.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Want {
+    /// A saved engine-2 record's.
+    Engine2,
+    /// A saved engine-3 record's: made with exactly these settings, or not at all — a saved
+    /// version never falls back to another engine's picture.
+    Engine3(RawSettings),
+    /// Whatever a new edit should use: engine 3 where it can take the file when `engine3` is
+    /// set, else engine 2.
+    New { engine3: bool },
+}
+
+impl Want {
+    /// What `edit_json` must be drawn from. An error when this build cannot draw it as saved.
+    pub fn for_record(edit_json: &str) -> Result<Want, String> {
+        match crate::plugins::edit::record_engine(edit_json) {
+            3 => {
+                let settings = crate::plugins::edit::record_raw_settings(edit_json)?;
+                engine3::check(&settings)?;
+                Ok(Want::Engine3(settings))
+            }
+            _ => Ok(Want::Engine2),
+        }
+    }
+
+    /// What to prepare when a photo showing `record` opens: that record's own image if it
+    /// renders from the RAW, else a new edit's (`new_engine`, the user's choice). A record
+    /// this build cannot draw gets a new edit's too; the stage then says why it cannot draw it.
+    pub fn for_open(record: Option<&str>, new_engine: u32) -> Want {
+        let new = Want::New { engine3: new_engine == 3 };
+        match record {
+            Some(json) if crate::plugins::edit::renders_from_raw(json) => Want::for_record(json).unwrap_or(new),
+            _ => new,
+        }
+    }
+
+    /// Whether `image` is what was asked for.
+    pub fn fits(&self, image: &WorkingImage) -> bool {
+        match (self, &image.made_by) {
+            (Want::Engine2 | Want::New { engine3: false }, made) => matches!(made, MadeBy::Engine2 { .. }),
+            (Want::Engine3(want), MadeBy::Engine3 { settings, .. }) => want == settings,
+            (Want::Engine3(_), MadeBy::Engine2 { .. }) => false,
+            (Want::New { engine3: true }, MadeBy::Engine3 { settings, .. }) => *settings == engine3::new_settings(),
+            // Engine 2's, but because engine 3 was asked and refused.
+            (Want::New { engine3: true }, MadeBy::Engine2 { instead }) => instead.is_some(),
+        }
+    }
+}
 
 /// One resident working image: the token it is reachable by, the catalog its photo id
 /// belongs to, and the pixels.
@@ -76,13 +128,14 @@ impl ResidentSet {
         self.images.iter().find(|r| &r.token == token && r.catalog == catalog).map(|r| r.image.clone())
     }
 
-    /// Any resident image of `photo_id` in `catalog`, with its token (a render outside the
-    /// session reuses the session's decode rather than loading its own). Another catalog's
+    /// A resident image of `photo_id` in `catalog` that is what `want` asks for, with its token
+    /// (a render outside the session reuses the session's decode rather than loading its own).
+    /// Another catalog's
     /// photo with this id is not it (#259).
-    pub fn find_photo(&self, catalog: CatalogIdentity, photo_id: i64) -> Option<(SourceToken, Arc<WorkingImage>)> {
+    pub fn find_photo(&self, catalog: CatalogIdentity, photo_id: i64, want: &Want) -> Option<(SourceToken, Arc<WorkingImage>)> {
         self.images
             .iter()
-            .find(|r| r.catalog == catalog && matches!(r.token, SourceToken::Working { photo_id: p, .. } if p == photo_id))
+            .find(|r| r.catalog == catalog && matches!(r.token, SourceToken::Working { photo_id: p, .. } if p == photo_id) && want.fits(&r.image))
             .map(|r| (r.token.clone(), r.image.clone()))
     }
 
@@ -109,6 +162,13 @@ impl ResidentSet {
         let before = self.images.len();
         self.images.retain(|r| &r.token != token);
         self.images.len() != before
+    }
+
+    /// Drop `photo_id`'s images in `catalog` that are not what `want` asks for.
+    pub fn drop_unfit(&mut self, catalog: CatalogIdentity, photo_id: i64, want: &Want) {
+        self.images.retain(|r| {
+            r.catalog != catalog || !matches!(r.token, SourceToken::Working { photo_id: p, .. } if p == photo_id) || want.fits(&r.image)
+        });
     }
 
     /// The ownership change of a new claim in `catalog`: keep that catalog's images of `keep`
@@ -211,6 +271,7 @@ pub(crate) fn test_image(w: u32, h: u32) -> Arc<WorkingImage> {
         width: w,
         height: h,
         linear: image::Rgb32FImage::new(w, h),
+        made_by: crate::plugins::edit::MadeBy::Engine2 { instead: None },
         cam_mul: [1.0; 4],
         pre_mul: [1.0; 4],
         rgb_cam: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
@@ -224,6 +285,7 @@ pub(crate) fn test_image(w: u32, h: u32) -> Arc<WorkingImage> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::plugins::edit::ClipMap;
 
     /// Runs only with a real RAW at `CHAIRPHOTO_RAW_FIXTURE`: the distance between the
     /// engine-2 as-shot render and the camera's own preview, as mean sRGB values — the
@@ -580,8 +642,8 @@ mod tests {
         let mut set = ResidentSet::new(usize::MAX);
         let a_token = SourceToken::Working { photo_id: 5, generation: 7 };
         assert!(set.insert(a, a_token.clone(), img(37, 23)));
-        assert_eq!(set.find_photo(a, 5).map(|(t, _)| t), Some(a_token.clone()), "A finds its own");
-        assert!(set.find_photo(b, 5).is_none(), "B's photo 5 is another photo");
+        assert_eq!(set.find_photo(a, 5, &Want::Engine2).map(|(t, _)| t), Some(a_token.clone()), "A finds its own");
+        assert!(set.find_photo(b, 5, &Want::Engine2).is_none(), "B's photo 5 is another photo");
 
         assert!(set.retain_rekey(b, &[5], 8).is_empty(), "B's claim adopts nothing");
         assert!(set.is_empty(), "and A's image is dropped with the rest");
@@ -599,6 +661,41 @@ mod tests {
         assert!(!set.remove(&a), "already gone");
         assert!(set.get(&a).is_none());
         assert!(set.get(&b).is_some(), "the other image is untouched");
+    }
+
+    /// One photo's image is found, and kept over a claim, only by what asked for its engine.
+    #[test]
+    fn an_image_answers_only_for_its_own_engine() {
+        let by = |made_by: MadeBy| {
+            let mut i = test_image(4, 4).clone_for_test();
+            i.made_by = made_by;
+            Arc::new(i)
+        };
+        let settings = engine3::new_settings();
+        let two = by(MadeBy::Engine2 { instead: None });
+        let fell_back = by(MadeBy::Engine2 { instead: Some("not a mosaic".into()) });
+        let three = by(MadeBy::Engine3 { settings: settings.clone(), clipped: Arc::new(ClipMap { bits: vec![0; 2] }) });
+        let new = |n: u32| Want::for_open(None, n);
+        let saved = |json: &str| Want::for_open(Some(json), 3);
+        let e3 = serde_json::json!({ "engine": 3, "raw": settings }).to_string();
+        // (want, fits engine 2's, engine 2's as a fallback, engine 3's)
+        for (want, fits) in [
+            (new(2), [true, true, false]),
+            (new(3), [false, true, true]),
+            (saved(r#"{"engine":2}"#), [true, true, false]),
+            (saved(r#"{"tone":{"ev":1}}"#), [false, true, true]),
+            (saved(&e3), [false, false, true]),
+            (Want::Engine3(RawSettings { denoise: 0.25, ..settings.clone() }), [false, false, false]),
+        ] {
+            assert_eq!([&two, &fell_back, &three].map(|i| want.fits(i)), fits, "{want:?}");
+        }
+        let mut set = ResidentSet::new(usize::MAX);
+        let token = |p: i64| SourceToken::Working { photo_id: p, generation: 1 };
+        set.insert(cat(), token(1), two.clone());
+        set.insert(cat(), token(2), two);
+        assert!(set.find_photo(cat(), 1, &saved(&e3)).is_none());
+        set.drop_unfit(cat(), 1, &saved(&e3));
+        assert_eq!(set.retain_rekey(cat(), &[1, 2], 2), [2], "photo 1's needs a decode");
     }
 
     #[test]

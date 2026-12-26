@@ -302,6 +302,33 @@ fn noise_does_not_pass_for_sharpness() {
 }
 
 #[test]
+fn detail_the_merge_found_is_not_denoised_away() {
+    // So much noise that a single frame hardly shows the cloth.
+    let noisy = |i: usize| {
+        let clean = |p: usize| cloth((p % W) as f32 - SHIFTS[i][0], (p / W) as f32 - SHIFTS[i][1], BAYER.at(p % W, p / W));
+        let mut m = frame(BAYER, i as u64, SHIFTS[i], cloth);
+        m.data.iter_mut().enumerate().for_each(|(p, v)| *v = clean(p) + 9.0 * (*v - clean(p)));
+        m
+    };
+    let frames: Vec<Mosaic> = (0..6).map(noisy).collect();
+    // The share of the fine cloth in the developed picture.
+    let kept = |t: &Tuning| {
+        let b = merge_with(&frames, Some(0), t, &mut Lab::default()).unwrap();
+        let noise = crate::denoise::Noise { model: b.noise, map: Some(&b.merged.grain) };
+        let p = crate::finish(&mut b.merged.mosaic.clone(), Some(noise), &Options::default(), &|| false).unwrap();
+        let (mut both, mut all) = (0.0, 0.0);
+        for (x, y) in (16..H - 16).flat_map(|y| (16..W - 16).map(move |x| (x, y))) {
+            let fine = cloth(x as f32, y as f32, 1) - scene(x as f32, y as f32, 1);
+            both += fine * (p.rgb[1][y * W + x] - scene(x as f32, y as f32, 1));
+            all += fine * fine;
+        }
+        both / all
+    };
+    let (now, all) = (kept(&Tuning::default()), kept(&Tuning { coarse: 1.0, ..Tuning::default() }));
+    assert!(now > 1.2 * all, "{now} of the detail is left, {all} with all the coarse noise");
+}
+
+#[test]
 fn sharpness_is_seen_through_strong_noise() {
     // Three times the noise of the other tests.
     let noisy = |seed, shift, f: &dyn Fn(f32, f32, usize) -> f32| {

@@ -40,16 +40,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let model = NoiseModel::measure(&frames[reference]);
     let mut m = b.merged.mosaic.clone();
     highlights::rebuild(&mut m);
-    // MIX: the way from the variance (0) to the grain (1) for this one, to compare them.
-    let by: f32 = std::env::var("MIX").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0);
-    let map: Vec<f32> = b.merged.variance.iter().zip(&b.merged.grain).map(|(v, g)| v + by * (g - v)).collect();
     // MAP=FILE: the merged mosaic, its noise and the reference, as float32 one after the other.
     if let Ok(f) = std::env::var("MAP") {
-        let all = [&m.data, &map, &frames[reference].data].map(|v| v.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>());
+        let all = [&m.data, &b.merged.grain, &frames[reference].data].map(|v| v.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>());
         std::fs::write(f, all.concat())?;
         println!("{model:?}");
     }
-    let m = denoise::run(&m, &denoise::Noise { model, map: Some(&map) }, o.denoise);
+    let m = denoise::run(&m, &denoise::Noise { model, map: Some(&b.merged.grain) }, o.denoise);
     let p = demosaic::interpolate(&m);
     save("merged", &p.to_linear(&m.cam_to_srgb))?;
     if tune.is_ok() {

@@ -183,7 +183,7 @@ pub fn run_with(m: &Mosaic, noise: &Noise, strength: f32, guess: Guess) -> Mosai
     out.data = level(m, &out.data, &sigma);
     even::even(m, &mut out.data, grid.shared, &sigma, even::Where::Unproven);
     even::even(m, &mut out.data, grid.shared, &sigma, even::Where::Dark);
-    tint::quiet(m, &mut out.data, grid.shared, &sigma);
+    tint::quiet(m, &mut out.data, &sigma);
     out
 }
 

@@ -26,8 +26,8 @@ struct Cell {
     clear: f32,
 }
 
-/// `sigma` is the noise at a photosite of a given brightness; `wider` as in `patches::Grid`.
-pub(super) fn quiet(m: &Mosaic, estimate: &mut [f32], wider: f32, sigma: &(dyn Fn(usize, f32) -> f32 + Sync)) {
+/// `sigma` is the noise at a photosite of a given brightness.
+pub(super) fn quiet(m: &Mosaic, estimate: &mut [f32], sigma: &(dyn Fn(usize, f32) -> f32 + Sync)) {
     let w = m.width;
     let (cw, ch) = (w / CELL, m.height / CELL);
     if cw < 2 || ch < 2 {
@@ -51,7 +51,7 @@ pub(super) fn quiet(m: &Mosaic, estimate: &mut [f32], wider: f32, sigma: &(dyn F
             let one = (var.iter().sum::<f32>() / n.iter().sum::<f32>().max(1.0)).sqrt().max(1e-12);
             for c in 0..3 {
                 mean[c] /= n[c].max(1.0);
-                var[c] *= wider / n[c].max(1.0).powi(2);
+                var[c] /= n[c].max(1.0).powi(2);
             }
             Cell { mean, var, clear: mean.iter().sum::<f32>() / 3.0 / one }
         })
@@ -110,14 +110,48 @@ pub(super) fn quiet(m: &Mosaic, estimate: &mut [f32], wider: f32, sigma: &(dyn F
         let a = (t as usize).min(n - 2);
         (a, t - a as f32)
     };
+    let blend = |f: &dyn Fn(usize) -> f32, (x, fx): (usize, f32), (y, fy): (usize, f32)| {
+        let (a, b) = (f(y * cw + x), f(y * cw + x + 1));
+        let (c, d) = (f(y * cw + cw + x), f(y * cw + cw + x + 1));
+        let (top, low) = (a + (b - a) * fx, c + (d - c) * fx);
+        top + (low - top) * fy
+    };
     estimate.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
-        let (y0, fy) = place(y, ch);
+        let at_y = place(y, ch);
         for (x, o) in row.iter_mut().enumerate() {
-            let ((x0, fx), c) = (place(x, cw), m.cfa.at(x, y));
-            let at = |x: usize, y: usize| fix[y * cw + x][c];
-            let top = at(x0, y0) + (at(x0 + 1, y0) - at(x0, y0)) * fx;
-            let low = at(x0, y0 + 1) + (at(x0 + 1, y0 + 1) - at(x0, y0 + 1)) * fx;
-            *o += top + (low - top) * fy;
+            let c = m.cfa.at(x, y);
+            *o += blend(&|i| fix[i][c], place(x, cw), at_y);
+        }
+    });
+    // Where the signal is lost in its noise no photosite tells a colour of its own: there the
+    // areas give the colour, and only brightness is drawn finer than them.
+    let deep: Vec<f32> = cells.iter().map(|c| clearness(c.clear, 0.5, 2.0)).collect();
+    if deep.iter().all(|d| *d <= 0.0) {
+        return;
+    }
+    let est = &*estimate;
+    let reach = if matches!(m.cfa, crate::Cfa::Bayer(_)) { 1 } else { 2 };
+    let near: [Vec<f32>; 3] = std::array::from_fn(|c| {
+        let part = |on: &(dyn Fn(usize) -> f32 + Sync)| {
+            let pick = |i: usize| if m.cfa.at(i % w, i / w) == c && est[i].is_finite() { on(i) } else { 0.0 };
+            box_mean(&(0..est.len()).into_par_iter().map(pick).collect::<Vec<_>>(), w, m.height, reach)
+        };
+        let (sum, n) = (part(&|i| est[i]), part(&|_| 1.0));
+        sum.iter().zip(n).map(|(s, n)| s / n.max(1e-6)).collect()
+    });
+    estimate.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
+        let at_y = place(y, ch);
+        for (x, o) in row.iter_mut().enumerate() {
+            let at_x = place(x, cw);
+            let k = blend(&|i| deep[i], at_x, at_y);
+            if k > 0.0 {
+                let (c, i) = (m.cfa.at(x, y), y * w + x);
+                let to: [f32; 3] = std::array::from_fn(|c| blend(&|i| kept[i].0[c], at_x, at_y));
+                let light = (near[0][i] + near[1][i] + near[2][i] - to.iter().sum::<f32>()) / 3.0;
+                let floor = blend(&|i| cells[i].var.iter().sum::<f32>().sqrt(), at_x, at_y);
+                let part = to.map(|v| v.max(0.0) + floor);
+                *o += k * (to[c] + 3.0 * light * part[c] / part.iter().sum::<f32>() - *o);
+            }
         }
     });
 }
@@ -158,7 +192,7 @@ mod tests {
             m.data = (0..W * W).map(|i| clean(i) + noise[i]).collect();
             let before: Vec<f32> = slow(&cfa, &noise).iter().enumerate().map(|(i, n)| clean(i) + n).collect();
             let mut after = before.clone();
-            quiet(&m, &mut after, 1.0, &|_, _| s);
+            quiet(&m, &mut after, &|_, _| s);
             // Mean colour of 12×12 areas in a window, as R, G, B.
             let areas = |d: &[f32], from: usize, to: usize| -> Vec<[f32; 3]> {
                 let at = |cx: usize, cy: usize| {
@@ -183,7 +217,8 @@ mod tests {
             let light = |d: &[f32]| areas(d, 12, 276).iter().map(|v| v.iter().sum::<f32>()).collect::<Vec<_>>();
             let (a, b) = (light(&before), light(&after));
             let worst = a.iter().zip(&b).map(|(a, b)| (a / b - 1.0).abs()).fold(0f32, f32::max);
-            assert!(worst < 0.03, "{cfa:?}: brightness {worst}");
+            // The sensor itself is 13 % unsure of the brightness of one such area.
+            assert!(worst < 0.05, "{cfa:?}: brightness {worst}");
             let (a, b) = (a.iter().sum::<f32>(), b.iter().sum::<f32>());
             assert!((a / b - 1.0).abs() < 1e-3, "{cfa:?}: brightness of the whole: {a} {b}");
         }

@@ -53,7 +53,8 @@ impl NoiseModel {
     /// Neighbours that share noise differ by less than each of them is off: what the second
     /// difference misses on a camera that has smoothed its RAW.
     fn spread(&self) -> f32 {
-        1.0 + (self.smoothed - 0.05).clamp(0.0, 1.0)
+        // Cameras that leave their RAW alone read up to 0.03.
+        1.0 + (self.smoothed - 0.02).clamp(0.0, 1.0)
     }
 
     /// A frame known to be free of noise.
@@ -79,6 +80,10 @@ struct Block {
     mean: f32,
     var: f32,
     dof: f32,
+    /// Variance about the block's mean: noise and everything the scene has there.
+    all: f32,
+    /// Which block of the frame.
+    place: u32,
 }
 
 impl Samples {
@@ -97,18 +102,33 @@ impl Samples {
         }
         let model = model.unwrap_or_else(NoiseModel::none);
         let far = blocks(m, 2);
-        let ratio = |set: &[Vec<Block>; 3]| {
-            let mut r: Vec<(f32, f32)> = set
-                .iter()
-                .enumerate()
-                .flat_map(|(c, b)| b.iter().map(move |b| (b.var / model.variance(c, b.mean).max(1e-14), b.dof)))
-                .collect();
-            flat_level(&mut r)
-        };
-        let smoothed = match (ratio(&near), ratio(&far)) {
-            (Some(n), Some(f)) if n > 0.0 => (f / n - 1.0).max(0.0),
-            _ => 0.0,
-        };
+        // Asked only of blocks that hold noise and nothing else: any texture grows with the
+        // distance at which photosites are compared, and would pass for shared noise.
+        // All colours of a block are judged together, so that luck in one does not choose it.
+        let mut at: std::collections::BTreeMap<u32, [f32; 4]> = Default::default();
+        for (c, (near, far)) in near.iter().zip(&far).enumerate() {
+            for (set, k) in [(near, 1), (far, 2)] {
+                for b in set {
+                    let noise = model.variance(c, b.mean).max(1e-14);
+                    let t = at.entry(b.place).or_default();
+                    t[k] += b.var / noise;
+                    if k == 1 {
+                        t[0] += b.all / noise;
+                    }
+                    t[3] += 1.0;
+                }
+            }
+        }
+        // Three colours, near and far.
+        let mut flat: Vec<[f32; 4]> = at.into_values().filter(|t| t[3] == 6.0).collect();
+        // The flattest there are, and only if they are flat.
+        flat.sort_by(|a, b| a[0].total_cmp(&b[0]));
+        flat.truncate((flat.len() / 20).max(24));
+        flat.retain(|b| b[0] < 6.0);
+        // The middle one: beside an edge the wider comparison reaches across it.
+        let mut ratio: Vec<f32> = flat.iter().map(|b| b[2] / b[1].max(1e-20)).collect();
+        ratio.sort_by(f32::total_cmp);
+        let smoothed = if ratio.len() >= 24 { (ratio[ratio.len() / 2] - 1.0).max(0.0) } else { 0.0 };
         Samples { points, smoothed }
     }
 }
@@ -137,7 +157,7 @@ fn blocks(m: &Mosaic, reach: isize) -> [Vec<Block>; 3] {
             let (y0, y1) = ((by * BLOCK).max(margin), ((by + 1) * BLOCK).min(h.saturating_sub(margin)));
             // A block row at a time: the filter runs over whole lines, which is several times
             // faster than photosite by photosite.
-            let mut sums = vec![[[0f64; 2]; 3]; w.div_ceil(BLOCK)];
+            let mut sums = vec![[[0f64; 3]; 3]; w.div_ceil(BLOCK)];
             let mut counts = vec![[[0f32; 2]; 3]; w.div_ceil(BLOCK)];
             let (x0, x1) = (margin, w.saturating_sub(margin));
             let mut diff = vec![0f32; x1.saturating_sub(x0)];
@@ -160,6 +180,7 @@ fn blocks(m: &Mosaic, reach: isize) -> [Vec<Block>; 3] {
                             count[c][0] += 1.0;
                             sum[c][0] += s as f64;
                             sum[c][1] += (d * d) as f64;
+                            sum[c][2] += (s * s) as f64;
                         } else {
                             count[c][1] += 1.0;
                         }
@@ -167,13 +188,15 @@ fn blocks(m: &Mosaic, reach: isize) -> [Vec<Block>; 3] {
                 }
             }
             let mut out = Vec::new();
-            for (sum, count) in sums.iter().zip(&counts) {
+            for (bx, (sum, count)) in sums.iter().zip(&counts).enumerate() {
                 for c in 0..3 {
-                    let ([n, cut], [sum, sq]) = (count[c], sum[c]);
+                    let ([n, cut], [sum, sq, all]) = (count[c], sum[c]);
                     if n >= 40.0 && cut < 0.01 * n {
                         let k = n as f64;
                         let (mean, var) = ((sum / k) as f32, (sq / k) as f32);
-                        out.push((c, Block { mean, var, dof: n / DOF_LOSS }));
+                        let all = (all / k - (sum / k).powi(2)) as f32;
+                        let place = (by * w.div_ceil(BLOCK) + bx) as u32;
+                        out.push((c, Block { mean, var, dof: n / DOF_LOSS, all, place }));
                     }
                 }
             }
@@ -225,7 +248,11 @@ fn flat_level(r: &mut Vec<(f32, f32)>) -> Option<f32> {
     let dof = r.iter().map(|v| v.1).sum::<f32>() / r.len() as f32;
     let at = |p: f32| r[((p * r.len() as f32) as usize).min(r.len() - 1)].0;
     let mut best: Option<(f32, f32)> = None;
-    for f in [1.0f32, 0.8, 0.6, 0.45, 0.33, 0.25, 0.18] {
+    for f in [1.0f32, 0.8, 0.6, 0.45, 0.33, 0.25, 0.18, 0.12, 0.08, 0.05, 0.03, 0.02] {
+        // Too few blocks tell nothing about a small share.
+        if f < 0.18 && f * r.len() as f32 <= 60.0 {
+            break;
+        }
         let logs = [0.08f32, 0.16, 0.3, 0.45, 0.6].map(|q| (at(q * f) / chi2_share(q, dof)).max(1e-20).ln());
         let mean = logs.iter().sum::<f32>() / logs.len() as f32;
         // The larger share wins a near tie: fewer flat blocks make a noisier estimate.
@@ -285,6 +312,13 @@ fn fit_points(points: &[(usize, f32, f32, f32)]) -> NoiseModel {
                     acc >= half
                 })
                 .map_or(1.0, |v| v.0);
+            // A scale of its own puts all of a colour's points off alike; points that disagree
+            // among themselves show texture, not a scale, and so does more than twice the others'.
+            let alike: f32 = r.iter().filter(|v| (v.0 / mid - 1.0).abs() < 0.12).map(|v| v.1).sum();
+            if alike < half || !(0.5..2.0).contains(&mid) {
+                *s = 1.0;
+                continue;
+            }
             // Under 12 % is within what texture does to the estimate: trust the shared curve.
             let l = mid.max(1e-6).ln();
             *s = (l.signum() * (l.abs() - 0.12).max(0.0)).exp();
@@ -313,9 +347,47 @@ fn eval(k: &[f32; 3], x: f32) -> f32 {
 /// curve (texture) pull less than points below it.
 fn curve(points: &[(usize, f32, f32, f32)], scale: &[f32; 3]) -> [f32; 3] {
     let floor = points.iter().map(|p| p.2).fold(f32::INFINITY, f32::min).max(1e-14);
+    // Where most of a photo is texture, most points lie above the noise, each by another amount,
+    // and a fit that starts among them stays there. So it starts from several levels.
+    let mut level: Vec<f32> = points.iter().map(|p| p.2 / scale[p.0] / p.1.max(1e-4)).collect();
+    level.sort_by(f32::total_cmp);
+    // Noise is the least there can be: points that agree speak for a curve, points below it
+    // speak against it.
+    let score = |k: &[f32; 3]| -> f32 {
+        let one = |p: &(usize, f32, f32, f32)| {
+            let rel = p.2 / scale[p.0] / eval(k, p.1).max(1e-14) - 1.0;
+            p.3.sqrt() * ((1.0 - (rel / 0.15).abs()).max(0.0) - 2.0 * (-rel - 0.15).clamp(0.0, 0.5))
+        };
+        points.iter().map(one).sum()
+    };
+    let plain = settle(points, scale, floor, None);
+    let mut best = (score(&plain), plain);
+    for at in [0.02, 0.1, 0.25, 0.5] {
+        let k = settle(points, scale, floor, Some(level[((level.len() - 1) as f32 * at) as usize]));
+        // The plain start wins a near tie.
+        if score(&k) > best.0 + 0.05 * best.0.abs() {
+            best = (score(&k), k);
+        }
+    }
+    best.1
+}
+
+/// Fit again and again, each time by how well the last curve explains a point, beginning with
+/// photon noise of a given gain or with every point alike.
+fn settle(points: &[(usize, f32, f32, f32)], scale: &[f32; 3], floor: f32, gain: Option<f32>) -> [f32; 3] {
+    let pull = |p: &(usize, f32, f32, f32), fitted: f64| {
+        let rel = (p.2 / scale[p.0]) as f64 / fitted - 1.0;
+        let give = if rel > 0.0 { 0.05 } else { 0.15 };
+        (p.3 as f64).sqrt() / fitted.powi(2) / (1.0 + (rel / give).powi(2))
+    };
     let mut k = [floor, 0.0, 0.0];
-    let mut weight: Vec<f64> =
-        points.iter().map(|p| (p.3 as f64).sqrt() / (p.2.max(1e-14) as f64).powi(2)).collect();
+    let mut weight: Vec<f64> = points
+        .iter()
+        .map(|p| match gain {
+            Some(g) => pull(p, (g * p.1.max(1e-4)) as f64),
+            None => (p.3 as f64).sqrt() / (p.2.max(1e-14) as f64).powi(2),
+        })
+        .collect();
     for _ in 0..12 {
         let mut best: Option<(f64, [f32; 3])> = None;
         // Non-negative least squares over three terms: try each subset, keep the best allowed.
@@ -343,6 +415,9 @@ fn curve(points: &[(usize, f32, f32, f32)], scale: &[f32; 3]) -> [f32; 3] {
                 .zip(&weight)
                 .map(|(p, w)| w * ((p.2 / scale[p.0] - eval(&c, p.1)) as f64).powi(2))
                 .sum();
+            // `gain` is one electron, and no camera's read noise passes some 35 of them; more is
+            // texture. Not a ban: a frame that is all black shows no photon noise at all.
+            let err = if c[0] > 1200.0 * c[1] * c[1] { 4.0 * err } else { err };
             if best.is_none_or(|b| err < b.0) {
                 best = Some((err, c));
             }
@@ -350,10 +425,7 @@ fn curve(points: &[(usize, f32, f32, f32)], scale: &[f32; 3]) -> [f32; 3] {
         let Some((_, c)) = best else { break };
         k = c;
         for (p, w) in points.iter().zip(weight.iter_mut()) {
-            let fitted = eval(&k, p.1).max(floor * 0.1) as f64;
-            let rel = (p.2 / scale[p.0]) as f64 / fitted - 1.0;
-            let give = if rel > 0.0 { 0.05 } else { 0.15 };
-            *w = (p.3 as f64).sqrt() / fitted.powi(2) / (1.0 + (rel / give).powi(2));
+            *w = pull(p, eval(&k, p.1).max(floor * 0.1) as f64);
         }
     }
     k
@@ -513,6 +585,31 @@ pub(crate) mod tests {
             assert!(got.smoothed < 0.1, "{got:?}");
             let (row, col) = banding(&m, &got);
             assert!(row < 5e-4 && col < 5e-4, "{row} {col}");
+        }
+    }
+
+    #[test]
+    fn foliage_is_not_noise() {
+        // Texture of many strengths over the whole frame, as leaves have, but for one part in
+        // twelve: the sky.
+        let truth = NoiseModel { gain: [2e-5; 3], read: [2e-8; 3], ..NoiseModel::none() };
+        for cfa in [Cfa::Bayer([0, 1, 1, 2]), XTRANS] {
+            let (w, h) = (1440, 960);
+            let (mut m, _) = scene(cfa, w, h, &NoiseModel::none(), 1);
+            let (leaves, noise) = (normals(w * h, 5), normals(w * h, 6));
+            for i in 0..w * h {
+                let (x, y) = (i % w, i / w);
+                let light = 0.01 + 0.2 * (0.5 + 0.5 * (x as f32 / 170.0).sin() * (y as f32 / 130.0).cos());
+                let rough = 0.02 + 0.3 * (0.5 + 0.5 * (x as f32 / 90.0).cos() * (y as f32 / 70.0).sin());
+                let v = if y < h / 12 { 0.5 } else { light * (1.0 + rough * leaves[i]).max(0.0) };
+                m.data[i] = v + noise[i] * truth.variance(1, v).sqrt();
+            }
+            let got = NoiseModel::measure(&m);
+            for x in [0.05, 0.2, 0.5] {
+                let r = got.variance(1, x) / truth.variance(1, x);
+                assert!((0.7..1.6).contains(&r), "{cfa:?} at {x}: {r} ({got:?})");
+            }
+            assert_eq!(got.gain[0], got.gain[1], "{cfa:?}: {got:?}");
         }
     }
 

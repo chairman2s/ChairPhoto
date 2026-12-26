@@ -52,9 +52,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let m = dump::read_mosaic(&mut BufReader::new(File::open(f)?))?;
         frames.push(cut(m, &crop));
     }
-    let y = frames.remove(held);
+    let mut y = frames.remove(held);
     let r = if r > held { r - 1 } else { r };
     let rf = &frames[r];
+    // A hidden frame of another exposure is brought to the reference's brightness.
+    let mut lab = burst::Lab::default();
+    let two = [rf.clone(), y.clone()];
+    burst::merge_with(&two, Some(0), &burst::Tuning::default(), &mut lab)?;
+    let gain = lab.gains.first().copied().unwrap_or(1.0);
+    println!("hidden frame's gain {gain:.3}");
+    y.data.iter_mut().for_each(|v| *v *= gain);
+    let full = 0.9 * gain.min(1.0);
     let noise = NoiseModel::measure(&y);
     if only_noise {
         println!("{:e} {:e}", noise.gain[1], noise.read[1]);
@@ -62,6 +70,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     println!("noise {:?}", noise);
     let mv = burst::movement(&y, rf);
+    // OFF=x,y: the hidden frame looked up that many photosites beside its place, as by a judge
+    // whose own alignment is a little off.
+    let off: Vec<f32> = std::env::var("OFF").map_or(vec![0.0; 2], |s| s.split(',').map(|v| v.parse().unwrap()).collect());
+    let mv = |x: usize, y: usize| { let [u, v] = mv(x, y); [u + off[0], v + off[1]] };
     let (w, h) = (y.width, y.height);
     let t = burst::Tuning::default;
     let mut eff = 1.0;
@@ -76,6 +88,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let p = demosaic::interpolate(&denoise::run(rf, &denoise::Noise::frame(NoiseModel::measure(rf)), 1.0));
         pics.push(("single clean".into(), camera(&p, rf.wb)));
     }
+    if std::env::var("WHOLE").is_ok() {
+        // The two public functions from end to end, back in the camera's colours.
+        let o = chairphoto_rawdev::Options::default();
+        let k = invert(rf.cam_to_srgb);
+        let back = |l: chairphoto_rawdev::Linear| -> Vec<[f32; 3]> {
+            l.rgb.chunks_exact(3).map(|v| std::array::from_fn(|c| (k[c][0] * v[0] + k[c][1] * v[1] + k[c][2] * v[2]) / rf.wb[c])).collect()
+        };
+        pics.push(("develop clean".into(), back(chairphoto_rawdev::develop(rf, &o)?)));
+        let (l, report) = chairphoto_rawdev::develop_burst(&frames, Some(r), &o)?;
+        println!("{report:?}");
+        pics.push(("develop_burst clean".into(), back(l)));
+    }
     let mut cands: Vec<(String, Mosaic)> = vec![("single".into(), rf.clone())];
     for (n, t) in [
         ("average", burst::Tuning { across: 0.0, around: 0.0, fine: 0.0, robust: false, ..t() }),
@@ -86,7 +110,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let full = b.full_colour_with(&demosaic::interpolate(&b.merged.mosaic), &t)?;
         if std::env::var("DENOISE").is_ok() {
             // The denoiser between the merge and the demosaic, without and with the correction.
-            let map = denoise::Noise { model: NoiseModel::measure(rf), map: Some(&b.merged.variance) };
+            // MIX: how far from the variance (0) to the grain (1).
+            let by: f32 = std::env::var("MIX").map_or(1.0, |v| v.parse().unwrap());
+            let map: Vec<f32> = b.merged.variance.iter().zip(&b.merged.grain).map(|(v, g)| v + by * (g - v)).collect();
+            let map = denoise::Noise { model: NoiseModel::measure(rf), map: Some(&map) };
             let p = demosaic::interpolate(&denoise::run(&b.merged.mosaic, &map, 1.0));
             pics.push((format!("{n} clean"), camera(&p, rf.wb)));
             pics.push((format!("{n} cleanfull"), camera(&b.full_colour_with(&p, &t)?.planes, rf.wb)));
@@ -134,7 +161,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
                 let o = y.data[yy * w + x];
-                if o < 0.9 && s < 0.95 {
+                if o < full && s < 0.95 {
                     row[x] = ((s - o), s);
                 }
             }
@@ -220,6 +247,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             10.0 * (z0 / z.max(1e-4)).log10(), 10.0 * (m0 / m.max(1e-4)).log10(), (fz0 / fz.max(1e-4)).sqrt(), ok.len(), sure(4.0), two);
     }
     Ok(())
+}
+
+fn invert(m: [[f32; 3]; 3]) -> [[f32; 3]; 3] {
+    let minor = |r: usize, c: usize| {
+        let (a, b, i, j) = ((r + 1) % 3, (r + 2) % 3, (c + 1) % 3, (c + 2) % 3);
+        m[a][i] * m[b][j] - m[a][j] * m[b][i]
+    };
+    let det: f32 = (0..3).map(|c| m[0][c] * minor(0, c)).sum();
+    std::array::from_fn(|r| std::array::from_fn(|c| minor(c, r) / det))
 }
 
 /// Experiments named in `LAB`: `name:key=value,key=value;name:...`.

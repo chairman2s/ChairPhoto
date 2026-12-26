@@ -31,7 +31,7 @@ pub use types::{Cfa, Linear, Mosaic};
 /// that changes the pixels of an unchanged frame needs a new number**. While engine 3 is a
 /// test version the old revision's code goes; afterwards it must stay drawable.
 /// 2: calibrated denoising, the trained networks.
-pub const REVISION: u32 = 3;
+pub const REVISION: u32 = 4;
 
 /// What the caller may choose. `Default` is what a new photo gets.
 #[derive(Clone, Debug, PartialEq)]

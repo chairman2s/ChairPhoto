@@ -287,6 +287,21 @@ fn a_frame_that_shook_does_not_take_the_detail() {
 }
 
 #[test]
+fn noise_does_not_pass_for_sharpness() {
+    let noisy = |seed: u64| {
+        let mut m = frame(BAYER, seed, SHIFTS[seed as usize], scene);
+        let clean = |p: usize| scene((p % W) as f32 - SHIFTS[seed as usize][0], (p / W) as f32 - SHIFTS[seed as usize][1], BAYER.at(p % W, p / W));
+        m.data.iter_mut().enumerate().for_each(|(p, v)| *v = clean(p) + 5.0 * (*v - clean(p)));
+        Mosaic { iso: Some(20_000.0), ..m }
+    };
+    let clean = frame(BAYER, 0, SHIFTS[0], scene);
+    for frames in [vec![clean.clone(), noisy(1)], vec![noisy(1), clean.clone()], vec![noisy(1), noisy(2), clean.clone(), noisy(3)]] {
+        let at = frames.iter().position(|f| f.iso == clean.iso);
+        assert_eq!(Some(sharpest(&frames)), at);
+    }
+}
+
+#[test]
 fn sharpness_is_seen_through_strong_noise() {
     // Three times the noise of the other tests.
     let noisy = |seed, shift, f: &dyn Fn(f32, f32, usize) -> f32| {
@@ -310,9 +325,12 @@ fn sharpness_is_seen_through_strong_noise() {
 fn a_burst_that_loses_is_given_up() {
     let merged = |r: &Report| r.frames.iter().any(|u| matches!(u, Used::Merged(_)));
     let good: Vec<Mosaic> = (0..6).map(|i| frame(BAYER, i as u64, [0.0; 2], cloth)).collect();
-    // The same, with ripples in all but the first and the last that are not in the scene.
-    let rippled = |f: &Mosaic| Mosaic { data: f.data.iter().enumerate().map(|(p, v)| v + 0.02 * ((p % W) as f32 * 0.35).sin()).collect(), ..f.clone() };
-    let bad: Vec<Mosaic> = good.iter().enumerate().map(|(i, f)| if i % 5 == 0 { f.clone() } else { rippled(f) }).collect();
+    // The same, with ripples in all but the first that are not in the scene, unlike one another.
+    let rippled = |(i, f): (usize, &Mosaic)| {
+        let wave = |p: usize| if i == 0 { 0.0 } else { 0.03 * ((p % W) as f32 * (0.28 + 0.07 * i as f32)).sin() };
+        Mosaic { data: f.data.iter().enumerate().map(|(p, v)| v + wave(p)).collect(), ..f.clone() }
+    };
+    let bad: Vec<Mosaic> = good.iter().enumerate().map(rippled).collect();
     // Believing every frame, so that nothing else stands between them and the picture.
     let believing = Tuning { robust: false, ..Tuning::default() };
     for (frames, gains) in [(good, true), (bad, false)] {

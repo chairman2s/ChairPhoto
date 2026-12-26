@@ -614,7 +614,10 @@ fn sharpest(frames: &[Mosaic]) -> usize {
             let s = window.small(f, 1.0);
             let mut v: Vec<f32> = s.d.iter().step_by(37).map(|p| p[1]).collect();
             v.sort_by(f32::total_cmp);
-            let pyr = align::pyramid(guide(&s, &noise, share));
+            // Detail over the frame's own noise: noise is no sharpness, and of two equally sharp
+            // frames the cleaner is the better picture.
+            let own = if f.iso == first.iso { noise } else { NoiseModel::measure(f) };
+            let pyr = align::pyramid(guide(&s, &own, share));
             let half = pyr.get(1).unwrap_or(&pyr[0]);
             let fine = detail(half).iter().map(|v| (*v as f64).powi(2)).sum::<f64>() / half.d.len() as f64;
             Some((v[v.len() / 2].max(1e-6), fine, pyr[pyr.len() - 1].half()))

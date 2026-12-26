@@ -1,6 +1,6 @@
 //! Does this burst gain at all? The last line, for whatever is wrong with a burst and shows in
-//! no frame by itself: hide one frame, merge the others, develop that and the reference alone,
-//! and see which of the two comes closer to what the hidden frame recorded.
+//! no frame by itself: hide a frame, merge the others, develop that and the reference alone, and
+//! see which of the two comes closer to what the hidden frame recorded.
 //!
 //! The hidden frame's own noise is in both comparisons and cancels. A few places stand for the
 //! whole picture: that costs about as much as a develop of 1.3 megapixels, twice.
@@ -22,18 +22,23 @@ const BLOCK: usize = 48;
 pub(crate) fn gains(b: &Burst, options: &Options, stop: Stop) -> Result<bool, String> {
     // A frame less sharp than the reference would speak for whatever is blurred.
     let fit = |l: &Lined| l.sharp >= 0.9 && (0.7..1.5).contains(&l.gain);
-    let hidden = (0..b.lined.len()).filter(|i| fit(&b.lined[*i])).max_by(|i, j| b.lined[*i].sharp.total_cmp(&b.lined[*j].sharp));
+    let fit: Vec<usize> = (0..b.lined.len()).filter(|i| fit(&b.lined[*i])).collect();
     let (w, h) = (b.rf.width, b.rf.height);
     let side = SIDE.min(w / STEP * STEP).min(h / STEP * STEP);
-    let Some(hidden) = hidden.filter(|_| b.lined.len() > 1 && side >= 4 * BLOCK) else { return Ok(true) };
-    let back = b.lined[hidden].flow.turned();
+    if fit.is_empty() || b.lined.len() < 2 || side < 4 * BLOCK {
+        return Ok(true);
+    }
     let mut places: Vec<(usize, usize)> = [(1, 1), (3, 1), (1, 3), (3, 3)]
         .map(|(i, j)| [(w, i), (h, j)].map(|(n, i)| (n * i / 4).saturating_sub(side / 2).min(n - side) / STEP * STEP))
         .map(|[x, y]| (x, y))
         .to_vec();
     places.dedup();
     let mut worse: Vec<f32> = Vec::new();
-    for (x, y) in places {
+    for (k, (x, y)) in places.iter().copied().enumerate() {
+        // Another frame at every place, from all of the burst. Light that changes slowly makes the
+        // frame next to the reference look like it and like no other.
+        let hidden = fit[(2 * k + 1) * fit.len() / (2 * places.len())];
+        let back = b.lined[hidden].flow.turned();
         let middle = |v: usize| (v + side / 2) as f32 / 2.0;
         let mut frames = vec![cut(b.rf, x, y, side)];
         for (_, l) in b.lined.iter().enumerate().filter(|(i, _)| *i != hidden) {

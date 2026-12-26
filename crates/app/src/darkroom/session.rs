@@ -303,7 +303,17 @@ impl OpenPhoto {
         self.working.to_json() != self.committed_json
     }
 
+    /// The version renders from the RAW, which is still being prepared.
+    fn awaits_raw(&self) -> bool {
+        is_linear(&self.working) && self.source_token().is_none() && (self.preparing() || self.source.source.is_none())
+    }
+
+    /// What the stage renders: until the version's own pixels are there, the camera's picture.
+    /// (Asking for the version itself would develop the RAW a second time.)
     fn stage_json(&self) -> String {
+        if self.awaits_raw() {
+            return VersionEdit::default().to_json();
+        }
         stage_json_for(&self.stamped(&self.working), self.perspective_mode)
     }
 

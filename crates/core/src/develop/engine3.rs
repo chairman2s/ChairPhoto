@@ -28,7 +28,7 @@ use crate::raw::MosaicError;
 use chairphoto_rawdev::{half, ingest};
 use image::{DynamicImage, GrayImage, Rgb32FImage};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, TryLockError};
 use std::time::Duration;
 
@@ -56,6 +56,29 @@ pub fn check(settings: &RawSettings) -> Result<(), String> {
 /// core, so two side by side (the session and a Library render) would only cost memory.
 static TURN: Mutex<()> = Mutex::new(());
 
+/// What the last develop took, in milliseconds; 0 before the first.
+static LAST_TOOK: AtomicU64 = AtomicU64::new(0);
+
+/// Beyond this a neighbour is not developed ahead: every core would work through photos the
+/// user may never open.
+const AHEAD: Duration = Duration::from_secs(4);
+
+/// Whether to prepare the file at `path` before it is asked for: when that is a read from the
+/// cache, or the last develop was quick. Before the first one nobody knows, so no.
+pub(super) fn worth_ahead(root: &Path, path: &Path, settings: &RawSettings) -> bool {
+    let took = Duration::from_millis(LAST_TOOK.load(Ordering::Relaxed));
+    quick(took) || cached(root, path, settings)
+}
+
+/// Whether [`load`] finds the file at `path` in the cache.
+pub(super) fn cached(root: &Path, path: &Path, settings: &RawSettings) -> bool {
+    CacheKey::for_file(path).is_some_and(|k| cache::has_float_in(root, &k, settings))
+}
+
+fn quick(took: Duration) -> bool {
+    !took.is_zero() && took <= AHEAD
+}
+
 /// The working image of the file at `path` with `settings`, from the cache or developed now.
 pub(super) fn load(
     root: &Path,
@@ -66,8 +89,8 @@ pub(super) fn load(
 ) -> Result<(WorkingImage, &'static str), MosaicError> {
     check(settings).map_err(MosaicError::Unsupported)?;
     let key = CacheKey::for_file(path);
-    let cached = || key.as_ref().and_then(|k| cache::read_float_in(root, k, settings));
-    if let Some(d) = cached() {
+    let from_cache = || key.as_ref().and_then(|k| cache::read_float_in(root, k, settings));
+    if let Some(d) = from_cache() {
         return Ok((image_from(d, settings), "cache"));
     }
     let aborted = || MosaicError::Failed("decode aborted".into());
@@ -80,10 +103,12 @@ pub(super) fn load(
         }
     };
     // Whoever had the turn may have developed this very file.
-    if let Some(d) = cached() {
+    if let Some(d) = from_cache() {
         return Ok((image_from(d, settings), "cache"));
     }
+    let t = std::time::Instant::now();
     let d = develop(path, settings, abort)?;
+    LAST_TOOK.store(t.elapsed().as_millis().max(1) as u64, Ordering::Relaxed);
     if abort.load(Ordering::Relaxed) {
         return Err(aborted());
     }
@@ -103,7 +128,10 @@ fn develop(path: &Path, settings: &RawSettings, abort: &AtomicBool) -> Result<Fl
     }
     let clipped = ingest::pack_bits(&ingest::clipped(&mosaic.data, mosaic.width, mosaic.height));
     let options = chairphoto_rawdev::Options { denoise: settings.denoise };
-    let picture = chairphoto_rawdev::develop(&mosaic, &options).map_err(MosaicError::Unsupported)?;
+    let stop = || abort.load(Ordering::Relaxed);
+    let picture = chairphoto_rawdev::develop_unless(&mosaic, &options, &stop).map_err(|e| {
+        if stop() { MosaicError::Failed("decode aborted".into()) } else { MosaicError::Unsupported(e) }
+    })?;
     drop(mosaic);
     if (picture.width, picture.height) != (info.width as usize, info.height as usize)
         || picture.rgb.len() != picture.width * picture.height * 3
@@ -177,6 +205,13 @@ pub(super) mod tests {
         let map = clipped.as_picture(3, 5);
         let marked: Vec<_> = map.enumerate_pixels().filter(|(_, _, p)| p.0 == [1.0; 3]).map(|(x, y, _)| (x, y)).collect();
         assert_eq!(marked, [(2, 4)]);
+    }
+
+    #[test]
+    fn a_neighbour_is_developed_ahead_only_when_that_is_quick() {
+        assert!(!quick(Duration::ZERO), "not known yet");
+        assert!(quick(Duration::from_millis(900)));
+        assert!(!quick(Duration::from_secs(5)));
     }
 
     #[test]

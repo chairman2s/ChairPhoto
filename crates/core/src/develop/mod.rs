@@ -80,6 +80,15 @@ impl Want {
         }
     }
 
+    /// The settings engine 3 would develop it with first, if it is asked at all.
+    fn engine3(&self) -> Option<RawSettings> {
+        match self {
+            Want::Engine3(s) => Some(s.clone()),
+            Want::New { engine3: true } => Some(engine3::new_settings()),
+            Want::Engine2 | Want::New { engine3: false } => None,
+        }
+    }
+
     /// Whether `image` is what was asked for.
     pub fn fits(&self, image: &WorkingImage) -> bool {
         match (self, &image.made_by) {

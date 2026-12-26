@@ -15,7 +15,7 @@ pub mod utnet;
 mod vst;
 
 use crate::noise::{lattice, NoiseModel};
-use crate::{Cfa, Mosaic};
+use crate::{Cfa, Mosaic, Stop};
 use rayon::prelude::*;
 use vst::Curve;
 
@@ -67,15 +67,20 @@ pub fn run(m: &Mosaic, noise: &Noise, strength: f32) -> Mosaic {
 /// real detail it smoothed away is found in the difference and put back, and the result is
 /// still bound by the noise.
 pub fn run_with(m: &Mosaic, noise: &Noise, strength: f32, guess: Guess) -> Mosaic {
+    run_unless(m, noise, strength, guess, &|| false).expect("nothing stops it")
+}
+
+/// [`run_with`], or `None` soon after `stop` says so.
+pub fn run_unless(m: &Mosaic, noise: &Noise, strength: f32, guess: Guess, stop: Stop) -> Option<Mosaic> {
     let guess = match guess {
         Guess::BuiltIn => small::built_in(&m.cfa).map_or(Guess::Patches, Guess::Small),
         g => g,
     };
     if m.check().is_err() || !(strength > 0.0) || noise.map.is_some_and(|v| v.len() != m.data.len()) {
-        return m.clone();
+        return Some(m.clone());
     }
     let curves = [0, 1, 2].map(|c| Curve::new(&noise.model, c));
-    let [Some(r), Some(g), Some(b)] = curves else { return m.clone() };
+    let [Some(r), Some(g), Some(b)] = curves else { return Some(m.clone()) };
     let curves = [r, g, b];
     let w = m.width;
     let mut stable: Vec<f32> = vec![0.0; m.data.len()];
@@ -98,6 +103,7 @@ pub fn run_with(m: &Mosaic, noise: &Noise, strength: f32, guess: Guess) -> Mosai
         height: m.height,
         steps: lattice(&m.cfa),
         shared: 1.0 + 2.0 * (noise.model.smoothed - 0.05).clamp(0.0, 0.5),
+        stop,
         seen: seen(m, &noise.model, unit.as_deref()),
     };
     let stable = lift(&stable, &grid);
@@ -173,11 +179,17 @@ pub fn run_with(m: &Mosaic, noise: &Noise, strength: f32, guess: Guess) -> Mosai
         // Lost detail is searched for where it can be told from noise.
         let clear = clear(&light(&e, true));
         let mut clean = patches::recover(&stable, &e, &grid);
+        if stop() {
+            return None;
+        }
         clean.par_iter_mut().enumerate().for_each(|(i, c)| *c += (e[i] - *c) * clearness(clear[i], 0.7, 16.0));
         out.data = hold(&clean, &light(&clean, true));
-        return out;
+        return Some(out);
     }
     let clean = patches::denoise(&stable, &grid);
+    if stop() {
+        return None;
+    }
     let seen = light(&clean, true);
     out.data = hold(&clean, &seen);
     // For patches only: a network knows colours that no test on the frame can prove.
@@ -192,6 +204,7 @@ pub fn run_with(m: &Mosaic, noise: &Noise, strength: f32, guess: Guess) -> Mosai
             range: curves[1].to(1.0),
             unit: unit.as_deref(),
             share: &share,
+            stop,
         };
         if let Some(e) = net.clean(&input) {
             let there = hold(&e, &light(&e, false));
@@ -202,7 +215,10 @@ pub fn run_with(m: &Mosaic, noise: &Noise, strength: f32, guess: Guess) -> Mosai
             });
         }
     }
-    out
+    if stop() {
+        return None;
+    }
+    Some(out)
 }
 
 /// The network's part in a mixture with patches, by the local signal over its noise. Learnt from

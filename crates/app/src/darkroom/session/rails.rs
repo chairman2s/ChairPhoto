@@ -724,7 +724,7 @@ impl Darkroom {
             return;
         }
         let Some(open) = self.open.as_ref() else { return };
-        let edit_json = open.stamped(&open.working).to_json();
+        let edit_json = if open.awaits_raw() { open.stage_json() } else { open.stamped(&open.working).to_json() };
         let source = open.source_token().and_then(SourceToken::parse).unwrap_or(SourceToken::Preview);
         let same = self
             .shell

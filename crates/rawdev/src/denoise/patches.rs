@@ -10,7 +10,7 @@ use super::CELL;
 use rayon::prelude::*;
 
 /// Lattice steps of the colour pattern, and the picture's size.
-pub(crate) struct Grid {
+pub(crate) struct Grid<'a> {
     pub width: usize,
     pub height: usize,
     pub steps: [(isize, isize); 2],
@@ -18,6 +18,8 @@ pub(crate) struct Grid {
     pub shared: f32,
     /// How strongly noise will be seen, per cell of [`CELL`] ([`super::seen`]).
     pub seen: Vec<f32>,
+    /// Read before each band; once it says so the answer is unusable.
+    pub stop: crate::Stop<'a>,
 }
 
 /// Estimates of a photosite after which more change nothing one can see. Every group cleans all
@@ -29,7 +31,7 @@ pub(crate) fn ramp(v: f32, from: f32, to: f32) -> f32 {
     ((v - from) / (to - from)).clamp(0.0, 1.0)
 }
 
-impl Grid {
+impl Grid<'_> {
     pub(crate) fn seen(&self, x: usize, y: usize) -> f32 {
         self.seen.get(y / CELL * self.width.div_ceil(CELL) + x / CELL).copied().unwrap_or(f32::MAX)
     }
@@ -159,9 +161,15 @@ fn groups<const P: usize, const N: usize, const D: usize>(
     let bands: Vec<&[usize]> = ys.chunks(8).collect();
     // A few bands at a time, added in order: the same bytes for any number of threads.
     for some in bands.chunks(16) {
+        if (g.stop)() {
+            break;
+        }
         let done: Vec<(usize, Vec<f32>, Vec<f32>)> = some
             .par_iter()
             .map(|rows| {
+                if (g.stop)() {
+                    return (0, Vec::new(), Vec::new());
+                }
                 let job = Band { noisy, guide, task, g, near: &near, keep, reach: reach as usize, rows, xs: &xs };
                 job.run::<P, N, D>()
             })
@@ -179,7 +187,7 @@ struct Band<'a> {
     noisy: &'a [f32],
     guide: &'a [f32],
     task: Task,
-    g: &'a Grid,
+    g: &'a Grid<'a>,
     near: &'a [(isize, isize)],
     keep: usize,
     reach: usize,

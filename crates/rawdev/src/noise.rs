@@ -360,13 +360,21 @@ fn curve(points: &[(usize, f32, f32, f32)], scale: &[f32; 3]) -> [f32; 3] {
     let mut level: Vec<f32> = points.iter().map(|p| p.2 / scale[p.0] / p.1.max(1e-4)).collect();
     level.sort_by(f32::total_cmp);
     // Noise is the least there can be: points that agree speak for a curve, points below it
-    // speak against it.
-    let score = |k: &[f32; 3]| -> f32 {
-        let one = |p: &(usize, f32, f32, f32)| {
+    // speak against it. All points, and the darkest third of them by themselves.
+    let mut order: Vec<f32> = points.iter().map(|p| p.1).collect();
+    order.sort_by(f32::total_cmp);
+    let dark = order[(order.len() - 1) / 3];
+    let score = |k: &[f32; 3]| -> [f32; 2] {
+        let mut sum = [0.0; 2];
+        for p in points {
             let rel = p.2 / scale[p.0] / eval(k, p.1).max(1e-14) - 1.0;
-            p.3.sqrt() * ((1.0 - (rel / 0.15).abs()).max(0.0) - 2.0 * (-rel - 0.15).clamp(0.0, 0.5))
-        };
-        points.iter().map(one).sum()
+            let v = p.3.sqrt() * ((1.0 - (rel / 0.15).abs()).max(0.0) - 2.0 * (-rel - 0.15).clamp(0.0, 0.5));
+            sum[0] += v;
+            if p.1 <= dark {
+                sum[1] += v;
+            }
+        }
+        sum
     };
     let find = |uneven: f32| {
         let plain = settle(points, scale, floor, None, uneven);
@@ -375,27 +383,27 @@ fn curve(points: &[(usize, f32, f32, f32)], scale: &[f32; 3]) -> [f32; 3] {
             let start = level[((level.len() - 1) as f32 * at) as usize];
             let k = settle(points, scale, floor, Some(start), uneven);
             // The plain start wins a near tie.
-            if score(&k) > best.0 + 0.05 * best.0.abs() {
+            if score(&k)[0] > best.0[0] + 0.05 * best.0[0].abs() {
                 best = (score(&k), k);
             }
         }
         best
     };
-    // Photosites differ in sensitivity by 1 % or so, never by 3; more is texture as a rule, and
-    // would bend the curve down in the dark. But where a tenth more of the points agree on it,
-    // and not just a few of them, something does scatter with the light, and a curve that leaves
-    // it out reads far too little noise there. Texture reaches 10 % and more.
-    let (even, uneven) = (find(1e-3), find(1e-2));
+    // Photosites differ in sensitivity by 1 % or so, hardly ever by 2. Texture grows with the
+    // light just as such scatter does, and given room there takes the photon noise's place, which
+    // then is missing in the shadows. So 2 % is believed only if a tenth more of the points agree
+    // on it, not just a few of them, and no fewer in the shadows; more than that never.
     let all: f32 = points.iter().map(|p| p.3.sqrt()).sum();
-    if uneven.1[2] <= 1e-2 && uneven.0 > (1.1 * even.0).max(0.3 * all) {
+    let (even, uneven) = (find(1e-4), find(4e-4));
+    if uneven.0[0] > (1.1 * even.0[0]).max(0.3 * all) && uneven.0[1] >= even.0[1] {
         return uneven.1;
     }
     even.1
 }
 
 /// Fit again and again, each time by how well the last curve explains a point, beginning with
-/// photon noise of a given gain or with every point alike. A curve that needs more than `uneven`
-/// scatter of sensitivity (squared) has to fit twice as well.
+/// photon noise of a given gain or with every point alike. `uneven` is the most scatter of
+/// sensitivity (squared) to believe.
 fn settle(points: &[(usize, f32, f32, f32)], scale: &[f32; 3], floor: f32, gain: Option<f32>, uneven: f32) -> [f32; 3] {
     let pull = |p: &(usize, f32, f32, f32), fitted: f64| {
         let rel = (p.2 / scale[p.0]) as f64 / fitted - 1.0;
@@ -413,12 +421,13 @@ fn settle(points: &[(usize, f32, f32, f32)], scale: &[f32; 3], floor: f32, gain:
     for _ in 0..12 {
         let mut best: Option<(f64, [f32; 3])> = None;
         // Non-negative least squares over three terms: try each subset, keep the best allowed.
-        for subset in 1..8usize {
+        // `held`: the squared term at its limit, the other two fitted to what it leaves.
+        for (subset, held) in (1..8usize).map(|s| (s, 0.0)).chain((1..4).map(|s| (s, uneven as f64))) {
             let on: Vec<usize> = (0..3).filter(|i| subset >> i & 1 == 1).collect();
             let mut a = [[0f64; 4]; 3];
             for (p, w) in points.iter().zip(&weight) {
                 let x = p.1.max(0.0) as f64;
-                let (t, y) = ([1.0, x, x * x], (p.2 / scale[p.0]) as f64);
+                let (t, y) = ([1.0, x, x * x], (p.2 / scale[p.0]) as f64 - held * x * x);
                 for (r, i) in on.iter().enumerate() {
                     for (s, j) in on.iter().enumerate() {
                         a[r][s] += w * t[*i] * t[*j];
@@ -430,8 +439,11 @@ fn settle(points: &[(usize, f32, f32, f32)], scale: &[f32; 3], floor: f32, gain:
             if sol.iter().take(on.len()).any(|s| *s < 0.0) {
                 continue;
             }
-            let mut c = [0f32; 3];
+            let mut c = [0f32, 0.0, held as f32];
             on.iter().enumerate().for_each(|(r, i)| c[*i] = sol[r] as f32);
+            if c[2] > uneven {
+                continue;
+            }
             let err: f64 = points
                 .iter()
                 .zip(&weight)
@@ -440,7 +452,6 @@ fn settle(points: &[(usize, f32, f32, f32)], scale: &[f32; 3], floor: f32, gain:
             // `gain` is one electron, and no camera's read noise passes some 35 of them; more is
             // texture. Not a ban: a frame that is all black shows no photon noise at all.
             let err = if c[0] > 1200.0 * c[1] * c[1] { 4.0 * err } else { err };
-            let err = if c[2] > uneven { 4.0 * err } else { err };
             if best.is_none_or(|b| err < b.0) {
                 best = Some((err, c));
             }
@@ -687,26 +698,28 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn noise_that_grows_with_the_light_is_not_left_out() {
-        // Brightness, and measured over true variance, in greens of a photo with noise added where
-        // photosites differ by 6 %. Most of it is one dark tone with some texture, and those many
-        // points are content with a straight line, which has a quarter of the noise in the light.
-        let truth = [2.14e-7f32, 1.89e-4, 3.6e-3];
-        let green = [
-            (0.0095f32, 1.31f32), (0.0130, 1.23), (0.0145, 1.20), (0.0147, 1.27), (0.0148, 1.17), (0.0149, 1.23),
-            (0.0150, 1.17), (0.0151, 1.23), (0.0152, 1.22), (0.0152, 1.17), (0.0153, 1.11), (0.0155, 1.25),
-            (0.0157, 1.17), (0.0160, 1.37), (0.0164, 2.67), (0.0168, 3.60), (0.0174, 2.18), (0.0213, 1.39),
-            (0.0684, 1.22), (0.1108, 1.22), (0.1355, 1.09), (0.1476, 1.01), (0.1736, 1.04), (0.2329, 1.02),
-            (0.2343, 1.03), (0.2353, 1.02), (0.2362, 1.05), (0.2374, 1.01),
-        ];
-        let points: Vec<_> = [(0, 0.52), (1, 1.0), (2, 0.43)]
-            .into_iter()
-            .flat_map(|(c, k)| green.map(|(x, off)| (c, k * x, eval(&truth, k * x) * off, 60.0)))
-            .collect();
-        let got = fit_points(&points);
-        for x in [0.007, 0.015, 0.1, 0.23] {
-            let r = got.variance(1, x) / eval(&truth, x);
-            assert!((0.8..1.4).contains(&r), "at {x}: {r} ({got:?})");
+    fn texture_in_the_lights_leaves_the_shadows_alone() {
+        // Flat shadows, and lights that are all texture, in proportion to the light: just what
+        // photosites of uneven sensitivity would do, only far more of it.
+        let (w, h) = (1176, 816);
+        let grain = normals(w * h, 21);
+        let noise = normals(w * h, 22);
+        for (dark, gain, read) in [(0.15f32, 1.5e-4f32, 4.5e-8f32), (0.35, 6e-5, 7.2e-8), (0.6, 1.5e-4, 4.5e-8)] {
+            let truth = NoiseModel { gain: [gain; 3], read: [read; 3], ..NoiseModel::none() };
+            let (mut m, _) = scene(Cfa::Bayer([0, 1, 1, 2]), w, h, &NoiseModel::none(), 1);
+            for i in 0..w * h {
+                let (x, y) = (i % w, i / w);
+                let t = x as f32 / w as f32;
+                let light = if t < dark { 0.004 + 0.03 * t / dark } else { 0.034 + 0.55 * ((t - dark) / (1.0 - dark)).powf(1.2) };
+                let rough = 0.35 + 0.65 * (0.5 + 0.5 * (y as f32 * 0.05).sin() * (x as f32 * 0.04).cos());
+                let v = light * (1.0 + 0.1 * rough * grain[i] * ((light - 0.03) / 0.05).clamp(0.0, 1.0)).max(0.1);
+                m.data[i] = v + noise[i] * truth.variance(1, v).sqrt();
+            }
+            let got = NoiseModel::measure(&m);
+            for x in [0.015, 0.06, 0.15, 0.34, 0.49] {
+                let r = (got.variance(1, x) / truth.variance(1, x)).sqrt();
+                assert!((0.9..1.4).contains(&r), "shadows {dark}, at {x}: {r} ({got:?})");
+            }
         }
     }
 

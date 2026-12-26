@@ -531,7 +531,9 @@ impl Render for DarkroomSection {
             .child(wb)
             .child(engine)
             .child(ui::sub(
-                "Engine 3 works from the sensor's own data. Preparing a photo with it the first time takes longer. A file it                  cannot take is developed with engine 2, and the Darkroom says so. Versions you have already saved keep the                  engine they were made with and look as they did.",
+                "Engine 3 works from the sensor's own data. Preparing a photo with it the first time takes longer. A file it \
+                 cannot take is developed with engine 2, and the Darkroom says so. Versions you have already saved keep the \
+                 engine they were made with and look as they did.",
                 colors,
             ));
         if let Some(p) = &self.parity {

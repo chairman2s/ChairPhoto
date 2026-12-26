@@ -724,6 +724,17 @@ fn merge_burst_is_offered_for_raws_on_engine_3(cx: &mut TestAppContext) {
     mouse(app, r.ids[0], MouseButton::Left, Modifiers::default(), cx);
     ctrl_click(app, r.ids[1], cx);
     assert!(on_screen(app, "bench-merge", cx));
+    // In reach at the smallest window too (`window_min_size`), beside the count.
+    for (w, h) in [(960., 600.), (1400., 900.)] {
+        cx.simulate_window_resize(app.window(), gpui_kit::size(gpui_kit::px(w), gpui_kit::px(h)));
+        render(app, cx);
+        cx.update_window(app.window(), |_, window, _| {
+            let merge = window.find("bench-merge").bounds();
+            let count = window.find("bench-count").bounds();
+            assert!(merge.left() >= count.right() && merge.right() < gpui_kit::px(w) && merge.bottom() < gpui_kit::px(h), "{w}: {merge:?}");
+        })
+        .unwrap();
+    }
     right_click(app, r.ids[1], cx);
     click(app, "grid-menu-merge", cx);
     assert!(app.wired.shell.read_with(cx, |s, _| s.jobs.burst_merge.is_some()));

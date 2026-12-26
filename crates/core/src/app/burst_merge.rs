@@ -231,6 +231,7 @@ impl Counted {
 
     fn sentence(&self, reference: &str) -> String {
         let what = match self.out.len() {
+            0 if self.all == 2 => "Both frames merged".into(),
             0 => format!("All {} frames merged", self.all),
             _ => format!("{} of {} frames merged, without {}", self.merged + 1, self.all, self.left_out()),
         };

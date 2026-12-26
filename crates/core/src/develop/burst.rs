@@ -105,11 +105,11 @@ fn the_same(frame: &BurstFrame, places: &[&Path], abort: &AtomicBool) -> Result<
 }
 
 /// Memory a merge needs at its highest, in bytes per photosite: for the picture, and for every
-/// frame. From the peaks of whole merges (`a_real_burst_merges_and_comes_back_the_same`), none of
-/// which took more: 74 and 84 for 2 and 4 frames of 42 MP Bayer, 84, 100 and 123 for 2, 4 and 8 of
-/// 16 MP X-Trans, 140 for 10 of 12 MP Bayer.
+/// frame. From the peaks of whole merges (`a_real_burst_merges_and_comes_back_the_same`): 74 and
+/// 84 for 2 and 4 frames of 42 MP Bayer, 131 for 8 of 24 MP, 140 for 10 of 12 MP, and 84, 100 and
+/// 123 for 2, 4 and 8 of 16 MP X-Trans. The engine's own example took 148 for 8.
 const PER_PICTURE: usize = 72;
-const PER_FRAME: usize = 7;
+const PER_FRAME: usize = 10;
 /// Left for everything else on the computer, this app included.
 const SPARE: u64 = 1 << 30;
 

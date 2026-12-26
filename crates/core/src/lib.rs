@@ -18,6 +18,9 @@ pub mod companions;
 pub mod crash_marker;
 #[cfg(all(feature = "raw", feature = "edit"))]
 pub mod develop;
+/// `develop::look` packs with it; Cargo cannot say "only with both features".
+#[cfg(all(feature = "raw", not(feature = "edit")))]
+use base64 as _;
 pub mod develop_source;
 pub mod export;
 pub mod external_edit;

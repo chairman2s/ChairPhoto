@@ -174,11 +174,34 @@ impl RootView {
             None => div()
                 .child(
                     div()
-                        .id("bench-count")
+                        .flex()
+                        .gap(px(8.))
                         .text_size(TEXT_META)
-                        .text_color(colors.dim)
-                        .child(count_line(total, selected))
-                        .test_support(),
+                        .child(
+                            div()
+                                .id("bench-count")
+                                .min_w_0()
+                                .truncate()
+                                .text_color(colors.dim)
+                                .child(count_line(total, selected))
+                                .test_support(),
+                        )
+                        // Here, where its progress and its answer appear, and not among the
+                        // pile's buttons: a narrow window cuts those off.
+                        .when(model.merges_bursts() && shell.burst_targets().is_some(), |d| {
+                            d.child(
+                                div()
+                                    .id("bench-merge")
+                                    .flex_none()
+                                    .ml_auto()
+                                    .text_color(colors.accent)
+                                    .cursor_pointer()
+                                    .hover(|s| s.text_color(colors.txt))
+                                    .child("Merge burst")
+                                    .on_click(|_, window, cx| window.dispatch_action(Box::new(MergeBurst), cx))
+                                    .test_support(),
+                            )
+                        }),
                 )
                 .when(!model.status.is_empty(), |d| {
                     d.child(
@@ -328,8 +351,6 @@ impl RootView {
             let can_export = !selection.targets.is_empty();
             let can_publish = selection.active_id.is_some();
             let can_back_up = ready;
-            let offer_merge = model.merges_bursts();
-            let can_merge = shell.burst_targets().is_some() && shell.jobs.burst_merge.is_none();
             let txt = |id: &'static str, label: &'static str, enabled: bool, action: Box<dyn Action>| {
                 div()
                     .id(id)
@@ -370,7 +391,6 @@ impl RootView {
                     .child(self.render_pile_strip(shell, &selection.photos, colors, cx))
                     .child(txt("bench-compare", "Compare", can_compare, Box::new(OpenCompare)))
                     .child(txt("bench-stack", "Stack", ready, Box::new(ProposeStacks)))
-                    .when(offer_merge, |d| d.child(txt("bench-merge", "Merge burst", can_merge, Box::new(MergeBurst))))
                     .child(txt("bench-cull", "Cull", ready, Box::new(StartCullSession)))
                     .child(txt("bench-analyse", "Analyse", ready, Box::new(AnalyseBurst)))
                     .child(txt("bench-export", "Export", can_export, Box::new(ExportSelection)))

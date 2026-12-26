@@ -71,6 +71,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         dump::write_mosaic(&mut File::create(format!("{d}/single.cpm"))?, rf)?;
         dump::write_mosaic(&mut File::create(format!("{d}/held.cpm"))?, &y)?;
     }
+    if std::env::var("DENOISE").is_ok() {
+        // What the single frame makes, developed the same way: what the burst has to beat.
+        let p = demosaic::interpolate(&denoise::run(rf, &denoise::Noise::frame(NoiseModel::measure(rf)), 1.0));
+        pics.push(("single clean".into(), camera(&p, rf.wb)));
+    }
     let mut cands: Vec<(String, Mosaic)> = vec![("single".into(), rf.clone())];
     for (n, t) in [
         ("average", burst::Tuning { across: 0.0, around: 0.0, fine: 0.0, robust: false, ..t() }),
@@ -87,9 +92,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             pics.push((format!("{n} cleanfull"), camera(&b.full_colour_with(&p, &t)?.planes, rf.wb)));
         }
         let (m, rgb) = (b.merged, camera(&full.planes, rf.wb));
-        println!("{n}: {:.2}s eff {:.2} gains {:.3?} {}", s.elapsed().as_secs_f32(), m.report.effective_frames, lab.gains, m.report.frames.iter().map(|u| match u { burst::Used::Reference => "ref ".into(), burst::Used::Merged(s) => format!("{s:.2} "), burst::Used::Rejected(w) => format!("[{w}] ") }).collect::<String>());
+        println!("{n}: {:.2}s light {:.2} gains {:.3?} {}", s.elapsed().as_secs_f32(), m.report.light, lab.gains, m.report.frames.iter().map(|u| match u { burst::Used::Reference => "ref ".into(), burst::Used::Merged(s) => format!("{s:.2} "), burst::Used::Rejected(w) => format!("[{w}] ") }).collect::<String>());
         lab.gains.clear();
-        if n == "engine" { eff = m.report.effective_frames; }
+        if n == "engine" {
+            // How far the noise fell, by the merge's own account.
+            let fell = |(p, v): (usize, &f32)| noise.variance(rf.cfa.at(p % w, p / w), m.mosaic.data[p]) / v.max(1e-20);
+            eff = m.variance.iter().enumerate().map(fell).map(f64::from).sum::<f64>() / m.variance.len() as f64;
+        }
         if let Some(d) = &dir {
             dump::write_mosaic(&mut File::create(format!("{d}/{n}.cpm"))?, &m.mosaic)?;
         }
@@ -140,13 +149,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (tw, th) = (w / TILE, h / TILE);
     let mut single = Vec::new();
     let mut scale = 1.0;
+    // What went through the denoiser is held against the single frame that did too.
+    let developed = res.iter().position(|(n, _)| n == "single clean");
+    let mut single_developed = Vec::new();
     for (n, (e, _)) in &res {
+        let alike = developed.filter(|_| n.contains("clean"));
         let mut tiles: Vec<Tile> = Vec::new();
         for ty in 0..th { for tx in 0..tw {
             let mut t = Tile { e: 0.0, d: 0.0, dd: 0.0, n: 0.0, flat: 0.0 };
             for yy in ty * TILE..(ty + 1) * TILE { for x in tx * TILE..(tx + 1) * TILE {
                 let p = yy * w + x;
-                let e0 = res[0].1 .0[p];
+                let e0 = res[alike.unwrap_or(0)].1 .0[p];
                 if !(e[p].is_finite() && e0.is_finite() && eng[p].is_finite()) { continue; }
                 let v = noise.variance(y.cfa.at(x, yy), eng[p]).max(1e-12) as f64;
                 let (q, q0) = ((e[p] as f64).powi(2) / v, (e0 as f64).powi(2) / v);
@@ -174,13 +187,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             b.sort_by(|a, b| a.0.total_cmp(&b.0));
             b.truncate((b.len() / 10).max(1));
             let (s, q) = (b.iter().map(|b| b.1).sum::<f64>() / b.len() as f64, b.iter().map(|b| b.2).sum::<f64>() / b.len() as f64);
-            let g = 1.0 / eff as f64;
+            let g = 1.0 / eff;
             // Nothing merged: the two frames share the error equally.
             scale = if g < 0.9 { q - g * (s - q) / (1.0 - g) } else { s / 2.0 };
             println!("noise scale {scale:.3}");
         }
         tiles.iter_mut().for_each(|t| { t.e /= scale; t.d /= scale; t.dd /= scale * scale; });
         if n == "single" { single = tiles.iter().map(|t| t.e / t.n).collect(); }
+        if n == "single clean" { single_developed = tiles.iter().map(|t| t.e / t.n).collect(); }
+        let single = if alike.is_some() { &single_developed } else { &single };
         let ok: Vec<usize> = (0..tiles.len()).filter(|i| tiles[*i].n > 0.5 * (TILE * TILE) as f64).collect();
         let mean = |s: &[usize], f: &dyn Fn(usize) -> f64| s.iter().map(|i| f(*i)).sum::<f64>() / s.len() as f64;
         let z = mean(&ok, &|i| tiles[i].e / tiles[i].n) - 1.0;
@@ -215,7 +230,7 @@ fn extra() -> Vec<(&'static str, burst::Tuning)> {
         for p in kv.split(',').filter(|p| !p.is_empty()) {
             let (k, v) = p.split_once('=').unwrap();
             let f: f32 = v.parse().unwrap();
-            match k { "robust" => t.robust = f > 0.0, "back" => t.back = f, "hold" => t.hold = f, "core" => t.core = f, "near" => t.near = f, "slack" => t.slack = f, "across" => t.across = f, "around" => t.around = f, "site" => t.site = f, "fine" => t.fine = f, "t0" => t.t0 = f, "t1" => t.t1 = f, _ => panic!("{k}") }
+            t.set(k, f);
         }
         (n, t)
     }).collect()

@@ -1,10 +1,11 @@
 //! Which photos' own JPEGs show the camera's ordinary rendering: no in-camera tone mapping,
-//! no creative or black-and-white style. Only those may teach a camera's look
-//! (`app::camera_looks`): the others were rendered for one scene or one mood.
+//! no creative or black-and-white style. Those teach a camera's look (`app::camera_looks`): the
+//! others were rendered for one scene or one mood.
 //!
-//! Strict on purpose. An "Auto" tone mapping counts as tone mapping, because the file does not
-//! say how much of it the scene got, and a style is ordinary only if it is a maker's standard,
-//! neutral or automatic one.
+//! In between are the tone mappings a camera sets by itself, scene by scene, and which many
+//! bodies leave the factory with. The file does not say how much of it the scene got, so those
+//! are second choice. One the photographer chose does not teach, and a style is ordinary only
+//! if it is a maker's standard, neutral or automatic one.
 
 use super::light::{run_killable, Ran};
 use serde_json::Value;
@@ -33,22 +34,46 @@ const STYLE: &[&str] = &[
     "Pentax:ImageTone",
 ];
 
-/// Those of `paths` whose tags say the JPEG is an ordinary one. A tag the file lacks says
-/// nothing against it. `None` when exiftool cannot be run or `abort` was set.
-pub fn ordinary(paths: &[PathBuf], abort: &AtomicBool) -> Option<HashSet<PathBuf>> {
+/// The photos that may teach.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Teachers {
+    pub ordinary: HashSet<PathBuf>,
+    /// Ordinary but for a tone mapping the camera set by itself.
+    pub auto: HashSet<PathBuf>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Rendering {
+    Ordinary,
+    Auto,
+    Special,
+}
+
+/// Sort `paths` by what their tags say of the JPEG. A tag the file lacks says nothing against
+/// it. `None` when exiftool cannot be run or `abort` was set.
+pub fn teachers(paths: &[PathBuf], abort: &AtomicBool) -> Option<Teachers> {
+    let mut found = Teachers::default();
     if paths.is_empty() {
-        return Some(HashSet::new());
+        return Some(found);
     }
     let mut cmd = Command::new("exiftool");
     cmd.args(["-j", "-G"]).args(TONE_MAPPING.iter().chain(STYLE).map(|t| format!("-{t}"))).arg("--").args(paths);
     let Ran::Done(out) = run_killable(&mut cmd, abort) else { return None };
     let read: Vec<serde_json::Map<String, Value>> = serde_json::from_slice(&out).ok()?;
-    let good = read.iter().filter(|tags| is_ordinary(tags));
-    Some(good.filter_map(|tags| Some(PathBuf::from(tags.get("SourceFile")?.as_str()?))).collect())
+    for tags in &read {
+        let Some(path) = tags.get("SourceFile").and_then(Value::as_str) else { continue };
+        match rendering(tags) {
+            Rendering::Ordinary => found.ordinary.insert(path.into()),
+            Rendering::Auto => found.auto.insert(path.into()),
+            Rendering::Special => false,
+        };
+    }
+    Some(found)
 }
 
-fn is_ordinary(tags: &serde_json::Map<String, Value>) -> bool {
-    tags.iter().all(|(key, value)| {
+/// The least ordinary thing the tags say.
+fn rendering(tags: &serde_json::Map<String, Value>) -> Rendering {
+    let each = tags.iter().map(|(key, value)| {
         // "MakerNotes:PictureStyle", or without the group.
         let tag = key.rsplit(':').next().unwrap_or(key);
         let value = match value {
@@ -57,11 +82,30 @@ fn is_ordinary(tags: &serde_json::Map<String, Value>) -> bool {
         };
         let named = |list: &[&str]| list.iter().any(|t| t.rsplit(':').next() == Some(tag));
         if named(TONE_MAPPING) {
-            untouched_tones(tag, &value)
+            match untouched_tones(tag, &value) {
+                true => Rendering::Ordinary,
+                false if set_by_the_camera(tag, &value) => Rendering::Auto,
+                false => Rendering::Special,
+            }
+        } else if !named(STYLE) || ordinary_style(&value) {
+            Rendering::Ordinary
         } else {
-            !named(STYLE) || ordinary_style(&value)
+            Rendering::Special
         }
-    })
+    });
+    each.max().unwrap_or(Rendering::Ordinary)
+}
+
+/// The three that are makers' defaults. Not the likes of Fujifilm's DR Auto or an HDR, which
+/// change the exposure of the RAW as well.
+fn set_by_the_camera(tag: &str, value: &str) -> bool {
+    match tag {
+        "DynamicRangeOptimizer" => value == "auto" || value == "advanced auto",
+        // Canon has no "Auto": how much a scene gets is always automatic, "Standard" is the default.
+        "AutoLightingOptimizer" => value == "standard",
+        "ActiveD-Lighting" => value == "auto",
+        _ => false,
+    }
 }
 
 fn untouched_tones(tag: &str, value: &str) -> bool {
@@ -89,7 +133,31 @@ mod tests {
     use serde_json::json;
 
     fn check(tags: Value) -> bool {
-        is_ordinary(tags.as_object().unwrap())
+        rendering(tags.as_object().unwrap()) == Rendering::Ordinary
+    }
+
+    #[test]
+    fn a_tone_mapping_the_camera_sets_by_itself_is_second_choice() {
+        let of = |tags: Value| rendering(tags.as_object().unwrap());
+        for auto in [
+            json!({"MakerNotes:DynamicRangeOptimizer": "Auto", "MakerNotes:CreativeStyle": "Standard"}),
+            json!({"MakerNotes:DynamicRangeOptimizer": "Advanced Auto"}),
+            json!({"MakerNotes:AutoLightingOptimizer": "Standard", "MakerNotes:HighlightTonePriority": "Off"}),
+            json!({"MakerNotes:ActiveD-Lighting": "Auto", "MakerNotes:PictureControlName": "AUTO"}),
+        ] {
+            assert_eq!(of(auto.clone()), Rendering::Auto, "{auto}");
+        }
+        for special in [
+            json!({"MakerNotes:DynamicRangeOptimizer": "Auto", "MakerNotes:CreativeStyle": "Vivid"}),
+            json!({"MakerNotes:DynamicRangeOptimizer": "Advanced Lv5"}),
+            json!({"MakerNotes:AutoLightingOptimizer": "Strong"}),
+            json!({"MakerNotes:ActiveD-Lighting": "High"}),
+            json!({"MakerNotes:HDR": "Auto; Uncorrected image"}),
+            json!({"MakerNotes:AutoDynamicRange": "200%"}),
+            json!({"MakerNotes:Gradation": "Auto; Auto-Override"}),
+        ] {
+            assert_eq!(of(special.clone()), Rendering::Special, "{special}");
+        }
     }
 
     /// Values as exiftool prints them for real files of each maker.

@@ -581,12 +581,16 @@ leaves greys alone) and the fit.
   that match their JPEG, spread over the body's dates, compares them at a small size without a
   demosaic (`ingest::reduced`), and stores one look per body in the catalog
   (`cameralook__looks`). A body is learned again after an engine revision, or when its library
-  has doubled and it had fewer than 36. The job stops before the next photo on a newer start or
+  has doubled and fewer than 36 ordinary photos taught it. The job stops before the next photo on a newer start or
   a catalog switch, and waits while the Darkroom prepares a photo. It writes to no photo and
-  sends nothing anywhere. **Only ordinary JPEGs teach** (`metadata::style`): none with in-camera
-  tone mapping, "Auto" included (Sony's DRO Auto, Canon's Auto Lighting Optimizer and Nikon's
-  Active D-Lighting are some bodies' defaults), and none in a creative or black-and-white style.
-  A body always used that way keeps the general look, refined per photo as above.
+  sends nothing anywhere. **Ordinary JPEGs teach** (`metadata::style`): none with a tone
+  mapping the photographer chose, and none in a creative or black-and-white style. Tone mapping
+  the camera sets by itself (Sony's DRO Auto, Canon's Auto Lighting Optimizer at Standard,
+  Nikon's Active D-Lighting Auto: some bodies' defaults) is second choice: those photos teach
+  only when a body has fewer than 4 usable ordinary ones, and then they fill up to the 36. On 22
+  photos of an A7C, all with DRO Auto, a look taught by its other shoots came within 2.3 levels
+  (of 255) of the camera's JPEG, the general look within 3.8. A body with neither kind keeps the
+  general look, refined per photo as above.
 - **Highlights** above display white roll off along the look's own curve, which ends 4 stops
   above it; pulling exposure down brings rebuilt highlights back. Strongly coloured
   light beyond white fades to white by a smooth law (`colour_kept`), so it has no hard edge.

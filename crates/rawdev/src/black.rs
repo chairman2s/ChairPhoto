@@ -70,7 +70,7 @@ fn look(m: &Mosaic) -> Option<Found> {
     let (mix, error) = mixed(&halves, tw, th, middle)?;
     let (sure, offset) = (mix - 3.0 * error, (mix - 3.0 * error).min(low));
     // More than this is no black level: the shadows have a colour of their own.
-    (mix < 1.5 * MOST && offset > 0.0 && offset < MOST).then(|| Found { offset, clear: sure > 0.15 * middle && offset > 0.2 * COUNT })
+    (mix < 1.5 * MOST && offset > 0.0 && offset < MOST).then_some(Found { offset, clear: sure > 0.15 * middle && offset > 0.2 * COUNT })
 }
 
 /// Mean of each colour per tile, from either half of the photosites: one half chooses, the other

@@ -14,8 +14,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for f in inputs {
         let mut m = dump::read_mosaic(&mut BufReader::new(File::open(f)?))?;
         badpix::repair(&mut m);
-        // Counts to take off as black: a crop is too small to read them from.
-        let black = std::env::var("BLACK").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0) / 15360.0;
+        // Counts to take off as black, one for all or one per frame: a crop is too small to read
+        // them from.
+        let black: Vec<f32> = std::env::var("BLACK").unwrap_or_default().split(',').filter_map(|v| v.parse().ok()).collect();
+        let black = black.get(frames.len()).or(black.first()).copied().unwrap_or(0.0) / 15360.0;
         m.data.iter_mut().for_each(|v| *v -= black);
         frames.push(m);
     }

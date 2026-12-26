@@ -5,6 +5,7 @@
 //! What comes out never differs from what went in by more than noise can explain, so a clean
 //! photo passes through almost untouched and nothing is painted in that the sensor did not see.
 
+mod even;
 mod layers;
 pub mod network;
 mod patches;
@@ -160,6 +161,7 @@ pub fn run_with(m: &Mosaic, noise: &Noise, strength: f32, guess: Guess) -> Mosai
         }
     });
     out.data = level(m, &out.data, &sigma);
+    even::even(m, &mut out.data, grid.shared, &sigma);
     out
 }
 
@@ -432,6 +434,38 @@ mod tests {
                         assert!((ratio - 1.0).abs() < 0.01, "{cfa:?}, {clean}, colour {c}: {ratio}");
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn places_of_one_colour_agree_in_the_dark() {
+        // The same high ISO; a plain dark wall. Without `even` the patches
+        // leave Bayer rows 7.3 % apart (1.1 % with it) and X-Trans rows 0.7 % (0.3 %).
+        let k = NoiseModel { gain: [1.2e-2; 3], read: [1.7e-4; 3], ..NoiseModel::none() };
+        let clean = 0.02;
+        for cfa in [Cfa::Bayer([0, 1, 1, 2]), XTRANS] {
+            let mut m = scene(cfa, 288, 288, &NoiseModel::none(), 1).0;
+            let z = crate::noise::tests::normals(288 * 288, 8);
+            m.data.iter_mut().zip(z).for_each(|(v, z)| *v = clean + z * k.variance(1, clean).sqrt());
+            for guess in [Guess::Patches, Guess::BuiltIn] {
+                let out = run_with(&m, &Noise::frame(k), 1.0, guess);
+                // Greens in even rows against greens in odd rows, over areas of 24 photosites.
+                let (mut sum, mut n) = (0.0, 0.0);
+                for (cx, cy) in (0..144).map(|i| (i % 12 * 24, i / 12 * 24)) {
+                    let mut t = [[0f32; 2]; 2];
+                    for (x, y) in (0..576).map(|i| (cx + i % 24, cy + i / 24)) {
+                        if cfa.at(x, y) == 1 {
+                            t[y % 2][0] += out.data[y * 288 + x];
+                            t[y % 2][1] += 1.0;
+                        }
+                    }
+                    sum += (t[0][0] / t[0][1] - t[1][0] / t[1][1]).abs() / clean;
+                    n += 1.0;
+                }
+                let apart = sum / n;
+                let most = if cfa == XTRANS { 0.005 } else { 0.02 };
+                assert!(apart < most, "{cfa:?}: {apart}");
             }
         }
     }

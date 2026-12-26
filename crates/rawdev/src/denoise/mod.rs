@@ -5,7 +5,11 @@
 //! What comes out never differs from what went in by more than noise can explain, so a clean
 //! photo passes through almost untouched and nothing is painted in that the sensor did not see.
 
+mod layers;
+pub mod network;
 mod patches;
+pub mod small;
+pub mod utnet;
 mod vst;
 
 use crate::noise::{lattice, NoiseModel};
@@ -28,14 +32,35 @@ impl Noise<'_> {
     }
 }
 
-/// How far, in standard deviations, a photosite may be moved: freely up to the first, never
-/// past the second.
+/// How far, in standard deviations, a photosite may be moved to a value that its neighbours did
+/// not measure: freely up to the first, never past the second.
 const FREE: f32 = 3.0;
 const MOST: f32 = 5.0;
+/// Half the side of the areas over which an estimate is held to the sensor's brightness.
+const WIDE: usize = 32;
+
+/// Where the first estimate of the clean mosaic comes from.
+#[derive(Clone, Copy, Default)]
+pub enum Guess<'a> {
+    /// Look-alike patches of the frame itself; needs nothing else.
+    #[default]
+    Patches,
+    /// The engine's own network, if it was trained for this sensor pattern, else patches.
+    Small(&'a small::Small),
+    /// A clean mosaic from elsewhere, in `Mosaic::data` units ([`network::estimate`]).
+    Given(&'a [f32]),
+}
 
 /// Remove noise from `m`. `strength` 0 = nothing, 1 = the measured amount; above 1 treats the
 /// noise as that much stronger.
 pub fn run(m: &Mosaic, noise: &Noise, strength: f32) -> Mosaic {
+    run_with(m, noise, strength, Guess::Patches)
+}
+
+/// [`run`] from a network's first estimate. Its brightness and colour are held to the sensor's,
+/// real detail it smoothed away is found in the difference and put back, and the result is
+/// still bound by the noise.
+pub fn run_with(m: &Mosaic, noise: &Noise, strength: f32, guess: Guess) -> Mosaic {
     if m.check().is_err() || !(strength > 0.0) || noise.map.is_some_and(|v| v.len() != m.data.len()) {
         return m.clone();
     }
@@ -58,20 +83,88 @@ pub fn run(m: &Mosaic, noise: &Noise, strength: f32) -> Mosaic {
     if let Some(u) = &unit {
         stable.par_iter_mut().zip(u).for_each(|(v, u)| *v /= u);
     }
-    let grid = patches::Grid { width: w, height: m.height, steps: lattice(&m.cfa) };
-    let clean = patches::denoise(&stable, &grid);
+    let grid = patches::Grid { width: w, height: m.height, steps: lattice(&m.cfa), shared: 1.0 + 2.0 * (noise.model.smoothed - 0.05).clamp(0.0, 0.5) };
+    let first = match guess {
+        Guess::Given(e) if e.len() == m.data.len() => {
+            let e = level(m, e);
+            let put = |(i, v): (usize, &f32)| {
+                let u = curves[m.cfa.at(i % w, i / w)].to(*v) / unit.as_ref().map_or(1.0, |u| u[i]);
+                if u.is_finite() {
+                    u
+                } else {
+                    stable[i]
+                }
+            };
+            Some(e.par_iter().enumerate().map(put).collect::<Vec<f32>>())
+        }
+        Guess::Small(net) => net.clean(&small::Input {
+            width: w,
+            height: m.height,
+            cfa: m.cfa,
+            stable: &stable,
+            range: curves[1].to(1.0),
+            unit: unit.as_deref(),
+        }),
+        _ => None,
+    };
+    let clean = match &first {
+        Some(e) => patches::recover(&stable, e, &grid),
+        None => patches::denoise(&stable, &grid),
+    };
+    let clean = admit(&stable, clean, &grid);
     let mix = strength.min(1.0);
     let mut out = m.clone();
     out.data.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
         for (x, o) in row.iter_mut().enumerate() {
             let i = y * w + x;
             let u = unit.as_ref().map_or(1.0, |u| u[i]);
-            let moved = limit(clean[i] - stable[i]) * mix;
+            let mut moved = clean[i] - stable[i];
+            // A photosite far off (hot, or hit by a cosmic ray) may go back to where its
+            // neighbours are; a value none of them saw may not be made up.
+            if moved.abs() > FREE {
+                let (lo, hi) = grid.around(&stable, x, y);
+                if clean[i] < lo - 2.0 || clean[i] > hi + 2.0 {
+                    moved = limit(moved);
+                }
+            }
+            moved *= mix;
             if moved != 0.0 && moved.is_finite() {
                 *o = curves[m.cfa.at(x, y)].from((stable[i] + moved) * u);
             }
         }
     });
+    out
+}
+
+/// Where an estimate still misses the sensor by more than noise does, it is wrong there, not the
+/// sensor: go back towards the measured values by as much as the miss proves.
+fn admit(noisy: &[f32], clean: Vec<f32>, g: &patches::Grid) -> Vec<f32> {
+    // Capped, so that a hot photosite says nothing about the ones around it.
+    let miss: Vec<f32> = noisy.par_iter().zip(&clean).map(|(n, c)| ((n - c) * (n - c)).min(16.0)).collect();
+    let miss = box_mean(&miss, g.width, g.height, 3);
+    // Pure noise in 49 photosites stays below this all but once in ten thousand; a wrong alarm
+    // brings noise back, so it is set high.
+    let most = 2.0 * g.shared;
+    let back = |((c, n), e): ((&f32, &f32), &f32)| if *e > most { c + (n - c) * (1.0 - most / e) } else { *c };
+    clean.par_iter().zip(noisy).zip(&miss).map(back).collect()
+}
+
+/// Give an estimate the sensor's own brightness and colour over areas so wide that noise has
+/// averaged out: whatever a network drifts by there is its error, not the picture.
+fn level(m: &Mosaic, estimate: &[f32]) -> Vec<f32> {
+    let (w, h) = (m.width, m.height);
+    let mut out = estimate.to_vec();
+    for c in 0..3 {
+        let on = |i: usize| m.cfa.at(i % w, i / w) == c;
+        let part = |f: &(dyn Fn(usize) -> f32 + Sync)| {
+            let v: Vec<f32> = (0..w * h).into_par_iter().map(|i| if on(i) { f(i) } else { 0.0 }).collect();
+            box_mean(&box_mean(&v, w, h, WIDE), w, h, WIDE)
+        };
+        let ok = |i: usize| m.data[i].is_finite() && estimate[i].is_finite();
+        let off = part(&|i| if ok(i) { m.data[i] - estimate[i] } else { 0.0 });
+        let n = part(&|_| 1.0);
+        out.par_iter_mut().enumerate().filter(|(i, _)| on(*i)).for_each(|(i, o)| *o += off[i] / n[i].max(1e-6));
+    }
     out
 }
 
@@ -171,6 +264,25 @@ mod tests {
         let by_map = error(&run(&noisy, &Noise { model: k, map: Some(&map) }, 1.0), &clean);
         let by_model = error(&run(&noisy, &Noise::frame(k), 1.0), &clean);
         assert!(by_map < 0.6 * error(&noisy, &clean) && by_map < by_model, "{by_map} {by_model}");
+    }
+
+    #[test]
+    fn an_estimate_is_held_to_the_sensor_and_gets_its_detail_back() {
+        for cfa in [Cfa::Bayer([0, 1, 1, 2]), XTRANS] {
+            let k = model(2e-4, 1e-6);
+            let (noisy, clean) = scene(cfa, 192, 192, &k, 11);
+            // A network that shifts colours and smooths the lower half's texture away.
+            let mut e = scene(cfa, 192, 192, &NoiseModel::none(), 1).0;
+            for (i, v) in e.data.iter_mut().enumerate() {
+                let (x, y) = (i % 192, i / 192);
+                let flat = 0.01 + 0.6 * (x as f32 / 192.0).powi(2);
+                *v = if y > 96 { flat * [0.6, 1.0, 0.7][cfa.at(x, y)] } else { *v } * [1.1, 1.0, 0.9][cfa.at(x, y)];
+            }
+            let out = run_with(&noisy, &Noise::frame(k), 1.0, Guess::Given(&e.data));
+            let (net, plain, ours) = (error(&e, &clean), error(&noisy, &clean), error(&out, &clean));
+            // Even after a network that erased every texture, close to as good as not denoising.
+            assert!(ours < 0.3 * net && ours < 1.2 * plain, "{cfa:?}: network {net}, noisy {plain}, ours {ours}");
+        }
     }
 
     #[test]

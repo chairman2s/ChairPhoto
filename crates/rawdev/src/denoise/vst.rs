@@ -21,7 +21,7 @@ pub(crate) struct Curve {
 impl Curve {
     /// `None` when the model says there is no noise to stabilise.
     pub(crate) fn new(m: &NoiseModel, c: usize) -> Option<Curve> {
-        let var = |x: f64| m.read[c] as f64 + m.gain[c] as f64 * x + m.prnu as f64 * x * x;
+        let var = |x: f64| m.variance(c, x as f32) as f64;
         // With pure photon noise the slope at black is infinite; a little read noise is assumed.
         let least = (var(TOP as f64) * 1e-7).max(1e-16);
         let slope = |x: f64| 1.0 / var(x).max(least).sqrt();

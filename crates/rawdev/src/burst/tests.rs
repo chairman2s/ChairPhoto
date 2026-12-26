@@ -179,3 +179,25 @@ fn odd_frames_do_not_panic() {
         }
     }
 }
+
+/// The vector code and the plain code must agree to the last bit.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn vector_and_plain_code_give_the_same_bytes() {
+    if !std::arch::is_x86_feature_detected!("avx2") {
+        println!("SKIPPED: vector_and_plain_code_give_the_same_bytes — no AVX2");
+        return;
+    }
+    for cfa in [BAYER, XTRANS] {
+        let m = frame(cfa, 1, [0.0; 2], scene);
+        let kernel = Kernel::new(&m.cfa, &Tuning::default());
+        for i in 0..500 {
+            // From well outside the picture to well inside.
+            let (x, y) = (-9.0 + 0.71 * i as f32 % 258.0, -9.0 + 0.53 * i as f32 % 210.0);
+            let shape = [0.2 + 0.3 * (i % 5) as f32, 0.1, 0.1 + 0.2 * (i % 7) as f32];
+            let a = kernel.gather::<eight::Plain>(&m, x, y, i % 3, shape);
+            let b = kernel.gather::<eight::Avx>(&m, x, y, i % 3, shape);
+            assert_eq!((a.sum, a.weight, a.square, a.site), (b.sum, b.weight, b.square, b.site));
+        }
+    }
+}

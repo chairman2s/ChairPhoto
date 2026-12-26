@@ -2,8 +2,8 @@
 //! out. Pure code: the caller unpacks the file and owns threads, cancellation and caching.
 //!
 //! Stages, in order: bad pixels → noise model → burst merge → highlight rebuild → denoise →
-//! demosaic → colour. `develop` runs them for one frame, up to the demosaic. Each stage lives in its own module and works on the types
-//! in [`types`].
+//! demosaic → colour. `develop` runs them for one frame, up to the demosaic. Each stage lives
+//! in its own module and works on the types in [`types`].
 
 pub mod badpix;
 pub mod burst;

@@ -408,6 +408,32 @@ mod tests {
     }
 
     #[test]
+    fn a_dark_merged_frame_keeps_its_brightness() {
+        // Dark enough that a built-in network has its full share; the map says a third of the
+        // frame's own noise on the left and all of it on the right.
+        let k = model(2e-3, 2e-5);
+        for cfa in [Cfa::Bayer([0, 1, 1, 2]), XTRANS] {
+            let (_, mut clean) = scene(cfa, 288, 288, &NoiseModel::none(), 5);
+            clean.data.iter_mut().for_each(|v| *v = 0.006);
+            let part = |i: usize| if i % 288 < 144 { 1.0 / 3.0 } else { 1.0 };
+            let map: Vec<f32> = (0..288 * 288).map(|i| k.variance(1, 0.006) * part(i)).collect();
+            let mut noisy = clean.clone();
+            let z = crate::noise::tests::normals(288 * 288, 8);
+            noisy.data.iter_mut().zip(z).zip(&map).for_each(|((v, z), m)| *v += z * m.sqrt());
+            let out = run_with(&noisy, &Noise { model: k, map: Some(&map) }, 1.0, Guess::BuiltIn);
+            assert!(error(&out, &clean) < 0.35 * error(&noisy, &clean), "{cfa:?}");
+            for side in [0, 144] {
+                let mean = |m: &Mosaic| {
+                    let one = |y: usize| m.data[y * 288 + side..][..144].iter().map(|v| *v as f64).sum::<f64>();
+                    (0..288).map(one).sum::<f64>() / (288.0 * 144.0)
+                };
+                let (is, was) = (mean(&out), mean(&noisy));
+                assert!((is / was - 1.0).abs() < 0.02, "{cfa:?} from column {side}: {was} -> {is}");
+            }
+        }
+    }
+
+    #[test]
     fn an_estimate_is_held_to_the_sensor_and_gets_its_detail_back() {
         for cfa in [Cfa::Bayer([0, 1, 1, 2]), XTRANS] {
             let k = model(2e-4, 1e-6);

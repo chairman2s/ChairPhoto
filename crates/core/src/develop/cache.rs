@@ -32,7 +32,7 @@
 //!
 //! Engine 3's picture is not clipped to 0..=1, so it cannot be 16-bit integers; it is kept as
 //! half floats (`chairphoto_rawdev::half`), the same size. Its files live in a directory of
-//! their own (`rawf4e3-<decoder>`), so engine 2's stay valid as they are, and differ in: the
+//! their own (`rawfe1-<decoder>`), so engine 2's stay valid as they are, and differ in: the
 //! magic; the key, which ends in the RAW settings (`RawSettings` as JSON, the engine's
 //! revision included), so a decode made another way is a miss; the pixels, half floats; and
 //! after them the clip map, one bit per pixel ([`ClipMap`](crate::plugins::edit::ClipMap)).
@@ -54,9 +54,9 @@ use std::path::{Path, PathBuf};
 /// original unmounted still corrects (docs/plans/lens-corrections).
 const FORMAT: u32 = 3;
 const MAGIC: &[u8; 8] = b"CPRAWF03";
-/// Engine 3's format, counted on its own.
-const FLOAT_FORMAT: &str = "4e3";
-const FLOAT_MAGIC: &[u8; 8] = b"CPRAWF4F";
+/// Engine 3's format, counted on its own: `e` keeps it apart from every number of engine 2's.
+const FLOAT_FORMAT: &str = "e1";
+const FLOAT_MAGIC: &[u8; 8] = b"CPRAWFE1";
 /// Far above any real table set (a few KB of JSON); a larger length is a damaged file.
 const MAX_LENS_JSON: usize = 256 * 1024;
 const EXT: &str = "rawf";

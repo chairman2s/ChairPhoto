@@ -635,10 +635,10 @@ pub(crate) mod tests {
             let light = |i: usize| one * (2.0 + 2.0 * ((i % w) as f32 / 200.0).sin() * ((i / w) as f32 / 150.0).cos());
             let own: Vec<f32> =
                 normals(w * h, 9).iter().enumerate().map(|(i, n)| n * (one * light(i) + 4.0 * one * one).sqrt()).collect();
-            let [u, v] = lattice(&cfa).map(|(x, y)| (y * w as isize + x) as usize);
+            let [u, v] = lattice(&cfa).map(|(x, y)| y * w as isize + x);
             for part in [0.35f32, 0.6] {
                 for i in 0..w * h {
-                    let near = [u, v].map(|o| own[(i + o) % (w * h)]);
+                    let near = [u, v].map(|o| own[(i as isize + o).rem_euclid((w * h) as isize) as usize]);
                     m.data[i] = light(i) + (own[i] + part * (near[0] + near[1])) / (1.0 + 2.0 * part * part).sqrt();
                 }
                 let got = NoiseModel::measure(&m);

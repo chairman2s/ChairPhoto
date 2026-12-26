@@ -63,6 +63,13 @@ and `LICENSE.LGPL` next to ChairPhoto's own license (`packaging/PKGBUILD`), and 
 bundled parts (dcraw, DCB/FBDD, X3F, Adobe DNG SDK pieces) are covered by that
 `COPYRIGHT` file.
 
+The RAW engine's denoiser carries the weights of a small network
+(`crates/rawdev/denoise_bayer.bin`), trained for ChairPhoto on **RawNIND**, the Raw Natural
+Image Noise Dataset by Benoit Brummer and Christophe De Vleeschouwer
+(<https://doi.org/10.14428/DVN/DEQCIM>), CC BY-SA 4.0, which names the GNU GPL version 3 as a
+compatible licence. The full notice is `crates/rawdev/DENOISE-WEIGHTS.md`; the package installs
+it next to ChairPhoto's own license (`packaging/PKGBUILD`).
+
 The lens-correction reader (`crates/core/src/lens/`) is ported from **RAWmakase**
 (<https://github.com/pch/rawmakase>, commit `80b6433`), Copyright (c) 2026 RAWmakase
 contributors, under the MIT License, which permits use in a GPL-3.0 program provided the

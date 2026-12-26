@@ -237,6 +237,8 @@ package() {
   install -Dm644 crates/core/vendor/LibRaw/LICENSE.LGPL "$pkgdir/usr/share/licenses/$pkgname/LibRaw-LICENSE.LGPL"
   # The lens-correction reader is ported from RAWmakase, MIT (MODULE_LICENSING.md).
   install -Dm644 crates/core/src/lens/LICENSE-RAWmakase "$pkgdir/usr/share/licenses/$pkgname/RAWmakase-LICENSE"
+  # The RAW denoiser's weights were trained on RawNIND, CC BY-SA 4.0 (MODULE_LICENSING.md).
+  install -Dm644 crates/rawdev/DENOISE-WEIGHTS.md "$pkgdir/usr/share/licenses/$pkgname/DENOISE-WEIGHTS.md"
   # Lucide icons (ISC; a Feather-derived subset MIT) and the Instrument Sans/Serif fonts
   # (SIL OFL 1.1) the GPUI app embeds (#177; MODULE_LICENSING.md).
   install -Dm644 crates/app/assets/icons/LICENSE-LUCIDE "$pkgdir/usr/share/licenses/$pkgname/LICENSE-LUCIDE"

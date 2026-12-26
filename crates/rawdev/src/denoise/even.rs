@@ -217,7 +217,7 @@ mod tests {
             let far = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
             let run = |m: &Mosaic, e: &Mosaic, s: f32| {
                 let mut e = e.data.clone();
-                let g = Grid { width: 120, height: 96, steps: lattice(&cfa), shared: 1.0, seen: Vec::new() };
+                let g = Grid { width: 120, height: 96, steps: lattice(&cfa), shared: 1.0, seen: Vec::new(), network: Vec::new() };
                 even(m, &mut e, &g, &|_, _| s * s);
                 e
             };

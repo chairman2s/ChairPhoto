@@ -5,7 +5,10 @@
 //! demosaic → colour. `develop` runs them for one frame, up to the demosaic. Each stage lives
 //! in its own module and works on the types in [`types`].
 
+use rayon::prelude::*;
+
 pub mod badpix;
+pub mod black;
 pub mod burst;
 pub mod colour;
 mod conv;
@@ -47,6 +50,7 @@ pub fn develop(frame: &Mosaic, options: &Options) -> Result<Linear, String> {
     frame.check()?;
     let mut frame = frame.clone();
     badpix::repair(&mut frame);
+    black::settle(std::slice::from_mut(&mut frame));
     let noise = (options.denoise > 0.0).then(|| denoise::Noise::frame(noise::NoiseModel::measure(&frame)));
     Ok(finish(&mut frame, noise, options).to_linear(&frame.cam_to_srgb))
 }
@@ -60,19 +64,18 @@ pub fn develop_burst(
     options: &Options,
 ) -> Result<(Linear, burst::Report), String> {
     let mut frames = frames.to_vec();
-    for f in &mut frames {
-        f.check()?;
+    frames.iter().try_for_each(Mosaic::check)?;
+    frames.par_iter_mut().for_each(|f| {
         badpix::repair(f);
-    }
+    });
+    black::settle(&mut frames);
     let b = burst::Burst::new(&frames, reference)?;
     let mut merged = b.merged.mosaic.clone();
     let noise = (options.denoise > 0.0).then(|| denoise::Noise {
         model: noise::NoiseModel::measure(&frames[b.merged.report.reference]),
         map: Some(&b.merged.variance),
     });
-    // `Burst::full_colour` is left out: on hidden bursts it put noise back that the denoiser had
-    // removed, and lost to this in the dark every time.
-    let planes = finish(&mut merged, noise, options);
+    let planes = b.full_colour(&finish(&mut merged, noise, options))?.planes;
     Ok((planes.to_linear(&merged.cam_to_srgb), b.merged.report.clone()))
 }
 

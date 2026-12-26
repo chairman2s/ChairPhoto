@@ -119,24 +119,71 @@ pub fn run_with(m: &Mosaic, noise: &Noise, strength: f32, guess: Guess) -> Mosai
         }
         _ => None,
     };
-    let given = first.is_some();
-    let mut clean = match first {
-        Some(e) => patches::recover(&stable, &e, &grid),
-        None => patches::denoise(&stable, &grid),
-    };
+    let mix = strength.min(1.0);
     // Averages over patches lie a little below their value's place on the scale, where the curve
     // bends; the network answers with the place itself.
-    let from = |i: usize, v: f32, averaged: bool| {
-        let (u, curve) = (unit.as_ref().map_or(1.0, |u| u[i]), &curves[m.cfa.at(i % w, i / w)]);
-        if averaged { curve.from_mean(v * u, u / hard) } else { curve.from(v * u) }
+    let light = |clean: &[f32], averaged: bool| -> Vec<f32> {
+        let one = |(i, v): (usize, &f32)| {
+            let (u, curve) = (unit.as_ref().map_or(1.0, |u| u[i]), &curves[m.cfa.at(i % w, i / w)]);
+            if averaged {
+                curve.from_mean(v * u, u / hard)
+            } else {
+                curve.from(v * u)
+            }
+        };
+        clean.par_iter().enumerate().map(one).collect()
     };
-    let mut light: Vec<f32> = clean.par_iter().enumerate().map(|(i, v)| from(i, *v, true)).collect();
-    if let (Guess::Small(net), false) = (guess, given) {
-        let share: Vec<f32> = box_mean(&light, w, m.height, CELL / 2)
-            .par_iter()
-            .enumerate()
-            .map(|(i, l)| share(l / sigma(i, *l)))
-            .collect();
+    // Signal over noise around each photosite of a clean picture.
+    let clear = |light: &[f32]| -> Vec<f32> {
+        let near = box_mean(light, w, m.height, CELL / 2);
+        near.par_iter().enumerate().map(|(i, l)| l / sigma(i, *l)).collect()
+    };
+    // An estimate on the stabilised scale and in linear light, held to what the sensor says.
+    let hold = |clean: &[f32], light: &[f32]| -> Vec<f32> {
+        let back = doubt(&stable, clean, &grid);
+        let mut out = m.data.clone();
+        out.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
+            for (x, o) in row.iter_mut().enumerate() {
+                let i = y * w + x;
+                // How much of the way from the sensor's value to the estimate, in linear light,
+                // where a mixture of two unbiased values is unbiased.
+                let mut way = (1.0 - back[i]) * mix;
+                let moved = (clean[i] - stable[i]) * (1.0 - back[i]);
+                // A photosite far off (hot, or hit by a cosmic ray) may go back to where its
+                // neighbours are; a value none of them saw may not be made up.
+                if moved.abs() > FREE {
+                    let (lo, hi) = grid.around(&stable, x, y);
+                    if clean[i] < lo - 2.0 || clean[i] > hi + 2.0 {
+                        way *= limit(moved) / moved;
+                    }
+                }
+                let to = light[i];
+                if way > 0.0 && to.is_finite() {
+                    *o = if o.is_finite() { *o + (to - *o) * way } else { to };
+                }
+            }
+        });
+        let mut out = level(m, &out, &sigma);
+        even::even(m, &mut out, grid.shared, &sigma, even::Where::Unproven);
+        even::even(m, &mut out, grid.shared, &sigma, even::Where::Dark);
+        out
+    };
+    let mut out = m.clone();
+    if let Some(e) = first {
+        // Lost detail is searched for where it can be told from noise.
+        let clear = clear(&light(&e, true));
+        let mut clean = patches::recover(&stable, &e, &grid);
+        clean.par_iter_mut().enumerate().for_each(|(i, c)| *c += (e[i] - *c) * clearness(clear[i], 0.7, 16.0));
+        out.data = hold(&clean, &light(&clean, true));
+        return out;
+    }
+    let clean = patches::denoise(&stable, &grid);
+    let seen = light(&clean, true);
+    out.data = hold(&clean, &seen);
+    // For patches only: a network knows colours that no test on the frame can prove.
+    tint::quiet(m, &mut out.data, &sigma, mix);
+    if let Guess::Small(net) = guess {
+        let share: Vec<f32> = clear(&seen).par_iter().map(|c| share(*c)).collect();
         let input = small::Input {
             width: w,
             height: m.height,
@@ -147,43 +194,14 @@ pub fn run_with(m: &Mosaic, noise: &Noise, strength: f32, guess: Guess) -> Mosai
             share: &share,
         };
         if let Some(e) = net.clean(&input) {
-            light.par_iter_mut().zip(&mut clean).enumerate().for_each(|(i, (l, c))| {
-                let there = from(i, e[i], false);
-                if share[i] > 0.0 && there.is_finite() {
-                    *l += (there - *l) * share[i];
-                    *c += (e[i] - *c) * share[i];
+            let there = hold(&e, &light(&e, false));
+            out.data.par_iter_mut().enumerate().for_each(|(i, o)| {
+                if share[i] > 0.0 && there[i].is_finite() {
+                    *o += (there[i] - *o) * share[i];
                 }
             });
         }
     }
-    let back = doubt(&stable, &clean, &grid);
-    let mix = strength.min(1.0);
-    let mut out = m.clone();
-    out.data.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
-        for (x, o) in row.iter_mut().enumerate() {
-            let i = y * w + x;
-            // How much of the way from the sensor's value to the estimate, in linear light, where
-            // a mixture of two unbiased values is unbiased.
-            let mut way = (1.0 - back[i]) * mix;
-            let moved = (clean[i] - stable[i]) * (1.0 - back[i]);
-            // A photosite far off (hot, or hit by a cosmic ray) may go back to where its
-            // neighbours are; a value none of them saw may not be made up.
-            if moved.abs() > FREE {
-                let (lo, hi) = grid.around(&stable, x, y);
-                if clean[i] < lo - 2.0 || clean[i] > hi + 2.0 {
-                    way *= limit(moved) / moved;
-                }
-            }
-            let to = light[i];
-            if way > 0.0 && to.is_finite() {
-                *o = if o.is_finite() { *o + (to - *o) * way } else { to };
-            }
-        }
-    });
-    out.data = level(m, &out.data, &sigma);
-    even::even(m, &mut out.data, grid.shared, &sigma, even::Where::Unproven);
-    even::even(m, &mut out.data, grid.shared, &sigma, even::Where::Dark);
-    tint::quiet(m, &mut out.data, &sigma);
     out
 }
 

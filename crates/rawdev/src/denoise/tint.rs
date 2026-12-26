@@ -26,8 +26,8 @@ struct Cell {
     clear: f32,
 }
 
-/// `sigma` is the noise at a photosite of a given brightness.
-pub(super) fn quiet(m: &Mosaic, estimate: &mut [f32], sigma: &(dyn Fn(usize, f32) -> f32 + Sync)) {
+/// `sigma` is the noise at a photosite of a given brightness, `mix` how much of the step to take.
+pub(super) fn quiet(m: &Mosaic, estimate: &mut [f32], sigma: &(dyn Fn(usize, f32) -> f32 + Sync), mix: f32) {
     let w = m.width;
     let (cw, ch) = (w / CELL, m.height / CELL);
     if cw < 2 || ch < 2 {
@@ -100,7 +100,7 @@ pub(super) fn quiet(m: &Mosaic, estimate: &mut [f32], sigma: &(dyn Fn(usize, f32
         .par_iter()
         .zip(&kept)
         .map(|(cell, (to, _))| {
-            let dark = clearness(cell.clear, 1.0, 16.0);
+            let dark = mix * clearness(cell.clear, 1.0, 16.0);
             std::array::from_fn(|c| dark * (to[c] - cell.mean[c]))
         })
         .collect();
@@ -125,7 +125,7 @@ pub(super) fn quiet(m: &Mosaic, estimate: &mut [f32], sigma: &(dyn Fn(usize, f32
     });
     // Where the signal is lost in its noise no photosite tells a colour of its own: there the
     // areas give the colour, and only brightness is drawn finer than them.
-    let deep: Vec<f32> = cells.iter().map(|c| clearness(c.clear, 0.5, 2.0)).collect();
+    let deep: Vec<f32> = cells.iter().map(|c| mix * clearness(c.clear, 0.5, 2.0)).collect();
     if deep.iter().all(|d| *d <= 0.0) {
         return;
     }
@@ -192,7 +192,7 @@ mod tests {
             m.data = (0..W * W).map(|i| clean(i) + noise[i]).collect();
             let before: Vec<f32> = slow(&cfa, &noise).iter().enumerate().map(|(i, n)| clean(i) + n).collect();
             let mut after = before.clone();
-            quiet(&m, &mut after, &|_, _| s);
+            quiet(&m, &mut after, &|_, _| s, 1.0);
             // Mean colour of 12×12 areas in a window, as R, G, B.
             let areas = |d: &[f32], from: usize, to: usize| -> Vec<[f32; 3]> {
                 let at = |cx: usize, cy: usize| {

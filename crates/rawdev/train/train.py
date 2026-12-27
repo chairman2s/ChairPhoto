@@ -15,6 +15,10 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+# Before OpenCV starts threads of its own: `all` crops photos first, and the loader's processes, forked
+# after that, would wait for ever on a lock of those threads.
+cv2.setNumThreads(1)
+
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[2]
 SERVER = "https://dataverse.uclouvain.be/api"
@@ -725,7 +729,8 @@ def train(work, kind, size, hours, vram, steps_max=None, device=None):
     class Set(Samples, torch.utils.data.IterableDataset):
         pass
 
-    feed = iter(torch.utils.data.DataLoader(Set(work, kind), batch_size=BATCH, num_workers=workers, pin_memory=device == "cuda"))
+    feed = iter(torch.utils.data.DataLoader(Set(work, kind), batch_size=BATCH, num_workers=workers, pin_memory=device == "cuda",
+                                            timeout=300 if workers else 0))  # a stuck loader is an error, not a wait
     amp = torch.autocast("cuda", torch.bfloat16) if device == "cuda" else torch.autocast("cpu", enabled=False)
     clock, seen, since = time.time(), 0.0, step
     while spent < hours * 3600 and not stop and (steps_max is None or step < steps_max):

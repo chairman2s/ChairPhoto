@@ -67,6 +67,8 @@ pub(crate) struct Input<'a> {
     pub stable: &'a [f32],
     pub range: f32,
     pub unit: Option<&'a [f32]>,
+    /// What the brightness was divided by, where that is not `unit` ([`super::Even`]).
+    pub whole: Option<f32>,
     /// How much of the answer is wanted at each photosite.
     pub share: &'a [f32],
     /// Read before each round of tiles.
@@ -199,12 +201,13 @@ impl Small {
             for (i, px) in xs.iter().enumerate() {
                 let at = row + px;
                 let range = f.range / f.unit.map_or(1.0, |u| u[at]);
+                let white = f.whole.map_or(range, |u| f.range / u);
                 let k = (y % s) * s + i % s;
                 let to = x.at(i / s, y / s);
                 let v = (f.stable[at] - mean[at]) / 4.0;
                 to[k] = if v.is_finite() { v.clamp(-4.0, 4.0) } else { 0.0 };
                 // Rebuilt highlights go far above white, where it was never trained.
-                to[s * s + k] = (mean[at] / range).min(1.2);
+                to[s * s + k] = (mean[at] / white).min(1.2);
                 if k == 0 {
                     to[2 * s * s] = 4.0 / range;
                 }
@@ -296,14 +299,14 @@ mod tests {
             let (w, h) = (900, 100);
             let stable = normals(w * h, 5);
             let all = vec![1.0; w * h];
-            let f = Input { width: w, height: h, cfa, stable: &stable, range: 50.0, unit: None, share: &all, stop: &|| false };
+            let f = Input { width: w, height: h, cfa, stable: &stable, range: 50.0, unit: None, whole: None, share: &all, stop: &|| false };
             let out = net.clean(&f).unwrap();
             assert!(out.iter().all(|v| v.is_finite()));
             // The same content seen by one tile only must give the same answer around x = 700,
             // where the full frame blends two.
             let cut = 300 / 12 * 12;
             let part: Vec<f32> = (0..h).flat_map(|y| stable[y * w + cut..(y + 1) * w].to_vec()).collect();
-            let g = Input { width: w - cut, height: h, cfa, stable: &part, range: 50.0, unit: None, share: &all, stop: &|| false };
+            let g = Input { width: w - cut, height: h, cfa, stable: &part, range: 50.0, unit: None, whole: None, share: &all, stop: &|| false };
             let one = net.clean(&g).unwrap();
             for y in 0..h {
                 for px in 640..760 {

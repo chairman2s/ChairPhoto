@@ -41,6 +41,8 @@ const MOST: f32 = 5.0;
 /// Side of the cells in which an estimate is compared with the sensor's brightness, a whole
 /// number of every filter pattern; five cells, twice over, are averaged.
 const CELL: usize = 12;
+/// Half the side of the window that tells the level around a photosite, see [`Even`].
+const AROUND: usize = 12;
 
 /// Where the first estimate of the clean mosaic comes from.
 #[derive(Clone, Copy, Default)]
@@ -95,10 +97,18 @@ pub fn run_unless(m: &Mosaic, noise: &Noise, strength: f32, guess: Guess, stop: 
         None if hard > 1.0 => Some(vec![hard; m.data.len()]),
         None => None,
     };
-    if let Some(u) = &unit {
-        stable.par_iter_mut().zip(u).for_each(|(v, u)| *v /= u);
+    // Divided by the noise left. Where a merge left more of it in one place than in the next, the
+    // same grey would become two: see [`Even`].
+    let even = noise.map.zip(unit.as_ref()).filter(|(_, u)| u.iter().any(|u| *u != 1.0)).map(|(_, u)| Even::new(m, &stable, u));
+    let to = |i: usize, v: f32| even.as_ref().map_or_else(|| v / unit.as_ref().map_or(1.0, |u| u[i]), |e| e.to(i, v));
+    let from = |i: usize, v: f32| even.as_ref().map_or_else(|| v * unit.as_ref().map_or(1.0, |u| u[i]), |e| e.from(i, v));
+    if unit.is_some() {
+        stable.par_iter_mut().enumerate().for_each(|(i, v)| *v = to(i, *v));
     }
-    let seen = seen(m, &noise.model, unit.as_deref());
+    let shown = seen(m, &noise.model, unit.as_deref());
+    // A merged frame gets as much care as its reference alone would: the less noise it has, the
+    // more would stay in it otherwise, and a flat place came out rougher than from one frame.
+    let seen = if noise.map.is_some() { seen(m, &noise.model, None) } else { shown.clone() };
     // Not on a clean photo, where a network would cost time for nothing one can see, and not
     // where a burst was merged: it learnt the noise of single frames.
     let allowed = |(i, seen): (usize, &f32)| {
@@ -107,7 +117,7 @@ pub fn run_unless(m: &Mosaic, noise: &Noise, strength: f32, guess: Guess, stop: 
         patches::ramp(*seen, 3.0, 5.0) * patches::ramp(single, 0.5, 0.9)
     };
     let network = match guess {
-        Guess::Small(net) if net.suits(&m.cfa) => seen.iter().enumerate().map(allowed).collect(),
+        Guess::Small(net) if net.suits(&m.cfa) => shown.iter().enumerate().map(allowed).collect(),
         _ => Vec::new(),
     };
     let grid = patches::Grid {
@@ -128,7 +138,8 @@ pub fn run_unless(m: &Mosaic, noise: &Noise, strength: f32, guess: Guess, stop: 
             let e = level(m, e, &var);
             let put = |(i, v): (usize, &f32)| {
                 let size = unit.as_ref().map_or(1.0, |u| u[i]);
-                let u = curves[m.cfa.at(i % w, i / w)].to_mean(*v, size / hard) / size;
+                let u = curves[m.cfa.at(i % w, i / w)].to_mean(*v, size / hard);
+                let u = to(i, u);
                 if u.is_finite() {
                     u
                 } else {
@@ -145,10 +156,11 @@ pub fn run_unless(m: &Mosaic, noise: &Noise, strength: f32, guess: Guess, stop: 
     let light = |clean: &[f32], averaged: bool| -> Vec<f32> {
         let one = |(i, v): (usize, &f32)| {
             let (u, curve) = (unit.as_ref().map_or(1.0, |u| u[i]), &curves[m.cfa.at(i % w, i / w)]);
+            let v = from(i, *v);
             if averaged {
-                curve.from_mean(v * u, u / hard)
+                curve.from_mean(v, u / hard)
             } else {
-                curve.from(v * u)
+                curve.from(v)
             }
         };
         clean.par_iter().enumerate().map(one).collect()
@@ -220,6 +232,7 @@ pub fn run_unless(m: &Mosaic, noise: &Noise, strength: f32, guess: Guess, stop: 
             stable: &stable,
             range: curves[1].to(1.0),
             unit: unit.as_deref(),
+            whole: even.as_ref().map(|e| e.whole),
             share: &share,
             stop,
         };
@@ -426,6 +439,53 @@ fn local_unit(m: &Mosaic, model: &NoiseModel, map: &[f32], hard: f32) -> Vec<f32
     smooth.par_iter().map(|v| v.sqrt() * hard).collect()
 }
 
+/// How a merged frame is brought to a noise of 1: as a whole by dividing its values, as if it were
+/// a cleaner camera's. But the noise left by a merge also changes from place to place, and divided
+/// by that, one grey would get as many brightnesses as there are frames in it: patches of one sky
+/// would not be alike, and where the merge has a hole the noise would stay. So by what is left of
+/// the ratio only the difference from the level around is divided.
+struct Even {
+    whole: f32,
+    here: Vec<f32>,
+    level: Vec<f32>,
+}
+
+impl Even {
+    fn new(m: &Mosaic, d: &[f32], unit: &[f32]) -> Even {
+        let whole = (unit.iter().map(|u| *u as f64).sum::<f64>() / unit.len().max(1) as f64) as f32;
+        let here = unit.iter().map(|u| u / whole).collect();
+        let level = around(m, &d.iter().map(|v| v / whole).collect::<Vec<f32>>());
+        Even { whole, here, level }
+    }
+
+    fn to(&self, i: usize, v: f32) -> f32 {
+        self.level[i] + (v / self.whole - self.level[i]) / self.here[i]
+    }
+
+    fn from(&self, i: usize, v: f32) -> f32 {
+        (self.level[i] + (v - self.level[i]) * self.here[i]) * self.whole
+    }
+}
+
+/// Per photosite the mean of `d` in its own colour over a window of [`AROUND`].
+fn around(m: &Mosaic, d: &[f32]) -> Vec<f32> {
+    let w = m.width;
+    let mut out = vec![0f32; d.len()];
+    for c in 0..3 {
+        let of = |v: &(dyn Fn(f32) -> f32 + Sync)| {
+            let one = |(i, x): (usize, &f32)| if m.cfa.at(i % w, i / w) == c && x.is_finite() { v(*x) } else { 0.0 };
+            box_mean(&d.par_iter().enumerate().map(one).collect::<Vec<f32>>(), w, m.height, AROUND)
+        };
+        let (sum, n) = (of(&|v| v), of(&|_| 1.0));
+        out.par_iter_mut().enumerate().filter(|(i, _)| m.cfa.at(i % w, i / w) == c).for_each(|(i, o)| {
+            if n[i] > 1e-4 {
+                *o = sum[i] / n[i];
+            }
+        });
+    }
+    out
+}
+
 /// Mean over a (2r+1)² window, shrunk at the edges.
 pub(crate) fn box_mean(d: &[f32], w: usize, h: usize, r: usize) -> Vec<f32> {
     let line = |src: &[f32], out: &mut [f32]| {
@@ -513,6 +573,26 @@ mod tests {
         let by_map = error(&run_with(&noisy, &Noise { model: k, map: Some(&map) }, 1.0, Guess::Patches), &clean);
         let by_model = error(&run_with(&noisy, &Noise::frame(k), 1.0, Guess::Patches), &clean);
         assert!(by_map < 0.6 * error(&noisy, &clean) && by_map < by_model, "{by_map} {by_model}");
+    }
+
+    /// Where a frame was left out of the merge in a small place, all of the noise is still there.
+    #[test]
+    fn a_hole_in_a_merge_comes_out_as_smooth_as_the_rest() {
+        let k = model(2e-3, 2e-5);
+        for cfa in [Cfa::Bayer([0, 1, 1, 2]), XTRANS] {
+            let hole = |i: usize| (i % 192 % 48).abs_diff(24).pow(2) + (i / 192 % 48).abs_diff(24).pow(2) < 64;
+            let (mut m, _) = scene(cfa, 192, 192, &NoiseModel::none(), 5);
+            let grey = |i: usize| [0.2, 0.3, 0.15][cfa.at(i % 192, i / 192)];
+            let map: Vec<f32> = (0..192 * 192).map(|i| k.variance(1, grey(i)) * if hole(i) { 1.0 } else { 0.12 }).collect();
+            let z = crate::noise::tests::normals(192 * 192, 21);
+            (0..192 * 192).for_each(|i| m.data[i] = grey(i) + z[i] * map[i].sqrt());
+            let out = run_with(&m, &Noise { model: k, map: Some(&map) }, 1.0, Guess::Patches);
+            let left = |d: &[f32]| {
+                let of = (0..192 * 192).filter(|i| hole(*i)).map(|i| (d[i] - grey(i)).powi(2));
+                (of.clone().sum::<f32>() / of.count() as f32).sqrt()
+            };
+            assert!(left(&out.data) < 0.3 * left(&m.data), "{cfa:?}: {} of {}", left(&out.data), left(&m.data));
+        }
     }
 
     #[test]

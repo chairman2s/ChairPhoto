@@ -234,6 +234,24 @@ fn a_frame_laid_down_wrong_is_drawn_back_to_the_reference() {
     assert!(variance[p] > 0.8 * one(p));
 }
 
+/// The same small error, below the noise, in a texture and on flat ground: only there may it be
+/// the reference's own noise.
+#[test]
+fn a_faint_error_counts_where_there_is_detail() {
+    let light = |x: f32, y: f32, c: usize| if x < 120.0 { cloth(x, y, c) } else { 0.2 };
+    let rf = &frame(BAYER, 3, [0.0; 2], light);
+    let noise = NoiseModel::measure(rf);
+    let truth = |p: usize| light((p % W) as f32, (p / W) as f32, rf.cfa.at(p % W, p / W));
+    let one = |p: usize| NOISE * truth(p) + 1e-6;
+    let spot = |p: usize| (H / 2 - 8..H / 2 + 8).contains(&(p / W)) && [60, 180].iter().any(|x| (x - 8..x + 8).contains(&(p % W)));
+    let wrong = |p: usize| if spot(p) { 0.7 * one(p).sqrt() * if (p % W / 2 + p / W / 2) % 2 == 0 { 1.0 } else { -1.0 } } else { 0.0 };
+    let mut data: Vec<f32> = (0..W * H).map(|p| truth(p) + 0.25 * (rf.data[p] - truth(p)) + wrong(p)).collect();
+    let mut variance: Vec<f32> = (0..W * H).map(|p| one(p) / 16.0).collect();
+    let trust = trust::weigh(rf, &noise, &mut data, [&mut variance, &mut vec![0.0; W * H]], &vec![0.25; W * H], &Tuning::default());
+    let at = |x: usize| (0..16).map(|i| trust.share[(H / 4 - 2 + i / 4) * (W / 2) + x / 2 - 2 + i % 4]).sum::<f32>() / 16.0;
+    assert!(at(60) < 0.6 && at(180) > 0.9, "{} {}", at(60), at(180));
+}
+
 #[test]
 fn a_rejected_frame_leaves_no_mark() {
     let smeared = |x: f32, y: f32, c: usize| (0..9).map(|i| textured(x + i as f32 - 4.0, y + 0.7 * (i as f32 - 4.0), c)).sum::<f32>() / 9.0;

@@ -69,10 +69,11 @@ pub fn weigh(rf: &Mosaic, noise: &NoiseModel, data: &mut [f32], [variance, grain
     calm.sort_by(f32::total_cmp);
     let off = calm.get(calm.len() * 3 / 10).map_or(1.0, |v| v.clamp(0.6, t.off));
     let beyond = |difference: f32, noise: f32, doubt: f32| difference / off - doubt * noise;
+    let doubt = |merge: f32| t.doubt + (t.sharp.min(t.doubt) - t.doubt) * ((merge - 1.0) / 3.0).clamp(0.0, 1.0);
     // The difference, the noise, and the detail of both. What the small window finds is dealt with
     // there and counts no more than it needs to be found: a star that only the reference saw must
     // not cast its shadow over everything around.
-    let rest = |(s, near): (&[f32; 6], &[f32; 6])| [s[0] * (t.doubt * near[1] * off / near[0].max(1e-6)).clamp(0.0, 1.0), s[1], s[4], s[5]];
+    let rest = |(s, near): (&[f32; 6], &[f32; 6])| [s[0] * (doubt(near[4]) * near[1] * off / near[0].max(1e-6)).clamp(0.0, 1.0), s[1], s[4], s[5]];
     let rest: Vec<[f32; 4]> = sums.par_iter().zip(&near).map(rest).collect();
     drop(sums);
     let wide = blur(&rest, w, h, &gaussian(t.wide));
@@ -80,13 +81,13 @@ pub fn weigh(rf: &Mosaic, noise: &NoiseModel, data: &mut [f32], [variance, grain
     drop(rest);
     let mut share = vec![0f32; w * h];
     share.par_iter_mut().zip(near.par_iter().zip(&wide).zip(&far)).for_each(|(o, ((near, wide), far))| {
-        let [difference, expected, taken, ..] = *near;
+        let [difference, expected, taken, _, detail, _] = *near;
         let faint = |[difference, noise, merge, one]: [f32; 4], doubt: f32| {
             // Of the reference's detail, is it all there?
             let whole = ((merge / one.max(1e-6) - t.less) / (t.full - t.less)).clamp(0.0, 1.0);
             t.hurt * (beyond(difference, noise, doubt) - whole * t.kept * merge.max(0.0))
         };
-        let wrong = (t.harm * beyond(difference, expected, t.doubt)).max(faint(*wide, t.faint)).max(faint(*far, t.dim)).max(0.0);
+        let wrong = (t.harm * beyond(difference, expected, doubt(detail))).max(faint(*wide, t.faint)).max(faint(*far, t.dim)).max(0.0);
         let s = (taken / (expected + wrong).max(1e-6)).min(1.0);
         // The last of it goes too: a trace of a car is still a trace.
         *o = ((s - t.least) / (1.0 - t.least)).max(0.0);

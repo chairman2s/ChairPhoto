@@ -370,6 +370,9 @@ pub struct Tuning {
     /// takes noise away afterwards, and no error), and the share below which nothing is taken.
     pub window: f32,
     pub doubt: f32,
+    /// `doubt` where the merge shows detail stronger than the noise. On flat ground the reference's
+    /// worst noise would pass for an error there; and it comes back as dots.
+    pub sharp: f32,
     /// The same two for a wide window, which sees fainter errors.
     pub wide: f32,
     pub faint: f32,
@@ -426,6 +429,7 @@ impl Tuning {
             "t1" => self.t1 = v,
             "window" => self.window = v,
             "doubt" => self.doubt = v,
+            "sharp" => self.sharp = v,
             "wide" => self.wide = v,
             "faint" => self.faint = v,
             "far" => self.far = v,
@@ -465,7 +469,7 @@ impl Tuning {
 
 impl Default for Tuning {
     fn default() -> Self {
-        Tuning { site: 0.8, back: 0.7, hold: 0.3, from: 0.4, to: 0.8, sure: 3.0, shake: 0.5, anchor: 0.6, near: 4.0, slack: 0.2, t0: 4.0, t1: 8.0, window: 1.5, doubt: 2.0, wide: 4.0, faint: 1.35, far: 12.0, dim: 1.05, hurt: 6.0, kept: 0.02, less: 0.9, full: 1.0, off: 1.6, soft: 1.0, harm: 3.0, least: 0.2, drift: 10.0, robust: true, coarse: 0.25, lone: 5.0, across: 4.0, around: 0.4, fine: 2.0 }
+        Tuning { site: 0.8, back: 0.7, hold: 0.3, from: 0.4, to: 0.8, sure: 3.0, shake: 0.5, anchor: 0.6, near: 4.0, slack: 0.2, t0: 4.0, t1: 8.0, window: 1.5, doubt: 2.0, sharp: 1.15, wide: 4.0, faint: 1.35, far: 12.0, dim: 1.05, hurt: 6.0, kept: 0.02, less: 0.9, full: 1.0, off: 1.6, soft: 1.0, harm: 3.0, least: 0.2, drift: 10.0, robust: true, coarse: 0.25, lone: 5.0, across: 4.0, around: 0.4, fine: 2.0 }
     }
 }
 

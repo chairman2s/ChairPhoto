@@ -26,6 +26,7 @@ current files with `docs/codemap.md`.
 | `gpui/shell-apis.md` | done | Research behind the shipped shell (#96). |
 | `gpui/map.md` | done | Research behind the Map module (#116; built in #119). |
 | `gpui/tag-graph.md` | done | Research behind the Tag graph (#117; built in #121, Communities only). |
+| `burst-merge.md` | active | Five commits that make RAW engine 3's burst merge safer, left out of #278: too little gain in low light. Only on the branch `rawdev/burst`. |
 | `eye-evaluation.md` | rejected | Do not adopt Eye. Its list of culling signals is still a useful reference. |
 | `develop-concepts.md` | discussion | Three new Develop interaction models (2026-10-21). |
 | `tagging-concepts.md` | discussion | Three new tagging concepts. The owner picked B, Piles. |

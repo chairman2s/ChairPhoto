@@ -327,6 +327,20 @@ fn sharpness_is_seen_through_strong_noise() {
     assert!(r >= 2, "{r}");
 }
 
+/// The reference held still by luck, all others shaken: they agree with each other, and wrongly.
+#[test]
+fn a_sharp_frame_among_smeared_ones_is_not_made_worse() {
+    for length in [4.0, 5.0] {
+        let soft = |i: usize| frame(BAYER, i as u64, SHIFTS[i], shaken(length));
+        let frames: Vec<Mosaic> = std::iter::once(frame(BAYER, 0, [0.0; 2], cloth)).chain((1..6).map(soft)).collect();
+        let o = crate::Options::default();
+        let one = picture_error(&crate::develop(&frames[0], &o).unwrap(), frames[0].wb, cloth);
+        let (all, report) = crate::develop_burst(&frames, Some(0), &o).unwrap();
+        let all = picture_error(&all, frames[0].wb, cloth);
+        assert!(all < 1.02 * one, "{length}: burst {all} against single {one}, {report:?}");
+    }
+}
+
 /// Ripples on water: below the noise of a photosite, and other ones in every frame. The merge
 /// would even them out; next to them, where nothing moves, it is to be used all the same.
 #[test]
@@ -559,12 +573,12 @@ fn vector_and_plain_code_give_the_same_bytes() {
 }
 
 /// Root-mean-square error of a developed picture against the scene, away from the border.
-fn picture_error(l: &crate::Linear, wb: [f32; 3]) -> f32 {
+fn picture_error(l: &crate::Linear, wb: [f32; 3], light: impl Fn(f32, f32, usize) -> f32) -> f32 {
     let (mut s, mut n) = (0.0, 0.0);
     for y in 16..H - 16 {
         for x in 16..W - 16 {
             for c in 0..3 {
-                let e = l.rgb[(y * W + x) * 3 + c] - scene(x as f32, y as f32, c) * wb[c];
+                let e = l.rgb[(y * W + x) * 3 + c] - light(x as f32, y as f32, c) * wb[c];
                 s += e * e;
                 n += 1.0;
             }
@@ -579,9 +593,9 @@ fn a_whole_burst_develops_closer_to_the_scene_than_its_reference() {
         let frames = burst(cfa);
         for denoise in [0.0, 1.0] {
             let o = crate::Options { denoise };
-            let one = picture_error(&crate::develop(&frames[0], &o).unwrap(), frames[0].wb);
+            let one = picture_error(&crate::develop(&frames[0], &o).unwrap(), frames[0].wb, scene);
             let (all, report) = crate::develop_burst(&frames, Some(0), &o).unwrap();
-            let all = picture_error(&all, frames[0].wb);
+            let all = picture_error(&all, frames[0].wb, scene);
             assert_eq!(report.reference, 0);
             assert!(all < one, "{cfa:?} denoise {denoise}: burst {all} against single {one}");
         }

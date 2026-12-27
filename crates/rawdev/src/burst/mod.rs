@@ -386,6 +386,11 @@ pub struct Tuning {
     pub kept: f32,
     pub less: f32,
     pub full: f32,
+    /// The most by which the noise model is taken to be too low.
+    pub off: f32,
+    /// How much more strictly to judge when the frames are softer than the reference, see
+    /// [`Tuning::strict`].
+    pub soft: f32,
     pub harm: f32,
     pub least: f32,
     /// Differences over a wide area are left out when this many times their variance from noise,
@@ -428,6 +433,8 @@ impl Tuning {
             "kept" => self.kept = v,
             "less" => self.less = v,
             "full" => self.full = v,
+            "off" => self.off = v,
+            "soft" => self.soft = v,
             "dim" => self.dim = v,
             "harm" => self.harm = v,
             "least" => self.least = v,
@@ -443,9 +450,22 @@ impl Tuning {
     }
 }
 
+impl Tuning {
+    /// These settings for frames most of which are less sharp than the reference. They agree with
+    /// each other on what they lost, so none of them gives it away; and where that is nearly
+    /// everywhere, it looks as if the noise were stronger than the model says.
+    fn strict(&self, lined: &[Lined]) -> Tuning {
+        let mut sharp: Vec<f32> = lined.iter().map(|l| l.sharp).collect();
+        sharp.sort_by(f32::total_cmp);
+        let soft = self.soft * sharp.get(sharp.len() / 2).map_or(0.0, |v| ((0.9 - v) / 0.1).clamp(0.0, 1.0));
+        let part = |plain: f32, strict: f32| plain + (strict - plain) * soft;
+        Tuning { harm: part(self.harm, 9.0), hurt: part(self.hurt, 30.0), doubt: part(self.doubt, 1.3), off: part(self.off, 1.1), ..self.clone() }
+    }
+}
+
 impl Default for Tuning {
     fn default() -> Self {
-        Tuning { site: 0.8, back: 0.7, hold: 0.3, from: 0.4, to: 0.8, sure: 3.0, shake: 0.5, anchor: 0.6, near: 4.0, slack: 0.2, t0: 4.0, t1: 8.0, window: 1.5, doubt: 2.0, wide: 4.0, faint: 1.35, far: 12.0, dim: 1.05, hurt: 6.0, kept: 0.02, less: 0.9, full: 1.0, harm: 3.0, least: 0.2, drift: 10.0, robust: true, coarse: 0.25, lone: 5.0, across: 4.0, around: 0.4, fine: 2.0 }
+        Tuning { site: 0.8, back: 0.7, hold: 0.3, from: 0.4, to: 0.8, sure: 3.0, shake: 0.5, anchor: 0.6, near: 4.0, slack: 0.2, t0: 4.0, t1: 8.0, window: 1.5, doubt: 2.0, wide: 4.0, faint: 1.35, far: 12.0, dim: 1.05, hurt: 6.0, kept: 0.02, less: 0.9, full: 1.0, off: 1.6, soft: 1.0, harm: 3.0, least: 0.2, drift: 10.0, robust: true, coarse: 0.25, lone: 5.0, across: 4.0, around: 0.4, fine: 2.0 }
     }
 }
 
@@ -588,7 +608,7 @@ fn merge_unless<'a>(
     drop(shapes);
     go_on()?;
     if t.robust {
-        let trust = trust::weigh(&clean, &noise, &mut mosaic, [&mut variance, &mut grain], &own, t);
+        let trust = trust::weigh(&clean, &noise, &mut mosaic, [&mut variance, &mut grain], &own, &t.strict(&lined));
         if !lined.is_empty() && trust.mean < 0.25 {
             return Ok(Burst::alone(rf, r, used, noise));
         }

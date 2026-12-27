@@ -67,7 +67,7 @@ pub fn weigh(rf: &Mosaic, noise: &NoiseModel, data: &mut [f32], [variance, grain
     // How far the noise model is off, from the places that differ least: flat ones, well aligned.
     let mut calm: Vec<f32> = near.iter().step_by(37).filter(|v| v[1] > 0.05).map(|v| v[3] / v[1]).collect();
     calm.sort_by(f32::total_cmp);
-    let off = calm.get(calm.len() * 3 / 10).map_or(1.0, |v| v.clamp(0.6, 1.6));
+    let off = calm.get(calm.len() * 3 / 10).map_or(1.0, |v| v.clamp(0.6, t.off));
     let beyond = |difference: f32, noise: f32, doubt: f32| difference / off - doubt * noise;
     // The difference, the noise, and the detail of both. What the small window finds is dealt with
     // there and counts no more than it needs to be found: a star that only the reference saw must

@@ -363,17 +363,19 @@ fn a_sharp_frame_among_smeared_ones_is_not_made_worse() {
 /// would even them out; next to them, where nothing moves, it is to be used all the same.
 #[test]
 fn faint_ripples_stay_as_the_reference_saw_them() {
-    for cfa in [BAYER, XTRANS] {
+    // The first column with ripples: where they are nearly everywhere, they must not pass for noise
+    // that the model has too low.
+    for (cfa, shore) in [(BAYER, 120.0), (XTRANS, 120.0), (BAYER, 64.0), (XTRANS, 64.0)] {
         let ripple = |i: usize, x: f32, y: f32| {
             let turn = i as f32 * 2.1;
-            if x > 120.0 { 0.0075 * ((x * 1.9 + y * 0.6 + turn).sin() + (y * 2.1 - x * 0.5 + 1.7 * turn).sin()) } else { 0.0 }
+            if x > shore { 0.0075 * ((x * 1.9 + y * 0.6 + turn).sin() + (y * 2.1 - x * 0.5 + 1.7 * turn).sin()) } else { 0.0 }
         };
         let frames: Vec<Mosaic> = SHIFTS.iter().enumerate().map(|(i, s)| frame(cfa, i as u64, *s, |x, y, c| scene(x, y, c) + ripple(i, x, y))).collect();
         let m = merge(&frames, Some(0)).unwrap();
         // How much of the ripples is left, and of the noise beside them.
         let (mut kept, mut all, mut noise, mut before) = (0.0, 0.0, 0.0, 0.0);
         for y in 16..H - 16 {
-            for x in (16..100).chain(140..W - 16) {
+            for x in (16..shore as usize - 20).chain(shore as usize + 20..W - 16) {
                 let r = ripple(0, x as f32, y as f32);
                 let is = scene(x as f32, y as f32, cfa.at(x, y));
                 kept += (m.mosaic.data[y * W + x] - is) * r;
@@ -384,7 +386,7 @@ fn faint_ripples_stay_as_the_reference_saw_them() {
                 }
             }
         }
-        assert!(kept > 0.7 * all && noise < 0.3 * before, "{cfa:?}: {} of the ripples, {} of the noise", kept / all, noise / before);
+        assert!(kept > 0.7 * all && noise < 0.3 * before, "{cfa:?} from {shore}: {} of the ripples, {} of the noise", kept / all, noise / before);
     }
 }
 

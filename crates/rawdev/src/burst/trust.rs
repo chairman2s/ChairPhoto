@@ -67,7 +67,11 @@ pub fn weigh(rf: &Mosaic, noise: &NoiseModel, data: &mut [f32], [variance, grain
     // How far the noise model is off, from the places that differ least: flat ones, well aligned.
     let mut calm: Vec<f32> = near.iter().step_by(37).filter(|v| v[1] > 0.05).map(|v| v[3] / v[1]).collect();
     calm.sort_by(f32::total_cmp);
-    let off = calm.get(calm.len() * 3 / 10).map_or(1.0, |v| v.clamp(0.6, t.off));
+    // But where nearly everything moves a little, water for one, the calm places hold some of that
+    // too, and it would pass for noise. So the model counts as too low only as far as the calmest
+    // tenth of large blocks says so, in which noise alone hardly scatters.
+    let most = calmest(&sums, w).map_or(t.off, |v| v.clamp(1.0, t.off));
+    let off = calm.get(calm.len() * 3 / 10).map_or(1.0, |v| v.clamp(0.6, most));
     let beyond = |difference: f32, noise: f32, doubt: f32| difference / off - doubt * noise;
     let doubt = |merge: f32| t.doubt + (t.sharp.min(t.doubt) - t.doubt) * ((merge - 1.0) / 3.0).clamp(0.0, 1.0);
     // The difference, the noise, and the detail of both. What the small window finds is dealt with
@@ -108,6 +112,24 @@ pub fn weigh(rf: &Mosaic, noise: &NoiseModel, data: &mut [f32], [variance, grain
         }
     });
     Trust { share, mean: mean as f32 }
+}
+
+/// The difference over what noise alone would make of it, in the calmest tenth of large blocks.
+/// None if the picture is too small to tell.
+fn calmest(sums: &[[f32; 6]], w: usize) -> Option<f32> {
+    const SIDE: usize = 24;
+    let row = |rows: &[[f32; 6]]| -> Vec<f32> {
+        let block = |x: usize| {
+            let all = rows.chunks_exact(w).flat_map(|r| &r[x * SIDE..(x + 1) * SIDE]);
+            all.fold([0f32; 2], |[d, n], v| [d + v[3], n + v[1]])
+        };
+        // Where nothing was merged there is no difference, and no word on the noise.
+        let some = |[d, n]: [f32; 2]| (n > 0.05 * (SIDE * SIDE) as f32).then_some(d / n);
+        (0..w / SIDE).filter_map(|x| some(block(x))).collect()
+    };
+    let mut all: Vec<f32> = sums.par_chunks_exact(SIDE * w.max(1)).flat_map_iter(row).collect();
+    all.sort_by(f32::total_cmp);
+    (all.len() >= 10).then(|| all[all.len() / 10])
 }
 
 /// Where the frames differ from the reference over a wide area by less than anyone sees in a

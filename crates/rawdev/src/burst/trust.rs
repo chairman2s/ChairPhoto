@@ -25,10 +25,13 @@ pub struct Trust {
 /// `variance` and `grain` as in [`Merged`](super::Merged); `own` is the weight of the reference's own photosite in each value.
 pub fn weigh(rf: &Mosaic, noise: &NoiseModel, data: &mut [f32], [variance, grain]: [&mut [f32]; 2], own: &[f32], t: &Tuning) -> Trust {
     let (w, h) = (rf.width / 2, rf.height / 2);
+    // To the next photosite of the same colour, surely.
+    let step = if matches!(rf.cfa, crate::Cfa::Bayer(_)) { 2 } else { 6 };
     // Per half-size pixel, in units of the reference's noise: the difference squared, what noise
-    // alone would make of it, what of the reference's noise it takes away, and the difference
-    // squared as it stands, to measure the noise model by.
-    let mut sums = vec![[0f32; 4]; w * h];
+    // alone would make of it, what of the reference's noise it takes away, the difference
+    // squared as it stands, to measure the noise model by, and the finest detail in the merge
+    // and in the reference, without their noise.
+    let mut sums = vec![[0f32; 6]; w * h];
     sums.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
         for (x, o) in row.iter_mut().enumerate() {
             for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
@@ -45,24 +48,46 @@ pub fn weigh(rf: &Mosaic, noise: &NoiseModel, data: &mut [f32], [variance, grain
                 }
                 o[1] += ((1.0 - 2.0 * a) + variance[p] / one) / 4.0;
                 o[2] += (1.0 - a) / 4.0;
+                let fine = |d: &[f32], noise: f32| {
+                    let next = |x: usize, y: usize| if x < rf.width && y < rf.height { d[y * rf.width + x] - d[p] } else { 0.0 };
+                    (next(xx + step, yy).powi(2) + next(xx, yy + step).powi(2)) / (4.0 * one) - noise / one
+                };
+                let (m, r) = (fine(data, variance[p]), fine(&rf.data, one));
+                if m.is_finite() && r.is_finite() {
+                    o[4] += m.min(100.0) / 4.0;
+                    o[5] += r.min(100.0) / 4.0;
+                }
             }
         }
     });
-    // A small window for what is small, a wide one for what is faint. Neither may take the scatter
+    // A small window for what is small, wide ones for what is faint. None may take the scatter
     // of noise itself for an error: the reference's worst noise would come back in just those
     // places, and the denoiser would take it for detail.
     let near = blur(&sums, w, h, &gaussian(t.window));
-    let wide = blur(&sums, w, h, &gaussian(t.wide));
     // How far the noise model is off, from the places that differ least: flat ones, well aligned.
     let mut calm: Vec<f32> = near.iter().step_by(37).filter(|v| v[1] > 0.05).map(|v| v[3] / v[1]).collect();
     calm.sort_by(f32::total_cmp);
     let off = calm.get(calm.len() * 3 / 10).map_or(1.0, |v| v.clamp(0.6, 1.6));
+    let beyond = |difference: f32, noise: f32, doubt: f32| difference / off - doubt * noise;
+    // The difference, the noise, and the detail of both. What the small window finds is dealt with
+    // there and counts no more than it needs to be found: a star that only the reference saw must
+    // not cast its shadow over everything around.
+    let rest = |(s, near): (&[f32; 6], &[f32; 6])| [s[0] * (t.doubt * near[1] * off / near[0].max(1e-6)).clamp(0.0, 1.0), s[1], s[4], s[5]];
+    let rest: Vec<[f32; 4]> = sums.par_iter().zip(&near).map(rest).collect();
+    drop(sums);
+    let wide = blur(&rest, w, h, &gaussian(t.wide));
+    let far = blur(&rest, w, h, &gaussian(t.far));
+    drop(rest);
     let mut share = vec![0f32; w * h];
-    share.par_iter_mut().zip(near.par_iter().zip(&wide)).for_each(|(o, (near, wide))| {
-        let [_, expected, taken, _] = *near;
-        let beyond = |v: &[f32; 4], doubt: f32| v[0] / off - doubt * v[1];
-        let wrong = beyond(near, t.doubt).max(beyond(wide, t.faint)).max(0.0);
-        let s = (taken / (expected + t.harm * wrong).max(1e-6)).min(1.0);
+    share.par_iter_mut().zip(near.par_iter().zip(&wide).zip(&far)).for_each(|(o, ((near, wide), far))| {
+        let [difference, expected, taken, ..] = *near;
+        let faint = |[difference, noise, merge, one]: [f32; 4], doubt: f32| {
+            // Of the reference's detail, is it all there?
+            let whole = ((merge / one.max(1e-6) - t.less) / (t.full - t.less)).clamp(0.0, 1.0);
+            t.hurt * (beyond(difference, noise, doubt) - whole * t.kept * merge.max(0.0))
+        };
+        let wrong = (t.harm * beyond(difference, expected, t.doubt)).max(faint(*wide, t.faint)).max(faint(*far, t.dim)).max(0.0);
+        let s = (taken / (expected + wrong).max(1e-6)).min(1.0);
         // The last of it goes too: a trace of a car is still a trace.
         *o = ((s - t.least) / (1.0 - t.least)).max(0.0);
     });

@@ -373,6 +373,19 @@ pub struct Tuning {
     /// The same two for a wide window, which sees fainter errors.
     pub wide: f32,
     pub faint: f32,
+    /// And for one still wider: ripples on water or a weave too fine for shaken frames lie far
+    /// below the noise of a photosite, and only a large area shows that the merge has lost them.
+    pub far: f32,
+    pub dim: f32,
+    /// `harm` for what these two find.
+    pub hurt: f32,
+    /// How much of an error the wide windows forgive, as a share of the detail that is in the
+    /// merge: where there is much, the single frame's denoiser would lose more of it than this.
+    /// Only where the merge has nearly all of the reference's detail; none is forgiven where it
+    /// has less than the first of these, all from the second on.
+    pub kept: f32,
+    pub less: f32,
+    pub full: f32,
     pub harm: f32,
     pub least: f32,
     /// Differences over a wide area are left out when this many times their variance from noise,
@@ -410,6 +423,12 @@ impl Tuning {
             "doubt" => self.doubt = v,
             "wide" => self.wide = v,
             "faint" => self.faint = v,
+            "far" => self.far = v,
+            "hurt" => self.hurt = v,
+            "kept" => self.kept = v,
+            "less" => self.less = v,
+            "full" => self.full = v,
+            "dim" => self.dim = v,
             "harm" => self.harm = v,
             "least" => self.least = v,
             "drift" => self.drift = v,
@@ -426,7 +445,7 @@ impl Tuning {
 
 impl Default for Tuning {
     fn default() -> Self {
-        Tuning { site: 0.8, back: 0.7, hold: 0.3, from: 0.4, to: 0.8, sure: 3.0, shake: 0.5, anchor: 0.6, near: 4.0, slack: 0.2, t0: 4.0, t1: 8.0, window: 1.5, doubt: 2.0, wide: 4.0, faint: 1.35, harm: 3.0, least: 0.2, drift: 10.0, robust: true, coarse: 0.25, lone: 5.0, across: 4.0, around: 0.4, fine: 2.0 }
+        Tuning { site: 0.8, back: 0.7, hold: 0.3, from: 0.4, to: 0.8, sure: 3.0, shake: 0.5, anchor: 0.6, near: 4.0, slack: 0.2, t0: 4.0, t1: 8.0, window: 1.5, doubt: 2.0, wide: 4.0, faint: 1.35, far: 12.0, dim: 1.05, hurt: 6.0, kept: 0.02, less: 0.9, full: 1.0, harm: 3.0, least: 0.2, drift: 10.0, robust: true, coarse: 0.25, lone: 5.0, across: 4.0, around: 0.4, fine: 2.0 }
     }
 }
 

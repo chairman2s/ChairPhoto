@@ -327,6 +327,35 @@ fn sharpness_is_seen_through_strong_noise() {
     assert!(r >= 2, "{r}");
 }
 
+/// Ripples on water: below the noise of a photosite, and other ones in every frame. The merge
+/// would even them out; next to them, where nothing moves, it is to be used all the same.
+#[test]
+fn faint_ripples_stay_as_the_reference_saw_them() {
+    for cfa in [BAYER, XTRANS] {
+        let ripple = |i: usize, x: f32, y: f32| {
+            let turn = i as f32 * 2.1;
+            if x > 120.0 { 0.0075 * ((x * 1.9 + y * 0.6 + turn).sin() + (y * 2.1 - x * 0.5 + 1.7 * turn).sin()) } else { 0.0 }
+        };
+        let frames: Vec<Mosaic> = SHIFTS.iter().enumerate().map(|(i, s)| frame(cfa, i as u64, *s, |x, y, c| scene(x, y, c) + ripple(i, x, y))).collect();
+        let m = merge(&frames, Some(0)).unwrap();
+        // How much of the ripples is left, and of the noise beside them.
+        let (mut kept, mut all, mut noise, mut before) = (0.0, 0.0, 0.0, 0.0);
+        for y in 16..H - 16 {
+            for x in (16..100).chain(140..W - 16) {
+                let r = ripple(0, x as f32, y as f32);
+                let is = scene(x as f32, y as f32, cfa.at(x, y));
+                kept += (m.mosaic.data[y * W + x] - is) * r;
+                all += r * r;
+                if r == 0.0 {
+                    noise += (m.mosaic.data[y * W + x] - is).powi(2);
+                    before += (frames[0].data[y * W + x] - is).powi(2);
+                }
+            }
+        }
+        assert!(kept > 0.7 * all && noise < 0.3 * before, "{cfa:?}: {} of the ripples, {} of the noise", kept / all, noise / before);
+    }
+}
+
 #[test]
 fn a_burst_that_loses_is_given_up() {
     let merged = |r: &Report| r.frames.iter().any(|u| matches!(u, Used::Merged(_)));

@@ -1316,8 +1316,10 @@ mod tests {
         let ticket = state.jobs.develop_order.ticket();
         let photo = ToPrepare { photo_id: 3, path: dir.join("3.ARW"), record: None, look: None, asked: std::time::Instant::now() };
         let answer = open(&state, ticket, cat(&state), photo, raw_probe(), Vec::new(), Ahead::none()).unwrap();
-        let job = state.jobs.develop.status().unwrap().unwrap().job;
-        assert!(matches!(&answer, DevelopSource::Raw { draft: true, token: Some(t), engine: 3, .. } if *t == format!("d:3:{job}")), "{answer:?}");
+        // Under the new claim's own number. The slot is not asked for it: this file is no RAW,
+        // so the worker behind the open fails and clears the slot whenever it gets there.
+        let stale = format!("d:3:{}", a.job);
+        assert!(matches!(&answer, DevelopSource::Raw { draft: true, token: Some(t), engine: 3, .. } if t.starts_with("d:3:") && *t != stale), "{answer:?}");
 
         // A tripped claim makes none.
         close(&state, state.jobs.develop_order.ticket()).unwrap();

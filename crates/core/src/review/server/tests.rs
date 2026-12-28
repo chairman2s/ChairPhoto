@@ -524,6 +524,31 @@ fn the_tv_hears_of_a_pick_at_once_and_other_phones_do_not() {
     assert_eq!(told["mine"], json!([]), "and Tom is still not told what Anna picked");
 }
 
+#[test]
+fn the_tv_is_told_an_average_only_when_everyone_in_the_room_has_rated_or_at_the_end() {
+    let rig = rig(2);
+    let (anna, tom, mila) = (rig.join("Anna"), rig.join("Tom"), rig.join("Mila"));
+    rig.room.remote(Remote::Begin);
+    rig.act(json!({ "key": anna, "do": "stars", "photo": 0, "stars": 5 }));
+    rig.act(json!({ "key": tom, "do": "stars", "photo": 0, "stars": 4 }));
+    let tv = rig.tv_state(0);
+    assert_eq!((&tv["tv"]["now"]["average"], &tv["tv"]["now"]["rated"]), (&Value::Null, &json!(2)), "Mila has not rated: two of three");
+    // All the TV is told of the photo: no average, and nobody's own stars.
+    let told = json!({ "names": [], "photo": { "faces": [], "h": 40, "i": 0, "state": 1, "tags": ["Snow"], "w": 60 }, "picked": [], "rated": 2, "suggested": [] });
+    assert_eq!(tv["tv"]["now"], told);
+    // A phone is told its own stars and nobody else's, and no average either.
+    let (_, phone) = rig.state(&mila, 0);
+    assert!(!phone.to_string().contains("4.5"), "{phone}");
+    assert_eq!(phone["mine"], json!([]));
+    rig.act(json!({ "key": mila, "do": "stars", "photo": 0, "stars": 3 }));
+    assert_eq!(rig.tv_state(0)["tv"]["now"]["average"], json!(4.0), "all three have");
+    // Taking a rating back hides it again; the results show it whoever rated.
+    rig.act(json!({ "key": mila, "do": "stars", "photo": 0, "stars": 0 }));
+    assert_eq!(rig.tv_state(0)["tv"]["now"]["average"], Value::Null);
+    rig.room.remote(Remote::Results);
+    assert_eq!(rig.tv_state(0)["tv"]["results"][0]["average"], json!(4.5));
+}
+
 // ── Removing a guest ──────────────────────────────────────────────────────────
 
 #[test]

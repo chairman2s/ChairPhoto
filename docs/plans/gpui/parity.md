@@ -533,6 +533,9 @@ indeterminate shows 40 %), otherwise "N photos · M selected" plus the status li
 5 label dots and a clear dot.
 **Selection:** "N on the table", first 3 thumbnails (active highlighted), then Compare
 (needs 2+), Stack, Cull, Analyse, Export, Publish, Back up, ✕ Clear selection.
+Beyond React: what does not fit beside the marking goes into a "…" menu
+(`shell/overflow_row.rs`): first "N on the table" goes, then the last buttons move, then the
+thumbnails go. ✕ always shows.
 
 **Keys:** —
 
@@ -656,7 +659,8 @@ Drives the overlay-panel layout.
 **Port ticket:** Shell chrome
 
 **Status:** built (#105: `NARROW_MAX_W` in `shell/state.rs`, `ShellState::set_narrow`,
-overlays behind a scrim in `view.rs`), awaiting the visual check.
+overlays behind a scrim in `view.rs`), awaiting the visual check. In the Library the
+inspector's overlay ends above the bench, whose actions stay usable beside it.
 
 ### `src/modules/shellTarget.ts`
 

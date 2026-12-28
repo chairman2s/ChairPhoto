@@ -10,7 +10,7 @@ pip install -r requirements.txt        # see the note on CUDA in that file
 python train.py all --hours 8          # over night; the same line resumes after a stop
 ```
 
-One network alone, for example the one the engine still lacks, for X-Trans on a processor:
+One network alone, for example the one for X-Trans that the engine runs on a processor:
 
 ```bash
 python train.py all --kind xtrans --size small --hours 3
@@ -33,8 +33,9 @@ What comes out, in `work/`, per sensor type (`bayer`, `xtrans`) and size:
 ## How long
 
 After 50 and 200 steps the script prints its own measured step time and the hours that makes; trust
-that over this table. **Nothing
-here was run on a GPU.** Measured on a processor: the arithmetic of one step and the loader. Assumed:
+that over this table. One run on an RTX 3080 is known, the small X-Trans network: 29 to 30 ms per
+step, 364,232 steps in 3 hours, 0.1 GB of GPU memory. The table was made before it. Measured on a
+processor: the arithmetic of one step and the loader. Assumed:
 an RTX 3080 does 1 to 3 T multiply-adds per second in training (a tenth to a fifth of its peak).
 
 | | arithmetic per step (16 crops of 240²) | estimate per step |
@@ -74,8 +75,8 @@ own program feeds them.
 Half of the samples are real pairs, mostly dark ones; the rest are clean crops with noise added. No
 synthetic noise enters a score.
 
-**Before an X-Trans network ships**, compare it with the engine without one (`PATCHES=1` for the example
+**Before a new X-Trans network ships**, compare it with the engine without one (`PATCHES=1` for the example
 `denoise`) on frames far darker than the two scored here: an earlier one gained 0.03 dB on these and lost
 0.74 dB on three Fujifilm scenes of
-[See-in-the-Dark](https://github.com/cchen156/Learning-to-See-in-the-Dark). To build a network in, add
+[See-in-the-Dark](https://github.com/cchen156/Learning-to-See-in-the-Dark). The one that ships gains 0.1 dB there. To build a network in, add
 its file to `BUILT_IN` in `src/denoise/small.rs`.

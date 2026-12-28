@@ -64,7 +64,7 @@ const LOOK_MARK: &[u8; 4] = b"LOOK";
 /// when the measurement itself changes.
 pub(crate) fn look_base(camera: Option<&str>) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in b"measured.1|".iter().chain(camera.unwrap_or("general").as_bytes()) {
+    for byte in b"measured.2|".iter().chain(camera.unwrap_or("general").as_bytes()) {
         hash = (hash ^ *byte as u64).wrapping_mul(0x0100_0000_01b3);
     }
     hash
@@ -322,22 +322,47 @@ pub(crate) mod tests {
             crate::develop::session::match_camera(path, &mut image, None);
             println!("DRAFT {round}: {}x{} unpack {unpack:.2?}, draft {draft:.2?}, turn {turn:.2?}, look {:.2?}", image.area.width(), image.area.height(), t.elapsed());
             {
+                // The look's parts, as `look::of_photo` does them on a draft.
                 use chairphoto_rawdev::colour;
                 let t = Instant::now();
                 let bytes = crate::thumbnails::preview_bytes(path).unwrap();
                 let t1 = t.elapsed();
                 let jpeg = image::load_from_memory(&bytes).unwrap().to_rgb8();
                 let t2 = t.elapsed();
-                let small = crate::plugins::edit::linear::downscale_linear(&image.picture(crate::framing::Framing::Camera), 1024);
+                let whole = image.picture(crate::framing::Framing::Camera).into_owned();
+                let linear = chairphoto_rawdev::Linear { width: whole.width() as usize, height: whole.height() as usize, rgb: whole.into_raw() };
                 let t3 = t.elapsed();
-                let linear = chairphoto_rawdev::Linear { width: small.width() as usize, height: small.height() as usize, rgb: small.into_raw() };
-                let teacher = crate::develop::look::teacher(&jpeg);
+                let matched = colour::match_photo_rgb8(&linear, jpeg.width() as usize, jpeg.height() as usize, jpeg.as_raw()).unwrap();
                 let t4 = t.elapsed();
-                let matched = colour::match_photo(&linear, &teacher).unwrap();
-                let t5 = t.elapsed();
                 let look = colour::photo_look(&colour::CameraLook::general(), &matched);
-                let t6 = t.elapsed();
-                println!("DRAFT look parts: bytes {t1:.2?} ({}x{}), decode {:.2?}, downscale {:.2?}, teacher {:.2?}, match {:.2?}, photo_look {:.2?} ({})", jpeg.width(), jpeg.height(), t2 - t1, t3 - t2, t4 - t3, t5 - t4, t6 - t5, look.is_some());
+                let t5 = t.elapsed();
+                println!(
+                    "DRAFT look parts: preview {t1:.2?} ({}x{}), its decode {:.2?}, the draft's frame {:.2?}, match {:.2?}, fit {:.2?} ({})",
+                    jpeg.width(),
+                    jpeg.height(),
+                    t2 - t1,
+                    t3 - t2,
+                    t4 - t3,
+                    t5 - t4,
+                    look.is_some()
+                );
+                // What `rawdev`'s `look_speed` example reads: the draft whole and at 1024 px, the
+                // JPEG and the photo's light.
+                if let Ok(stem) = std::env::var("CHAIRPHOTO_LOOK_DUMP") {
+                    let put = |name: &str, w: usize, h: usize, bytes: &[u8]| {
+                        let mut out = Vec::from((w as u32).to_le_bytes());
+                        out.extend((h as u32).to_le_bytes());
+                        out.extend(bytes);
+                        std::fs::write(format!("{stem}.{name}"), out).unwrap();
+                    };
+                    let floats = |v: &[f32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+                    let whole = image.picture(crate::framing::Framing::Camera);
+                    let small = crate::plugins::edit::linear::downscale_linear(&whole, 1024);
+                    put("full", whole.width() as usize, whole.height() as usize, &floats(whole.as_raw()));
+                    put("lin", small.width() as usize, small.height() as usize, &floats(small.as_raw()));
+                    put("jpg", jpeg.width() as usize, jpeg.height() as usize, jpeg.as_raw());
+                    std::fs::write(format!("{stem}.light"), colour::light([image.cam_mul[0], image.cam_mul[1], image.cam_mul[2]]).to_string()).unwrap();
+                }
             }
             if round == 1 && std::env::var("CHAIRPHOTO_DRAFT_WHOLE").is_ok() {
                 let dir = crate::test_support::TestTmpDir::new("draft-fixture");

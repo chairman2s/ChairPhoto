@@ -593,7 +593,8 @@ photo (`rawdev/sharpen.rs`). **Nothing in the app calls it yet**, and `develop` 
   `sharpen::Capture` with the unsharpened picture; `sharpen::run(picture, capture, amount)`
   sharpens a copy later. Amount 0 changes no byte.
 - **What a caller passes in**: the photo's f-number and pixel pitch (`sharpen::Optics`), or `None`
-  when either is unknown (manual lens, no EXIF); bursts take it through `develop_burst_measured`.
+  when either is unknown (manual lens, no EXIF); bursts take it for every
+  frame through `develop_burst_measured`, and the reference's counts.
   The pitch is that of the RAW file's pixels, so larger than the sensor's in a reduced-size RAW.
   Both only ever raise the radius, because diffraction sets the least blur there can be. Values
   no camera has count as unknown.

@@ -128,16 +128,17 @@ pub fn develop_burst_unless(
     options: &Options,
     stop: Stop,
 ) -> Result<Developed, String> {
-    develop_burst_measured(frames, reference, options, None, stop)
+    develop_burst_measured(frames, reference, options, &[], stop)
 }
 
-/// [`develop_burst_unless`] for a caller who knows the `optics` all its frames share, for
-/// [`Developed::capture`]. The picture is the same.
+/// [`develop_burst_unless`] for a caller who knows the `optics` of each frame, for
+/// [`Developed::capture`]. The picture is the same. The reference's count, whatever the others
+/// have, so that [`Developed::needed`] alone gives the same `capture`.
 pub fn develop_burst_measured(
     mut frames: Vec<Mosaic>,
     reference: Option<usize>,
     options: &Options,
-    optics: Option<sharpen::Optics>,
+    optics: &[Option<sharpen::Optics>],
     stop: Stop,
 ) -> Result<Developed, String> {
     let go_on = || if stop() { Err(STOPPED.to_string()) } else { Ok(()) };
@@ -157,7 +158,7 @@ pub fn develop_burst_measured(
     go_on()?;
     let picture = planes.to_linear(&merged.cam_to_srgb);
     let left = sharpen::left(options.denoise) * sharpen::merged(&b.merged.mosaic, &model, &b.merged.grain);
-    let capture = sharpen::Capture::with(&merged, &model, ceilings, left, &picture, optics);
+    let capture = sharpen::Capture::with(&merged, &model, ceilings, left, &picture, optics.get(b.merged.report.reference).copied().flatten());
     let report = b.merged.report.clone();
     let first = std::iter::once(report.reference);
     let needed = |used: &dyn Fn(usize) -> bool| first.clone().chain((0..frames.len()).filter(|i| *i != report.reference && used(*i))).collect::<Vec<_>>();

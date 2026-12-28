@@ -708,7 +708,12 @@ with the white balance, the lens data and the look the picture will have.
   quality"; the autosave, the Sharpening slider of a new edit, the clipping display, the
   settled masses, auto tone, proofs, duels and the loupe print wait for the picture. When it
   lands the stage moves to it starting from the draft's frame, and the record, zoom, pan and
-  overlays stay. Zoomed beyond its size the draft is enlarged until then. Leaving meanwhile
+  overlays stay. Zoomed beyond its size the draft is enlarged until then. The stage is never
+  empty in between and never back on the camera's preview: a draft's stage whose first frame
+  is still on its way keeps drawing as the picture's stand-in (`OpenPhoto::standin`), and when
+  the RAW is asked for again under the draft (the engine of new edits changed, a version made
+  by another develop was picked) the stage is held on the draft's frame until the answer
+  (`OpenPhoto::parked`). Leaving meanwhile
   saves a changed record stamped for the picture (its engine, settings and look are decided by
   then); the record holds nothing of the draft.
 - **Ownership**: the draft is made and published under the open's claim like the image
@@ -717,22 +722,49 @@ with the white balance, the lens data and the look the picture will have.
   Darkroom drops a draft that arrives after its picture, and an open's own "preparing" that
   arrives after its draft. Drafts stay resident until the next claim, so a frame in flight
   still finds its source.
-- **Neighbours**: their drafts are made beside the open photo's develop (`preload_drafts`),
-  before any neighbour's image, silently and under the same claim. One costs the develop about
-  a second on three threads.
+- **Ahead of time**: once the open photo's picture is there, the worker makes the two
+  neighbours' drafts (`preload_drafts`, resident under the same claim), then the draft and
+  look of the next seven photos in the direction the person is stepping and of one more behind
+  (`session::drafts_ahead`; the Darkroom names them, `filmstrip::around`), and only then the
+  neighbours' images. The further ones only fill the RAW cache, under its budget: nothing is
+  resident or announced, and the worker gives up at the claim's trip, so a step is never kept
+  waiting. Stepping through a shoot then finds each first picture in the cache. Nothing is
+  made beside the open photo's develop: one neighbour's draft made meanwhile cost that
+  develop 8 % (9.6 s to 10.4 s, three runs each way, 24 MP on three threads).
 - **What it does not do**: no sharpening and nothing measured at full size. A merged burst has
   no draft (its picture is no single frame's), nor has an engine-1 or engine-2 version, nor a
   frame so small that it develops as quickly (`rawdev::draft::LEAST`): for those the camera's
   preview stands in as before. When the develop fails after a draft was shown, the draft is
   taken back and the open ends as it did before there were drafts.
 
-Measured on three busy threads with the unoptimized core (December 2026, `develop:` log lines):
-a 24 MP Sony first open has its draft resident 1.1 to 1.2 s after it is asked for (unpack
-0.4 s, draft 0.1 s, look 0.6 s, hand-over under 0.1 ms) against 8 to 13 s for the picture; an
-18 MP Canon takes 2.9 to 4.7 s, of which LibRaw's unpack is 2.2 to 3.4 s. With the draft
-cached it is resident in 6 to 50 ms. The look measured on the draft paints within 2 levels of
-255 (mean 0.12) of the one measured on the whole picture, and the picture from the cache is
-ready about 0.6 s sooner because it no longer measures one.
+Measured on three busy threads with the unoptimized core (December 2026, `develop:` log
+lines; load 5 to 6):
+
+| | draft resident after | of which | the picture |
+|---|---|---|---|
+| 24 MP Sony, first open | 0.6 to 1.0 s | read 0.36 to 0.45 s, draft 0.08 to 0.23 s, look 0.17 to 0.28 s | 9 to 10 s |
+| 18 MP Canon 7D, first open | 2.3 s | read 1.8 to 1.9 s, draft 0.2 s, look 0.2 s | 20 s |
+| 20 MP Canon 6D, first open | 2.8 to 3.2 s | read 2.3 to 2.7 s, draft 0.26 s, look 0.2 s | 15 s |
+| cache hit, or made ahead | 4 to 18 ms | read 2.4 to 5 ms, draft 1.6 to 15 ms, look kept 0.1 ms | 0.8 to 1.1 s from the cache |
+
+"Read" is the unpack with the camera's JPEG read beside it, and on a photo whose 2048 px
+preview does not exist yet it is that preview being made (`thumbnails::preview_bytes`: 1.8 to
+2.7 s for the Canons, 0.36 to 0.45 s for the Sony), not the unpack. With the preview there, as
+after an import, the read is the unpack alone. On a quiet core, one thread: Sony ARW 24 MP
+0.14 to 0.17 s (LibRaw 0.05 s, `Readout::normalize` 0.09 s), Canon 7D 0.42 s (LibRaw 0.35 s,
+normalize 0.065 s), Canon 6D 0.47 to 0.50 s (0.39 to 0.42 s and 0.07 s), Nikon Z 6 0.34 s in
+LibRaw. The Canons and the Nikon are Huffman coded, which LibRaw decodes at about 20 ms a
+megapixel on one thread whatever the compiler flags (`-march=native` and `x86-64-v3` measured:
+no faster) and whether it reads the file or a buffer in memory.
+
+The look is measured on the draft as it is (`look::of_photo`, `colour::match_photo_rgb8`): on
+a quiet core 83 to 100 ms for the match and 97 to 122 ms for the fit, half of what they took,
+with the same look to the byte from the same input on five test photos. Handing the fit the
+draft instead of a 1024 px copy of it moves the painted look by 0.008 to 0.104 levels of 255
+on average (99 % of pixels by at most 1, the worst by 2) and its exposure by less than
+0.0001 EV. Against the look measured on the whole picture the draft's paints within 2 levels
+(mean 0.12), and the picture from the cache is ready about 0.6 s sooner because it no longer
+measures one.
 
 `crates/core/tests/engine_golden.rs` holds hashes of engine-1 and engine-2 renders written by
 the code before engine 3 existed; it must keep passing without regenerating them.

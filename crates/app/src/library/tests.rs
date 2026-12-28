@@ -455,7 +455,7 @@ fn activate(app: &App, cx: &mut TestAppContext) {
 }
 
 /// More ⋯ → Preferences…, its row in the menu.
-const PREFERENCES_ROW: usize = 15;
+const PREFERENCES_ROW: usize = 15 + crate::tests::MERGE_BURST_ROW;
 
 /// Finding 4: a title-bar menu action leaves the grid's keys working. gpui-component's
 /// popup focuses the menu's action context (the root) to dispatch, and leaves focus there;

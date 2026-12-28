@@ -761,6 +761,10 @@ fn editors_and_darkroom_save_reacts_keys(cx: &mut TestAppContext) {
         let told = told.clone();
         cx.subscribe(&app.wired.model, move |_, _: &crate::model::RawEngineChanged, _| told.set(told.get() + 1))
     });
+    d.update(cx, |d, cx| d.set_engine(2, cx));
+    work(cx);
+    assert_eq!(setting(&app, "develop.newEditEngine").as_deref(), Some("2"));
+    told.set(0);
     d.update(cx, |d, cx| d.set_engine(3, cx));
     work(cx);
     assert_eq!(told.get(), 1, "learning the cameras' looks starts from this");

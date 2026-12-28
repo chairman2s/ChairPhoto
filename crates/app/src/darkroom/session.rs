@@ -91,7 +91,7 @@ use crate::storage::Runner;
 use chairphoto_core::app::editing::{self, DevelopTicket};
 use chairphoto_core::app::{with_catalog_as, AppState, CatalogIdentity, CoreEvent};
 use chairphoto_core::catalog::{CoverPin, NewVersion, Photo, PhotoVersion, VersionHistory};
-use chairphoto_core::develop_source::{new_edit_engine, opens_alike, DevelopSource, DEFAULT_NEW_EDIT_ENGINE, NEW_EDIT_ENGINE_KEY};
+use chairphoto_core::develop_source::{new_edit_engine, opens_alike, DevelopSource, NEW_EDIT_ENGINE_KEY};
 use chairphoto_core::plugins::edit::SourceToken;
 use chairphoto_model::darkroom::develop_source::{badge_for, badge_for_undrawn, is_preparing, reduce_source, BadgeTone, SourceBadge, SourceState};
 use chairphoto_model::darkroom::filmstrip::{cover_look, nearest_first, window_around, CoverLook, STRIP_RADIUS};
@@ -128,7 +128,8 @@ struct SettingChain {
 /// A call on the develop session (`Darkroom::session_call`).
 enum SessionCall {
     /// Claim it for open `seq`'s photo, showing `record`, with the neighbours to preload.
-    Open { seq: u64, from: CatalogIdentity, photo_id: i64, record: Option<String>, neighbours: Vec<i64> },
+    /// `ask` numbers the calls for one photo ([`OpenPhoto::asks`]).
+    Open { seq: u64, ask: u64, from: CatalogIdentity, photo_id: i64, record: Option<String>, neighbours: Vec<i64> },
     Close,
 }
 
@@ -215,6 +216,9 @@ pub struct OpenPhoto {
     asked_for: Option<(Field<f64>, Field<serde_json::Value>)>,
     /// The record that open named (`None`: the Original).
     asked_record: Option<String>,
+    /// How many times the session was asked to prepare this photo: only the last one's answer
+    /// counts. An earlier one's may hold the image of the other engine.
+    asks: u64,
     /// The version was made on engine 1 (the camera preview): it keeps rendering there.
     pub engine1_version: bool,
     pub stage: Entity<DarkroomStage>,
@@ -600,6 +604,7 @@ impl Darkroom {
             source: SourceState::default(),
             asked_for: None,
             asked_record: None,
+            asks: 0,
             engine1_version,
             stage,
             clip_stage: None,
@@ -790,7 +795,9 @@ impl Darkroom {
         // The Original starts new versions: no record, so what new edits are made with.
         let record = open.shown_record();
         open.asked_record = record.clone();
-        self.session_call(SessionCall::Open { seq, from, photo_id, record, neighbours }, cx);
+        open.asks += 1;
+        let ask = open.asks;
+        self.session_call(SessionCall::Open { seq, ask, from, photo_id, record, neighbours }, cx);
     }
 
     /// The working record was replaced (a version switch, a history step, the versions read):
@@ -815,10 +822,10 @@ impl Darkroom {
             (None, Some(DevelopSource::Unsupported { .. } | DevelopSource::Failed { .. })) => false,
             // Another picture is being prepared, which on engine 3 can take minutes: it is not
             // waited for. (A photo opens before its versions are read, so this is common.)
-            (None, source) if source.is_none() || is_preparing(source.as_ref()) => {
-                let engine = self.new_edit_engine.unwrap_or(DEFAULT_NEW_EDIT_ENGINE);
-                opens_alike(open.asked_record.as_deref(), open.shown_record().as_deref(), engine)
-            }
+            // Until the engine chosen is known nobody can say; reading it asks again.
+            (None, source) if source.is_none() || is_preparing(source.as_ref()) => self
+                .new_edit_engine
+                .is_none_or(|engine| opens_alike(open.asked_record.as_deref(), open.shown_record().as_deref(), engine)),
             // Not a RAW: the answer comes back here (`on_source`).
             (None, _) => true,
         };
@@ -841,12 +848,12 @@ impl Darkroom {
         let state = self.app.clone();
         let develop = self.develop.clone();
         match call {
-            SessionCall::Open { seq, from, photo_id, record, neighbours } => {
+            SessionCall::Open { seq, ask, from, photo_id, record, neighbours } => {
                 let rx = Runner::get(cx).run(move || (develop.open)(&state, ticket, from, photo_id, record.as_deref(), &neighbours));
                 cx.spawn(async move |this, cx| {
                     let result = rx.await.unwrap_or_else(|_| Err("the worker stopped".into()));
                     this.update(cx, |this, cx| {
-                        if this.open.as_ref().is_some_and(|o| o.seq == seq) {
+                        if this.open.as_ref().is_some_and(|o| o.seq == seq && o.asks == ask) {
                             match result {
                                 Ok(source) => this.on_source(&source, None, cx),
                                 Err(e) => eprintln!("darkroom: develop open photo {photo_id}: {e}"),
@@ -873,6 +880,8 @@ impl Darkroom {
     /// loupe print, and the LUT folder.
     fn read_settings(&mut self, seq: u64, cx: &mut Context<Self>) {
         let Some(from) = self.open.as_ref().map(|o| o.from) else { return };
+        // Preferences may have changed it since the last photo.
+        self.new_edit_engine = None;
         let luts_dir = self.luts_dir.clone();
         let print_clicks = self.print_clicks;
         self.run(

@@ -192,6 +192,10 @@ pub(crate) fn click(app: &App, id: &'static str, cx: &mut TestAppContext) {
     cx.run_until_parked();
 }
 
+/// How far "Merge burst" moves the rows of the More menu below it: it is there when new edits
+/// use engine 3, as they do unless the user chose otherwise.
+pub(crate) const MERGE_BURST_ROW: usize = cfg!(all(feature = "raw", feature = "edit")) as usize;
+
 /// Open the menu behind `trigger`, check row `index` is `label`, and click it.
 pub(crate) fn click_menu_row(app: &App, trigger: &'static str, index: usize, label: &str, cx: &mut TestAppContext) {
     click(app, trigger, cx);
@@ -285,7 +289,7 @@ fn a_core_event_from_a_worker_thread_reaches_the_model(cx: &mut TestAppContext) 
         assert!(full.starts_with(line.trim_end_matches('…')), "{line}\nis not a prefix of\n{full}");
         assert_eq!(
             m.catalog,
-            Some(CatalogSummary { name: "bridge.chairphoto".into(), photo_count: 0, new_edit_engine: 2 }),
+            Some(CatalogSummary { name: "bridge.chairphoto".into(), photo_count: 0, new_edit_engine: chairphoto_core::develop_source::DEFAULT_NEW_EDIT_ENGINE }),
             "catalog:switched must refresh the catalog summary"
         );
     });
@@ -433,7 +437,7 @@ fn menu_items_dispatch_their_actions(cx: &mut TestAppContext) {
     let app = start(cx);
     open_catalog(&app, &dir, cx);
 
-    click_menu_row(&app, "more-menu", 12, "Tags & collections panel", cx);
+    click_menu_row(&app, "more-menu", 12 + MERGE_BURST_ROW, "Tags & collections panel", cx);
     assert!(!left_visible(&app, cx), "More ⋯ → View → Tags & collections panel");
 
     click_menu_row(&app, "more-menu", 0, "Open loupe in a new window", cx);

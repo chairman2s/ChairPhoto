@@ -7,6 +7,7 @@
 
 use super::patches::{ramp, Grid};
 use super::{blend, CELL};
+use crate::wide::wide;
 use crate::{Cfa, Mosaic};
 use rayon::prelude::*;
 
@@ -25,6 +26,55 @@ fn place(cfa: &Cfa, x: usize, y: usize) -> usize {
 
 type Sums = [f32; 3 * MOST];
 
+/// What each photosite of a row adds to its cell's level: its value times its count, one over
+/// the variance, and the count. Nothing where the value is no number.
+#[inline(always)]
+fn weigh_all(est: &[f32], var: &[f32], sum: &mut [f32], count: &mut [f32]) {
+    for (((sum, count), e), var) in sum.iter_mut().zip(count).zip(est).zip(var) {
+        let k = 1.0 / var.max(1e-20);
+        let fine = e.abs() < f32::INFINITY;
+        (*sum, *count) = if fine { (k * e, k) } else { (0.0, 0.0) };
+    }
+}
+wide!(fn weigh(est: &[f32], var: &[f32], sum: &mut [f32], count: &mut [f32]) = weigh_all);
+
+/// What each photosite of a row adds to its place's sums: how far the estimate lies from
+/// `near`, the sensor from the estimate, both by its count and no further than two and four
+/// deviations, and the count. Nothing where either is no number.
+#[inline(always)]
+fn misses_all(est: &[f32], data: &[f32], var: &[f32], near: &[f32], [off, far, count]: [&mut [f32]; 3]) {
+    let n = est.len();
+    let (data, var, near, off, far, count) = (&data[..n], &var[..n], &near[..n], &mut off[..n], &mut far[..n], &mut count[..n]);
+    for x in 0..n {
+        let k = 1.0 / var[x].max(1e-20);
+        let one = k.recip().sqrt();
+        let fine = (est[x].abs() < f32::INFINITY) & (data[x].abs() < f32::INFINITY);
+        let (a, b) = (k * bound(est[x] - near[x], 2.0 * one), k * bound(data[x] - est[x], 4.0 * one));
+        (off[x], far[x], count[x]) = if fine { (a, b, k) } else { (0.0, 0.0, 0.0) };
+    }
+}
+wide!(fn misses(est: &[f32], data: &[f32], var: &[f32], near: &[f32], out: [&mut [f32]; 3]) = misses_all);
+
+/// For each photosite of a row the level of its own colour: for every colour, what lies
+/// between two rows of cells, `(upper, lower, how far down)`.
+#[inline(always)]
+fn nears_all(of: [(&[f32], &[f32], f32); 3], colour: &[u8], near: &mut [f32]) {
+    let n = near.len();
+    let (colour, [r, g, b]) = (&colour[..n], of.map(|(top, low, fy)| (&top[..n], &low[..n], fy)));
+    for x in 0..n {
+        let at = |(top, low, fy): (&[f32], &[f32], f32)| top[x] + (low[x] - top[x]) * fy;
+        near[x] = if colour[x] == 0 { at(r) } else if colour[x] == 1 { at(g) } else { at(b) };
+    }
+}
+wide!(fn nears(of: [(&[f32], &[f32], f32); 3], colour: &[u8], near: &mut [f32]) = nears_all);
+
+/// `v.clamp(-most, most)`, which does not stop at a `most` that is no number.
+#[inline(always)]
+fn bound(v: f32, most: f32) -> f32 {
+    let v = if v < -most { -most } else { v };
+    if v > most { most } else { v }
+}
+
 /// Cell pair and position between them; beyond the outer centres the slope goes on.
 fn between(at: f32, n: usize) -> (usize, f32) {
     let a = (at.floor().max(0.0) as usize).min(n - 2);
@@ -34,8 +84,9 @@ fn between(at: f32, n: usize) -> (usize, f32) {
 /// Takes out all that the sensor's mean over three cells does not prove, and where noise drowns
 /// the picture all of it, cell by cell: nothing so fine can be seen there.
 ///
-/// `var` is the variance of a photosite of a given brightness.
-pub(super) fn even(m: &Mosaic, estimate: &mut [f32], g: &Grid, var: &(impl Fn(usize, f32) -> f32 + Sync)) {
+/// `var(y, values, out)` gives the variances of the first photosites of row `y`, were they as
+/// bright as `values`.
+pub(super) fn even(m: &Mosaic, estimate: &mut [f32], g: &Grid, var: &(impl Fn(usize, &[f32], &mut [f32]) + Sync)) {
     let (w, h) = (m.width, m.height);
     let (cw, ch) = (w / SIDE, h / SIDE);
     if cw < 3 || ch < 3 {
@@ -81,56 +132,85 @@ pub(super) fn even(m: &Mosaic, estimate: &mut [f32], g: &Grid, var: &(impl Fn(us
         (0..size).map(|i| between(((i as f32 - mid) / SIDE as f32).clamp(0.0, (n - 1) as f32), n)).collect()
     };
     let est = &*estimate;
+    // The cells of one row of cells that are `wanted`, if any is.
+    let wanted_in = |cy: usize, reach: usize| -> Option<Vec<bool>> {
+        let wanted: Vec<bool> = (0..cw).map(|cx| wanted(cy * cw + cx, reach)).collect();
+        wanted.contains(&true).then_some(wanted)
+    };
+    let across = cw * SIDE;
+    // The colour of every photosite of a row, for each row of a cell.
+    let colours: [Vec<u8>; SIDE] = std::array::from_fn(|y| (0..across).map(|x| kind[y][x % SIDE].1 as u8).collect());
+    let mut level = vec![[0f32; 3]; cw * ch];
     // Every photosite counts by one over its variance: beside a bright edge, a dark strip is
-    // judged by itself.
-    let count_of = |i: usize| 1.0 / var(i, est[i]).max(1e-20);
-    let level: Vec<[f32; 3]> = (0..cw * ch)
-        .into_par_iter()
-        .map(|cell| {
-            let mut t = [[0f32; 2]; 3];
+    // judged by itself. A row of photosites at a time, then cell by cell in the same order.
+    level.par_chunks_mut(cw).enumerate().for_each_init(
+        || [vec![0f32; across], vec![0f32; across], vec![0f32; across]],
+        |[var_row, sum, count], (cy, level)| {
             // Neighbours of neighbours are asked for the slope, at the border one further.
-            if !wanted(cell, 3) {
-                return [0.0; 3];
-            }
+            let Some(wanted) = wanted_in(cy, 3) else { return };
+            let mut t = vec![[[0f32; 2]; 3]; cw];
             for (y, row) in kind.iter().enumerate() {
-                let at = (cell / cw * SIDE + y) * w + cell % cw * SIDE;
-                for (x, &(_, c)) in row.iter().enumerate() {
-                    if est[at + x].is_finite() {
-                        let k = count_of(at + x);
-                        t[c][0] += k * est[at + x];
-                        t[c][1] += k;
+                let at = (cy * SIDE + y) * w;
+                let est = &est[at..at + across];
+                var(cy * SIDE + y, est, var_row);
+                weigh(est, var_row, sum, count);
+                for (((t, sum), count), wanted) in t.iter_mut().zip(sum.chunks_exact(SIDE)).zip(count.chunks_exact(SIDE)).zip(&wanted) {
+                    if *wanted {
+                        for ((s, k), &(_, c)) in sum.iter().zip(count).zip(row) {
+                            t[c][0] += s;
+                            t[c][1] += k;
+                        }
                     }
                 }
             }
-            t.map(|t| t[0] / t[1].max(1e-20))
-        })
-        .collect();
+            for (level, t) in level.iter_mut().zip(t) {
+                *level = t.map(|t| t[0] / t[1].max(1e-20));
+            }
+        },
+    );
     // Per place: how far the estimate lies from its colour's local mean, and the sensor from it.
-    let miss: Vec<Sums> = (0..cw * ch)
-        .into_par_iter()
-        .map(|cell| {
-            let mut t = [0f32; 3 * MOST];
-            if !wanted(cell, 1) {
-                return t;
-            }
-            let (x0, y0) = (cell % cw * SIDE, cell / cw * SIDE);
-            for (y, row) in kind.iter().enumerate() {
-                for (x, &(p, c)) in row.iter().enumerate() {
-                    let (x, y) = (x0 + x, y0 + y);
-                    let i = y * w + x;
-                    if est[i].is_finite() && m.data[i].is_finite() {
-                        let k = count_of(i);
-                        let one = k.recip().sqrt();
-                        let near = blend(|i| level[i][c], cw, gx[c][x], gy[c][y]);
-                        t[p] += k * (est[i] - near).clamp(-2.0 * one, 2.0 * one);
-                        t[MOST + p] += k * (m.data[i] - est[i]).clamp(-4.0 * one, 4.0 * one);
-                        t[2 * MOST + p] += k;
+    let mut miss = vec![[0f32; 3 * MOST]; cw * ch];
+    miss.par_chunks_mut(cw).enumerate().for_each_init(
+        || ([0; 5].map(|_| vec![0f32; across]), [0; 9].map(|_| vec![0f32; across])),
+        |([var_row, near, off, far, count], along), (cy, miss)| {
+            let Some(wanted) = wanted_in(cy, 1) else { return };
+            // Each colour's level between the cells' centres, as `blend` has it: first along
+            // the rows of cells these photosites lie between, three at most for a colour.
+            let first: [usize; 3] = std::array::from_fn(|c| gy[c][cy * SIDE].0);
+            for (c, along) in along.chunks_exact_mut(3).enumerate() {
+                let rows = first[c]..=gy[c][cy * SIDE + SIDE - 1].0 + 1;
+                for (r, along) in rows.zip(along) {
+                    let level = &level[r * cw..(r + 1) * cw];
+                    for (along, &(x, fx)) in along.iter_mut().zip(&gx[c][..across]) {
+                        let (a, b) = (level[x][c], level[x + 1][c]);
+                        *along = a + (b - a) * fx;
                     }
                 }
             }
-            t
-        })
-        .collect();
+            for (y, row) in kind.iter().enumerate() {
+                let (yy, at) = (cy * SIDE + y, (cy * SIDE + y) * w);
+                let (est, data) = (&est[at..at + across], &m.data[at..at + across]);
+                var(yy, est, var_row);
+                // Then between two of those rows.
+                let pairs: [(&[f32], &[f32], f32); 3] = std::array::from_fn(|c| {
+                    let (r, fy) = gy[c][yy];
+                    (&along[c * 3 + r - first[c]][..], &along[c * 3 + r - first[c] + 1][..], fy)
+                });
+                nears(pairs, &colours[y], near);
+                misses(est, data, var_row, near, [off, far, count]);
+                let sums = off.chunks_exact(SIDE).zip(far.chunks_exact(SIDE)).zip(count.chunks_exact(SIDE));
+                for ((t, ((off, far), count)), wanted) in miss.iter_mut().zip(sums).zip(&wanted) {
+                    if *wanted {
+                        for (x, &(p, _)) in row.iter().enumerate() {
+                            t[p] += off[x];
+                            t[MOST + p] += far[x];
+                            t[2 * MOST + p] += count[x];
+                        }
+                    }
+                }
+            }
+        },
+    );
     // How far each place lies off, and how far the sensor says it does.
     let off = |t: &Sums| -> [[f32; 2]; MOST] {
         let mut mean = [[0f32; 2]; 3];
@@ -218,7 +298,7 @@ mod tests {
             let run = |m: &Mosaic, e: &Mosaic, s: f32| {
                 let mut e = e.data.clone();
                 let g = Grid { width: 120, height: 96, steps: lattice(&cfa), shared: 1.0, seen: Vec::new(), network: Vec::new(), stop: &|| false };
-                even(m, &mut e, &g, &|_, _| s * s);
+                even(m, &mut e, &g, &|_, _, out| out.fill(s * s));
                 e
             };
             assert!(far(&run(&flat, &flat, 0.01), &flat.data) < 1e-5, "{cfa:?}: slope");

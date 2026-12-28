@@ -15,6 +15,7 @@
 //! "inpaint opposed" (GPL-3.0-or-later, Iain Fergusson, Hanno Schwalm); this is a separate
 //! implementation with local offsets and a treatment of fully clipped areas.
 
+use crate::wide::wide;
 use crate::{Cfa, Mosaic};
 use rayon::prelude::*;
 
@@ -43,9 +44,15 @@ pub fn ceilings(m: &Mosaic) -> [f32; 3] {
         .fold(
             || vec![[0u32; 3]; N + 1],
             |mut t, (y, row)| {
-                for (x, v) in row.iter().enumerate() {
-                    if *v > 0.7 {
-                        t[((v * 1000.0) as usize).min(N)][m.cfa.at(x, y)] += 1;
+                // Most of a photo is darker: a stretch at a time is passed over.
+                for (i, some) in row.chunks(SOME).enumerate() {
+                    if !any_above(some, 0.7) {
+                        continue;
+                    }
+                    for (x, v) in some.iter().enumerate() {
+                        if *v > 0.7 {
+                            t[((v * 1000.0) as usize).min(N)][m.cfa.at(i * SOME + x, y)] += 1;
+                        }
                     }
                 }
                 t
@@ -74,6 +81,28 @@ pub fn ceilings(m: &Mosaic) -> [f32; 3] {
         }
     })
 }
+
+/// Photosites looked at together.
+const SOME: usize = 64;
+
+/// Whether any of `v` is above `limit`.
+#[inline(always)]
+fn any_above_all(v: &[f32], limit: f32) -> bool {
+    v.iter().fold(false, |any, v| any | (*v > limit))
+}
+wide!(fn any_above(v: &[f32], limit: f32) -> bool = any_above_all);
+
+/// 1 for every photosite of `row` that is at its `limit` or above, 0 for the others; how many.
+#[inline(always)]
+fn mark_all(row: &[f32], limit: &[f32], out: &mut [u8]) -> usize {
+    let mut n = 0;
+    for ((o, v), l) in out.iter_mut().zip(row).zip(limit) {
+        *o = (*v >= *l) as u8;
+        n += *o as usize;
+    }
+    n
+}
+wide!(fn mark(row: &[f32], limit: &[f32], out: &mut [u8]) -> usize = mark_all);
 
 /// A coarse map: per cell, values with a weight; holes have weight 0.
 struct Map<const N: usize> {
@@ -141,12 +170,11 @@ pub fn rebuild(m: &mut Mosaic) -> usize {
     let top = ceilings(m);
     let clip: [f32; 3] = std::array::from_fn(|c| top[c] * NEAR);
     let clipped = |x: usize, y: usize, v: f32| v >= clip[m.cfa.at(x, y)];
-    let count = m
-        .data
-        .par_chunks(w)
-        .enumerate()
-        .map(|(y, r)| r.iter().enumerate().filter(|&(x, v)| clipped(x, y, *v)).count())
-        .sum();
+    // Every column's limit, for each row of the colour pattern.
+    let side = if matches!(m.cfa, Cfa::Bayer(_)) { 2 } else { 6 };
+    let limits: Vec<Vec<f32>> = (0..side).map(|y| (0..w).map(|x| clip[m.cfa.at(x, y)]).collect()).collect();
+    let marked = |y: usize, out: &mut [u8]| mark(&m.data[y * w..][..w], &limits[y % side], out);
+    let count = (0..h).into_par_iter().map_init(|| vec![0u8; w], |marks, y| marked(y, marks)).sum();
     if count == 0 {
         return 0;
     }
@@ -159,26 +187,29 @@ pub fn rebuild(m: &mut Mosaic) -> usize {
     let s = if matches!(m.cfa, Cfa::Bayer(_)) { 4 } else { 6 };
     let (cw, ch) = (w / s, h / s);
     // Third: how even the cell is, so an edge's mixed colours count for little.
-    let cells: Vec<([f32; 3], [f32; 3], f32)> = (0..cw * ch)
-        .into_par_iter()
-        .map(|i| {
-            let (cx, cy) = ((i % cw) * s, (i / cw) * s);
-            let (mut sum, mut n, mut hit) = ([0f32; 3], [0f32; 3], [0f32; 3]);
+    // A cell is a whole number of patterns: the colours lie in every one as in the first.
+    let colours: [[usize; 6]; 6] = std::array::from_fn(|y| std::array::from_fn(|x| m.cfa.at(x, y)));
+    let mut many = [0f32; 3];
+    colours[..s].iter().flat_map(|row| &row[..s]).for_each(|c| many[*c] += 1.0);
+    let mut cells = vec![([0f32; 3], [0f32; 3], 0f32); cw * ch];
+    cells.par_chunks_mut(cw.max(1)).enumerate().for_each(|(cy, cells)| {
+        for (cx, cell) in cells.iter_mut().enumerate() {
+            let (mut sum, mut hit) = ([0f32; 3], [0u32; 3]);
             let (mut lo, mut hi) = (f32::MAX, 1e-6f32);
-            for y in cy..cy + s {
-                for x in cx..cx + s {
-                    let (c, v) = (m.cfa.at(x, y), m.data[y * w + x]);
-                    sum[c] += v;
-                    n[c] += 1.0;
-                    hit[c] += clipped(x, y, v) as u8 as f32;
-                    if c == 1 {
-                        (lo, hi) = (lo.min(v), hi.max(v));
+            for (y, colours) in colours[..s].iter().enumerate() {
+                let row = &m.data[(cy * s + y) * w + cx * s..][..s];
+                for (v, c) in row.iter().zip(colours) {
+                    sum[*c] += v;
+                    hit[*c] += (*v >= clip[*c]) as u32;
+                    if *c == 1 {
+                        (lo, hi) = (lo.min(*v), hi.max(*v));
                     }
                 }
             }
-            (std::array::from_fn(|c| root(sum[c] * wb[c] / n[c])), std::array::from_fn(|c| hit[c] / n[c]), (lo / hi).clamp(1e-3, 1.0))
-        })
-        .collect();
+            let n = many;
+            *cell = (std::array::from_fn(|c| root(sum[c] * wb[c] / n[c])), std::array::from_fn(|c| hit[c] as f32 / n[c]), (lo / hi).clamp(1e-3, 1.0));
+        }
+    });
 
     // 2. Colour offsets R-G and B-G on the root scale. Known where nothing clipped; spread
     //    from there, most from cells close to a ceiling themselves, they complete the cells
@@ -250,12 +281,14 @@ pub fn rebuild(m: &mut Mosaic) -> usize {
     // 4. Each clipped photosite, from its unclipped neighbours of the other colours.
     let new: Vec<Vec<(usize, f32)>> = (0..h)
         .into_par_iter()
-        .map(|y| {
+        .map_init(
+            || vec![0u8; w.next_multiple_of(8)],
+            |marks, y| {
             let mut out = Vec::new();
-            for x in 0..w {
-                if !clipped(x, y, m.data[y * w + x]) {
-                    continue;
-                }
+            if marked(y, &mut marks[..w]) == 0 {
+                return out;
+            }
+            for x in (0..w).filter(|x| marks[*x] != 0) {
                 let c = m.cfa.at(x, y);
                 let (mut sum, mut n, mut all) = ([0f32; 3], [0f32; 3], [0f32; 3]);
                 for yy in y.saturating_sub(1)..(y + 2).min(h) {

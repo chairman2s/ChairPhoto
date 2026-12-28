@@ -2,7 +2,8 @@
 //! right: one background job's progress, else "N photos · M selected" and the status line;
 //! the marking controls for the photo the inspector shows (Compare's focused pane, else the
 //! active photo); the selection pile ("N on the table", the first three selected photos'
-//! thumbnails with the marked one highlighted) with the selection's actions.
+//! thumbnails with the marked one highlighted) with the selection's actions, of which those
+//! that do not fit are in its "…" menu ([`OverflowRow`]).
 //!
 //! The marking and pile sections appear only with an active photo / a selection. Marks
 //! write through the one culling path the grid's keys use (`ShellState::apply_mark`,
@@ -12,15 +13,20 @@ use crate::shell::style::{grouped, COLOR_LABELS, Colors, RADIUS_CONTROL, TEXT_BO
 use crate::image_store::ImageState;
 use crate::model::AppModel;
 use crate::shell::actions::*;
+use crate::shell::overflow_row::OverflowRow;
 use crate::shell::state::{Mark, ShellState, Surface};
 use crate::view::RootView;
 use crate::loupe::zoom::fitted;
 use chairphoto_core::catalog::{Photo, PickState};
 use chairphoto_core::image_pool::ImageKind;
 use chairphoto_model::darkroom::filmstrip::{cover_look, CoverLook};
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu};
+use gpui_kit::component::{IconName, Sizable as _};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    div, px, relative, Action, AnyElement, Context, FontWeight, ObjectFit, SharedString, TestSupportExt as _,
+    div, px, relative, Action, Anchor, AnyElement, Context, FocusHandle, FontWeight, ObjectFit, SharedString,
+    TestSupportExt as _,
 };
 
 /// The bench's height (`.bench`).
@@ -43,6 +49,88 @@ pub const PILE_THUMBS: usize = 3;
 /// `photos`), each with whether it is `shown` — the photo the bench marks, highlighted.
 pub fn pile_thumbs<'a>(photos: &[&'a Photo], shown: Option<i64>) -> Vec<(&'a Photo, bool)> {
     photos.iter().take(PILE_THUMBS).map(|&p| (p, Some(p.id) == shown)).collect()
+}
+
+/// The count column (`.bench-prog`): its width, and what it keeps when the others need room.
+const COUNT_W: f32 = 214.;
+const COUNT_MIN_W: f32 = 150.;
+const COUNT_TIGHT_W: f32 = 72.;
+/// Against the pile's 1: the pile gives up nothing the count column still can.
+const COUNT_SHRINK: f32 = 1000.;
+/// At or below this main-area width the marking and the least pile do not fit beside
+/// [`COUNT_MIN_W`]. With both side columns at their default widths that is a window just
+/// above [`NARROW_MAX_W`](crate::shell::state::NARROW_MAX_W).
+const TIGHT_MAX_W: f32 = 620.;
+/// The height of the marking's "Marking <file>" line.
+const MARK_NAME_H: f32 = 18.;
+/// A pile thumbnail's width, and the gap between two.
+const THUMB_W: f32 = 52.;
+const THUMB_GAP: f32 = 4.;
+/// The gap between the pile's parts.
+const PILE_GAP: f32 = 11.;
+/// The pile's round buttons: "…" and ✕.
+const ROUND_W: f32 = 26.;
+/// The least the pile shows: "…", which then holds every action, and ✕.
+const PILE_MIN_W: f32 = 2. * ROUND_W + PILE_GAP;
+
+/// One action on the selection: a button in the pile, or a row of its "…" menu when the
+/// bench is too narrow for the button.
+struct BenchAction {
+    id: &'static str,
+    label: &'static str,
+    enabled: bool,
+    action: Box<dyn Action>,
+}
+
+impl BenchAction {
+    fn new(id: &'static str, label: &'static str, enabled: bool, action: impl Action) -> Self {
+        Self { id, label, enabled, action: Box::new(action) }
+    }
+
+    fn button(&self, colors: Colors) -> AnyElement {
+        let action = self.action.boxed_clone();
+        div()
+            .id(self.id)
+            .flex()
+            .items_center()
+            .h(px(30.))
+            .px(px(12.))
+            .rounded_full()
+            .border_1()
+            .border_color(colors.border)
+            .text_size(TEXT_BODY)
+            .text_color(colors.dim)
+            .whitespace_nowrap()
+            .child(self.label)
+            .when(self.enabled, move |b| {
+                b.cursor_pointer()
+                    .hover(|s| s.text_color(colors.txt))
+                    .on_click(move |_, window, cx| window.dispatch_action(action.boxed_clone(), cx))
+            })
+            .when(!self.enabled, |b| b.opacity(0.4))
+            .test_support()
+            .into_any_element()
+    }
+}
+
+/// The pile's "…": the actions from `shown` on, which have no button at this width.
+fn bench_more(root: FocusHandle, actions: Vec<BenchAction>, shown: usize, colors: Colors) -> AnyElement {
+    Button::new("bench-more")
+        .ghost()
+        .small()
+        .icon(IconName::Ellipsis)
+        .size(px(ROUND_W))
+        .rounded_full()
+        .border_1()
+        .border_color(colors.border)
+        .text_color(colors.dim)
+        .tooltip("More for the selection")
+        .dropdown_menu_with_anchor(Anchor::BottomRight, move |menu: PopupMenu, _, _| {
+            actions[shown..].iter().fold(menu.action_context(root.clone()).min_w(px(160.)), |menu, a| {
+                menu.menu_with_disabled(a.label, a.action.boxed_clone(), !a.enabled)
+            })
+        })
+        .into_any_element()
 }
 
 impl RootView {
@@ -90,7 +178,18 @@ impl RootView {
         });
     }
 
-    pub(crate) fn render_bench(&self, shell: &ShellState, model: &AppModel, colors: Colors, cx: &Context<Self>) -> AnyElement {
+    /// The bench in a main area `width` wide. In a narrower one the count column gives way
+    /// first, then the pile's buttons and thumbnails ([`OverflowRow`]); below
+    /// [`TIGHT_MAX_W`] the marking's dots go under its stars.
+    pub(crate) fn render_bench(
+        &self,
+        shell: &ShellState,
+        model: &AppModel,
+        width: f32,
+        colors: Colors,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let tight = width <= TIGHT_MAX_W;
         let selection = shell.library.selection();
         let selected = selection.ids.len();
         let total = shell.scope_info.total.or(model.catalog.as_ref().map(|c| c.photo_count)).unwrap_or(0);
@@ -236,7 +335,13 @@ impl RootView {
             .border_t_1()
             .border_color(colors.line)
             .min_w_0()
-            .child(div().w(px(214.)).flex_none().min_w_0().child(prog));
+            .child(
+                div()
+                    .w(px(COUNT_W))
+                    .min_w(px(if tight { COUNT_TIGHT_W } else { COUNT_MIN_W }))
+                    .flex_shrink(COUNT_SHRINK)
+                    .child(prog),
+            );
 
         // The photo the inspector shows ([`ShellState::loupe_target`], React's `shellPhoto`):
         // in Compare the focused pane, which is also the one `apply_mark` writes, so the
@@ -307,17 +412,29 @@ impl RootView {
             bench = bench.child(div().flex_none().w(px(1.)).h(px(38.)).bg(colors.border)).child(
                 div()
                     .id("bench-mark")
+                    .relative()
+                    .flex_none()
+                    .pt(px(MARK_NAME_H + if tight { 3. } else { 7. }))
+                    // Out of the flow: a long file name is cut at the controls' width, and
+                    // does not push the pile aside.
                     .child(
                         div()
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .right_0()
                             .flex()
                             .gap(px(4.))
-                            .mb(px(7.))
                             .text_size(TEXT_META)
+                            .line_height(px(MARK_NAME_H))
                             .text_color(colors.mute)
                             .child("Marking")
                             .child(
                                 div()
                                     .id("bench-mark-name")
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
                                     .text_color(colors.dim)
                                     .font_weight(FontWeight::MEDIUM)
                                     .child(filename.clone())
@@ -328,18 +445,23 @@ impl RootView {
                     .child(
                         div()
                             .flex()
-                            .items_center()
-                            .gap(px(14.))
-                            .child(stars)
+                            .map(|d| if tight { d.flex_col().gap(px(5.)) } else { d.items_center().gap(px(14.)) })
                             .child(
-                                pick("bench-pick", "Pick", picked).on_click(cx.listener(move |this, _, _, cx| {
-                                    this.mark(Mark::Pick(if picked { PickState::None } else { PickState::Pick }), cx)
-                                })).test_support(),
-                            )
-                            .child(
-                                pick("bench-reject", "Reject", rejected).on_click(cx.listener(move |this, _, _, cx| {
-                                    this.mark(Mark::Pick(if rejected { PickState::None } else { PickState::Reject }), cx)
-                                })).test_support(),
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(14.))
+                                    .child(stars)
+                                    .child(
+                                        pick("bench-pick", "Pick", picked).on_click(cx.listener(move |this, _, _, cx| {
+                                            this.mark(Mark::Pick(if picked { PickState::None } else { PickState::Pick }), cx)
+                                        })).test_support(),
+                                    )
+                                    .child(
+                                        pick("bench-reject", "Reject", rejected).on_click(cx.listener(move |this, _, _, cx| {
+                                            this.mark(Mark::Pick(if rejected { PickState::None } else { PickState::Reject }), cx)
+                                        })).test_support(),
+                                    ),
                             )
                             .child(dots),
                     ),
@@ -351,66 +473,59 @@ impl RootView {
             let can_export = !selection.targets.is_empty();
             let can_publish = selection.active_id.is_some();
             let can_back_up = ready;
-            let txt = |id: &'static str, label: &'static str, enabled: bool, action: Box<dyn Action>| {
-                div()
-                    .id(id)
+            let actions = vec![
+                BenchAction::new("bench-compare", "Compare", can_compare, OpenCompare),
+                BenchAction::new("bench-stack", "Stack", ready, ProposeStacks),
+                BenchAction::new("bench-cull", "Cull", ready, StartCullSession),
+                BenchAction::new("bench-analyse", "Analyse", ready, AnalyseBurst),
+                BenchAction::new("bench-export", "Export", can_export, ExportSelection),
+                BenchAction::new("bench-publish", "Publish", can_publish, PublishSelection),
+                BenchAction::new("bench-backup", "Back up", can_back_up, BackUpSelection),
+            ];
+            let items = actions.iter().map(|a| a.button(colors)).collect();
+            let root = self.focus.clone();
+            let row = OverflowRow {
+                gap: PILE_GAP,
+                caption: div()
+                    .id("bench-table-count")
+                    .text_size(TEXT_META)
+                    .text_color(colors.mute)
+                    .whitespace_nowrap()
+                    .child(format!("{} on the table", grouped(selected)))
+                    .test_support()
+                    .into_any_element(),
+                strip: self.render_pile_strip(shell, &selection.photos, colors, cx),
+                items,
+                more: Some(Box::new(move |shown| bench_more(root, actions, shown, colors))),
+                more_w: ROUND_W,
+                tail: div()
+                    .id("bench-clear")
                     .flex()
                     .items_center()
-                    .h(px(30.))
-                    .px(px(12.))
+                    .justify_center()
+                    .size(px(ROUND_W))
                     .rounded_full()
-                    .border_1()
-                    .border_color(colors.border)
-                    .text_size(TEXT_BODY)
-                    .text_color(colors.dim)
-                    .whitespace_nowrap()
-                    .child(label)
-                    .when(enabled, move |b| {
-                        b.cursor_pointer()
-                            .hover(|s| s.text_color(colors.txt))
-                            .on_click(move |_, window, cx| window.dispatch_action(action.boxed_clone(), cx))
-                    })
-                    .when(!enabled, |b| b.opacity(0.4))
+                    .text_color(colors.mute)
+                    .cursor_pointer()
+                    .hover(|s| s.text_color(colors.txt).bg(colors.elev))
+                    .child("✕")
+                    .on_click(|_, window, cx| window.dispatch_action(Box::new(ClearSelection), cx))
                     .test_support()
+                    .into_any_element(),
             };
+            // Wide enough for the thumbnails, if the count column can make the room.
+            let thumbs = selected.min(PILE_THUMBS) as f32;
+            let basis = thumbs * THUMB_W + (thumbs - 1.) * THUMB_GAP + PILE_GAP + PILE_MIN_W;
             bench = bench.child(
                 div()
                     .id("bench-pile")
-                    .ml_auto()
-                    .flex()
-                    .items_center()
-                    .gap(px(11.))
-                    .min_w_0()
-                    .child(
-                        div()
-                            .text_size(TEXT_META)
-                            .text_color(colors.mute)
-                            .whitespace_nowrap()
-                            .child(format!("{} on the table", grouped(selected))),
-                    )
-                    .child(self.render_pile_strip(shell, &selection.photos, colors, cx))
-                    .child(txt("bench-compare", "Compare", can_compare, Box::new(OpenCompare)))
-                    .child(txt("bench-stack", "Stack", ready, Box::new(ProposeStacks)))
-                    .child(txt("bench-cull", "Cull", ready, Box::new(StartCullSession)))
-                    .child(txt("bench-analyse", "Analyse", ready, Box::new(AnalyseBurst)))
-                    .child(txt("bench-export", "Export", can_export, Box::new(ExportSelection)))
-                    .child(txt("bench-publish", "Publish", can_publish, Box::new(PublishSelection)))
-                    .child(txt("bench-backup", "Back up", can_back_up, Box::new(BackUpSelection)))
-                    .child(
-                        div()
-                            .id("bench-clear")
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .size(px(26.))
-                            .rounded_full()
-                            .text_color(colors.mute)
-                            .cursor_pointer()
-                            .hover(|s| s.text_color(colors.txt).bg(colors.elev))
-                            .child("✕")
-                            .on_click(|_, window, cx| window.dispatch_action(Box::new(ClearSelection), cx))
-                            .test_support(),
-                    ),
+                    .flex_grow_1()
+                    .flex_shrink_1()
+                    .flex_basis(px(basis))
+                    .min_w(px(PILE_MIN_W))
+                    .h_full()
+                    .child(row)
+                    .test_support(),
             );
         }
         bench.into_any_element()
@@ -422,7 +537,7 @@ impl RootView {
     fn render_pile_strip(&self, shell: &ShellState, photos: &[&Photo], colors: Colors, cx: &Context<Self>) -> AnyElement {
         let shown = shell.loupe_target().map(|p| p.id);
         let store = self.images.read(cx);
-        let mut strip = div().id("bench-strip").flex().flex_none().gap(px(4.));
+        let mut strip = div().id("bench-strip").flex().flex_none().gap(px(THUMB_GAP));
         for (photo, hl) in pile_thumbs(photos, shown) {
             let image = match store.peek(photo.id, ImageKind::Thumb) {
                 ImageState::Ready(l) => fitted(("bench-thumb-picture", photo.id as u64), l.image.clone(), ObjectFit::Cover).into_any_element(),
@@ -434,7 +549,7 @@ impl RootView {
                 div()
                     .id(("bench-thumb", photo.id as u64))
                     .flex_none()
-                    .w(px(52.))
+                    .w(px(THUMB_W))
                     .h(px(35.))
                     .rounded(RADIUS_CONTROL)
                     .overflow_hidden()

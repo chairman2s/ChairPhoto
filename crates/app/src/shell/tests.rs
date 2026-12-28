@@ -3,10 +3,14 @@
 
 use crate::machine_prefs::{MachinePrefs, FILE_NAME};
 use crate::shell::actions::{StartCullSession, ToggleLeftPanel};
-use crate::shell::state::{InspectorTab, Section, Side, Surface};
+use crate::shell::bench::BENCH_H;
+use crate::shell::state::{InspectorTab, Section, Side, StageView, Surface, NARROW_MAX_W};
 use crate::shell::timing::ShellTimer;
 use crate::storage::Runner;
-use crate::tests::{click, open_catalog_with_photos, press, start, start_with_options, App, TempDir};
+use crate::tests::{
+    click, click_menu_row, colliding_catalog, core_switch, deliver_switch, open_catalog_with_photos, press, start,
+    start_with_options, App, TempDir,
+};
 use crate::WireOptions;
 use chairphoto_model::shell_timing::SHELL_TIMING_KEY;
 use gpui_kit::test::TestWindowExt as _;
@@ -337,6 +341,152 @@ fn probe_darkroom_keeps_sidebar_input_focus(cx: &mut TestAppContext) {
     assert!(focused(cx), "precondition: the sidebar search has focus");
     scan_progress(&app, cx);
     assert!(focused(cx), "a scan:progress event took focus from the sidebar's search input in the Darkroom");
+}
+
+// --- the bench's actions --------------------------------------------------------------------
+
+/// The bench's actions on the selection, in order: each one's button, and its label there and
+/// in the "…" menu.
+const BENCH_ACTIONS: [(&str, &str); 7] = [
+    ("bench-compare", "Compare"),
+    ("bench-stack", "Stack"),
+    ("bench-cull", "Cull"),
+    ("bench-analyse", "Analyse"),
+    ("bench-export", "Export"),
+    ("bench-publish", "Publish"),
+    ("bench-backup", "Back up"),
+];
+
+/// Resize the window to `width` and open the inspector, which in a narrow window is an overlay.
+fn resize_with_inspector(app: &App, width: f32, cx: &mut TestAppContext) {
+    cx.simulate_window_resize(app.window(), gpui_kit::size(px(width), px(900.)));
+    cx.update_window(app.window(), |_, window, cx| window.render_frame(cx)).unwrap();
+    if !visible(app, Side::Right, cx) {
+        app.wired.shell.update(cx, |s, cx| s.toggle_panel(Side::Right, cx));
+    }
+    cx.update_window(app.window(), |_, window, cx| {
+        window.render_frame(cx);
+        let inspector = if width <= NARROW_MAX_W { "overlay-right" } else { "right-column" };
+        assert!(window.try_find(inspector).is_some(), "the inspector is open at {width}");
+    })
+    .unwrap();
+}
+
+/// Check that at `width`, with the inspector open, every bench action is a button inside the
+/// bench's own part of the window or a row of the "…" menu; returns how many are buttons.
+fn assert_bench_actions_in_reach(app: &App, width: f32, cx: &mut TestAppContext) -> usize {
+    resize_with_inspector(app, width, cx);
+    let mut buttons = 0;
+    let menu = cx
+        .update_window(app.window(), |_, window, _| {
+            // The bench ends where the inspector's column starts, which is drawn over it.
+            let right = window.try_find("right-column").map_or(px(width), |c| c.bounds().left());
+            let marks = window.find("bench-label-none").bounds();
+            let inside = |id: &'static str| {
+                let Some(b) = window.try_find(id).map(|e| e.bounds()) else { return false };
+                assert!(b.right() <= right, "{id} at {width}: {b:?} runs past {right:?}");
+                assert!(b.left() >= marks.right(), "{id} at {width}: {b:?} is over the marking, {marks:?}");
+                assert!(b.top() >= px(900. - BENCH_H) && b.bottom() <= px(900.), "{id} at {width}: {b:?} is off the bench");
+                true
+            };
+            assert!(inside("bench-clear"), "✕ always shows");
+            let menu = inside("bench-more");
+            for (id, _) in BENCH_ACTIONS {
+                if inside(id) {
+                    buttons += 1;
+                }
+            }
+            for (id, _) in &BENCH_ACTIONS[..buttons] {
+                assert!(window.try_find(*id).is_some(), "the first {buttons} actions are the buttons, {id} too");
+            }
+            // The rest of the bench keeps clear of its neighbours too.
+            let star = window.find("bench-star-1").bounds();
+            let count = window.find("bench-count").bounds();
+            assert!(count.right() <= star.left(), "at {width} the count {count:?} runs into the stars {star:?}");
+            menu
+        })
+        .unwrap();
+    assert_eq!(menu, buttons < BENCH_ACTIONS.len(), "at {width} the menu shows only when something is in it");
+    if menu {
+        click(app, "bench-more", cx);
+        cx.update_window(app.window(), |_, window, cx| {
+            window.render_frame(cx);
+            let menu = window.within("popup-menu");
+            for (row, (_, label)) in BENCH_ACTIONS[buttons..].iter().enumerate() {
+                let item = menu.find(row);
+                assert_eq!(item.label(), Some(*label), "row {row} of the menu at {width}");
+                let b = item.bounds();
+                assert!(b.left() >= px(0.) && b.right() <= px(width) && b.top() >= px(0.) && b.bottom() <= px(900.), "{label} at {width}: {b:?}");
+            }
+            assert!(menu.try_find(BENCH_ACTIONS.len() - buttons).is_none(), "and nothing else");
+        })
+        .unwrap();
+        press(app, "escape", cx);
+    }
+    buttons
+}
+
+/// Every action on the selection can be reached at the default window width and at the
+/// smallest, and at the widths between, with the inspector open: what has no room as a button
+/// is in the bench's "…" menu. Before, the row ran on under the inspector and off the window.
+#[gpui_kit::test]
+fn every_bench_action_is_a_button_or_in_the_menu(cx: &mut TestAppContext) {
+    let dir = TempDir::new("bench-overflow");
+    let app = start(cx);
+    open_catalog_with_photos(&app, &dir, 6, cx);
+    app.wired.shell.update(cx, |s, cx| s.select_with(cx, |l| l.select_all()));
+
+    assert!(assert_bench_actions_in_reach(&app, 1400., cx) < BENCH_ACTIONS.len());
+    assert!(assert_bench_actions_in_reach(&app, 960., cx) < BENCH_ACTIONS.len());
+    // 1025 is the first width with the side columns beside the main area, which is then
+    // narrower than at 960.
+    for width in [1000., 1024., 1025., 1100., 1194., 1195., 1250., 1300., 1500., 1700., 1920.] {
+        assert_bench_actions_in_reach(&app, width, cx);
+    }
+    assert_eq!(assert_bench_actions_in_reach(&app, 2560., cx), BENCH_ACTIONS.len(), "with room, all are buttons");
+}
+
+/// A photo with a long file name does not push the actions out: the name is cut.
+#[gpui_kit::test]
+fn a_long_file_name_does_not_push_the_bench_actions_out(cx: &mut TestAppContext) {
+    let dir = TempDir::new("bench-long-name");
+    let app = start(cx);
+    let name = "a-file-name-much-longer-than-a-camera-would-ever-write-".repeat(3);
+    let (catalog, _) = colliding_catalog(&dir, &name, 3);
+    core_switch(&app, catalog);
+    deliver_switch(&app, cx);
+    app.wired.shell.update(cx, |s, cx| s.select_with(cx, |l| l.select_all()));
+    for width in [960., 1025., 1400.] {
+        assert_bench_actions_in_reach(&app, width, cx);
+    }
+}
+
+/// The menu's rows run their actions at both widths, with the narrow inspector's overlay open
+/// over the grid; an action that is off for the selection is off there too.
+#[gpui_kit::test]
+fn the_bench_menu_runs_its_actions(cx: &mut TestAppContext) {
+    let dir = TempDir::new("bench-menu");
+    let app = start(cx);
+    let ids = open_catalog_with_photos(&app, &dir, 6, cx);
+    let stage = |cx: &mut TestAppContext| app.wired.shell.read_with(cx, |s, _| s.stage_view());
+    // Two thumbnails fewer leave room for more buttons; at this width there is room for none.
+    app.wired.shell.update(cx, |s, cx| s.select_with(cx, |l| l.select_single(ids[0])));
+    resize_with_inspector(&app, 1025., cx);
+    click_menu_row(&app, "bench-more", 0, "Compare", cx);
+    assert_eq!(stage(cx), StageView::Grid, "one photo is nothing to compare");
+    press(&app, "escape", cx);
+
+    for width in [1400., 960.] {
+        app.wired.shell.update(cx, |s, cx| s.select_with(cx, |l| l.select_all()));
+        resize_with_inspector(&app, width, cx);
+        click_menu_row(&app, "bench-more", 0, "Compare", cx);
+        assert_eq!(stage(cx), StageView::Compare, "Compare opened from the menu at {width}");
+        assert!(visible(&app, Side::Right, cx), "and the inspector stayed open");
+        app.wired.shell.update(cx, |s, cx| s.close_compare(cx));
+
+        click(&app, "bench-clear", cx);
+        assert!(app.wired.shell.read_with(cx, |s, _| s.library.selection().ids.is_empty()), "✕ at {width}");
+    }
 }
 
 // --- shell timing -----------------------------------------------------------------------

@@ -138,11 +138,11 @@ dependencies, covered next.
 shipped (default features, plus the `flickr`/`smugmug` opt-ins `packaging/PKGBUILD` enables;
 `crates/core` and `crates/model` are path dependencies of it, so their graphs are included,
 not scanned separately) — is a little over 600 crates, almost all MIT and/or Apache-2.0, with
-a handful of BSD-2/3-Clause, ISC, Zlib, Unicode-3.0, CC0-1.0, 0BSD, MPL-2.0, bzip2-1.0.6 and
-CDLA-Permissive-2.0 crates mixed in. None of those licenses require a packaged notice file the
-way GPL/LGPL attribution does, but `THIRD_PARTY_LICENSES.txt` collects them anyway, deduplicated
-by exact license text, and the package installs it next to this file's other license texts
-(`packaging/PKGBUILD`).
+a handful of BSD-2/3-Clause, ISC, Zlib, Unicode-3.0, CC0-1.0, 0BSD, MPL-2.0, bzip2-1.0.6,
+CDLA-Permissive-2.0 and IJG crates mixed in. Apart from IJG (below), none of those licenses
+require a packaged notice file the way GPL/LGPL attribution does, but `THIRD_PARTY_LICENSES.txt`
+collects them anyway, deduplicated by exact license text, and the package installs it next to
+this file's other license texts (`packaging/PKGBUILD`).
 
 It is generated with [`cargo-about`](https://github.com/EmbarkStudios/cargo-about) from
 `about.toml` (the accepted-license allowlist, with `targets` pinned to
@@ -161,3 +161,8 @@ obligation attaches only to the MPL-covered file itself, not to code merely link
 so it does not reach into GPL-3.0-only ChairPhoto's own terms. CDLA-Permissive-2.0
 (`webpki-roots`) licenses a data bundle (Mozilla's CA root certificates), not code, and is
 itself permissive. Both are deliberate entries in `about.toml`'s allowlist, not oversights.
+
+IJG (`jpeg-encoder`, used by ChairFrame) is permissive, but a binary shipped without source must
+say in its documentation that it is based in part on the work of the Independent JPEG Group.
+`about.hbs` puts that sentence in `THIRD_PARTY_LICENSES.txt`, which the package installs; keep it
+there for as long as `about.toml` accepts IJG.

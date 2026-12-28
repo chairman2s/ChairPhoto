@@ -45,6 +45,7 @@ use crate::tags::panel::TagPanel;
 use crate::tags::photo_tags::{PhotoTags, TagTarget};
 use crate::tags::TagsState;
 use crate::shell::actions::*;
+use crate::shell::bench::BENCH_H;
 use crate::shell::state::{ShellState, Side, StageView, Surface, NARROW_MAX_W};
 use crate::shell::style::Colors;
 use gpui_kit::component::slider::SliderState;
@@ -545,10 +546,14 @@ impl Render for RootView {
         let pill = (library && shell.stage_view() != StageView::Compare)
             .then(|| self.render_command_pill(shell, colors, cx));
         let stage = self.render_stage(shell, colors, module_view);
-        let bench = library.then(|| self.render_bench(shell, model, colors, cx));
-        let (left_w, right_w) = (shell.layout.left_w, shell.layout.right_w);
         let show_left = !narrow && !shell.layout.left_hidden;
         let show_right = !narrow && !shell.layout.right_hidden && shell.surface != Surface::Develop;
+        let (left_w, right_w) = (shell.layout.left_w, shell.layout.right_w);
+        let bench = library.then(|| {
+            let columns = if show_left { left_w } else { 0. } + if show_right { right_w } else { 0. };
+            let width = f32::from(window.viewport_size().width) - crate::shell::sidebar::RAIL_W - columns;
+            self.render_bench(shell, model, width, colors, cx)
+        });
         let overlay_left = narrow && shell.layout.overlay_left;
         let overlay_right = narrow && shell.layout.overlay_right;
         let browser =
@@ -617,7 +622,9 @@ impl Render for RootView {
                     })
                     .absolute()
                     .top_0()
-                    .bottom_0()
+                    // The inspector leaves the bench clear: the bench marks the photo the
+                    // inspector shows, and its actions stay in reach.
+                    .bottom(px(if side == Side::Right && library { BENCH_H } else { 0. }))
                     .left(px(crate::shell::sidebar::RAIL_W))
                     .right_0()
                     .bg(colors.scrim)

@@ -17,6 +17,7 @@
 //! - a weave from pixel to pixel, the filter mosaic showing through, does not grow
 //!   (`Room::unmesh`).
 
+use crate::wide::wide;
 use crate::{highlights, noise::NoiseModel, Cfa, Linear, Mosaic};
 use rayon::prelude::*;
 
@@ -123,7 +124,7 @@ impl Capture {
     }
 
     /// The sensor's noise at a brightness, as a variance.
-    #[inline]
+    #[inline(always)]
     fn noise_at(&self, y: f32) -> f32 {
         variance(&self.noise, y)
     }
@@ -150,7 +151,7 @@ pub(crate) fn merged(m: &Mosaic, model: &NoiseModel, grain: &[f32]) -> f32 {
     r.select_nth_unstable_by(half, f32::total_cmp).1.clamp(0.02, 1.0)
 }
 
-#[inline]
+#[inline(always)]
 fn variance(n: &[f32; 3], y: f32) -> f32 {
     let y = y.max(0.0);
     (n[0] + y * (n[1] + y * n[2])).max(1e-12)
@@ -214,13 +215,7 @@ fn seen(picture: &Linear, noise: &[f32; 3]) -> Option<(f32, usize)> {
             if rows < 16 {
                 return Vec::new();
             }
-            let y: Vec<f32> = picture.rgb[y0 * w * 3..(y0 + rows) * w * 3].chunks_exact(3).map(|p| luma(p).max(0.0)).collect();
-            let (mut soft, mut line) = (vec![0f32; y.len()], vec![0f32; y.len()]);
-            blur.run(&y, &mut soft, &mut line, w, rows);
-            let mut out = Vec::new();
-            edges(&y, &soft, w, rows, [1, w], noise, &mut out);
-            edges(&y, &soft, w, rows, [w, 1], noise, &mut out);
-            out
+            strip(&picture.rgb[y0 * w * 3..(y0 + rows) * w * 3], w, rows, noise, &blur)
         })
         .collect();
     let n = found.len();
@@ -237,46 +232,83 @@ const STRIP: usize = 64;
 /// How far from a step its sides must be level.
 const REACH: usize = 5;
 
+/// The blurs of the clean steps in some rows of a picture.
+#[inline(always)]
+fn strip_all(rgb: &[f32], w: usize, rows: usize, noise: &[f32; 3], blur: &Blur) -> Vec<f32> {
+    let mut y = vec![0f32; w * rows];
+    for (y, p) in y.iter_mut().zip(rgb.chunks_exact(3)) {
+        *y = luma(p).max(0.0);
+    }
+    let (mut soft, mut line) = (vec![0f32; y.len()], vec![0f32; 9 * w]);
+    blur.run(&y, &mut soft, &mut line, w, rows);
+    let mut out = Vec::new();
+    edges(&y, &soft, w, rows, [1, w], noise, &mut out);
+    edges(&y, &soft, w, rows, [w, 1], noise, &mut out);
+    out
+}
+wide!(fn strip(rgb: &[f32], w: usize, rows: usize, noise: &[f32; 3], blur: &Blur) -> Vec<f32> = strip_all);
+
 /// The blur at every clean step across `along`, with `side` the way along it.
+#[inline(always)]
 fn edges(y: &[f32], soft: &[f32], w: usize, h: usize, [along, side]: [usize; 2], noise: &[f32; 3], out: &mut Vec<f32>) {
     const M: usize = REACH + 1;
+    let n = w - 2 * M - 1;
+    let mut maybe = vec![0u8; n.next_multiple_of(8)];
     for row in M..h - M - 1 {
-        for i in row * w + M..row * w + w - M - 1 {
-            let rise = y[i + along] - y[i];
-            let steep = rise.abs();
-            // Cheap refusals first: most pixels end here.
-            if !(steep > 0.02 * (y[i] + y[i + along])) || steep < (y[i] - y[i - along]).abs() || steep <= (y[i + 2 * along] - y[i + along]).abs() {
-                continue;
+        let first = row * w + M;
+        // Cheap refusals first, a row of them at once: most pixels end here.
+        {
+            let (before, here, next, after) = (&y[first - along..][..n], &y[first..][..n], &y[first + along..][..n], &y[first + 2 * along..][..n]);
+            let maybe = &mut maybe[..n];
+            for x in 0..n {
+                let steep = (next[x] - here[x]).abs();
+                let out = !(steep > 0.02 * (here[x] + next[x])) | (steep < (here[x] - before[x]).abs()) | (steep <= (after[x] - next[x]).abs());
+                maybe[x] = !out as u8;
             }
-            let up = rise.signum();
-            let below = |k: usize| y[i - k * along];
-            let above = |k: usize| y[i + (k + 1) * along];
-            let (low, high) = (0.5 * (below(3) + below(5)), 0.5 * (above(3) + above(5)));
-            let step = (high - low) * up;
-            let level = 0.5 * (low + high);
-            if !(step > 0.8 * level) || step * step < 100.0 * variance(noise, level) || low.max(high) > 0.9 {
-                continue;
-            }
-            let give = 0.05 * step;
-            // From two pixels out: a step too wide for that is out of focus, or a shadow.
-            let clean = (2..=REACH).all(|k| (below(k) - low).abs() < give && (above(k) - high).abs() < give)
-                && (below(1) - low) * up > -give
-                && (high - above(1)) * up > -give;
-            // Nearly straight across: a slant would pass for blur.
-            let turn = 0.5 * (y[i + side] - y[i - side]).abs().max((y[i + along + side] - y[i + along - side]).abs());
-            if !clean || turn >= 0.4 * steep {
-                continue;
-            }
-            let ratio = steep / (soft[i + along] - soft[i]).abs().max(1e-9);
-            let s = (1.0 / (ratio * ratio - 1.0).max(1e-3) - 1.0 / 12.0).max(0.0).sqrt();
-            if s.is_finite() {
-                out.push(s);
+        }
+        for (some, eight) in maybe.chunks_exact(8).enumerate() {
+            let mut left = u64::from_le_bytes(eight.try_into().unwrap());
+            while left != 0 {
+                let i = first + some * 8 + left.trailing_zeros() as usize / 8;
+                left &= left - 1;
+                edge(y, soft, i, [along, side], noise, out);
             }
         }
     }
 }
 
-#[inline]
+/// The blur of the step at `i`, if it is a clean one.
+#[inline(always)]
+fn edge(y: &[f32], soft: &[f32], i: usize, [along, side]: [usize; 2], noise: &[f32; 3], out: &mut Vec<f32>) {
+    let rise = y[i + along] - y[i];
+    let steep = rise.abs();
+    let up = rise.signum();
+    let below = |k: usize| y[i - k * along];
+    let above = |k: usize| y[i + (k + 1) * along];
+    let (low, high) = (0.5 * (below(3) + below(5)), 0.5 * (above(3) + above(5)));
+    let step = (high - low) * up;
+    let level = 0.5 * (low + high);
+    if !(step > 0.8 * level) || step * step < 100.0 * variance(noise, level) || low.max(high) > 0.9 {
+        return;
+    }
+    let give = 0.05 * step;
+    // From two pixels out: a step too wide for that is out of focus, or a shadow.
+    let clean = (2..=REACH).all(|k| (below(k) - low).abs() < give && (above(k) - high).abs() < give)
+        && (below(1) - low) * up > -give
+        && (high - above(1)) * up > -give;
+    // Nearly straight across: a slant would pass for blur.
+    let turn = 0.5 * (y[i + side] - y[i - side]).abs().max((y[i + along + side] - y[i + along - side]).abs());
+    if !clean || turn >= 0.4 * steep {
+        return;
+    }
+    let ratio = steep / (soft[i + along] - soft[i]).abs().max(1e-9);
+    let s = (1.0 / (ratio * ratio - 1.0).max(1e-3) - 1.0 / 12.0).max(0.0).sqrt();
+    if s.is_finite() {
+        out.push(s);
+    }
+}
+
+#[inline(always)]
 fn luma(p: &[f32]) -> f32 {
     LUMA[0] * p[0] + LUMA[1] * p[1] + LUMA[2] * p[2]
 }
@@ -294,24 +326,41 @@ pub fn run(picture: &mut Linear, about: &Capture, amount: f32) {
     // Neighbouring strips are changed at the same time, so what they read is set aside first.
     let mut y = vec![0f32; w * h];
     let mut cut = vec![0u8; w * h];
-    y.par_chunks_mut(w).zip(cut.par_chunks_mut(w)).zip(picture.rgb.par_chunks(w * 3)).for_each(|((y, cut), rgb)| {
-        for ((y, cut), p) in y.iter_mut().zip(cut).zip(rgb.chunks_exact(3)) {
-            let v = luma(p);
-            let full = |f: &[f32; 3]| f[0] * p[0] + f[1] * p[1] + f[2] * p[2];
-            let top = full(&about.full[0]).max(full(&about.full[1])).max(full(&about.full[2]));
-            let fine = v.is_finite();
-            *y = if fine { v } else { 0.0 };
-            *cut = (!fine || top >= 1.0) as u8;
-        }
-    });
+    y.par_chunks_mut(w).zip(cut.par_chunks_mut(w)).zip(picture.rgb.par_chunks(w * 3)).for_each(|((y, cut), rgb)| set_aside(rgb, &about.full, y, cut));
     let source = Source { y: &y, cut: &cut, w, h };
     let blur = Blur::new(about.radius);
     picture.rgb.par_chunks_mut(w * 3 * TILE).enumerate().for_each_init(Room::default, |room, (row, rgb)| {
         for x0 in (0..w).step_by(TILE) {
-            room.tile(&source, about, &blur, amount, [x0, row * TILE], rgb);
+            tile(room, &source, about, &blur, amount, [x0, row * TILE], rgb);
         }
     });
 }
+
+/// The brightness of a row of pixels, 0 where it is not a number, and whether each is cut:
+/// that, or a filter at its ceiling.
+#[inline(always)]
+fn set_aside_all(rgb: &[f32], full: &[[f32; 3]; 3], y: &mut [f32], cut: &mut [u8]) {
+    for ((y, cut), p) in y.iter_mut().zip(cut).zip(rgb.chunks_exact(3)) {
+        let (r, g, b) = (p[0], p[1], p[2]);
+        let v = LUMA[0] * r + LUMA[1] * g + LUMA[2] * b;
+        let red = full[0][0] * r + full[0][1] * g + full[0][2] * b;
+        let green = full[1][0] * r + full[1][1] * g + full[1][2] * b;
+        let blue = full[2][0] * r + full[2][1] * g + full[2][2] * b;
+        let top = red.max(green).max(blue);
+        let fine = v.abs() < f32::INFINITY;
+        *y = if fine { v } else { 0.0 };
+        *cut = (!fine || top >= 1.0) as u8;
+    }
+}
+wide!(fn set_aside(rgb: &[f32], full: &[[f32; 3]; 3], y: &mut [f32], cut: &mut [u8]) = set_aside_all);
+
+/// One tile, at the widest the processor has: no step of it fuses or reorders, so the bits
+/// are the same at any width.
+#[inline(always)]
+fn tile_all(room: &mut Room, s: &Source<'_>, about: &Capture, blur: &Blur, amount: f32, at: [usize; 2], rgb: &mut [f32]) {
+    room.tile(s, about, blur, amount, at, rgb);
+}
+wide!(fn tile(room: &mut Room, s: &Source<'_>, about: &Capture, blur: &Blur, amount: f32, at: [usize; 2], rgb: &mut [f32]) = tile_all);
 
 struct Source<'a> {
     y: &'a [f32],
@@ -331,23 +380,36 @@ struct Room {
     line: Vec<f32>,
     x: Vec<f32>,
     trust: Vec<f32>,
+    signs: Vec<f32>,
 }
 
 impl Room {
+    #[inline(always)]
     fn tile(&mut self, s: &Source, about: &Capture, blur: &Blur, amount: f32, [x0, y0]: [usize; 2], rgb: &mut [f32]) {
         let (tw, th) = (TILE.min(s.w - x0), TILE.min(s.h - y0));
         let (w, h) = (tw + 2 * PAD, th + 2 * PAD);
-        for v in [&mut self.y, &mut self.cut, &mut self.a, &mut self.b, &mut self.c, &mut self.line, &mut self.x, &mut self.trust] {
+        for v in [&mut self.y, &mut self.cut, &mut self.a, &mut self.b, &mut self.c, &mut self.x, &mut self.trust] {
             v.resize(w * h, 0.0);
         }
+        // Rows for the blurs, nine of them at most.
+        self.line.resize(9 * w, 0.0);
         // The picture's border is repeated outwards.
         let mut any_cut = 0;
+        // The columns that lie in the picture, as they are; what is left and right of it after.
+        let (left, right) = (PAD.saturating_sub(x0), (x0 + w - PAD).min(s.w) + PAD - x0);
         for y in 0..h {
             let from = (y0 + y).saturating_sub(PAD).min(s.h - 1) * s.w;
-            for x in 0..w {
+            let (to, to_cut) = (&mut self.y[y * w..(y + 1) * w], &mut self.cut[y * w..(y + 1) * w]);
+            let inside = from + x0 + left - PAD..from + x0 + right - PAD;
+            to[left..right].copy_from_slice(&s.y[inside.clone()]);
+            for (to, cut) in to_cut[left..right].iter_mut().zip(&s.cut[inside]) {
+                *to = *cut as f32;
+                any_cut |= *cut;
+            }
+            for x in (0..left).chain(right..w) {
                 let i = from + (x0 + x).saturating_sub(PAD).min(s.w - 1);
-                self.y[y * w + x] = s.y[i];
-                self.cut[y * w + x] = s.cut[i] as f32;
+                to[x] = s.y[i];
+                to_cut[x] = s.cut[i] as f32;
                 any_cut |= s.cut[i];
             }
         }
@@ -357,21 +419,47 @@ impl Room {
             return;
         }
         let lift = self.lucy(about, blur, w, h);
+        let part = &mut self.line[..tw];
         for y in 0..th {
             let row = &mut rgb[(y * s.w + x0) * 3..(y * s.w + x0 + tw) * 3];
-            for (x, p) in row.chunks_exact_mut(3).enumerate() {
-                let i = (y + PAD) * w + x + PAD;
-                let trust = self.trust[i];
-                if trust <= 0.0 {
-                    continue;
+            let first = (y + PAD) * w + PAD;
+            let trust = &self.trust[first..first + tw];
+            let (old, x) = (&self.y[first..first + tw], &self.x[first..first + tw]);
+            // No pixel leaves the range the 3×3 around it span, but by as much as it already
+            // stands above both its neighbours in some direction, or below both: a line's
+            // blurred peak has lost at least that. Beside a straight edge that is nothing. One
+            // direction after the other: along the row, both diagonals, the column.
+            let (old, x, trust, part) = (&old[..tw], &x[..tw], &trust[..tw], &mut part[..tw]);
+            let (low, high, above, below) = (&mut self.a[..tw], &mut self.b[..tw], &mut self.c[..tw], &mut self.cut[..tw]);
+            low.copy_from_slice(old);
+            high.copy_from_slice(old);
+            above.fill(0.0);
+            below.fill(0.0);
+            for d in [1, w - 1, w, w + 1] {
+                let y = &self.y;
+                let (a, b, a2, b2) = (&y[first - d..][..tw], &y[first + d..][..tw], &y[first - 2 * d..][..tw], &y[first + 2 * d..][..tw]);
+                for j in 0..tw {
+                    let own = old[j];
+                    let (a, b, a2, b2) = (a[j], b[j], a2[j], b2[j]);
+                    low[j] = low[j].min(a).min(b);
+                    high[j] = high[j].max(a).max(b);
+                    above[j] = above[j].max(own - a.max(b)).max(own - a2.max(b2));
+                    below[j] = below[j].max(a.min(b) - own).max(a2.min(b2) - own);
                 }
-                let old = self.y[i];
-                let new = limit(&self.y, i, w, old + (self.x[i] - (old + lift).max(0.25 * lift)) * amount);
-                let more = (new - old) * trust;
+            }
+            for j in 0..tw {
+                let own = old[j];
+                let to = own + (x[j] - (own + lift).max(0.25 * lift)) * amount;
+                let new = to.max(low[j] - below[j]).min(high[j] + above[j]);
+                let more = (new - own) * trust[j];
                 // Brightness changes by `more`: by a factor, which keeps the colour, where there
                 // is light, and evenly in the dark, where a factor would multiply colour noise.
-                let part = more / (old.max(0.0) + lift);
-                p.iter_mut().for_each(|v| *v += (*v + lift) * part);
+                part[j] = more / (own.max(0.0) + lift);
+            }
+            for ((p, part), trust) in row.chunks_exact_mut(3).zip(&*part).zip(trust) {
+                for v in p {
+                    *v = if *trust > 0.0 { *v + (*v + lift) * part } else { *v };
+                }
             }
         }
     }
@@ -381,20 +469,37 @@ impl Room {
     ///
     /// The denoiser has taken most of that noise out, but what is left of a texture weaker than
     /// the noise is as much its guess as the scene's, so it is measured against all of it.
+    #[inline(always)]
     fn trust(&mut self, about: &Capture, any_cut: bool, w: usize, h: usize) -> f32 {
         let (fine, wide) = (Blur::new(1.0), Blur::new(1.4));
         fine.run(&self.y, &mut self.a, &mut self.line, w, h);
         for ((b, y), a) in self.b.iter_mut().zip(&self.y).zip(&self.a) {
             *b = (y - a) * (y - a);
         }
-        wide.run(&self.b, &mut self.c, &mut self.line, w, h);
-        let mut most = 0f32;
-        for ((t, c), a) in self.trust.iter_mut().zip(&self.c).zip(&self.a) {
-            let r = c / (FAINT * about.noise_at(*a));
-            let r = r * r * r;
-            *t = r / (r + 1.0);
-            most = most.max(*t);
+        let a = &self.a;
+        wide.run_then(
+            &self.b,
+            &mut self.trust,
+            &mut self.line,
+            [w, h],
+            #[inline(always)]
+            |y| &a[y * w..][..w],
+            #[inline(always)]
+            |c, a, _| {
+                let r = c / (FAINT * about.noise_at(a));
+                let r = r * r * r;
+                r / (r + 1.0)
+            },
+        );
+        // The largest of them, which does not depend on the order they are asked in: several
+        // at a time.
+        let mut most = [0f32; 16];
+        for t in self.trust.chunks(16) {
+            for (m, t) in most.iter_mut().zip(t) {
+                *m = m.max(*t);
+            }
         }
+        let most = most.iter().fold(0f32, |a, b| a.max(*b));
         if any_cut {
             wide.run(&self.cut, &mut self.b, &mut self.line, w, h);
             for ((t, b), c) in self.trust.iter_mut().zip(&self.b).zip(&self.cut) {
@@ -406,6 +511,7 @@ impl Room {
 
     /// Richardson-Lucy on `y`, lifted off black by the returned amount: next to nothing, ratios
     /// are noise.
+    #[inline(always)]
     fn lucy(&mut self, about: &Capture, blur: &Blur, w: usize, h: usize) -> f32 {
         let lift = (4.0 * about.noise[0].max(0.0).sqrt()).clamp(1e-4, 0.05);
         // `c` = what was seen, `x` = what is thought to have been there.
@@ -413,15 +519,30 @@ impl Room {
             *c = (y + lift).max(0.25 * lift);
         }
         self.x.copy_from_slice(&self.c);
+        let c = &self.c;
         for _ in 0..steps(about.radius) {
-            blur.run(&self.x, &mut self.a, &mut self.line, w, h);
-            for (a, c) in self.a.iter_mut().zip(&self.c) {
-                *a = c / *a;
-            }
-            blur.run(&self.a, &mut self.b, &mut self.line, w, h);
-            for (x, b) in self.x.iter_mut().zip(&self.b) {
-                *x *= (1.0 + STRIDE * (b - 1.0)).max(0.2);
-            }
+            // What `x` would look like, and what was seen over that.
+            blur.run_then(
+                &self.x,
+                &mut self.a,
+                &mut self.line,
+                [w, h],
+                #[inline(always)]
+                |y| &c[y * w..][..w],
+                #[inline(always)]
+                |a, c, _| c / a,
+            );
+            // By the blur of that ratio `x` is put right.
+            blur.run_then(
+                &self.a,
+                &mut self.x,
+                &mut self.line,
+                [w, h],
+                #[inline(always)]
+                |y| &c[y * w..][..w],
+                #[inline(always)]
+                |b, _, x| x * (1.0 + STRIDE * (b - 1.0)).max(0.2),
+            );
         }
         self.unmesh(w, h);
         lift
@@ -431,29 +552,54 @@ impl Room {
     /// from one pixel to the next over a wider area. No lens draws that; it is the filter
     /// mosaic showing through (seen on a Canon 7D; perhaps its two greens differ), and would
     /// become a visible weave.
+    #[inline(always)]
     fn unmesh(&mut self, w: usize, h: usize) {
         let wide = Blur::new(MESH);
         // Pairs leave out the last column of an odd width: that is border, too far out to matter.
         // Turning every other line over makes the pattern even and all else alternate, so that a
         // blur keeps the pattern alone.
         for turned in [[1.0, 1.0, -1.0, -1.0], [1.0, -1.0, 1.0, -1.0]] {
-            let signs = |row: usize| (turned[row % 2 * 2], turned[row % 2 * 2 + 1]);
+            if w % 2 == 1 {
+                let signs = |row: usize| (turned[row % 2 * 2], turned[row % 2 * 2 + 1]);
+                for (row, a) in self.a.chunks_exact_mut(w).enumerate() {
+                    let (even, odd) = signs(row);
+                    let (x, c) = (&self.x[row * w..][..w], &self.c[row * w..][..w]);
+                    for ((a, x), c) in a.chunks_exact_mut(2).zip(x.chunks_exact(2)).zip(c.chunks_exact(2)) {
+                        a[0] = even * (x[0] - c[0]);
+                        a[1] = odd * (x[1] - c[1]);
+                    }
+                }
+                wide.run(&self.a, &mut self.b, &mut self.line, w, h);
+                for (row, x) in self.x.chunks_exact_mut(w).enumerate() {
+                    let (even, odd) = signs(row);
+                    for (x, b) in x.chunks_exact_mut(2).zip(self.b[row * w..][..w].chunks_exact(2)) {
+                        x[0] -= even * b[0];
+                        x[1] -= odd * b[1];
+                    }
+                }
+                continue;
+            }
+            // The same for an even width, a row at a time: the signs of an even row, then of
+            // an odd one.
+            self.signs.clear();
+            self.signs.extend((0..2 * w).map(|i| turned[i / w * 2 + i % w % 2]));
+            let signs = &self.signs;
             for (row, a) in self.a.chunks_exact_mut(w).enumerate() {
-                let (even, odd) = signs(row);
-                let (x, c) = (&self.x[row * w..][..w], &self.c[row * w..][..w]);
-                for ((a, x), c) in a.chunks_exact_mut(2).zip(x.chunks_exact(2)).zip(c.chunks_exact(2)) {
-                    a[0] = even * (x[0] - c[0]);
-                    a[1] = odd * (x[1] - c[1]);
+                let (x, c, sign) = (&self.x[row * w..][..w], &self.c[row * w..][..w], &signs[row % 2 * w..][..w]);
+                for (((a, x), c), sign) in a.iter_mut().zip(x).zip(c).zip(sign) {
+                    *a = sign * (x - c);
                 }
             }
-            wide.run(&self.a, &mut self.b, &mut self.line, w, h);
-            for (row, x) in self.x.chunks_exact_mut(w).enumerate() {
-                let (even, odd) = signs(row);
-                for (x, b) in x.chunks_exact_mut(2).zip(self.b[row * w..][..w].chunks_exact(2)) {
-                    x[0] -= even * b[0];
-                    x[1] -= odd * b[1];
-                }
-            }
+            wide.run_then(
+                &self.a,
+                &mut self.x,
+                &mut self.line,
+                [w, h],
+                #[inline(always)]
+                |y| &signs[y % 2 * w..][..w],
+                #[inline(always)]
+                |b, sign, x| x - sign * b,
+            );
         }
     }
 }
@@ -469,23 +615,6 @@ const MESH: f32 = 3.0;
 /// Fine detail (what a blur of 1 takes away) with this share of the noise's variance is trusted
 /// by half. White noise would leave more of itself there, interpolated noise about this.
 const FAINT: f32 = 0.3;
-
-/// `to`, kept within what the 3×3 pixels around `i` span. Beyond it by as much as the pixel
-/// already stands above both its neighbours in some direction, or below both: a line's blurred
-/// peak has lost at least that. Beside a straight edge that is nothing.
-#[inline]
-fn limit(y: &[f32], i: usize, w: usize, to: f32) -> f32 {
-    let own = y[i];
-    let (mut low, mut high, mut above, mut below) = (own, own, 0f32, 0f32);
-    for d in [1, w - 1, w, w + 1] {
-        let (a, b, a2, b2) = (y[i - d], y[i + d], y[i - 2 * d], y[i + 2 * d]);
-        low = low.min(a).min(b);
-        high = high.max(a).max(b);
-        above = above.max(own - a.max(b)).max(own - a2.max(b2));
-        below = below.max(a.min(b) - own).max(a2.min(b2) - own);
-    }
-    to.max(low - below).min(high + above)
-}
 
 /// A Gaussian blur, rows then columns. The outermost pixels are copied, not blurred: tiles have
 /// a border to spare.
@@ -506,48 +635,122 @@ impl Blur {
         Blur { k: k.map(|v| v / sum), reach }
     }
 
+    #[inline(always)]
     fn run(&self, from: &[f32], to: &mut [f32], line: &mut [f32], w: usize, h: usize) {
+        self.run_then(
+            from,
+            to,
+            line,
+            [w, h],
+            #[inline(always)]
+            |y| &from[y * w..][..w],
+            #[inline(always)]
+            |v, _, _| v,
+        );
+    }
+
+    /// The blur of each pixel, given to `then` with the pixel of `beside`'s row at its place
+    /// and what `to` had there; `to` gets the answer. Saves going over the picture once more.
+    #[inline(always)]
+    fn run_then<'a>(
+        &self,
+        from: &[f32],
+        to: &mut [f32],
+        line: &mut [f32],
+        [w, h]: [usize; 2],
+        beside: impl Fn(usize) -> &'a [f32],
+        then: impl Fn(f32, f32, f32) -> f32,
+    ) {
         match self.reach {
-            1 => self.run_by::<1>(from, to, line, w, h),
-            2 => self.run_by::<2>(from, to, line, w, h),
-            3 => self.run_by::<3>(from, to, line, w, h),
-            _ => self.run_by::<4>(from, to, line, w, h),
+            1 => self.run_by::<1>(from, to, line, [w, h], beside, then),
+            2 => self.run_by::<2>(from, to, line, [w, h], beside, then),
+            3 => self.run_by::<3>(from, to, line, [w, h], beside, then),
+            _ => self.run_by::<4>(from, to, line, [w, h], beside, then),
         }
     }
 
-    fn run_by<const R: usize>(&self, from: &[f32], to: &mut [f32], line: &mut [f32], w: usize, h: usize) {
-        let line = &mut line[..w * h];
-        for (to, from) in line.chunks_exact_mut(w).zip(from.chunks_exact(w)) {
-            to.copy_from_slice(from);
-            if w > 2 * R {
-                let n = w - 2 * R;
-                let to = &mut to[R..R + n];
-                let taps: [(&[f32], &[f32]); R] = std::array::from_fn(|k| (&from[R - k - 1..][..n], &from[R + k + 1..][..n]));
-                let middle = &from[R..R + n];
-                for x in 0..n {
-                    let mut v = self.k[0] * middle[x];
-                    for (k, (a, b)) in taps.iter().enumerate() {
-                        v += self.k[k + 1] * (a[x] + b[x]);
-                    }
-                    to[x] = v;
-                }
-            }
-        }
-        let line = &*line;
+    #[inline(always)]
+    fn run_by<'a, const R: usize>(
+        &self,
+        from: &[f32],
+        to: &mut [f32],
+        line: &mut [f32],
+        [w, h]: [usize; 2],
+        beside: impl Fn(usize) -> &'a [f32],
+        then: impl Fn(f32, f32, f32) -> f32,
+    ) {
+        // The rows blurred along, only as many as one row's blur across them needs: each in
+        // the place its number gives it, and made just before the first row that asks for it.
+        let slots = 2 * R + 1;
+        let ring = &mut line[..slots * w];
+        let mut made = 0;
         for (y, to) in to[..w * h].chunks_exact_mut(w).enumerate() {
-            let middle = &line[y * w..][..w];
+            while made <= (y + R).min(h - 1) {
+                let (to, from) = (&mut ring[made % slots * w..][..w], &from[made * w..][..w]);
+                if w > 2 * R {
+                    let n = w - 2 * R;
+                    to[..R].copy_from_slice(&from[..R]);
+                    to[R + n..].copy_from_slice(&from[R + n..]);
+                    let (mut before, mut after) = ([&from[..0]; R], [&from[..0]; R]);
+                    for k in 0..R {
+                        (before[k], after[k]) = (&from[R - k - 1..][..n], &from[R + k + 1..][..n]);
+                    }
+                    let middle = &from[R..R + n];
+                    self.sums(
+                        middle,
+                        &before,
+                        &after,
+                        middle,
+                        &mut to[R..R + n],
+                        #[inline(always)]
+                        |v, _, _| v,
+                    );
+                } else {
+                    to.copy_from_slice(from);
+                }
+                made += 1;
+            }
+            let ring = &*ring;
+            let middle = &ring[y % slots * w..][..w];
+            let beside = &beside(y)[..w];
             if y < R || y + R >= h {
-                to.copy_from_slice(middle);
+                for x in 0..w {
+                    to[x] = then(middle[x], beside[x], to[x]);
+                }
                 continue;
             }
-            let taps: [(&[f32], &[f32]); R] = std::array::from_fn(|k| (&line[(y - k - 1) * w..][..w], &line[(y + k + 1) * w..][..w]));
-            for x in 0..w {
-                let mut v = self.k[0] * middle[x];
-                for (k, (a, b)) in taps.iter().enumerate() {
-                    v += self.k[k + 1] * (a[x] + b[x]);
-                }
-                to[x] = v;
+            let (mut before, mut after) = ([middle; R], [middle; R]);
+            for k in 0..R {
+                (before[k], after[k]) = (&ring[(y - k - 1) % slots * w..][..w], &ring[(y + k + 1) % slots * w..][..w]);
             }
+            self.sums(middle, &before, &after, beside, to, &then);
+        }
+    }
+
+    /// `k[0] * middle + k[1] * (before[0] + after[0]) + ...`, added up in that order and given
+    /// to `then` as [`Blur::run_then`] says.
+    #[inline(always)]
+    fn sums<const R: usize>(
+        &self,
+        middle: &[f32],
+        before: &[&[f32]; R],
+        after: &[&[f32]; R],
+        beside: &[f32],
+        to: &mut [f32],
+        then: impl Fn(f32, f32, f32) -> f32,
+    ) {
+        let (k, n) = (self.k, to.len());
+        let (middle, beside) = (&middle[..n], &beside[..n]);
+        let (mut a, mut b) = (*before, *after);
+        for t in 0..R {
+            (a[t], b[t]) = (&a[t][..n], &b[t][..n]);
+        }
+        for x in 0..n {
+            let mut v = k[0] * middle[x];
+            for t in 0..R {
+                v += k[t + 1] * (a[t][x] + b[t][x]);
+            }
+            to[x] = then(v, beside[x], to[x]);
         }
     }
 }
@@ -625,6 +828,31 @@ mod tests {
         };
         let on = |n| rayon::ThreadPoolBuilder::new().num_threads(n).build().unwrap().install(all);
         assert!(on(1) == on(3));
+    }
+
+    /// The plain processor, AVX2 and AVX-512 measure and draw the same bits: odd and even
+    /// widths, less than a tile and more, with noise, clipped pixels and one that is no number.
+    #[test]
+    fn every_processor_draws_the_same() {
+        for (w, h) in [(33, 40), (200, 77), (391, 230)] {
+            let mut p = blurred(w, h, 0.8, |x, y| if (x / 17 + y / 23) % 2 == 0 { 0.6 } else { 0.08 });
+            for (i, v) in p.rgb.iter_mut().enumerate() {
+                *v = (*v * (1.0 + 0.02 * bell(i / 3)) * [1.0, 0.8, 1.3][i % 3]).min(1.0);
+            }
+            p.rgb[(h / 2 * w + w / 2) * 3] = f32::NAN;
+            let about = Capture { radius: 0.8, noise: [1e-6, 1e-4, 0.0], full: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]] };
+            let at = |tier| {
+                crate::wide::at_most(tier);
+                let mut q = p.clone();
+                run(&mut q, &about, 1.3);
+                let bits: Vec<u32> = q.rgb.iter().map(|v| v.to_bits()).collect();
+                (bits, seen(&p, &about.noise).map(|(s, n)| (s.to_bits(), n)))
+            };
+            let plain = at(0);
+            assert!(plain.0.iter().zip(&p.rgb).any(|(a, b)| *a != b.to_bits()), "{w}×{h}: nothing was sharpened");
+            assert!(at(1) == plain, "{w}×{h}: AVX2 differs");
+            assert!(at(2) == plain, "{w}×{h}: AVX-512 differs");
+        }
     }
 
     /// The radius is that of the blur, within an eighth of a pixel, with and without noise.

@@ -100,7 +100,7 @@ use chairphoto_model::darkroom::kelvin::{KelvinContext, WbPrefer, WB_SLIDER_KEY}
 use chairphoto_model::darkroom::render_timing::{RENDER_TIMING_KEY, RENDER_TIMING_SUMMARY_KEY};
 use chairphoto_model::darkroom::stage_json::stage_json_for;
 use chairphoto_model::darkroom::geometry::OVERLAY_KEY;
-use chairphoto_model::editing::{as_linear_record, is_engine1_version, parse_edit, CropOverlay, VersionEdit};
+use chairphoto_model::editing::{as_linear_record, frame_of, is_engine1_version, parse_edit, CropOverlay, VersionEdit};
 use chairphoto_model::presets::{parse_user_presets, DevelopPreset, USER_PRESETS_KEY};
 use gpui_kit::{AppContext as _, Context, Entity, Subscription, Task};
 use std::collections::{HashMap, VecDeque};
@@ -241,7 +241,8 @@ pub struct OpenPhoto {
 
 impl OpenPhoto {
     /// The working record as saved: stamped with the engine that renders it (engine 1 =
-    /// as is; engine 2 = `as_linear_record` with this frame's camera match).
+    /// as is; engine 2 = `as_linear_record` with this frame's camera match). A record rebuilt
+    /// from the working one's geometry must carry its frame (`frame_of`).
     pub fn stamped(&self, record: &VersionEdit) -> VersionEdit {
         if self.engine() == 2 {
             as_linear_record(record, self.source.camera_ev)
@@ -293,6 +294,7 @@ impl OpenPhoto {
             crop: self.working.crop.clone(),
             straighten: self.working.straighten.clone(),
             perspective: self.working.perspective.clone(),
+            frame: frame_of(&self.working),
             ..VersionEdit::default()
         };
         stage_json_for(&self.stamped(&geometry), self.perspective_mode)

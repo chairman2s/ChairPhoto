@@ -1284,12 +1284,12 @@ mod engine2_export_tests {
         // Uses and clears develop's process-global offline slot (#133).
         let _serial = crate::develop::serial();
         let path = std::path::Path::new(&fixture);
-        let json = r#"{"engine":2,"display":"camera.2","cameraEv":-0.3,"tone":{"contrast":0.2}}"#;
+        let json = r#"{"engine":2,"frame":2,"display":"camera.2","cameraEv":-0.3,"tone":{"contrast":0.2}}"#;
         let _ = crate::plugins::edit::parity::take();
         let img = super::decode_export_source(path, crate::app::CatalogIdentity::unopened(1), 424242, json, true).unwrap();
         let (token, image) = crate::develop::offline::working_image_for(crate::app::CatalogIdentity::unopened(1), 424242, path, 0).unwrap();
         let _ = token;
-        assert_eq!((img.width(), img.height()), (image.width, image.height), "full size");
+        assert_eq!((img.width(), img.height()), image.size(crate::framing::Framing::Camera), "full size");
         let tally = crate::plugins::edit::parity::take();
         println!("export {}x{}; parity tally {tally:?}", img.width(), img.height());
         assert_eq!(tally, crate::plugins::edit::parity::ParityTally { checked: 1, differing: 0 });

@@ -7,7 +7,7 @@
 //! look and only fix its tone.
 
 use crate::darkroom::kelvin::{with_kelvin_shift, KelvinContext, DUEL_WARMTH_MIREDS, PROOF_WARMTH_MIREDS};
-use crate::editing::{Field, Tone, VersionEdit, Wb};
+use crate::editing::{frame_of, Field, Tone, VersionEdit, Wb};
 use crate::js_compat;
 use crate::presets::{DevelopPreset, PresetCategory};
 use serde_json::Map;
@@ -35,12 +35,14 @@ pub const PROOF_CELLS: usize = 12;
 
 /// The base's framing, as TS picked it: crop, perspective and lens when truthy (so a
 /// `null` one is left out, a raw one kept), straighten whenever the key is there
-/// (`!== undefined`, so a `null` one is copied).
+/// (`!== undefined`, so a `null` one is copied). With the frame it is drawn on, so a look
+/// adopted on a version of the old frame stays on it.
 fn geometry_of(base: &VersionEdit) -> VersionEdit {
     VersionEdit {
         crop: if base.crop.is_truthy() { base.crop.clone() } else { Field::Absent },
         straighten: base.straighten.clone(),
         perspective: if base.perspective.is_truthy() { base.perspective.clone() } else { Field::Absent },
+        frame: frame_of(base),
         lens: if base.lens.is_truthy() { base.lens.clone() } else { Field::Absent },
         ..VersionEdit::default()
     }
@@ -321,6 +323,27 @@ mod tests {
             assert_eq!(c.record.straighten, Field::Set(1.5));
             assert_eq!(c.record.perspective, base.perspective);
             assert_eq!(c.record.lens, Field::Set(Lens { builtin: true, extra: Map::new() }), "adopting a proof keeps the lens correction");
+        }
+    }
+
+    /// A look cell has no engine stamp of its own: rendered or adopted, it is stamped as a new
+    /// record, but on the frame its framing came from, not the new default.
+    #[test]
+    fn every_candidate_stays_on_the_bases_frame() {
+        use crate::editing::{as_linear_record, parse_edit};
+        let frame = |r: &VersionEdit| as_linear_record(r, -0.5).frame.get().unwrap_or(1.0);
+        for (base, on) in [
+            (r#"{"engine":2,"display":"camera.2","crop":{"x":0.1,"y":0.1,"w":0.5,"h":0.5}}"#, 1.0),
+            (r#"{"engine":2,"frame":2,"display":"camera.2","crop":{"x":0.1,"y":0.1,"w":0.5,"h":0.5}}"#, 2.0),
+            (r#"{"crop":{"x":0.1,"y":0.1,"w":0.5,"h":0.5}}"#, 2.0),
+        ] {
+            let base = parse_edit(Some(base));
+            for c in proof_spread(&base, &auto(), &many_presets(), None) {
+                assert_eq!(frame(&c.record), on, "{} of {}", c.label, base.to_json());
+            }
+            for r in duel_pair(&base, DuelDim::Ev, 0, None) {
+                assert_eq!(frame(&r), on, "a duel of {}", base.to_json());
+            }
         }
     }
 

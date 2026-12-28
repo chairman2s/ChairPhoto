@@ -9,7 +9,7 @@ use chairphoto_model::darkroom::controls::apply_preset;
 use chairphoto_model::darkroom::geometry;
 use chairphoto_model::darkroom::history::step_by;
 use chairphoto_model::darkroom::spreads::{proof_spread, DuelDim, ProofCandidate, ProofGroup};
-use chairphoto_model::editing::for_linear_engine;
+use chairphoto_model::editing::{for_linear_engine, frame_of};
 use chairphoto_model::presets::{
     add_user_preset, all_presets, delete_user_preset, rename_user_preset, serialize_user_presets,
 };
@@ -545,8 +545,10 @@ impl Darkroom {
         open.auto_fragment = None;
         let (seq, auto_seq, from, photo_id) = (open.seq, open.auto_seq, open.from, open.photo.id);
         let token = open.source_token().map(str::to_string);
-        // On the RAW the fragment is measured on the working image as shot.
-        let base = token.as_ref().map(|_| open.stamped(&VersionEdit::default()).to_json());
+        // On the RAW the fragment is measured on the working image as shot, on the frame of
+        // the version being edited.
+        let as_shot = VersionEdit { frame: frame_of(&open.working), ..VersionEdit::default() };
+        let base = token.as_ref().map(|_| open.stamped(&as_shot).to_json());
         self.run(
             seq,
             move |state| editing::suggest_auto_tone(state, Some(from), photo_id, token.as_deref(), base.as_deref()),

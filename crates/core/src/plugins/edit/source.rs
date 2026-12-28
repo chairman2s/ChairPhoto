@@ -4,7 +4,9 @@
 //! record's engine id and refuses a mismatch instead of substituting: an engine-2 record
 //! never renders from a JPEG, an engine-1 record never from the working image.
 
+use crate::framing::{Frames, Framing};
 use image::{DynamicImage, Rgb32FImage};
+use std::borrow::Cow;
 use std::sync::Arc;
 
 /// Names the pixels a URL renders from. `Preview` is the camera JPEG (the path that always
@@ -44,12 +46,15 @@ impl SourceToken {
 
 /// The RAW working image: scene-linear RGB (0.0 = black, 1.0 = sensor white; values are
 /// clipped there — docs/plans/raw-foundation decision 3), Rec.709/sRGB primaries, as-shot
-/// white balance applied, the camera's visible rectangle, display orientation. The
-/// as-shot multipliers and the camera matrix ride along for the Kelvin slice.
+/// white balance applied, display orientation. The as-shot multipliers and the camera
+/// matrix ride along for the Kelvin slice.
+///
+/// `area` can be a little larger than the picture: it holds both frames a record can be on
+/// (`crate::framing`). Read the picture through [`picture`](Self::picture).
 pub struct WorkingImage {
-    pub width: u32,
-    pub height: u32,
-    pub linear: Rgb32FImage,
+    pub area: Rgb32FImage,
+    /// Where each frame lies in `area`.
+    pub frames: Frames,
     pub cam_mul: [f32; 4],
     /// The daylight multipliers `rgb_cam` is normalized to (`raw::LinearDecode::pre_mul`).
     pub pre_mul: [f32; 4],
@@ -61,8 +66,8 @@ pub struct WorkingImage {
     /// (`linear::camera_match_ev`), measured when the image was prepared. New engine-2
     /// records carry it as `cameraEv`; the image never applies it by itself.
     pub camera_ev: Option<f32>,
-    /// The camera's lens-correction tables (`raw::LinearDecode::lens`). Radial about this
-    /// image's centre, so orientation does not move them.
+    /// The camera's lens-correction tables (`raw::LinearDecode::lens`). Radial about the
+    /// centre of the record's frame, so orientation does not move them.
     #[cfg(feature = "raw")]
     pub lens: Option<crate::lens::LensCorrection>,
 }
@@ -72,9 +77,8 @@ impl WorkingImage {
     #[cfg(test)]
     pub fn clone_for_test(&self) -> WorkingImage {
         WorkingImage {
-            width: self.width,
-            height: self.height,
-            linear: self.linear.clone(),
+            area: self.area.clone(),
+            frames: self.frames,
             cam_mul: self.cam_mul,
             pre_mul: self.pre_mul,
             rgb_cam: self.rgb_cam,
@@ -86,8 +90,24 @@ impl WorkingImage {
         }
     }
 
+    /// The picture on `framing`'s frame: what a record's geometry is measured against.
+    pub fn picture(&self, framing: Framing) -> Cow<'_, Rgb32FImage> {
+        let r = self.frames.of(framing);
+        if (r.w, r.h) == self.area.dimensions() {
+            return Cow::Borrowed(&self.area);
+        }
+        let px = r.copy_rgb(self.area.as_raw(), self.area.width());
+        Cow::Owned(Rgb32FImage::from_raw(r.w, r.h, px).expect("the frame lies in the area"))
+    }
+
+    /// [`picture`](Self::picture)'s size.
+    pub fn size(&self, framing: Framing) -> (u32, u32) {
+        let r = self.frames.of(framing);
+        (r.w, r.h)
+    }
+
     pub fn bytes(&self) -> usize {
-        self.linear.as_raw().len() * std::mem::size_of::<f32>()
+        self.area.as_raw().len() * std::mem::size_of::<f32>()
     }
 }
 

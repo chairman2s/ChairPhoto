@@ -25,6 +25,7 @@ pub use zones::zone_masses;
 use image::codecs::jpeg::JpegEncoder;
 use image::{DynamicImage, GenericImageView, ImageBuffer, Pixel, Rgb, Rgb32FImage, RgbImage};
 use std::sync::Mutex;
+use crate::framing::Framing;
 use look::{Bw, Grain, Split};
 use serde::Deserialize;
 #[cfg(feature = "raw")]
@@ -73,6 +74,11 @@ struct EditRecord {
     /// 2: the scene-linear pipeline on the RAW working image. Never reinterpreted.
     #[serde(default = "engine_v1")]
     engine: u32,
+    /// Engine 2: which frame the geometry is drawn on (`crate::framing::Framing`). Absent =
+    /// 1, the frame every version had before the camera's rectangle was placed right; 2 =
+    /// the camera's own rectangle, which new records name. Never reinterpreted.
+    #[serde(default = "frame_v1")]
+    frame: u32,
     /// Engine 2's rendering transform slot (`linear::DisplayTransform::from_record`).
     #[serde(default)]
     display: Option<String>,
@@ -96,6 +102,10 @@ struct LensRec {
 }
 
 fn engine_v1() -> u32 {
+    1
+}
+
+fn frame_v1() -> u32 {
     1
 }
 
@@ -331,7 +341,7 @@ pub fn render_image_opts(
             finish_look(framed.to_rgb8(), &edit, opts, &mut t)
         }
         (2, RenderSource::Working { image, .. }) => {
-            let framed = frame_image(working_base(&image, &edit, BaseFor::Render, &mut t), &edit, max_edge, &mut t);
+            let framed = frame_image(working_base(&image, &edit, BaseFor::Render, &mut t)?, &edit, max_edge, &mut t);
             finish_linear(framed.into_rgb32f(), &edit, &image, opts, &mut t)?
         }
         (1, RenderSource::Working { .. }) => {
@@ -385,7 +395,7 @@ pub fn render_proxy(
             finish_look(base, &edit, opts, &mut t)
         }
         (2, RenderSource::Working { token, image }) => {
-            let base = framed_linear(&token, &image, &edit, geometry, max_edge, BaseFor::Render, &mut t);
+            let base = framed_linear(&token, &image, &edit, geometry, max_edge, BaseFor::Render, &mut t)?;
             finish_linear(base, &edit, &image, opts, &mut t)?
         }
         (1, _) => return Err("engine 1 renders from the camera preview".into()),
@@ -406,13 +416,13 @@ fn framed_linear(
     max_edge: u32,
     purpose: BaseFor,
     t: &mut timing::Stages,
-) -> Rgb32FImage {
+) -> Result<Rgb32FImage, String> {
     let key = FramedKey { source: token_fingerprint(token), geometry, max_edge, purpose };
     if let Some(FramedBase::Linear(base)) = framed_cache_get(&key) {
         t.mark("framed_cache_hit");
-        return base;
+        return Ok(base);
     }
-    let framed = frame_image(working_base(image, edit, purpose, t), edit, max_edge, t);
+    let framed = frame_image(working_base(image, edit, purpose, t)?, edit, max_edge, t);
     let base = framed.into_rgb32f();
     // A full-size linear base is ~800 MB for a 67 MP frame and the cache copies on every
     // hit: only screen-sized bases are kept.
@@ -420,7 +430,7 @@ fn framed_linear(
         framed_cache_put(key, FramedBase::Linear(base.clone()));
         t.mark("framed_cache_put");
     }
-    base
+    Ok(base)
 }
 
 /// What a working base is for: the rendered picture, or the sensor-clipping overlay —
@@ -432,27 +442,28 @@ enum BaseFor {
     SensorClip,
 }
 
-/// The working image as the record's geometry starts from it: the decode, with the
-/// camera's lens corrections when the record asks for them and the file has tables. The
-/// one place both the stage (through the framed-base cache) and the export build their
-/// base, so the two cannot disagree.
-fn working_base(image: &WorkingImage, edit: &EditRecord, purpose: BaseFor, t: &mut timing::Stages) -> DynamicImage {
+/// The working image as the record's geometry starts from it: the decode on the record's
+/// frame, with the camera's lens corrections when the record asks for them and the file has
+/// tables. The one place both the stage (through the framed-base cache) and the export build their
+/// base, so the two cannot disagree. An unknown frame is an error, never another frame.
+fn working_base(image: &WorkingImage, edit: &EditRecord, purpose: BaseFor, t: &mut timing::Stages) -> Result<DynamicImage, String> {
+    let picture = image.picture(Framing::from_record(edit.frame)?);
     #[cfg(feature = "raw")]
-    if let Some(corrected) = lens_corrected(image, edit, purpose) {
+    if let Some(corrected) = lens_corrected(&picture, image, edit, purpose) {
         t.mark("lens");
-        return DynamicImage::ImageRgb32F(corrected);
+        return Ok(DynamicImage::ImageRgb32F(corrected));
     }
     #[cfg(not(feature = "raw"))]
     let _ = (edit, purpose);
-    let linear = image.linear.clone();
+    let linear = picture.into_owned();
     t.mark("working_clone");
-    DynamicImage::ImageRgb32F(linear)
+    Ok(DynamicImage::ImageRgb32F(linear))
 }
 
-/// The working image with the record's lens corrections, or `None` when there is nothing
-/// to correct (the caller then copies the decode as it is).
+/// `picture` — `image` on the record's frame — with the record's lens corrections, or
+/// `None` when there is nothing to correct (the caller then copies the decode as it is).
 #[cfg(feature = "raw")]
-fn lens_corrected(image: &WorkingImage, edit: &EditRecord, purpose: BaseFor) -> Option<Rgb32FImage> {
+fn lens_corrected(picture: &Rgb32FImage, image: &WorkingImage, edit: &EditRecord, purpose: BaseFor) -> Option<Rgb32FImage> {
     if !edit.lens.as_ref().is_some_and(|l| l.builtin) {
         return None;
     }
@@ -462,7 +473,7 @@ fn lens_corrected(image: &WorkingImage, edit: &EditRecord, purpose: BaseFor) -> 
     if !warp && gain.is_none() {
         return None;
     }
-    Some(radial_pass(&image.linear, lens, warp, gain))
+    Some(radial_pass(picture, lens, warp, gain))
 }
 
 /// Entries of [`radial_pass`]'s tables over r² ∈ [0, 1].
@@ -481,8 +492,8 @@ const RADIAL_LUT: usize = 4096;
 /// - `gain`: vignetting, the table's gain at the source radius (green's, when warping:
 ///   the channels' radii differ by lateral CA, a few pixels at most).
 ///
-/// Radius 0 is the image centre, 1 the corner (half the diagonal): the working image is
-/// the camera's picture in display orientation and the model is radial. The scales and
+/// Radius 0 is the image centre, 1 the corner (half the diagonal): the image is the camera's
+/// picture (on the record's frame) in display orientation and the model is radial. The scales and
 /// the gain are tabulated in r², so a pixel pays no square root and no knot search.
 #[cfg(feature = "raw")]
 fn radial_pass(src: &Rgb32FImage, lens: &crate::lens::LensCorrection, warp: bool, gain: Option<&Radial>) -> Rgb32FImage {
@@ -558,7 +569,7 @@ pub fn clip_overlay_png(
     }
     let mut t = timing::Stages::start(format!("clip_overlay max_edge={max_edge}"));
     // The stage's geometry, lens distortion included, without the vignetting gain.
-    let base = framed_linear(&token, &image, &edit, geometry_fingerprint(&edit), max_edge, BaseFor::SensorClip, &mut t);
+    let base = framed_linear(&token, &image, &edit, geometry_fingerprint(&edit), max_edge, BaseFor::SensorClip, &mut t)?;
     let mask = image::RgbaImage::from_fn(base.width(), base.height(), |x, y| {
         if base.get_pixel(x, y).0.iter().any(|&c| c >= CLIP_AT) {
             image::Rgba([255, 0, 255, 190])
@@ -848,11 +859,13 @@ impl Drop for ScopedFramedCache {
     }
 }
 
-/// Everything [`frame_image`] reads from the record, hashed bit-exactly: two records
-/// with the same geometry share a framed base whatever their look says.
+/// Everything [`working_base`]'s frame and [`frame_image`] read from the record, hashed
+/// bit-exactly: two records with the same geometry share a framed base whatever their look
+/// says.
 fn geometry_fingerprint(edit: &EditRecord) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
+    edit.frame.hash(&mut h);
     edit.straighten.to_bits().hash(&mut h);
     match &edit.crop {
         Some(c) => {
@@ -1087,10 +1100,10 @@ where
 /// A plain full-size working image for the lens benches.
 #[cfg(all(test, feature = "raw"))]
 fn tests_support_working(w: u32, h: u32) -> WorkingImage {
+    use crate::framing::Frames;
     WorkingImage {
-        width: w,
-        height: h,
-        linear: Rgb32FImage::from_fn(w, h, |x, y| image::Rgb([x as f32 / w as f32, y as f32 / h as f32, 0.3])),
+        frames: Frames::whole(w, h),
+        area: Rgb32FImage::from_fn(w, h, |x, y| image::Rgb([x as f32 / w as f32, y as f32 / h as f32, 0.3])),
         cam_mul: [1.0; 4],
         pre_mul: [1.0; 4],
         rgb_cam: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
@@ -1104,6 +1117,7 @@ fn tests_support_working(w: u32, h: u32) -> WorkingImage {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::framing::{Frames, Rect};
 
     fn proxy_jpeg(seed: u32) -> Vec<u8> {
         let img = RgbImage::from_fn(96, 64, |x, y| {
@@ -1208,9 +1222,8 @@ mod tests {
             image::Rgb([v, v * (0.5 + y as f32 / 96.0), v * 0.4])
         });
         std::sync::Arc::new(WorkingImage {
-            width: 64,
-            height: 48,
-            linear,
+            frames: Frames::whole(64, 48),
+            area: linear,
             cam_mul: [1.0; 4],
             pre_mul: [1.0; 4],
             rgb_cam: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
@@ -1304,12 +1317,89 @@ mod tests {
         }
     }
 
+    // --- the frame a record is on (crate::framing) ----------------------------------------
+
+    /// A working image shaped like a Canon's: the camera's frame at the top left of the
+    /// kept area, the old one offset and cut short. And each frame alone, as the only one.
+    fn two_framed() -> [std::sync::Arc<WorkingImage>; 3] {
+        let px = |x: u32, y: u32| {
+            let v = 0.05 + ((x * 7 + y * 13) % 41) as f32 / 60.0;
+            image::Rgb([v, x as f32 / 80.0, y as f32 / 60.0])
+        };
+        let frames = Frames { camera: Rect { x: 0, y: 0, w: 72, h: 48 }, v1: Rect { x: 10, y: 6, w: 64, h: 45 } };
+        let cut = |r: Rect, frames: Frames| {
+            let mut img = synthetic_working(0.4).clone_for_test();
+            img.area = Rgb32FImage::from_fn(r.w, r.h, |x, y| px(r.x + x, r.y + y));
+            img.frames = frames;
+            #[cfg(feature = "raw")]
+            {
+                img.lens = Some(warp_lens([1.0, 0.9], [1.0, 1.001], [1.0, 0.999]));
+            }
+            std::sync::Arc::new(img)
+        };
+        let alone = |r: Rect| cut(r, Frames::whole(r.w, r.h));
+        [cut(Rect::whole(74, 51), frames), alone(frames.camera), alone(frames.v1)]
+    }
+
+    /// The promise to saved versions: a record without a `frame` renders exactly what it did
+    /// when the old rectangle was all the decode kept — through every stage that depends on
+    /// the frame — and one with `"frame": 2` renders on the camera's rectangle. View, export
+    /// and clipping overlay alike, on one working image and one framed-base cache.
+    #[test]
+    fn a_record_without_a_frame_renders_on_the_old_one_and_frame_2_on_the_cameras() {
+        let _scope = ScopedFramedCache::new();
+        let [both, camera, old] = two_framed();
+        let token = |generation| SourceToken::Working { photo_id: 41, generation };
+        let view = |g: u64, i: &std::sync::Arc<WorkingImage>, json: &str, edge| {
+            render_proxy(RenderSource::Working { token: token(g), image: i.clone() }, json, edge, RenderOpts::default()).unwrap().to_rgb8()
+        };
+        let export = |i: &std::sync::Arc<WorkingImage>, json: &str| {
+            render_image_opts(RenderSource::Working { token: token(9), image: i.clone() }, json, 0, RenderOpts::default()).unwrap().to_rgb8()
+        };
+        let clip = |g: u64, i: &std::sync::Arc<WorkingImage>, json: &str| clip_overlay_png(token(g), i.clone(), json, 0).unwrap();
+        for (n, rest) in [
+            r#""display": "camera.2""#,
+            r#""lens": {"builtin": true}, "vignette": -0.5, "grain": {"amount": 0.5, "size": 1.2}"#,
+            r#""straighten": 2.5, "crop": {"x": 0.1, "y": 0.05, "w": 0.7, "h": 0.8, "aspect": "1:1"}"#,
+            r#""perspective": {"tl": [0.1, 0.1], "tr": [0.9, 0.05], "br": [1, 1], "bl": [0, 0.9]}"#,
+        ]
+        .iter()
+        .enumerate()
+        {
+            let saved = format!(r#"{{"engine": 2, {rest}}}"#);
+            let marked = format!(r#"{{"engine": 2, "frame": 1, {rest}}}"#);
+            let new = format!(r#"{{"engine": 2, "frame": 2, {rest}}}"#);
+            let g = n as u64 * 10;
+            for edge in [0, 40] {
+                assert_eq!(view(g, &both, &saved, edge), view(g + 1, &old, &saved, edge), "{saved} at {edge}");
+                assert_eq!(view(g, &both, &new, edge), view(g + 2, &camera, &new, edge), "{new} at {edge}");
+            }
+            assert_eq!(export(&both, &saved), export(&old, &saved), "{saved}");
+            assert_eq!(export(&both, &marked), export(&old, &saved), "frame 1 is the old frame, said aloud");
+            assert_eq!(export(&both, &new), export(&camera, &new), "{new}");
+            assert_ne!(export(&both, &new), export(&both, &saved), "the two frames differ here");
+            assert_eq!(clip(g, &both, &saved), clip(g + 1, &old, &saved), "{saved}");
+            assert_eq!(clip(g, &both, &new), clip(g + 2, &camera, &new), "{new}");
+        }
+    }
+
+    #[test]
+    fn a_frame_this_build_does_not_know_is_refused() {
+        let img = synthetic_working(0.4);
+        let token = SourceToken::Working { photo_id: 42, generation: 1 };
+        let json = r#"{"engine": 2, "frame": 3}"#;
+        let src = || RenderSource::Working { token: token.clone(), image: img.clone() };
+        assert!(render_proxy(src(), json, 0, RenderOpts::default()).is_err_and(|e| e.contains("frame 3")));
+        assert!(render_image_opts(src(), json, 0, RenderOpts::default()).is_err_and(|e| e.contains("frame 3")));
+        assert!(clip_overlay_png(token.clone(), img.clone(), json, 0).is_err_and(|e| e.contains("frame 3")));
+    }
+
     /// A uniform grey working image whose camera table doubles the light at the corner
     /// (knots at radius 0 and 1, gain 1 → 2), for the lens tests.
     #[cfg(feature = "raw")]
     fn vignetted_working(level: f32) -> std::sync::Arc<WorkingImage> {
         let mut img = synthetic_working(0.4).clone_for_test();
-        img.linear = Rgb32FImage::from_pixel(64, 48, image::Rgb([level; 3]));
+        img.area = Rgb32FImage::from_pixel(64, 48, image::Rgb([level; 3]));
         img.lens = Some(crate::lens::LensCorrection {
             source: "test".into(),
             vignetting: Some(crate::lens::Radial { knots: vec![0.0, 1.0], values: vec![1.0, 2.0] }),
@@ -1330,7 +1420,7 @@ mod tests {
         let img = vignetted_working(0.25);
         let edit = parse_record(LENS_ON).unwrap();
         let mut t = timing::Stages::start("test");
-        let base = working_base(&img, &edit, BaseFor::Render, &mut t).into_rgb32f();
+        let base = working_base(&img, &edit, BaseFor::Render, &mut t).unwrap().into_rgb32f();
         let centre = base.get_pixel(32, 24).0[1];
         let corner = base.get_pixel(0, 0).0[1];
         assert!((centre / 0.25 - 1.0).abs() < 0.02, "centre gain {}", centre / 0.25);
@@ -1340,7 +1430,7 @@ mod tests {
             assert!((base.get_pixel(x, y).0[1] - corner).abs() < 1e-6, "corner ({x},{y})");
         }
         // Values above white survive: the gain works in linear light, not on a clipped image.
-        assert!(working_base(&vignetted_working(0.8), &edit, BaseFor::Render, &mut t).into_rgb32f().get_pixel(0, 0).0[0] > 1.5);
+        assert!(working_base(&vignetted_working(0.8), &edit, BaseFor::Render, &mut t).unwrap().into_rgb32f().get_pixel(0, 0).0[0] > 1.5);
     }
 
     /// Every record saved before this feature has no `lens`: it renders byte-identically
@@ -1507,15 +1597,14 @@ mod tests {
         let mut img = synthetic_working(0.4).clone_for_test();
         let (w, h) = (96u32, 64u32);
         // Sensor white in a block near the top-left corner, a ramp elsewhere.
-        img.linear = Rgb32FImage::from_fn(w, h, |x, y| {
+        img.area = Rgb32FImage::from_fn(w, h, |x, y| {
             if (6..14).contains(&x) && (6..12).contains(&y) {
                 image::Rgb([1.0; 3])
             } else {
                 image::Rgb([0.2 + x as f32 * 0.003; 3])
             }
         });
-        img.width = w;
-        img.height = h;
+        img.frames = Frames::whole(w, h);
         img.lens = Some(warp_lens([1.0, 0.9], [1.0, 1.0], [1.0, 1.0]));
         let img = std::sync::Arc::new(img);
         let token = SourceToken::Working { photo_id: 31, generation: 1 };

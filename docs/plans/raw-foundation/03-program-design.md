@@ -73,6 +73,7 @@ pub enum RawSupport { Supported(RawIdentity), Unsupported { model: Option<String
 pub fn probe(path: &Path) -> RawSupport;
 /// 16-bit linear, sRGB/Rec.709 primaries, as-shot WB applied, no auto-bright, highlights
 /// clipped at sensor white (never brightened), inset-cropped, sensor orientation.
+/// (Since: the area covering both frames; see `docs/editing.md`, *Frame*.)
 pub struct LinearDecode {
     pub width: u32, pub height: u32,
     pub rgb16: Vec<u16>,                 // interleaved RGB, row-major

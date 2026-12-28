@@ -9,6 +9,9 @@
 use super::CELL;
 use rayon::prelude::*;
 
+#[cfg(target_arch = "x86_64")]
+mod avx2;
+
 /// Lattice steps of the colour pattern, and the picture's size.
 pub(crate) struct Grid<'a> {
     pub width: usize,
@@ -152,6 +155,21 @@ fn groups<const P: usize, const N: usize, const D: usize>(
     reach: isize,
     stride: usize,
 ) -> Vec<f32> {
+    groups_by::<P, N, D>(noisy, guide, task, g, keep, reach, stride, false)
+}
+
+/// [`groups`]; `plain` keeps to the code that every processor runs, for tests.
+#[allow(clippy::too_many_arguments)]
+fn groups_by<const P: usize, const N: usize, const D: usize>(
+    noisy: &[f32],
+    guide: &[f32],
+    task: Task,
+    g: &Grid,
+    keep: usize,
+    reach: isize,
+    stride: usize,
+    plain: bool,
+) -> Vec<f32> {
     let (w, h) = (g.width, g.height);
     if w < P || h < P {
         return noisy.to_vec();
@@ -162,6 +180,9 @@ fn groups<const P: usize, const N: usize, const D: usize>(
         .filter(|(x, y)| x.abs() <= reach && y.abs() <= reach)
         .collect();
     near.sort_by_key(|(x, y)| (x * x + y * y, *y, *x));
+    let mut by_row = near.clone();
+    by_row.sort_by_key(|(x, y)| (*y, *x));
+    let even = (g.steps == [(2, 0), (0, 2)]).then_some(reach as usize / 2 * 2);
     let refs = |n: usize| -> Vec<usize> {
         let mut r: Vec<usize> = (0..=n - P).step_by(stride).collect();
         if r.last() != Some(&(n - P)) {
@@ -173,8 +194,9 @@ fn groups<const P: usize, const N: usize, const D: usize>(
     let mut sum = vec![0f32; w * h];
     let mut weight = vec![0f32; w * h];
     let bands: Vec<&[usize]> = ys.chunks(8).collect();
-    // A few bands at a time, added in order: the same bytes for any number of threads.
-    for some in bands.chunks(16) {
+    // A few bands at a time, added in order: the same bytes for any number of threads. Enough of
+    // them that no thread waits for the slowest of a round.
+    for some in bands.chunks(16.max(2 * rayon::current_num_threads())) {
         if (g.stop)() {
             break;
         }
@@ -184,16 +206,35 @@ fn groups<const P: usize, const N: usize, const D: usize>(
                 if (g.stop)() {
                     return (0, Vec::new(), Vec::new());
                 }
-                let job = Band { noisy, guide, task, g, near: &near, keep, reach: reach as usize, rows, xs: &xs };
+                let reach = reach as usize;
+                let job = Band { noisy, guide, task, g, near: &near, by_row: &by_row, even, keep, reach, rows, xs: &xs, plain };
                 job.run::<P, N, D>()
             })
             .collect();
-        for (y0, s, n) in done {
-            sum[y0 * w..].iter_mut().zip(&s).for_each(|(o, v)| *o += v);
-            weight[y0 * w..].iter_mut().zip(&n).for_each(|(o, v)| *o += v);
-        }
+        // Each row takes its bands in their order.
+        let from = done.iter().filter(|d| !d.1.is_empty()).map(|d| d.0).min().unwrap_or(0);
+        let to = done.iter().map(|d| d.0 + d.1.len() / w).max().unwrap_or(0).max(from);
+        let rows = sum[from * w..to * w].par_chunks_mut(w).zip(weight[from * w..to * w].par_chunks_mut(w));
+        rows.enumerate().for_each(|(y, (sum, weight))| {
+            for (y0, s, n) in &done {
+                if y + from >= *y0 && (y + from - y0) * w < s.len() {
+                    let at = (y + from - y0) * w;
+                    sum.iter_mut().zip(&s[at..at + w]).for_each(|(o, v)| *o += v);
+                    weight.iter_mut().zip(&n[at..at + w]).for_each(|(o, v)| *o += v);
+                }
+            }
+        });
     }
-    sum.iter().zip(&weight).zip(noisy).map(|((s, n), v)| if *n > 0.0 { s / n } else if task == Task::Residual { 0.0 } else { *v }).collect()
+    let one = |((s, n), v): ((&f32, &f32), &f32)| {
+        if *n > 0.0 {
+            s / n
+        } else if task == Task::Residual {
+            0.0
+        } else {
+            *v
+        }
+    };
+    sum.par_iter().zip(&weight).zip(noisy).map(one).collect()
 }
 
 /// The groups of a few reference rows; the unit of parallel work.
@@ -203,10 +244,15 @@ struct Band<'a> {
     task: Task,
     g: &'a Grid<'a>,
     near: &'a [(isize, isize)],
+    /// The same steps in the order of the places they lead to.
+    by_row: &'a [(isize, isize)],
+    /// Where patches lie two photosites apart both ways: the longest such step within reach.
+    even: Option<usize>,
     keep: usize,
     reach: usize,
     rows: &'a [usize],
     xs: &'a [usize],
+    plain: bool,
 }
 
 impl Band<'_> {
@@ -214,9 +260,18 @@ impl Band<'_> {
     fn run<const P: usize, const N: usize, const D: usize>(&self) -> (usize, Vec<f32>, Vec<f32>) {
         #[cfg(target_arch = "x86_64")]
         if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
-            // SAFETY: the processor was just asked for both. The code is the same Rust; the last
-            // bits differ from a processor without fused multiply-add, never between threads.
-            return unsafe { self.run_fma::<P, N, D>() };
+            // The sizes written out by hand: 4×4 for any task, 6×6 with a guide.
+            let by_hand = (N, D) == (16, 16) || (N, D, self.task) == (36, 40, Task::Again);
+            // SAFETY: the processor was just asked for both. The plain code is the same Rust as
+            // without them; the last bits differ from a processor without fused multiply-add,
+            // never between threads, and never between the plain code and that by hand.
+            return unsafe {
+                if by_hand && !self.plain {
+                    avx2::run::<P, N, D>(self)
+                } else {
+                    self.run_fma::<P, N, D>()
+                }
+            };
         }
         self.body::<P, N, D, false>()
     }
@@ -229,7 +284,7 @@ impl Band<'_> {
 
     #[inline(always)]
     fn body<const P: usize, const N: usize, const D: usize, const FMA: bool>(&self) -> (usize, Vec<f32>, Vec<f32>) {
-        let Band { noisy, guide, task, g, near, keep, reach, rows, xs } = *self;
+        let Band { noisy, guide, task, g, near, keep, reach, rows, .. } = *self;
         let (w, h) = (g.width, g.height);
         let y0 = rows[0].saturating_sub(reach);
         let y1 = (rows[rows.len() - 1] + reach + P).min(h);
@@ -241,68 +296,86 @@ impl Band<'_> {
         // Estimates so far. Every other reference patch first, so that the rest often find their
         // place covered.
         let mut done = vec![0u8; (y1 - y0) * w];
-        for (turn, (ry, y)) in (0..4).flat_map(|t| rows.iter().copied().enumerate().map(move |r| (t, r))) {
-            let (odd_x, odd_y) = [(0, 0), (1, 1), (1, 0), (0, 1)][turn];
-            if ry % 2 != odd_y {
+        for (x, y) in self.order() {
+            if !self.needs::<P>(&done, y0, x, y) {
                 continue;
             }
-            for x in xs.iter().copied().skip(odd_x).step_by(2) {
-                let wanted = match task {
-                    Task::Residual => f32::MAX,
-                    Task::Again if (0..4).all(|k| g.second(x + k % 2 * (P - 1), y + k / 2 * (P - 1)) == 0.0) => continue,
-                    _ => g.wanted(x + P / 2, y + P / 2),
-                };
-                let there = |r: usize| (y - y0 + r) * w + x;
-                if (0..P).all(|r| done[there(r)..][..P].iter().all(|n| f32::from(*n) >= wanted)) {
+            let here = take::<P, D>(guide, w, x, y);
+            found.clear();
+            for &(dx, dy) in near {
+                let (px, py) = (x as isize + dx, y as isize + dy);
+                if px < 0 || py < 0 || px as usize + P > w || py as usize + P > h {
                     continue;
                 }
-                let here = take::<P, D>(guide, w, x, y);
-                found.clear();
-                for &(dx, dy) in near {
-                    let (px, py) = (x as isize + dx, y as isize + dy);
-                    if px < 0 || py < 0 || px as usize + P > w || py as usize + P > h {
-                        continue;
-                    }
-                    let at = py as usize * w + px as usize;
-                    let mut d = 0f32;
-                    for r in 0..P {
-                        let row = &guide[at + r * w..at + r * w + P];
-                        for c in 0..P {
-                            let e = row[c] - here[r * P + c];
-                            d += e * e;
-                        }
-                    }
-                    found.push((d, at as u32));
-                }
-                let k = keep.min(found.len());
-                if k < found.len() {
-                    found.select_nth_unstable_by(k - 1, |a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
-                }
-                found.truncate(k);
-                found.sort_unstable_by_key(|f| f.1);
-                group.clear();
-                like.clear();
-                for f in &found {
-                    let (px, py) = (f.1 as usize % w, f.1 as usize / w);
-                    group.push(take::<P, D>(noisy, w, px, py));
-                    if task == Task::Again {
-                        like.push(take::<P, D>(guide, w, px, py));
+                let at = py as usize * w + px as usize;
+                let mut d = 0f32;
+                for r in 0..P {
+                    let row = &guide[at + r * w..at + r * w + P];
+                    for c in 0..P {
+                        let e = row[c] - here[r * P + c];
+                        d += e * e;
                     }
                 }
-                let trust = if task == Task::Residual { keep_shared::<N, D, FMA>(&mut group, 1.6 * g.shared) } else { shrink::<N, D, FMA>(&mut group, (task == Task::Again).then_some(&like[..])) };
-                for (f, p) in found.iter().zip(&group) {
-                    let at = f.1 as usize - y0 * w;
-                    for r in 0..P {
-                        let to = at + r * w..at + r * w + P;
-                        s[to.clone()].iter_mut().zip(&p[r * P..]).for_each(|(s, p)| *s += trust * p);
-                        n[to.clone()].iter_mut().for_each(|n| *n += trust);
-                        done[to].iter_mut().for_each(|n| *n = n.saturating_add(1));
-                    }
+                found.push((d, at as u32));
+            }
+            let k = keep.min(found.len());
+            if k < found.len() {
+                found.select_nth_unstable_by(k - 1, |a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+            }
+            found.truncate(k);
+            found.sort_unstable_by_key(|f| f.1);
+            group.clear();
+            like.clear();
+            for f in &found {
+                let (px, py) = (f.1 as usize % w, f.1 as usize / w);
+                group.push(take::<P, D>(noisy, w, px, py));
+                if task == Task::Again {
+                    like.push(take::<P, D>(guide, w, px, py));
+                }
+            }
+            let trust = if task == Task::Residual { keep_shared::<N, D, FMA>(&mut group, 1.6 * g.shared) } else { shrink::<N, D, FMA>(&mut group, (task == Task::Again).then_some(&like[..])) };
+            for (f, p) in found.iter().zip(&group) {
+                let at = f.1 as usize - y0 * w;
+                for r in 0..P {
+                    let to = at + r * w..at + r * w + P;
+                    s[to.clone()].iter_mut().zip(&p[r * P..]).for_each(|(s, p)| *s += trust * p);
+                    n[to.clone()].iter_mut().for_each(|n| *n += trust);
+                    done[to].iter_mut().for_each(|n| *n = n.saturating_add(1));
                 }
             }
         }
         (y0, s, n)
     }
+
+    /// Where the band's reference patches are, in the order of their turns: every other one
+    /// first, so that the rest often find their place covered.
+    fn order(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+        let turns = [(0, 0), (1, 1), (1, 0), (0, 1)].into_iter();
+        turns.flat_map(move |(odd_x, odd_y)| {
+            let rows = self.rows.iter().copied().skip(odd_y).step_by(2);
+            rows.flat_map(move |y| self.xs.iter().copied().skip(odd_x).step_by(2).map(move |x| (x, y)))
+        })
+    }
+
+    /// Does the patch at `x`, `y` still need a group, given the estimates `done` from row `y0` on?
+    #[inline(always)]
+    fn needs<const P: usize>(&self, done: &[u8], y0: usize, x: usize, y: usize) -> bool {
+        let g = self.g;
+        let wanted = match self.task {
+            Task::Residual => f32::MAX,
+            Task::Again if (0..4).all(|k| g.second(x + k % 2 * (P - 1), y + k / 2 * (P - 1)) == 0.0) => return false,
+            _ => g.wanted(x + P / 2, y + P / 2),
+        };
+        let there = |r: usize| (y - y0 + r) * g.width + x;
+        !(0..P).all(|r| done[there(r)..][..P].iter().all(|n| f32::from(*n) >= wanted))
+    }
+}
+
+/// The largest variance that pure noise shows in a group of `n` patches of `N` values
+/// (Marchenko–Pastur edge), `wider` because patches that overlap are not independent.
+#[inline(never)]
+fn edge<const N: usize>(n: f32, wider: f32) -> f32 {
+    wider * (1.0 + (N as f32 / n).sqrt()).powi(2)
 }
 
 #[inline(always)]
@@ -452,9 +525,7 @@ impl<const D: usize> Found<D> {
 /// dropped, the others keep their excess over 1.
 #[inline(always)]
 fn clip<const N: usize, const D: usize, const FMA: bool>(c: &mut [[f32; D]; D], n: f32, wider: f32) -> Found<D> {
-    // The largest variance that pure noise shows in a group of n (Marchenko–Pastur edge),
-    // `wider` because patches that overlap are not independent.
-    let edge = wider * (1.0 + (N as f32 / n).sqrt()).powi(2);
+    let edge = edge::<N>(n, wider);
     let mut out = Found { dirs: [[0f32; D]; D], gain: [0.0; D], n: 0 };
     // Few directions stand out, mostly none to three: they are taken off one by one, the
     // strongest first, until a cheap exact test says that none is left.

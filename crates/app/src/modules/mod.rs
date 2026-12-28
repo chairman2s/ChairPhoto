@@ -55,6 +55,8 @@ pub mod dev_module;
 pub mod collage;
 #[cfg(feature = "chairframe")]
 pub mod chairframe;
+#[cfg(feature = "review")]
+pub mod living_room;
 #[cfg(feature = "localsend")]
 pub mod localsend;
 #[cfg(feature = "faces")]
@@ -499,6 +501,8 @@ pub fn bundled() -> Vec<Rc<dyn Module>> {
     // Modules new since the port, after React's list, in the order they were added.
     #[cfg(feature = "chairframe")]
     modules.push(Rc::new(chairframe::ChairframeModule::default()));
+    #[cfg(feature = "review")]
+    modules.push(Rc::new(living_room::LivingRoomModule::default()));
     modules
 }
 
@@ -525,6 +529,8 @@ pub fn compiled_features() -> Vec<SharedString> {
     features.push("slideshow".into());
     #[cfg(feature = "chairframe")]
     features.push("chairframe".into());
+    #[cfg(feature = "review")]
+    features.push("review".into());
     #[cfg(feature = "map")]
     features.push("map".into());
     #[cfg(feature = "faces")]

@@ -16,6 +16,7 @@ pub mod library;
 pub mod obsidian;
 pub mod presets;
 pub mod publishing;
+pub mod review;
 pub mod shell_timing;
 pub mod slideshow;
 pub mod statistics;

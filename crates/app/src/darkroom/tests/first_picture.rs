@@ -303,3 +303,38 @@ fn leaving_a_new_edit_during_the_draft_saves_it_for_the_picture(cx: &mut TestApp
     assert_eq!(Some(on_draft), record_after("dk-first-leave-landed", true, true, cx), "as when the picture was there");
     assert_eq!(record_after("dk-first-leave-untouched", false, false, cx), None);
 }
+
+/// The develop session is told which photos lie further along the filmstrip, in the direction
+/// the person is stepping, so that their first pictures are made ready (`filmstrip::around`).
+#[gpui_kit::test]
+fn the_session_is_told_which_photos_lie_ahead(cx: &mut TestAppContext) {
+    use chairphoto_core::app::editing::Around;
+    let rig = rig("dk-first-ahead", 12, cx);
+    let asked: Arc<std::sync::Mutex<Vec<(i64, Around)>>> = Default::default();
+    let log = asked.clone();
+    let calls = super::super::session::DevelopCalls {
+        open: Arc::new(move |_, _, _, photo, _, around| {
+            log.lock().unwrap().push((photo, around.clone()));
+            Ok(DevelopSource::Preview { preparing: true })
+        }),
+        close: Arc::new(|_, _| Ok(())),
+    };
+    rig.app.wired.shell.update(cx, |s, cx| s.show_library(cx));
+    work(cx);
+    rig.darkroom(cx).update(cx, |d, _| d.set_develop_calls(calls));
+    rig.app.wired.shell.update(cx, |s, cx| s.open_develop(cx));
+    work(cx);
+    let ids = rig.app.wired.shell.read_with(cx, |s, _| s.library.photo_ids());
+    let last = |cx: &mut TestAppContext| {
+        work(cx);
+        asked.lock().unwrap().last().cloned().unwrap()
+    };
+    let at = ids.iter().position(|id| Some(*id) == rig.open_photo(cx)).unwrap();
+    assert_eq!(at, 0, "the rig opens the first photo");
+    assert_eq!(last(cx), (ids[0], Around { neighbours: vec![ids[1]], ahead: ids[2..9].to_vec() }));
+    rig.darkroom(cx).update(cx, |d, cx| d.step_to(ids[6], cx));
+    assert_eq!(last(cx), (ids[6], Around { neighbours: vec![ids[7], ids[5]], ahead: [&ids[8..12], &ids[4..5]].concat() }));
+    rig.darkroom(cx).update(cx, |d, cx| d.step_to(ids[5], cx));
+    let back: Vec<i64> = ids[..4].iter().rev().copied().chain([ids[7]]).collect();
+    assert_eq!(last(cx), (ids[5], Around { neighbours: vec![ids[6], ids[4]], ahead: back }));
+}

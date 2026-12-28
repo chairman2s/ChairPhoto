@@ -123,13 +123,13 @@ use crate::image_store::{ClaimId, ImageStore, Submit};
 use crate::model::{AppModel, AppModelEvent};
 use crate::shell::state::{RowsLanded, ShellState, Surface};
 use crate::storage::Runner;
-use chairphoto_core::app::editing::{self, DevelopTicket, Shown};
+use chairphoto_core::app::editing::{self, Around, DevelopTicket, Shown};
 use chairphoto_core::app::{with_catalog_as, AppState, CatalogIdentity, CoreEvent};
 use chairphoto_core::catalog::{CoverPin, NewVersion, Photo, PhotoVersion, VersionHistory};
 use chairphoto_core::develop_source::{new_edit_engine, opens_alike, DevelopSource, Sharpen, NEW_EDIT_ENGINE_KEY};
 use chairphoto_core::plugins::edit::SourceToken;
 use chairphoto_model::darkroom::develop_source::{badge_for, badge_for_sharpening, badge_for_undrawn, is_preparing, reduce_source, BadgeTone, SourceBadge, SourceState};
-use chairphoto_model::darkroom::filmstrip::{cover_look, nearest_first, window_around, CoverLook, STRIP_RADIUS};
+use chairphoto_model::darkroom::filmstrip::{around, cover_look, nearest_first, window_around, CoverLook, STRIP_RADIUS};
 use chairphoto_model::darkroom::history::{describe_change, should_amend, LastStep};
 use chairphoto_model::darkroom::kelvin::{KelvinContext, WbPrefer, WB_SLIDER_KEY};
 use chairphoto_model::darkroom::render_timing::{RENDER_TIMING_KEY, RENDER_TIMING_SUMMARY_KEY};
@@ -166,7 +166,7 @@ struct SettingChain {
 enum SessionCall {
     /// Claim it for open `seq`'s photo, for what is `shown`, with the neighbours to preload.
     /// `ask` numbers the calls for one photo ([`OpenPhoto::asks`]).
-    Open { seq: u64, ask: u64, from: CatalogIdentity, photo_id: i64, shown: Shown, neighbours: Vec<i64> },
+    Open { seq: u64, ask: u64, from: CatalogIdentity, photo_id: i64, shown: Shown, around: Around },
     Close,
 }
 
@@ -219,16 +219,14 @@ pub type LutsDir = Arc<dyn Fn() -> Result<PathBuf, String> + Send + Sync>;
 /// made. `editing::develop_open` / `develop_close` in the app; tests record what took effect.
 #[derive(Clone)]
 pub struct DevelopCalls {
-    pub open: Arc<dyn Fn(&AppState, DevelopTicket, CatalogIdentity, i64, &Shown, &[i64]) -> Result<DevelopSource, String> + Send + Sync>,
+    pub open: Arc<dyn Fn(&AppState, DevelopTicket, CatalogIdentity, i64, &Shown, &Around) -> Result<DevelopSource, String> + Send + Sync>,
     pub close: Arc<dyn Fn(&AppState, DevelopTicket) -> Result<(), String> + Send + Sync>,
 }
 
 impl Default for DevelopCalls {
     fn default() -> Self {
         DevelopCalls {
-            open: Arc::new(|state, ticket, from, photo_id, shown, neighbours| {
-                editing::develop_open(state, Some(from), photo_id, shown, neighbours, ticket)
-            }),
+            open: Arc::new(|state, ticket, from, photo_id, shown, around| editing::develop_open(state, Some(from), photo_id, shown, around, ticket)),
             close: Arc::new(editing::develop_close),
         }
     }
@@ -575,6 +573,9 @@ pub struct Darkroom {
     pub timing_log: bool,
     /// A develop session is held (opened and not closed yet).
     session_held: bool,
+    /// The photo the develop session was last asked for, and the one before it: which way the
+    /// person is going through the filmstrip, for the drafts made ahead.
+    travel: (Option<i64>, Option<i64>),
     /// The composition overlay drawn in the crop box (`editor.crop_overlay`).
     pub overlay: CropOverlay,
     /// The user's presets (`basic-editor.presets`), read with the settings.
@@ -636,6 +637,7 @@ impl Darkroom {
             new_edit_engine: None,
             timing_log: false,
             session_held: false,
+            travel: (None, None),
             overlay: CropOverlay::Thirds,
             user_presets: Vec::new(),
             notice: None,
@@ -958,15 +960,17 @@ impl Darkroom {
     }
 
     /// Claim the develop session for the photo (its RAW starts preparing) with its
-    /// neighbours to preload, N+1 first.
+    /// neighbours to preload, N+1 first, and the photos further along the filmstrip whose
+    /// first pictures are made ready (`filmstrip::around`).
     fn open_session(&mut self, seq: u64, cx: &mut Context<Self>) {
         let ids = self.shell.read(cx).library.photo_ids();
         let Some(open) = self.open.as_mut() else { return };
         let (from, photo_id) = (open.from, open.photo.id);
-        let neighbours: Vec<i64> = match ids.iter().position(|&id| id == photo_id) {
-            Some(i) => [i.checked_add(1), i.checked_sub(1)].into_iter().flatten().filter_map(|j| ids.get(j).copied()).collect(),
-            None => Vec::new(),
-        };
+        if self.travel.0 != Some(photo_id) {
+            self.travel = (Some(photo_id), self.travel.0);
+        }
+        let came_from = self.travel.1.and_then(|before| ids.iter().position(|&id| id == before));
+        let around = ids.iter().position(|&id| id == photo_id).map(|at| around(&ids, at, came_from)).unwrap_or_default();
         self.session_held = true;
         let shown = match open.shown_record() {
             Some(record) => Shown::Version(record),
@@ -978,7 +982,7 @@ impl Darkroom {
         open.asked_record = shown.record().map(str::to_string);
         open.asks += 1;
         let ask = open.asks;
-        self.session_call(SessionCall::Open { seq, ask, from, photo_id, shown, neighbours }, cx);
+        self.session_call(SessionCall::Open { seq, ask, from, photo_id, shown, around }, cx);
     }
 
     /// The working record was replaced (a version switch, a history step, the versions read):
@@ -1090,11 +1094,11 @@ impl Darkroom {
         let state = self.app.clone();
         let develop = self.develop.clone();
         match call {
-            SessionCall::Open { seq, ask, from, photo_id, shown, neighbours } => {
+            SessionCall::Open { seq, ask, from, photo_id, shown, around } => {
                 if let Some(open) = self.open.as_mut() {
                     open.asked_ticket = Some(ticket);
                 }
-                let rx = Runner::get(cx).run(move || (develop.open)(&state, ticket, from, photo_id, &shown, &neighbours));
+                let rx = Runner::get(cx).run(move || (develop.open)(&state, ticket, from, photo_id, &shown, &around));
                 cx.spawn(async move |this, cx| {
                     let result = rx.await.unwrap_or_else(|_| Err("the worker stopped".into()));
                     this.update(cx, |this, cx| {

@@ -137,6 +137,22 @@ pub fn arrows_belong_to_target(t: Option<KeyTarget>) -> bool {
     matches!(t, Some(KeyTarget::Input | KeyTarget::TextArea | KeyTarget::Select | KeyTarget::ContentEditable))
 }
 
+/// How many photos beyond the neighbours get their first picture made ready: seven further on
+/// in the direction of travel (with the neighbour, the next eight) and one further back (two).
+pub const DRAFTS_AHEAD: (usize, usize) = (7, 1);
+
+/// The photos around `ids[at]` for the develop session: the two beside it, N+1 first, and those
+/// further along, nearest first, the direction of travel first. `came_from`: where the photo
+/// open before this one lies in `ids` — stepping backwards turns the direction round.
+pub fn around(ids: &[i64], at: usize, came_from: Option<usize>) -> chairphoto_core::app::editing::Around {
+    let back = came_from.is_some_and(|from| from > at);
+    let step = |n: usize, onward: bool| if onward != back { at.checked_add(n) } else { at.checked_sub(n) }.and_then(|j| ids.get(j).copied());
+    chairphoto_core::app::editing::Around {
+        neighbours: [at.checked_add(1), at.checked_sub(1)].into_iter().flatten().filter_map(|j| ids.get(j).copied()).collect(),
+        ahead: (2..2 + DRAFTS_AHEAD.0).filter_map(|n| step(n, true)).chain((2..2 + DRAFTS_AHEAD.1).filter_map(|n| step(n, false))).collect(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     // --- src/components/darkroom/__tests__/filmstrip.test.ts (4 cases) ---
@@ -224,5 +240,21 @@ mod tests {
         assert_eq!(cover_look(Some("12")), None);
         assert_eq!(cover_look(Some("x:3")), None);
         assert_ne!(cover_look(Some("12:3")), cover_look(Some("12:4")), "a new revision is a new look");
+    }
+
+    /// The neighbours as ever, N+1 first; beyond them seven on in the direction of travel and
+    /// one back, nearest first, and only photos that exist.
+    #[test]
+    fn the_photos_around_follow_the_direction_of_travel() {
+        let ids: Vec<i64> = (100..120).collect();
+        let onward = around(&ids, 5, Some(4));
+        assert_eq!(onward.neighbours, [106, 104]);
+        assert_eq!(onward.ahead, [107, 108, 109, 110, 111, 112, 113, 103]);
+        assert_eq!(around(&ids, 5, None), onward, "opened from the Library: onward");
+        let back = around(&ids, 5, Some(6));
+        assert_eq!((back.neighbours, back.ahead), (vec![106, 104], vec![103, 102, 101, 100, 107]));
+        let end = around(&ids, 19, Some(18));
+        assert_eq!((end.neighbours, end.ahead), (vec![118], vec![117]));
+        assert_eq!(around(&ids[..1], 0, None), Default::default());
     }
 }

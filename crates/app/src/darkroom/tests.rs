@@ -923,7 +923,7 @@ fn the_shown_versions_engine_decides_the_raw_prepared(cx: &mut TestAppContext) {
     // names the engine that made the image.
     let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
     let log = asked.clone();
-    let open = move |_: &_, _, _, photo_id: i64, shown: &Shown, _: &[i64]| {
+    let open = move |_: &_, _, _, photo_id: i64, shown: &Shown, _: &_| {
         let named = parse_edit(shown.record()).engine.get();
         log.lock().unwrap().push(named);
         let mut source = resident_raw(photo_id);
@@ -986,7 +986,7 @@ fn a_new_edit_beside_a_merged_burst_starts_from_one_frame(cx: &mut TestAppContex
         c.set_setting(NEW_EDIT_ENGINE_KEY, "3").unwrap();
         c.create_version_with(photo, "Merged burst (2 of 2)", &merged, chairphoto_core::catalog::NewVersion::Change).unwrap()
     });
-    let open = |_: &_, _, _, photo_id: i64, shown: &Shown, _: &[i64]| {
+    let open = |_: &_, _, _, photo_id: i64, shown: &Shown, _: &_| {
         let named = parse_edit(shown.record()).raw.value().cloned();
         let mut source = resident_raw(photo_id);
         if let DevelopSource::Raw { token, engine, raw_settings, .. } = &mut source {
@@ -1049,7 +1049,7 @@ fn a_version_does_not_wait_for_the_originals_picture(cx: &mut TestAppContext) {
         let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
         let log = asked.clone();
         let calls = super::session::DevelopCalls {
-            open: Arc::new(move |_: &_, _, _, _, shown: &Shown, _: &[i64]| {
+            open: Arc::new(move |_: &_, _, _, _, shown: &Shown, _: &_| {
                 log.lock().unwrap().push(shown.record().map(str::to_string));
                 Ok(DevelopSource::Preview { preparing: true })
             }),
@@ -1081,7 +1081,7 @@ fn a_raw_version_shows_the_camera_picture_while_it_is_prepared(cx: &mut TestAppC
     let json = r#"{"tone":{"ev":0.5},"engine":2,"display":"camera.2"}"#;
     let version = rig.catalog(|c| c.create_version_with(photo, "Two", json, chairphoto_core::catalog::NewVersion::Change).unwrap());
     let calls = super::session::DevelopCalls {
-        open: Arc::new(|_: &_, _, _, _, _: &Shown, _: &[i64]| Ok(DevelopSource::Preview { preparing: true })),
+        open: Arc::new(|_: &_, _, _, _, _: &Shown, _: &_| Ok(DevelopSource::Preview { preparing: true })),
         close: Arc::new(|_, _| Ok(())),
     };
     rig.darkroom(cx).update(cx, |d, _| d.set_develop_calls(calls));

@@ -145,6 +145,15 @@ fn face_record(state: &AppState, catalog: CatalogIdentity, photo_id: i64) -> Opt
     with_catalog_as(state, catalog, |c| c.cover_of(photo_id)).ok().flatten().map(|(_, _, json)| json)
 }
 
+/// The photos around the one the Darkroom opens, by id.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Around {
+    /// The two beside it, N+1 first: their drafts and then their working images are prepared.
+    pub neighbours: Vec<i64>,
+    /// Further along the filmstrip, nearest first: only their drafts are made ready.
+    pub ahead: Vec<i64>,
+}
+
 /// The record to prepare for `photo_id`.
 #[cfg_attr(not(all(feature = "raw", feature = "edit")), allow(dead_code))]
 fn record_to_prepare(state: &AppState, catalog: CatalogIdentity, photo_id: i64, shown: &Shown) -> Option<String> {
@@ -166,14 +175,19 @@ fn record_to_prepare(state: &AppState, catalog: CatalogIdentity, photo_id: i64, 
 ///
 /// `ticket` orders it among the session's calls ([`DevelopOrder`]): if a newer open or close
 /// took effect first, this one claims nothing and answers [`DEVELOP_SUPERSEDED`].
+///
+/// `around.ahead` are photos further along the filmstrip: once everything above is done, the
+/// first picture of each (its draft, `develop::draft`) is made ready in the RAW cache, nearest
+/// first, until the next open or close.
 pub fn develop_open(
     state: &AppState,
     from: Option<CatalogIdentity>,
     photo_id: i64,
     shown: &Shown,
-    neighbours: &[i64],
+    around: &Around,
     ticket: DevelopTicket,
 ) -> Result<DevelopSource, String> {
+    let neighbours = &around.neighbours;
     #[cfg(all(feature = "raw", feature = "edit"))]
     let asked = std::time::Instant::now();
     let order = &state.jobs.develop_order;
@@ -197,18 +211,24 @@ pub fn develop_open(
     #[cfg(all(feature = "raw", feature = "edit"))]
     {
         use crate::develop::session::ToPrepare;
-        let look = |id: i64| with_catalog_as(state, catalog, |c| Ok(super::camera_looks::of_photo(c, id))).ok().flatten();
-        let neighbours: Vec<ToPrepare> = neighbours
-            .iter()
-            .copied()
-            .filter(|&n| n != photo_id)
-            .filter_map(|n| original_path(state, Some(catalog), n).ok().map(|p| (n, p)))
-            .filter(|(_, p)| crate::scanner::is_raw(p))
-            .map(|(photo_id, path)| ToPrepare { photo_id, path, record: face_record(state, catalog, photo_id), look: look(photo_id), asked })
-            .collect();
+        let look = move |state: &AppState, id: i64| with_catalog_as(state, catalog, |c| Ok(super::camera_looks::of_photo(c, id))).ok().flatten();
+        // A photo beside the open one: its RAW, the record its Library face shows, its camera's look.
+        let beside = move |state: &AppState, id: i64| -> Option<ToPrepare> {
+            let path = original_path(state, Some(catalog), id).ok().filter(|p| crate::scanner::is_raw(p))?;
+            Some(ToPrepare { photo_id: id, path, record: face_record(state, catalog, id), look: look(state, id), asked: std::time::Instant::now() })
+        };
+        let neighbours: Vec<ToPrepare> = neighbours.iter().copied().filter(|&n| n != photo_id).filter_map(|n| beside(state, n)).collect();
         let record = record_to_prepare(state, catalog, photo_id, shown);
-        let photo = ToPrepare { photo_id, path, record, look: look(photo_id), asked };
-        crate::develop::session::open(state, ticket, catalog, photo, probe, neighbours)
+        let photo = ToPrepare { photo_id, path, record, look: look(state, photo_id), asked };
+        // Read when their turn comes, on the worker: an open answers before it reads ten photos.
+        let ahead = crate::develop::session::Ahead {
+            ids: around.ahead.iter().copied().filter(|n| *n != photo_id && !neighbours.iter().any(|p| p.photo_id == *n)).collect(),
+            resolve: Box::new({
+                let state = state.clone();
+                move |id| beside(&state, id)
+            }),
+        };
+        crate::develop::session::open(state, ticket, catalog, photo, probe, neighbours, ahead)
     }
     #[cfg(not(all(feature = "raw", feature = "edit")))]
     {
@@ -697,13 +717,13 @@ mod tests {
         *state.catalog.lock().unwrap() = Some(a);
         let (older, newer) = (develop_ticket(&state), develop_ticket(&state));
         assert!(older < newer);
-        assert_eq!(develop_open(&state, None, photo, &Shown::Original, &[], newer).unwrap(), DevelopSource::Jpeg);
-        assert_eq!(develop_open(&state, None, photo, &Shown::Original, &[], older).unwrap_err(), DEVELOP_SUPERSEDED);
-        assert_eq!(develop_open(&state, None, photo, &Shown::Original, &[], newer).unwrap_err(), DEVELOP_SUPERSEDED, "once");
+        assert_eq!(develop_open(&state, None, photo, &Shown::Original, &Around::default(), newer).unwrap(), DevelopSource::Jpeg);
+        assert_eq!(develop_open(&state, None, photo, &Shown::Original, &Around::default(), older).unwrap_err(), DEVELOP_SUPERSEDED);
+        assert_eq!(develop_open(&state, None, photo, &Shown::Original, &Around::default(), newer).unwrap_err(), DEVELOP_SUPERSEDED, "once");
 
         let next = develop_ticket(&state);
         std::fs::remove_file(dir.join("a").join("p.jpg")).unwrap();
-        assert!(develop_open(&state, None, photo, &Shown::Original, &[], next).unwrap_err().starts_with("no reachable copy"));
+        assert!(develop_open(&state, None, photo, &Shown::Original, &Around::default(), next).unwrap_err().starts_with("no reachable copy"));
         assert!(state.jobs.develop_order.superseded(next).unwrap(), "an unreachable open still took its turn");
 
         let order = DevelopOrder::default();
@@ -729,7 +749,7 @@ mod tests {
         *state.catalog.lock().unwrap() = Some(b);
 
         assert_eq!(original_path(&state, Some(from), photo).unwrap_err(), CATALOG_CHANGED);
-        assert_eq!(develop_open(&state, Some(from), photo, &Shown::Original, &[], develop_ticket(&state)).unwrap_err(), CATALOG_CHANGED);
+        assert_eq!(develop_open(&state, Some(from), photo, &Shown::Original, &Around::default(), develop_ticket(&state)).unwrap_err(), CATALOG_CHANGED);
         #[cfg(feature = "edit")]
         {
             assert_eq!(zone_masses(&state, Some(from), photo, "{}", None).unwrap_err(), CATALOG_CHANGED);

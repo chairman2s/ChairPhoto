@@ -527,7 +527,7 @@ fn the_tv_hears_of_a_pick_at_once_and_other_phones_do_not() {
 // ── Removing a guest ──────────────────────────────────────────────────────────
 
 #[test]
-fn a_removed_guest_is_told_so_and_then_not_answered() {
+fn a_removed_guest_is_told_so_and_their_device_does_not_join_again() {
     let rig = Arc::new(rig(1));
     let tom = rig.join("Tom");
     rig.act(json!({ "key": tom, "do": "pick", "photo": 0, "on": true }));
@@ -542,9 +542,12 @@ fn a_removed_guest_is_told_so_and_then_not_answered() {
     assert_eq!((status, told["error"].as_str()), (403, Some("You were removed from this review.")));
     assert_eq!(rig.room.look().record().picks, [], "what they entered is gone");
     assert!(matches!(rig.changes(3)[2], Change::Removed { guest: 1 }));
-    // Their device is not answered again in this review: not to act, not to join anew.
-    assert_eq!(rig.post(&rig.guest("act"), json!({ "key": tom, "do": "pick", "photo": 0, "on": true }).to_string().as_bytes()), None);
-    assert_eq!(rig.post(&rig.guest("join"), json!({ "name": "Tom again" }).to_string().as_bytes()), None);
+    // Their key gets nothing more, and their device does not join anew.
+    assert_eq!(rig.act(json!({ "key": tom, "do": "pick", "photo": 0, "on": true })).0, 403);
+    assert_eq!(rig.get(&rig.guest(&format!("photo/0?key={tom}"))).unwrap(), (403, br#"{"error":"You were removed from this review."}"#.to_vec()));
+    let (status, body) = rig.post(&rig.guest("join"), json!({ "name": "Tom again" }).to_string().as_bytes()).unwrap();
+    assert_eq!((status, String::from_utf8(body).unwrap().contains("removed")), (403, true));
+    assert_eq!(rig.room.look().guests().iter().filter(|g| !g.removed).count(), 0);
     assert_eq!(rig.room.remove(1), Err(Refusal::Removed));
     assert_eq!(rig.room.remove(9), Err(Refusal::NoSuchGuest));
 }

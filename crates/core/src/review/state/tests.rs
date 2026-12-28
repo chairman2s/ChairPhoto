@@ -314,6 +314,10 @@ fn the_tv_starts_with_the_lobby_and_follows_the_owners_remote() {
 fn a_following_tv_shows_what_most_guests_look_at() {
     let mut r = Review::new("", Allowed::ALL, TvMode::Follow, vec![photo("a", &[]), photo("b", &[]), photo("c", &[])]);
     let guests: Vec<u32> = ["Anna", "Tom", "Mila"].iter().map(|n| join(&mut r, n)).collect();
+    assert_eq!(r.act(guests[0], Action::Look { photo: 2 }, 1), Err(Refusal::NoSuchPhoto), "no copy yet: nobody can be looking at it");
+    for _ in 0..3 {
+        r.settle_next(Copy::Ready(1, 1));
+    }
     r.remote(Remote::Show(1));
     assert_eq!(r.tv_photo(), 1, "the owner's choice until someone looks");
     r.act(guests[0], Action::Look { photo: 2 }, 1).unwrap();
@@ -387,8 +391,12 @@ fn results_are_most_chosen_first_then_better_rated_then_earlier() {
     r.act(tom, Action::Pick { photo: 4, on: true }, 1).unwrap();
     r.act(tom, Action::Stars { photo: 4, stars: 5 }, 1).unwrap();
     r.act(tom, Action::Stars { photo: 1, stars: 2 }, 1).unwrap();
+    r.act(anna, Action::Pick { photo: 2, on: true }, 1).unwrap_err();
     let order: Vec<usize> = r.results().iter().map(|row| row.photo).collect();
-    assert_eq!(order, [3, 4, 1, 0], "the photo without a copy is not in the results");
+    assert_eq!(order, [3, 4, 1], "not the photo without a copy, and not the one nobody chose or rated");
+    r.act(anna, Action::Stars { photo: 0, stars: 3 }, 1).unwrap();
+    let order: Vec<usize> = r.results().iter().map(|row| row.photo).collect();
+    assert_eq!(order, [3, 4, 1, 0], "rated by someone: last");
     assert_eq!(r.results()[0].by, [anna, tom]);
 
     r.remote(Remote::Results);
@@ -400,8 +408,13 @@ fn results_are_most_chosen_first_then_better_rated_then_earlier() {
     assert_eq!((r.tv().rank, r.tv().now.unwrap().photo.i), (Some(0), 3), "then one at a time, the winner first");
     r.remote(Remote::Next);
     assert_eq!(r.tv().now.unwrap().photo.i, 4);
-    r.remote(Remote::Previous);
-    r.remote(Remote::Previous);
+    for _ in 0..9 {
+        r.remote(Remote::Next);
+    }
+    assert_eq!((r.tv().rank, r.tv().now.unwrap().photo.i), (Some(3), 0), "the last place is the end");
+    for _ in 0..4 {
+        r.remote(Remote::Previous);
+    }
     assert_eq!(r.tv().rank, None, "back to the overview");
     r.remote(Remote::Photos);
     assert_eq!(r.tv().phase, "showing");

@@ -385,7 +385,8 @@ impl Review {
         let photo = match &action {
             Action::Look { photo } | Action::Pick { photo, .. } | Action::Stars { photo, .. } | Action::Tag { photo, .. } | Action::Name { photo, .. } => *photo,
         };
-        if photo >= self.photos.len() {
+        // Only a photo a guest can have seen: one whose copy is there.
+        if !self.photos.get(photo).is_some_and(|p| matches!(p.copy, Copy::Ready(..))) {
             return Err(Refusal::NoSuchPhoto);
         }
         self.guests[index].seen = now;
@@ -502,7 +503,11 @@ impl Review {
                 self.phase = Phase::Showing;
                 self.chosen = photo.min(last);
             }
-            (Phase::Results, Remote::Next) => self.rank = Some(self.rank.map_or(0, |r| (r + 1).min(last))),
+            (Phase::Results, Remote::Next) => {
+                // Through the places, as far as there are results.
+                let places = self.results().len();
+                self.rank = places.checked_sub(1).map(|end| self.rank.map_or(0, |r| (r + 1).min(end)));
+            }
             (Phase::Results, Remote::Previous) => self.rank = self.rank.and_then(|r| r.checked_sub(1)),
             (Phase::Lobby, Remote::Next) => self.phase = Phase::Showing,
             (Phase::Lobby, Remote::Previous) => {}
@@ -581,12 +586,13 @@ impl Review {
         out
     }
 
-    /// The results: every photo with a copy, most chosen first; of equals the better rated;
-    /// of those the earlier.
+    /// The results: the photos with a copy that somebody picked or rated, most chosen first;
+    /// of equals the better rated; of those the earlier.
     pub fn results(&self) -> Vec<ResultRow> {
         let mut rows: Vec<ResultRow> = (0..self.photos.len())
             .filter(|&i| matches!(self.photos[i].copy, Copy::Ready(..)))
             .map(|i| ResultRow { photo: i, by: self.picked_by(i), average: self.average(i).filter(|_| self.allowed.stars) })
+            .filter(|row| !row.by.is_empty() || row.average.is_some())
             .collect();
         rows.sort_by(|a, b| {
             let stars = |r: &ResultRow| r.average.unwrap_or(0.0);

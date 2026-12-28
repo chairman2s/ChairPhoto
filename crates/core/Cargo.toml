@@ -247,3 +247,8 @@ libc = { version = "0.2", optional = true }
 # at 1.1.4 with `fs` and `std` via async-io (`cargo tree --workspace -i rustix`), in the
 # GPUI app's Linux tree (smol), so there it adds no download and no compile unit.
 rustix = { version = "1.1", default-features = false, features = ["fs", "std"] }
+
+# A review on loopback, for trying its pages in a browser (docs/living-room-review.md).
+[[example]]
+name = "review_room"
+required-features = ["review", "test-hooks"]

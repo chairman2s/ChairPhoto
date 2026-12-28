@@ -112,6 +112,8 @@ struct Shared {
     keys: Mutex<HashMap<String, u32>>,
     /// Guest → the device they joined from.
     homes: Mutex<HashMap<u32, IpAddr>>,
+    /// The devices of removed guests: they do not join again.
+    barred: Mutex<std::collections::HashSet<IpAddr>>,
     /// Guest → the minute and what they sent in it.
     rates: Mutex<HashMap<u32, (u64, u32)>>,
     /// Device → wrong addresses asked for, and joins.
@@ -207,6 +209,10 @@ impl Shared {
         let Some(guest) = lock(&self.keys).get(key).copied() else {
             return Err(Response::error(403, Refusal::NoSuchGuest.words()));
         };
+        // Every guest request passes here, the copies included: a removed guest gets none.
+        if !lock(&self.review).is_present(guest) {
+            return Err(Response::error(403, Refusal::Removed.words()));
+        }
         let minute = self.opened.elapsed().as_secs() / 60;
         let mut rates = lock(&self.rates);
         let rate = rates.entry(guest).or_insert((minute, 0));
@@ -263,14 +269,14 @@ impl Room {
     /// Remove a guest: what they entered goes, and their phone is told so.
     ///
     /// Their key stays known, so the phone's waiting request is answered "you were removed"
-    /// and not "join first"; the device they joined from is no longer answered after that,
-    /// so it cannot join again under another name. Someone who has the address can still
-    /// join from another device: to shut them out for good, end the review and start
-    /// another, which has a new address.
+    /// and not "join first"; the device they joined from (its address on the home network)
+    /// cannot join again under another name. Someone who has the address can still join
+    /// from another device: to shut them out for good, end the review and start another,
+    /// which has a new address.
     pub fn remove(&self, guest: u32) -> Result<(), Refusal> {
         let change = self.shared.change(|r| r.remove(guest))?;
         if let Some(device) = lock(&self.shared.homes).get(&guest).copied() {
-            lock(&self.shared.devices).entry(device).or_default().0 = rules::WRONG_TRIES;
+            lock(&self.shared.barred).insert(device);
         }
         let _ = self.shared.record.send(Entry::Change(change));
         Ok(())
@@ -382,6 +388,7 @@ pub fn open(setup: Setup) -> std::io::Result<Room> {
         review: Mutex::new(setup.review),
         keys: Mutex::default(),
         homes: Mutex::default(),
+        barred: Mutex::default(),
         rates: Mutex::default(),
         devices: Mutex::default(),
         copies: RwLock::default(),
@@ -555,6 +562,9 @@ async fn guest_route(shared: &Shared, request: &Request, rest: &[&str], device: 
         (Method::Get, []) => Response::new(200, http::HTML, PHONE_PAGE.as_bytes().to_vec()),
         (Method::Post, ["join"]) => {
             let Ok(join) = serde_json::from_slice::<Join>(&request.body) else { return Response::empty(400) };
+            if lock(&shared.barred).contains(&device) {
+                return refused(Refusal::Removed);
+            }
             {
                 let mut devices = lock(&shared.devices);
                 let joins = &mut devices.entry(device).or_default().1;

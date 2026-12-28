@@ -15,10 +15,10 @@ use std::sync::Mutex;
 /// [`land`](Session::land) then sends the image that open would have made. Its generation is the
 /// open's number, so a frame request says which image it is for.
 #[derive(Clone, Default)]
-struct Session(Arc<Mutex<Vec<(DevelopTicket, VersionEdit)>>>);
+pub(super) struct Session(Arc<Mutex<Vec<(DevelopTicket, VersionEdit)>>>);
 
 impl Session {
-    fn calls(&self) -> DevelopCalls {
+    pub(super) fn calls(&self) -> DevelopCalls {
         let asked = self.0.clone();
         DevelopCalls {
             open: Arc::new(move |state, ticket, from, photo, shown, _| {
@@ -32,7 +32,12 @@ impl Session {
         }
     }
 
-    fn len(&self) -> usize {
+    /// The ticket open `n` was made with.
+    pub(super) fn ticket(&self, n: usize) -> DevelopTicket {
+        self.0.lock().unwrap()[n].0
+    }
+
+    pub(super) fn len(&self) -> usize {
         self.0.lock().unwrap().len()
     }
 
@@ -41,7 +46,7 @@ impl Session {
         sharpening(&self.0.lock().unwrap()[n].1).unwrap_or(100)
     }
 
-    fn source(&self, photo: i64, n: usize) -> DevelopSource {
+    pub(super) fn source(&self, photo: i64, n: usize) -> DevelopSource {
         let mut source = resident_raw(photo);
         let named = self.0.lock().unwrap()[n].1.clone();
         if let DevelopSource::Raw { token, engine, raw_settings, .. } = &mut source {
@@ -52,13 +57,13 @@ impl Session {
         source
     }
 
-    fn send(&self, rig: &Rig, n: usize, source: DevelopSource, cx: &mut TestAppContext) {
+    pub(super) fn send(&self, rig: &Rig, n: usize, source: DevelopSource, cx: &mut TestAppContext) {
         let ticket = Some(self.0.lock().unwrap()[n].0);
         rig.app.state.send(CoreEvent::DevelopSource(DevelopSourceEvent { photo_id: rig.ids[0], job: n as u64, ticket, source }));
         cx.run_until_parked();
     }
 
-    fn land(&self, rig: &Rig, n: usize, cx: &mut TestAppContext) {
+    pub(super) fn land(&self, rig: &Rig, n: usize, cx: &mut TestAppContext) {
         self.send(rig, n, self.source(rig.ids[0], n), cx);
     }
 
@@ -74,7 +79,7 @@ impl Session {
 
 /// The Darkroom on a photo with a version holding `json` (none: the Original), new edits on
 /// engine 3 and its first image not there yet.
-fn open(tag: &str, json: Option<&str>, cx: &mut TestAppContext) -> (Rig, Session) {
+pub(super) fn open(tag: &str, json: Option<&str>, cx: &mut TestAppContext) -> (Rig, Session) {
     let rig = rig(tag, 1, cx);
     rig.catalog(|c| {
         c.set_setting(NEW_EDIT_ENGINE_KEY, "3").unwrap();
@@ -103,19 +108,19 @@ fn ready(tag: &str, json: Option<&str>, cx: &mut TestAppContext) -> (Rig, Sessio
 }
 
 /// Answer the stage's settled frame.
-fn show(rig: &Rig, cx: &mut TestAppContext) {
+pub(super) fn show(rig: &Rig, cx: &mut TestAppContext) {
     advance(cx, SETTLE);
     let key = rig.pool.last_batch()[0].clone();
     rig.pool.finish(&key, Ok(pixels(8, 8)));
     cx.run_until_parked();
 }
 
-fn slider(rig: &Rig, cx: &mut TestAppContext) -> Sharpening {
+pub(super) fn slider(rig: &Rig, cx: &mut TestAppContext) -> Sharpening {
     rig.darkroom(cx).read_with(cx, |d, _| d.sharpening())
 }
 
 /// Whether the stage is held, whether it has a frame, and the badge.
-fn stage(rig: &Rig, cx: &mut TestAppContext) -> (bool, bool, String) {
+pub(super) fn stage(rig: &Rig, cx: &mut TestAppContext) -> (bool, bool, String) {
     rig.darkroom(cx).read_with(cx, |d, cx| {
         let open = d.open.as_ref().unwrap();
         let stage = open.stage.read(cx);
@@ -123,7 +128,7 @@ fn stage(rig: &Rig, cx: &mut TestAppContext) -> (bool, bool, String) {
     })
 }
 
-fn saved(rig: &Rig) -> Value {
+pub(super) fn saved(rig: &Rig) -> Value {
     let versions = rig.catalog(|c| c.list_versions(rig.ids[0]).unwrap());
     serde_json::from_str(&versions[0].edit_json).unwrap()
 }
@@ -133,7 +138,7 @@ fn record(sharpen: &str) -> String {
     format!(r#"{{"engine":3,"raw":{{"rev":{}{sharpen}}},"display":"camera.2","tone":{{"ev":0.5}}}}"#, new_settings().rev)
 }
 
-fn at_40() -> String {
+pub(super) fn at_40() -> String {
     record(r#","sharpen":{"amount":40,"method":1}"#)
 }
 

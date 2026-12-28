@@ -354,6 +354,12 @@ impl DarkroomView {
         &self.sliders.iter().find(|(c, _)| *c == control).expect("every control has a slider").1
     }
 
+    /// The wheel's zoom, without a window to scroll in.
+    #[cfg(all(test, feature = "raw"))]
+    pub fn zoom_in_for_test(&mut self) {
+        self.view = self.view.zoomed(true, 40.0, 60.0);
+    }
+
     pub fn stage_view(&self) -> StageView {
         self.view
     }

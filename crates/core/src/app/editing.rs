@@ -174,6 +174,8 @@ pub fn develop_open(
     neighbours: &[i64],
     ticket: DevelopTicket,
 ) -> Result<DevelopSource, String> {
+    #[cfg(all(feature = "raw", feature = "edit"))]
+    let asked = std::time::Instant::now();
     let order = &state.jobs.develop_order;
     if order.superseded(ticket)? {
         return Err(DEVELOP_SUPERSEDED.into());
@@ -202,10 +204,10 @@ pub fn develop_open(
             .filter(|&n| n != photo_id)
             .filter_map(|n| original_path(state, Some(catalog), n).ok().map(|p| (n, p)))
             .filter(|(_, p)| crate::scanner::is_raw(p))
-            .map(|(photo_id, path)| ToPrepare { photo_id, path, record: face_record(state, catalog, photo_id), look: look(photo_id) })
+            .map(|(photo_id, path)| ToPrepare { photo_id, path, record: face_record(state, catalog, photo_id), look: look(photo_id), asked })
             .collect();
         let record = record_to_prepare(state, catalog, photo_id, shown);
-        let photo = ToPrepare { photo_id, path, record, look: look(photo_id) };
+        let photo = ToPrepare { photo_id, path, record, look: look(photo_id), asked };
         crate::develop::session::open(state, ticket, catalog, photo, probe, neighbours)
     }
     #[cfg(not(all(feature = "raw", feature = "edit")))]

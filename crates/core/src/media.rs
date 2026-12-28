@@ -350,9 +350,22 @@ fn render_edit(
     // A working-image job reads no row, but its photo belongs to a catalog all the same: it
     // is checked too, so every edit job of a catalog no longer open is refused alike.
     let candidates = in_job_catalog(state, job, |c| match &job.source {
-        SourceToken::Working { .. } => Ok(Vec::new()),
-        _ => c.photo_path_candidates(job.photo_id),
+        SourceToken::Working { .. } | SourceToken::Draft { .. } => Ok(Vec::new()),
+        SourceToken::Preview => c.photo_path_candidates(job.photo_id),
     })?;
+    // A draft's token: the stage's stand-in while the image is made, drawn from the resident
+    // draft or not at all. Only a plain frame is: the clipping overlay is the sensor's own
+    // and waits for the image, and so does every render that names no draft.
+    if let SourceToken::Draft { .. } = &job.source {
+        if job.clip {
+            return Err(edit::DRAFT_REFUSED.into());
+        }
+        let image = working_image(&job.source)?;
+        let source = RenderSource::Draft { token: job.source.clone(), image };
+        let out = edit::render_proxy(source, &job.edit_json, job.max_edge, RenderOpts { skip_look: job.base_only })?;
+        t.mark("render");
+        return Ok(EditOut::Frame(out));
+    }
     // A working-image token renders from the resident RAW decode, or nothing: a stale
     // token (photo switched, session closed) is a 404, never a fallback to other pixels.
     if let SourceToken::Working { .. } = &job.source {

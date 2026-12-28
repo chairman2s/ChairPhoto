@@ -48,6 +48,15 @@ pub fn badge_for(s: &DevelopSource) -> SourceBadge {
             "The camera's embedded preview: the RAW is not prepared for this photo.",
             BadgeTone::Plain,
         ),
+        // The first picture: developed from the RAW at screen size, the real one on its way.
+        DevelopSource::Raw { draft: true, camera, megapixels, .. } => badge(
+            format!("RAW · first look · preparing full quality · {} MP", format_megapixels(js_compat::f32_as_js(*megapixels))),
+            format!(
+                "{camera} — a quick develop of the RAW at screen size, shown while the full-quality picture is prepared; that one replaces it when ready. \
+                 Tone, white balance and colour can be set now and are applied to it. Sharpening, the clipping display and saving wait for it."
+            ),
+            BadgeTone::Warn,
+        ),
         DevelopSource::Raw { camera, megapixels, bits, decoder, engine, raw_settings, engine_note, .. } => {
             let how = match (raw_settings, engine_note) {
                 (Some(s), _) if *engine == 3 => {
@@ -126,17 +135,23 @@ pub fn format_megapixels(mp: f64) -> String {
     js_compat::number_to_string(js_compat::round(mp * 10.0) / 10.0)
 }
 
-/// Whether the RAW is still being prepared — the engine a save would be stamped with is not
-/// decided yet, so the Darkroom's autosave waits (explicit saves do not).
+/// Whether the RAW is still being prepared — its picture is not there yet, whether the stage
+/// shows the camera's preview or the RAW's draft meanwhile — so the Darkroom's autosave waits
+/// (explicit saves do not).
 pub fn is_preparing(s: Option<&DevelopSource>) -> bool {
-    matches!(s, Some(DevelopSource::Preview { preparing: true }))
+    matches!(s, Some(DevelopSource::Preview { preparing: true } | DevelopSource::Raw { draft: true, .. }))
 }
 
 /// What the stage renders from, reduced from the source events for one photo.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SourceState {
-    /// The token to put in render requests — `None` = the camera preview.
+    /// The token of the resident RAW picture, to put in render requests — `None` = the camera
+    /// preview. Never a draft's.
     pub token: Option<String>,
+    /// The token of the RAW's draft, while its picture is prepared: what the stage, and only the
+    /// stage, draws from meanwhile. The fields below then say what the picture will be made
+    /// with, so a record can be stamped and edited before it is there.
+    pub draft_token: Option<String>,
     /// The engine the working record should be written for: 1 on the preview; once the RAW is
     /// resident, the engine that made its working image (2 or 3).
     pub engine: u32,
@@ -159,7 +174,7 @@ pub struct SourceState {
 impl Default for SourceState {
     /// `INITIAL_SOURCE`: the camera preview, engine 1, nothing known yet.
     fn default() -> Self {
-        SourceState { token: None, engine: 1, raw: Field::Absent, camera_ev: 0.0, camera_look: None, as_shot_wb: None, lens: None, source: None }
+        SourceState { token: None, draft_token: None, engine: 1, raw: Field::Absent, camera_ev: 0.0, camera_look: None, as_shot_wb: None, lens: None, source: None }
     }
 }
 
@@ -177,15 +192,17 @@ impl SourceState {
 
 /// Fold a source event in. Events for another photo (`event_photo_id` set and different)
 /// return `prev` unchanged; a resident RAW (a non-empty token) yields its token and the
-/// engine that made it; anything else drops back to the preview path.
+/// engine that made it — a draft of it its token as the draft's, with the engine, settings and
+/// look its picture will have; anything else drops back to the preview path.
 pub fn reduce_source(prev: SourceState, e: &DevelopSource, event_photo_id: Option<i64>, photo_id: i64) -> SourceState {
     if event_photo_id.is_some_and(|id| id != photo_id) {
         return prev;
     }
-    if let DevelopSource::Raw { token: Some(token), camera_ev, camera_look, as_shot_wb, engine, raw_settings, lens, .. } = e {
+    if let DevelopSource::Raw { token: Some(token), camera_ev, camera_look, as_shot_wb, engine, raw_settings, lens, draft, .. } = e {
         if !token.is_empty() {
             return SourceState {
-                token: Some(token.clone()),
+                token: (!draft).then(|| token.clone()),
+                draft_token: draft.then(|| token.clone()),
                 engine: *engine,
                 raw: raw_settings.as_ref().and_then(|s| serde_json::to_value(s).ok()).into(),
                 camera_ev: camera_ev.map(js_compat::f32_as_js).unwrap_or(0.0),
@@ -217,6 +234,7 @@ mod tests {
             engine: 2,
             raw_settings: None,
             no_sharpening: false,
+            draft: false,
             engine_note: None,
             lens: None,
         };
@@ -254,6 +272,7 @@ mod tests {
             engine: 2,
             raw_settings: None,
             no_sharpening: false,
+            draft: false,
             engine_note: None,
             lens: None,
         });
@@ -285,6 +304,41 @@ mod tests {
         let state = reduce_source(SourceState::default(), &fell_back, Some(5), 5);
         assert_eq!(state.stamp(), Some(RawStamp::engine2(0.0)));
         assert_eq!(SourceState::default().stamp(), None);
+    }
+
+    /// The draft: still being prepared, drawn from its own token and never the picture's, and
+    /// already saying what a record on that picture is stamped with.
+    #[test]
+    fn a_draft_is_still_preparing_and_says_what_the_picture_will_be() {
+        use chairphoto_core::develop_source::RawSettings;
+        let settings = RawSettings { rev: 1, denoise: 1.0, burst: Vec::new(), sharpen: None };
+        let draft = raw_with(|s| {
+            if let DevelopSource::Raw { engine, raw_settings, draft, token, camera_look, as_shot_wb, .. } = s {
+                (*engine, *raw_settings, *draft, *token) = (3, Some(settings.clone()), true, Some("d:5:3".into()));
+                (*camera_look, *as_shot_wb) = (Some("1.look".into()), Some([5200.0, 3.0]));
+            }
+        });
+        assert!(is_preparing(Some(&draft)) && is_preparing(Some(&preview(true))));
+        assert!(!is_preparing(Some(&raw())) && !is_preparing(Some(&preview(false))) && !is_preparing(None));
+        let b = badge_for(&draft);
+        assert_eq!((b.label.as_str(), b.tone), ("RAW · first look · preparing full quality · 66.5 MP", BadgeTone::Warn));
+        assert!(b.title.contains("Sharpening"));
+        let state = reduce_source(SourceState::default(), &draft, Some(5), 5);
+        assert_eq!((state.token.as_deref(), state.draft_token.as_deref()), (None, Some("d:5:3")));
+        let stamp = state.stamp().expect("an edit can start");
+        assert_eq!((stamp.engine, stamp.camera_look.as_deref()), (3.0, Some("1.look")));
+        assert_eq!(state.as_shot_wb, Some(AsShotWb { kelvin: 5200.0, tint: 3.0 }));
+        // The picture lands: the same stamp, its own token, no draft.
+        let landed = raw_with(|s| {
+            if let DevelopSource::Raw { engine, raw_settings, camera_look, .. } = s {
+                (*engine, *raw_settings, *camera_look) = (3, Some(settings.clone()), Some("1.look".into()));
+            }
+        });
+        let state = reduce_source(state, &landed, Some(5), 5);
+        assert_eq!((state.token.as_deref(), state.draft_token.as_deref()), (Some("w:5:3"), None));
+        assert_eq!(state.stamp(), Some(stamp));
+        // Another photo's draft is not this one's.
+        assert_eq!(reduce_source(SourceState::default(), &draft, Some(6), 5), SourceState::default());
     }
 
     #[test]

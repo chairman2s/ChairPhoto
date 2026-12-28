@@ -35,6 +35,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 #[cfg(feature = "raw")]
+mod first_picture;
+#[cfg(feature = "raw")]
 mod sharpening;
 
 struct Rig {
@@ -309,6 +311,7 @@ fn the_bar_items_do_not_move_when_the_rendering_hint_clears(cx: &mut TestAppCont
             engine: 2,
             raw_settings: None,
             no_sharpening: false,
+            draft: false,
             engine_note: None,
             lens: None,
         },
@@ -537,6 +540,7 @@ fn a_restage_resets_the_masses_generation(cx: &mut TestAppContext) {
         engine: 2,
         raw_settings: None,
         no_sharpening: false,
+        draft: false,
         engine_note: None,
         lens: None,
     };
@@ -862,6 +866,7 @@ fn resident_raw(photo_id: i64) -> DevelopSource {
         engine: 2,
         raw_settings: None,
         no_sharpening: false,
+        draft: false,
         engine_note: None,
         lens: None,
     }
@@ -1237,6 +1242,7 @@ fn the_raw_source_moves_the_stage_and_stamps_the_record(cx: &mut TestAppContext)
         engine: 2,
         raw_settings: None,
         no_sharpening: false,
+        draft: false,
         engine_note: None,
         lens: None,
     };
@@ -1297,6 +1303,7 @@ fn a_version_of_the_old_frame_stays_on_it(cx: &mut TestAppContext) {
         engine: 2,
         raw_settings: None,
         no_sharpening: false,
+        draft: false,
         engine_note: None,
         lens: None,
     };
@@ -2086,6 +2093,7 @@ fn changes_during_a_switch_or_a_new_engine_fork_are_refused_not_dropped(cx: &mut
         engine: 2,
         raw_settings: None,
         no_sharpening: false,
+        draft: false,
         engine_note: None,
         lens: None,
     };
@@ -2148,6 +2156,7 @@ fn develop_with_the_new_engine_forks_the_framing_onto_the_raw(cx: &mut TestAppCo
         engine: 2,
         raw_settings: None,
         no_sharpening: false,
+        draft: false,
         engine_note: None,
         lens: None,
     };

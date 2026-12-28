@@ -315,7 +315,9 @@ impl Review {
     /// after it, so two people are never one line on the TV.
     pub fn join(&mut self, name: &str, now: i64) -> Result<(u32, Change), Refusal> {
         let name = rules::clean_name(name).ok_or(Refusal::BadText)?;
-        if self.guests.len() >= rules::MAX_GUESTS {
+        // Removed guests keep their numbers, so they are bounded too: someone removed again
+        // and again cannot grow the list without end.
+        if self.present_count() >= rules::MAX_GUESTS || self.guests.len() >= rules::MAX_GUESTS * 4 {
             return Err(Refusal::Full);
         }
         let taken = |n: &str| self.guests.iter().any(|g| !g.removed && same_label(&g.name, n));

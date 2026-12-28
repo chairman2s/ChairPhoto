@@ -42,6 +42,19 @@ fn the_room_is_full_at_the_limit() {
         join(&mut r, &format!("G{i}"));
     }
     assert_eq!(r.join("One more", 10), Err(Refusal::Full));
+    // Removing one makes room for one; but not for ever.
+    r.remove(1).unwrap();
+    assert!(r.join("One more", 10).is_ok());
+    let mut joined = r.guests().len();
+    while joined < rules::MAX_GUESTS * 4 {
+        let last = r.guests().last().unwrap().number;
+        r.remove(last).unwrap();
+        r.join("Again", 10).unwrap();
+        joined += 1;
+    }
+    let last = r.guests().last().unwrap().number;
+    r.remove(last).unwrap();
+    assert_eq!(r.join("Again", 10), Err(Refusal::Full), "removed guests are counted too");
 }
 
 #[test]

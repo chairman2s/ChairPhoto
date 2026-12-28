@@ -8,8 +8,11 @@
 
 /// The most photos one review shows: their copies are held in memory.
 pub const MAX_PHOTOS: usize = 300;
-/// The most guests, present or removed, in one review.
+/// The most guests in the room at once. Four times as many may ever join one review.
 pub const MAX_GUESTS: usize = 24;
+/// How often one device may join one review (a phone handed around, a page reloaded in a
+/// private window).
+pub const JOINS_PER_DEVICE: u32 = 6;
 /// A guest's name, in characters.
 pub const NAME_CHARS: usize = 24;
 /// A suggested tag or a person's name, in characters.

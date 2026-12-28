@@ -18,7 +18,7 @@ name = "chairphoto_core"
 
 [features]
 # The same names as the GPUI app's features (`crates/app/Cargo.toml`), which forward to these.
-default = ["ai", "edit", "raw", "instagram", "collage", "slideshow", "localsend", "map", "faces", "smarttags", "chairframe"]
+default = ["ai", "edit", "raw", "instagram", "collage", "slideshow", "localsend", "map", "faces", "smarttags", "chairframe", "review"]
 ai = ["dep:reqwest", "dep:base64"]
 # Send a photo to a device on the LAN over LocalSend's documented v2 HTTP protocol (UDP
 # multicast discovery + prepare-upload/upload). Send-only. Reuses `reqwest` (HTTP) and the
@@ -85,6 +85,13 @@ slideshow = []
 # crate's encoder writes 4:4:4 only); `moxcms`, already in the tree as `image`'s colour
 # dependency, supplies the sRGB ICC profile. See docs/chairframe.md.
 chairframe = ["dep:reqwest", "dep:jpeg-encoder", "dep:moxcms", "dep:icu_normalizer", "dep:icu_properties"]
+# Living-room review: for the length of a review the owner starts, a small HTTP server on the
+# home network's address shows chosen photos to the phones and the TV in the room and takes
+# picks, stars and suggestions (docs/living-room-review.md). The only place ChairPhoto
+# answers the network with catalog content, so it is its own gate. No new crates: the server
+# is hand-written on tokio, like LocalSend's register listener; `libc` (already in the lock,
+# see below) lists the network interfaces.
+review = ["dep:libc"]
 # Full RAW decode via LibRaw (FFI): full-resolution edited export today, and the Develop
 # working image (docs/plans/raw-foundation). LibRaw is **vendored** — a pinned git submodule
 # at crates/core/vendor/LibRaw, compiled by build.rs with the `cc` crate and linked statically

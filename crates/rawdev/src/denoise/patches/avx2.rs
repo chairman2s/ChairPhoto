@@ -26,10 +26,12 @@ fn ordered(d: f32) -> i32 {
     b ^ (((b >> 31) as u32) >> 1) as i32
 }
 
-/// A distance and a place as one number: sorts by distance, then by place.
-#[inline(always)]
-fn key(d: f32, at: usize) -> i64 {
-    (i64::from(ordered(d)) << 32) | at as i64
+/// [`ordered`] of eight numbers.
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn ordered8(d: M) -> __m256i {
+    let b = _mm256_castps_si256(d);
+    _mm256_xor_si256(b, _mm256_srli_epi32::<1>(_mm256_srai_epi32::<31>(b)))
 }
 
 /// Sum of the eight lanes, paired as `dot` of the plain code pairs them.
@@ -577,7 +579,7 @@ impl<const D: usize> Desk<D> {
 /// order of the plain code.
 #[inline]
 #[target_feature(enable = "avx2,fma")]
-unsafe fn distances<const P: usize, const D: usize>(here: &[f32; D], de: &[[[f32; LANES]; 2]]) -> [f32; ACROSS] {
+unsafe fn distances<const P: usize, const D: usize>(here: &[f32; D], de: &[[[f32; LANES]; 2]]) -> (M, M) {
     let (mut lo, mut hi) = (_mm256_setzero_ps(), _mm256_setzero_ps());
     for r in 0..P {
         for c in 0..P {
@@ -588,29 +590,35 @@ unsafe fn distances<const P: usize, const D: usize>(here: &[f32; D], de: &[[[f32
             hi = _mm256_add_ps(hi, _mm256_mul_ps(b, b));
         }
     }
-    let mut d = [0f32; ACROSS];
-    _mm256_storeu_ps(d.as_mut_ptr(), lo);
-    _mm256_storeu_ps(d.as_mut_ptr().add(8), hi);
-    d
+    (lo, hi)
 }
 
-/// The `most`-th smallest of `keys`, which are more than that: first by their upper sixteen bits,
-/// halving the range sixteen times with all keys counted at once, then among the few that share
-/// those bits with it.
+/// The `most`-th nearest of a group's candidates, which are more than that, as distance and
+/// place; `far` and `places` hold whole sixteens of them. First by the upper half of the
+/// distances, halving its range sixteen times with all candidates counted at once, then among
+/// the few that share that half with it.
 #[inline]
 #[target_feature(enable = "avx2,fma")]
-unsafe fn nearest(keys: &[i64], most: usize, coarse: &mut Vec<i16>, few: &mut Vec<i64>) -> i64 {
-    coarse.clear();
-    coarse.extend(keys.iter().map(|k| (k >> 48) as i16));
-    coarse.resize(keys.len().next_multiple_of(16), i16::MAX);
+unsafe fn nearest(far: &[i32], places: &[u32], most: usize, coarse: &mut [i16], few: &mut Vec<i64>) -> (i32, u32) {
+    let n = far.len();
+    for at in (0..n).step_by(16) {
+        let lo = _mm256_srai_epi32::<16>(_mm256_loadu_si256(far.as_ptr().add(at).cast()));
+        let hi = _mm256_srai_epi32::<16>(_mm256_loadu_si256(far.as_ptr().add(at + 8).cast()));
+        let both = _mm256_permute4x64_epi64::<0b11011000>(_mm256_packs_epi32(lo, hi));
+        _mm256_storeu_si256(coarse.as_mut_ptr().add(at).cast(), both);
+    }
+    let coarse = &coarse[..n];
     let below = |than: i16| -> usize {
         let than = _mm256_set1_epi16(than);
-        let mut n = 0;
-        for at in (0..coarse.len()).step_by(16) {
+        let mut count = _mm256_setzero_si256();
+        for at in (0..n).step_by(16) {
             let less = _mm256_cmpgt_epi16(than, _mm256_loadu_si256(coarse.as_ptr().add(at).cast()));
-            n += _mm256_movemask_epi8(less).count_ones() as usize;
+            count = _mm256_sub_epi16(count, less);
         }
-        n / 2
+        let sum = _mm256_madd_epi16(count, _mm256_set1_epi16(1));
+        let sum = _mm_add_epi32(_mm256_castsi256_si128(sum), _mm256_extracti128_si256::<1>(sum));
+        let sum = _mm_add_epi32(sum, _mm_shuffle_epi32::<0b01001110>(sum));
+        _mm_cvtsi128_si32(_mm_add_epi32(sum, _mm_shuffle_epi32::<0b00010001>(sum))) as usize
     };
     // The largest value that fewer than `most` lie below, counted from the least of all.
     let mut top = 0u16;
@@ -622,8 +630,18 @@ unsafe fn nearest(keys: &[i64], most: usize, coarse: &mut Vec<i16>, few: &mut Ve
     }
     let top = (top ^ 0x8000) as i16;
     few.clear();
-    few.extend(keys.iter().filter(|k| (**k >> 48) as i16 == top));
-    *few.select_nth_unstable(most - 1 - below(top)).1
+    for at in (0..n).step_by(16) {
+        let same = _mm256_cmpeq_epi16(_mm256_set1_epi16(top), _mm256_loadu_si256(coarse.as_ptr().add(at).cast()));
+        let mut same = _mm256_movemask_epi8(same) as u32;
+        while same != 0 {
+            let i = at + same.trailing_zeros() as usize / 2;
+            few.push(i64::from(far[i]) << 32 | i64::from(places[i]));
+            same &= same - 1;
+            same &= same - 1;
+        }
+    }
+    let last = *few.select_nth_unstable(most - 1 - below(top)).1;
+    ((last >> 32) as i32, last as u32)
 }
 
 /// The photosites `from[0], from[2], …` and `from[1], from[3], …`, `lanes` of each (8 to 16).
@@ -656,11 +674,13 @@ pub(super) unsafe fn run<const P: usize, const N: usize, const D: usize>(band: &
         matrix: Box::new([[0.0; D]; D]),
         found: Found::new(),
     };
-    // Every candidate of a group as distance and place, in the order of their places.
-    let mut keys: Vec<i64> = Vec::with_capacity(by_row.len());
-    let mut sorted: Vec<i64> = Vec::with_capacity(by_row.len());
-    let mut coarse: Vec<i16> = Vec::with_capacity(by_row.len() + 16);
-    let mut found: Vec<u32> = Vec::with_capacity(by_row.len());
+    // Every candidate of a group in the order of their places: its distance as a whole number
+    // that sorts the same way, and its place. Room for sixteen written at once past the last.
+    let mut far: Vec<i32> = vec![0; by_row.len() + 32];
+    let mut places: Vec<u32> = vec![0; by_row.len() + 32];
+    let mut coarse: Vec<i16> = vec![0; by_row.len() + 32];
+    let mut few: Vec<i64> = Vec::with_capacity(by_row.len() + 32);
+    let mut found: Vec<u32> = Vec::with_capacity(by_row.len() + 32);
     // Where patches lie two photosites apart both ways: how far they reach, how many a row
     // holds, and how many photosites of each phase those take.
     let even = band.even.map(|m| (m, m + 1, m + 1 + (P - 1) / 2)).filter(|e| (8..=ACROSS).contains(&e.2));
@@ -670,7 +690,7 @@ pub(super) unsafe fn run<const P: usize, const N: usize, const D: usize>(band: &
             continue;
         }
         let here = take::<P, D>(guide, w, x, y);
-        keys.clear();
+        let mut count = 0;
         match even {
             Some((m, across, lanes)) if x >= m && x + m + 2 + 2 * ((P - 1) / 2) <= w => {
                 // Rows of patches that lie inside the picture.
@@ -682,22 +702,31 @@ pub(super) unsafe fn run<const P: usize, const N: usize, const D: usize>(band: &
                         every_other(guide.as_ptr().add((top + i) * w + x - m), lanes, row);
                     }
                 }
+                let steps = _mm256_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14);
                 for j in 0..to - from {
-                    let d = if measure { distances::<P, D>(&here, &de[2 * j..]) } else { [0.0; ACROSS] };
-                    let at = (top + 2 * j) * w + x - m;
-                    keys.extend((0..across).map(|l| key(d[l], at + 2 * l)));
+                    // Sixteen at once; the next row goes over those past the row's last.
+                    let at = _mm256_add_epi32(_mm256_set1_epi32(((top + 2 * j) * w + x - m) as i32), steps);
+                    _mm256_storeu_si256(places.as_mut_ptr().add(count).cast(), at);
+                    _mm256_storeu_si256(places.as_mut_ptr().add(count + 8).cast(), _mm256_add_epi32(at, _mm256_set1_epi32(16)));
+                    if measure {
+                        let (lo, hi) = distances::<P, D>(&here, &de[2 * j..]);
+                        _mm256_storeu_si256(far.as_mut_ptr().add(count).cast(), ordered8(lo));
+                        _mm256_storeu_si256(far.as_mut_ptr().add(count + 8).cast(), ordered8(hi));
+                    }
+                    count += across;
                 }
             }
             _ => {
                 for &(dx, dy) in by_row {
                     let (px, py) = (x as isize + dx, y as isize + dy);
                     if px >= 0 && py >= 0 && px as usize + P <= w && py as usize + P <= h {
-                        keys.push(key(0.0, py as usize * w + px as usize));
+                        places[count] = (py as usize * w + px as usize) as u32;
+                        count += 1;
                     }
                 }
-                if keys.len() > most {
-                    for k in keys.iter_mut() {
-                        let at = *k as u32 as usize;
+                if count > most {
+                    for (far, at) in far.iter_mut().zip(&places[..count]) {
+                        let at = *at as usize;
                         let mut d = 0f32;
                         for r in 0..P {
                             let row = &guide[at + r * w..at + r * w + P];
@@ -706,23 +735,27 @@ pub(super) unsafe fn run<const P: usize, const N: usize, const D: usize>(band: &
                                 d += e * e;
                             }
                         }
-                        *k = key(d, at);
+                        *far = ordered(d);
                     }
                 }
             }
         }
         found.clear();
-        if keys.len() > most {
-            let last = nearest(&keys, most, &mut coarse, &mut sorted);
+        if count > most {
+            // Whole sixteens: past the last candidate, ones farther than any at a place beyond all.
+            let all = count.next_multiple_of(16);
+            far[count..all].fill(i32::MAX);
+            places[count..all].fill(u32::MAX);
+            let (last, its) = nearest(&far[..all], &places[..all], most, &mut coarse, &mut few);
             // Every place is written; the next one goes over it unless it is kept.
             let mut k = 0;
-            for key in &keys {
-                *found.as_mut_ptr().add(k) = *key as u32;
-                k += usize::from(*key <= last);
+            for (far, at) in far[..all].iter().zip(&places[..all]) {
+                *found.as_mut_ptr().add(k) = *at;
+                k += usize::from((*far < last) | ((*far == last) & (*at <= its)));
             }
             found.set_len(k);
         } else {
-            found.extend(keys.iter().map(|k| *k as u32));
+            found.extend_from_slice(&places[..count]);
         }
         let k = found.len();
         for (i, at) in found.iter().enumerate() {
@@ -738,25 +771,36 @@ pub(super) unsafe fn run<const P: usize, const N: usize, const D: usize>(band: &
             }
         }
         let trust = desk.shrink::<N>(k, task, g.shared);
-        let by = _mm_set1_ps(trust);
+        let (by, one) = (_mm_set1_ps(trust), _mm_set1_epi8(1));
         for (at, p) in found.iter().zip(&desk.group) {
             let at = *at as usize - y0 * w;
             for r in 0..P {
-                let (to, p) = (at + r * w, &p[r * P..r * P + P]);
-                let (s, n) = (&mut s[to..to + P], &mut n[to..to + P]);
+                // Checked once for the row: every photosite written lies in these.
+                let (s, n, done) = (&mut s[at + r * w..][..P], &mut n[at + r * w..][..P], &mut done[at + r * w..][..P]);
+                let p = &p[r * P..r * P + P];
                 let mut c = 0;
                 while c + 4 <= P {
                     let v = _mm_add_ps(_mm_loadu_ps(s.as_ptr().add(c)), _mm_mul_ps(by, _mm_loadu_ps(p.as_ptr().add(c))));
                     _mm_storeu_ps(s.as_mut_ptr().add(c), v);
                     _mm_storeu_ps(n.as_mut_ptr().add(c), _mm_add_ps(_mm_loadu_ps(n.as_ptr().add(c)), by));
+                    let times = _mm_cvtsi32_si128(done.as_ptr().add(c).cast::<i32>().read_unaligned());
+                    done.as_mut_ptr().add(c).cast::<i32>().write_unaligned(_mm_cvtsi128_si32(_mm_adds_epu8(times, one)));
                     c += 4;
                 }
-                while c < P {
+                if c + 2 <= P {
+                    let two = |of: *const f32| _mm_castpd_ps(_mm_load_sd(of.cast()));
+                    let v = _mm_add_ps(two(s.as_ptr().add(c)), _mm_mul_ps(by, two(p.as_ptr().add(c))));
+                    _mm_store_sd(s.as_mut_ptr().add(c).cast(), _mm_castps_pd(v));
+                    _mm_store_sd(n.as_mut_ptr().add(c).cast(), _mm_castps_pd(_mm_add_ps(two(n.as_ptr().add(c)), by)));
+                    let times = _mm_cvtsi32_si128(i32::from(done.as_ptr().add(c).cast::<u16>().read_unaligned()));
+                    done.as_mut_ptr().add(c).cast::<u16>().write_unaligned(_mm_cvtsi128_si32(_mm_adds_epu8(times, one)) as u16);
+                    c += 2;
+                }
+                if c < P {
                     s[c] += trust * p[c];
                     n[c] += trust;
-                    c += 1;
+                    done[c] = done[c].saturating_add(1);
                 }
-                done[to..to + P].iter_mut().for_each(|n| *n = n.saturating_add(1));
             }
         }
     }

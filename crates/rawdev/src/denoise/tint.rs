@@ -70,30 +70,31 @@ fn quiet_by(m: &Mosaic, estimate: &mut [f32], var_of: &(impl Fn(usize, f32) -> f
     // Dark cells tell the colour of dark cells: without the weight, one bright edge would tint
     // the shadow beside it.
     let weight: Vec<f32> = cells.iter().map(|c| 1.0 / c.var.iter().sum::<f32>().max(1e-12)).collect();
-    let plane = |f: &(dyn Fn(usize) -> f32 + Sync), r: usize| {
-        let v: Vec<f32> = (0..cw * ch).into_par_iter().map(f).collect();
-        if r == 0 {
-            v
-        } else {
-            box_mean(&box_mean(&v, cw, ch, r), cw, ch, r)
-        }
-    };
+    // What is averaged over ever smaller areas: the weight, each colour's mean by it and each
+    // colour's variance by its square.
+    let own: Vec<Seven> = (0..cw * ch)
+        .into_par_iter()
+        .map(|i| {
+            let (k, c) = (weight[i], &cells[i]);
+            [k, k * c.mean[0], k * c.mean[1], k * c.mean[2], k * k * c.var[0], k * k * c.var[1], k * k * c.var[2], 0.0]
+        })
+        .collect();
     let mut kept: Vec<([f32; 3], f32)> = Vec::new();
     for r in REACH {
-        let total = plane(&|i| weight[i], r);
-        let mean = [0, 1, 2].map(|c| plane(&|i| weight[i] * cells[i].mean[c], r));
-        let var = [0, 1, 2].map(|c| plane(&|i| weight[i] * weight[i] * cells[i].var[c], r));
+        let wide = (r > 0).then(|| means(&means(&own, cw, ch, r), cw, ch, r));
+        let around = wide.as_ref().unwrap_or(&own);
         // Sum of the squared weights of a box taken twice.
         let n = (2 * r + 1) as f32;
         let spread = ((2.0 * n * n + 1.0) / (3.0 * n * n * n)).powi(2);
         kept = (0..cw * ch)
             .into_par_iter()
             .map(|i| {
-                let v: [f32; 3] = std::array::from_fn(|c| mean[c][i] / total[i]);
+                let (total, at) = (around[i][0], &around[i]);
+                let v: [f32; 3] = std::array::from_fn(|c| at[1 + c] / total);
                 let light = v.iter().sum::<f32>() / 3.0;
                 let Some((wide, wide_light)) = kept.get(i) else { return (v, light) };
                 let noise: [f32; 3] =
-                    std::array::from_fn(|c| (var[c][i] / (total[i] * total[i]) * spread).max(1e-20));
+                    std::array::from_fn(|c| (at[4 + c] / (total * total) * spread).max(1e-20));
                 // The wider area's colour at this one's brightness.
                 let floor = noise.iter().sum::<f32>().sqrt();
                 let part = wide.map(|v| v.max(0.0) + floor);
@@ -130,6 +131,41 @@ fn quiet_by(m: &Mosaic, estimate: &mut [f32], var_of: &(impl Fn(usize, f32) -> f
     } else {
         deepen(m, estimate, &areas, reach);
     }
+}
+
+/// Seven numbers of a cell that are averaged the same way, and a 0 to fill two registers.
+type Seven = [f32; 8];
+
+/// [`box_mean`] of seven pictures at once, with every sum in its order: the same numbers. Sums
+/// along a row wait for one another, and seven of them wait no longer than one.
+fn means(d: &[Seven], w: usize, h: usize, r: usize) -> Vec<Seven> {
+    let line = |(out, src): (&mut [Seven], &[Seven])| {
+        let n = src.len();
+        let mut count = r.min(n);
+        let mut sum: [f64; 8] = std::array::from_fn(|p| src[..count].iter().map(|v| f64::from(v[p])).sum());
+        for i in 0..n {
+            if i + r < n {
+                (0..8).for_each(|p| sum[p] += f64::from(src[i + r][p]));
+                count += 1;
+            }
+            if i > r {
+                (0..8).for_each(|p| sum[p] -= f64::from(src[i - r - 1][p]));
+                count -= 1;
+            }
+            out[i] = sum.map(|s| (s / count as f64) as f32);
+        }
+    };
+    let mut a = vec![[0f32; 8]; w * h];
+    a.par_chunks_mut(w).zip(d.par_chunks(w)).for_each(line);
+    let mut out = vec![[0f32; 8]; w * h];
+    out.par_chunks_mut(w).enumerate().for_each(|(y, o)| {
+        let (y0, y1, o) = (y.saturating_sub(r), (y + r + 1).min(h), o.as_flattened_mut());
+        for row in a[y0 * w..y1 * w].chunks_exact(w) {
+            o.iter_mut().zip(row.as_flattened()).for_each(|(o, v)| *o += v);
+        }
+        o.iter_mut().for_each(|v| *v /= (y1 - y0) as f32);
+    });
+    out
 }
 
 /// Where a photosite lies between the centres of `n` cells: the first of the two and how far on.
@@ -338,6 +374,20 @@ mod tests {
             (0..W * W).filter(|i| on(*i)).for_each(|i| out[i] = sum[i] / n[i]);
         }
         out
+    }
+
+    #[test]
+    fn seven_means_at_once_are_the_means_of_each() {
+        let (w, h) = (37, 23);
+        let z = normals(w * h * 7, 11);
+        let d: Vec<Seven> = (0..w * h).map(|i| std::array::from_fn(|p| if p < 7 { z[i * 7 + p] * 10f32.powi(p as i32 - 3) } else { 0.0 })).collect();
+        for r in [1, 2, 4, 16, 40] {
+            let all = means(&d, w, h, r);
+            for p in 0..7 {
+                let one = box_mean(&d.iter().map(|v| v[p]).collect::<Vec<_>>(), w, h, r);
+                assert!(all.iter().zip(&one).all(|(a, b)| a[p].to_bits() == b.to_bits()), "reach {r}, number {p}");
+            }
+        }
     }
 
     #[test]

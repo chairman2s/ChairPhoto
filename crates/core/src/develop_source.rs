@@ -7,7 +7,7 @@
 /// old `develop.rawEngine`, which chose something else and may still be stored.
 pub const NEW_EDIT_ENGINE_KEY: &str = "develop.newEditEngine";
 /// The engine new RAW edits use when the user has not chosen.
-pub const DEFAULT_NEW_EDIT_ENGINE: u32 = 2;
+pub const DEFAULT_NEW_EDIT_ENGINE: u32 = 3;
 
 /// The engine [`NEW_EDIT_ENGINE_KEY`]'s stored value means.
 pub fn new_edit_engine(stored: Option<&str>) -> u32 {

@@ -1227,12 +1227,13 @@ fn actions_and_publish_targets_open_where_they_belong(cx: &mut TestAppContext) {
         app.press_escape(cx);
         label
     };
-    assert_ne!(more_row(&app, 8, cx).as_deref(), Some("Modules"));
+    // The row above is the separator under "Start cull session".
+    let modules_row = 8 + crate::tests::MERGE_BURST_ROW;
+    assert_ne!(more_row(&app, modules_row, cx).as_deref(), Some("Modules"));
 
     cx.update(|cx| ModuleRegistry::enable(&app.wired.modules, DEV_MODULE_ID, cx));
     cx.run_until_parked();
-    // Row 7 is the separator under "Start cull session".
-    assert_eq!(more_row(&app, 8, cx).as_deref(), Some("Modules"), "after Start cull session's separator");
+    assert_eq!(more_row(&app, modules_row, cx).as_deref(), Some("Modules"), "after Start cull session's separator");
     let groups = app.wired.modules.read_with(cx, |r, _| r.action_groups());
     assert_eq!(groups.len(), 1);
     assert_eq!(groups[0].module_name.as_ref(), "Dev module");

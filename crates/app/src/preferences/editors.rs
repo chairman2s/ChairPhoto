@@ -520,7 +520,7 @@ impl Render for DarkroomSection {
         let mut engine = ui::row().child(ui::sub("RAW engine for new edits", colors));
         for (value, id, label) in [
             (2, "darkroom-engine-2", "Engine 2 — LibRaw"),
-            (3, "darkroom-engine-3", "Engine 3 — ChairPhoto's own (test version)"),
+            (3, "darkroom-engine-3", "Engine 3 — ChairPhoto's own (standard)"),
         ] {
             let enabled = self.engine.is_some();
             let on = self.engine == Some(value);
@@ -557,10 +557,9 @@ impl Render for DarkroomSection {
             .child(wb)
             .child(engine)
             .child(ui::sub(
-                "Engine 3 is a test version: an edit saved with it may stop opening when the engine changes. It works from the \
-                 sensor's own data. Preparing a photo with it the first time takes longer. A file it \
-                 cannot take is developed with engine 2, and the Darkroom says so. Versions you have already saved keep the \
-                 engine they were made with and look as they did. With engine 3, ChairPhoto also learns in the background, \
+                "Engine 3 works from the sensor's own data and removes noise by itself. Preparing a photo with it the first \
+                 time takes longer. A file it cannot take is developed with engine 2, and the Darkroom says so. Versions you \
+                 have already saved keep the engine they were made with and look as they did. With engine 3, ChairPhoto also learns in the background, \
                  on this computer, how each of your cameras renders its own JPEGs; new edits start from that.",
                 colors,
             ));

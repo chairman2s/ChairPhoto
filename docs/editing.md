@@ -384,8 +384,8 @@ until there, what is said of engine 2 holds for both). A version means one thing
 Darkroom never reinterprets
 an engine-1 record as engine 2 (an EV of +1 on gamma pixels is not the same picture as +1
 in linear light), nor one RAW engine's as the other's. New edits of a supported RAW are
-engine 2, or engine 3 if Preferences › Darkroom says so (`develop.newEditEngine`; the default
-is the one constant `develop_source::DEFAULT_NEW_EDIT_ENGINE`). A saved engine-1 version keeps
+engine 3, or engine 2 if Preferences › Darkroom says so (`develop.newEditEngine`; the default
+is the one constant `develop_source::DEFAULT_NEW_EDIT_ENGINE`) or engine 3 cannot take the file. A saved engine-1 version keeps
 rendering on engine 1 even with the RAW open, and the bar offers **Develop with the new
 engine**, which forks "<name> (RAW)" with the framing copied and tone and look reset.
 
@@ -522,8 +522,10 @@ same pixels give the same picture
   know, or another revision, is an error with a reason. **Every push that changes the pixels
   engine 3 makes from an unchanged file bumps `chairphoto_rawdev::REVISION`** — the decode
   cache is keyed by it as well, so without a bump an old picture would pass for the new
-  engine's. While engine 3 is a test version, versions saved with an older revision then stop
-  opening, and Preferences says so; once it is not, the old revision must stay drawable.
+  engine's. **Revision 10 is the first that new edits use by default, so it must stay
+  drawable**: a later revision keeps its code beside the new one's, and `engine3::check` takes
+  both. `crates/rawdev/tests/revision.rs` holds what revision 10 draws. Revisions 1 to 9 were
+  test versions; a version saved with one is refused with the reason.
 - **Not clipped.** Colours outside sRGB have negative channels and rebuilt highlights are above
   1; exposure, white balance and geometry keep them, and the display transform brings them into
   range. So a value of 1 does not mean the sensor clipped: *◩ Clipping* reads a one-bit map

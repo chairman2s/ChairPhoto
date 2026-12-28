@@ -8,6 +8,7 @@
 //! One frame seldom shows every brightness; [`Samples`] of many frames of one camera and ISO
 //! can be fitted together, which is how a library calibrates its own cameras.
 
+use crate::wide::wide;
 use crate::{Cfa, Mosaic};
 use rayon::prelude::*;
 
@@ -91,7 +92,9 @@ impl Samples {
         if m.check().is_err() {
             return Samples::default();
         }
-        let near = blocks(m, 1);
+        // A camera that cuts at black piles values up on its lowest one; their scatter is not noise.
+        let floor = m.data.par_chunks(m.width).map(least).reduce(|| f32::INFINITY, f32::min);
+        let near = blocks(m, 1, floor);
         let mut points = Vec::new();
         // The first pass finds each brightness's variance; the second removes the slope of
         // the noise curve inside each group before looking at the scatter again.
@@ -101,7 +104,7 @@ impl Samples {
             model = Some(fit_points(&points));
         }
         let model = model.unwrap_or_else(NoiseModel::none);
-        let far = blocks(m, 2);
+        let far = blocks(m, 2, floor);
         // Asked only of blocks that hold noise and nothing else: any texture grows with the
         // distance at which photosites are compared, and would pass for shared noise.
         // All colours of a block are judged together, so that luck in one does not choose it.
@@ -141,9 +144,60 @@ impl Samples {
     }
 }
 
+/// The least value of a row that is a number; infinite if none is.
+#[inline(always)]
+fn least_all(d: &[f32]) -> f32 {
+    // Several at a time: the least of them is the same in any order.
+    let mut least = [f32::INFINITY; 16];
+    let whole = d.len() / 16 * 16;
+    for d in d[..whole].chunks_exact(16) {
+        for (l, v) in least.iter_mut().zip(d) {
+            *l = if v.abs() < f32::INFINITY && *v < *l { *v } else { *l };
+        }
+    }
+    let rest = d[whole..].iter().copied().filter(|v| v.is_finite()).fold(f32::INFINITY, f32::min);
+    least.iter().fold(rest, |a, b| a.min(*b))
+}
+wide!(fn least(d: &[f32]) -> f32 = least_all);
+
+/// One row's part in the sums of its blocks: for photosites `x0..` of `line`, with `taps`
+/// the rows the comparison is made of, what each adds (nothing where it is cut, at the floor
+/// or beside something that is no number), and whether it counts.
+#[inline(always)]
+fn row_all(line: &[f32], taps: &[(&[f32], f32); 9], floor: f32, s: &mut Row, x0: usize) {
+    let n = line.len();
+    let diff = &mut s.diff[..n];
+    diff.fill(0.0);
+    for (line, k) in taps {
+        for (d, v) in diff.iter_mut().zip(&line[..n]) {
+            *d += k * v;
+        }
+    }
+    let (level, rough, square, good) = (&mut s.level[x0..x0 + n], &mut s.rough[x0..x0 + n], &mut s.square[x0..x0 + n], &mut s.good[x0..x0 + n]);
+    for x in 0..n {
+        let (v, d) = (line[x], diff[x]);
+        let fine = (v < 0.97) & (v > floor) & (d.abs() < f32::INFINITY);
+        good[x] = fine as u8;
+        level[x] = if fine { v as f64 } else { 0.0 };
+        rough[x] = if fine { (d * d) as f64 } else { 0.0 };
+        square[x] = if fine { (v * v) as f64 } else { 0.0 };
+    }
+}
+wide!(fn row(line: &[f32], taps: &[(&[f32], f32); 9], floor: f32, s: &mut Row, x0: usize) = row_all);
+
+/// What [`row`] works in and leaves: a place for every photosite of a row, block by block.
+struct Row {
+    diff: Vec<f32>,
+    level: Vec<f64>,
+    rough: Vec<f64>,
+    square: Vec<f64>,
+    /// 1 where the photosite counts, 0 where it is left out.
+    good: Vec<u8>,
+}
+
 /// Mean and noise variance of every unclipped block, per filter colour. `reach` = lattice
-/// steps between the photosites compared.
-fn blocks(m: &Mosaic, reach: isize) -> [Vec<Block>; 3] {
+/// steps between the photosites compared; `floor`: the frame's least value.
+fn blocks(m: &Mosaic, reach: isize, floor: f32) -> [Vec<Block>; 3] {
     let (w, h) = (m.width, m.height);
     let [u, v] = lattice(&m.cfa).map(|(x, y)| (x * reach, y * reach));
     let margin = (u.0.abs() + v.0.abs()).max(u.1.abs() + v.1.abs()) as usize;
@@ -153,57 +207,65 @@ fn blocks(m: &Mosaic, reach: isize) -> [Vec<Block>; 3] {
         let (dx, dy) = (a * u.0 + b * v.0, a * u.1 + b * v.1);
         *o = (dy * w as isize + dx, W[i / 3] * W[i % 3] / 6.0);
     }
-    // A camera that cuts at black piles values up on its lowest one; their scatter is not noise.
-    let least = |d: &[f32]| d.iter().copied().filter(|v| v.is_finite()).fold(f32::INFINITY, f32::min);
-    let floor = m.data.par_chunks(w).map(least).reduce(|| f32::INFINITY, f32::min);
-    // The pattern's colours for whole blocks: BLOCK is a multiple of both patterns.
-    let colour: Vec<[u8; BLOCK]> =
-        (0..BLOCK).map(|y| std::array::from_fn(|x| m.cfa.at(x, y) as u8)).collect();
+    // Where in a block each colour's photosites are, row by row of the pattern: BLOCK is a
+    // multiple of both patterns. One colour's sums do not depend on another's, so each is
+    // added up on its own, in the order of its photosites.
+    let places: Vec<[Vec<u8>; 3]> = (0..BLOCK)
+        .map(|y| [0, 1, 2].map(|c| (0..BLOCK as u8).filter(|x| m.cfa.at(*x as usize, y) == c).collect()))
+        .collect();
+    let across = w.div_ceil(BLOCK);
     let rows: Vec<Vec<(usize, Block)>> = (0..h.div_ceil(BLOCK))
         .into_par_iter()
         .map(|by| {
             let (y0, y1) = ((by * BLOCK).max(margin), ((by + 1) * BLOCK).min(h.saturating_sub(margin)));
             // A block row at a time: the filter runs over whole lines, which is several times
             // faster than photosite by photosite.
-            let mut sums = vec![[[0f64; 3]; 3]; w.div_ceil(BLOCK)];
-            let mut counts = vec![[[0f32; 2]; 3]; w.div_ceil(BLOCK)];
+            let mut sums = vec![[[0f64; 3]; 3]; across];
+            // Photosites that count, and all that were looked at.
+            let mut counts = vec![[[0u32; 2]; 3]; across];
             let (x0, x1) = (margin, w.saturating_sub(margin));
-            let mut diff = vec![0f32; x1.saturating_sub(x0)];
+            let n = x1.saturating_sub(x0);
+            let wide = across * BLOCK;
+            let mut s = Row { diff: vec![0.0; n], level: vec![0.0; wide], rough: vec![0.0; wide], square: vec![0.0; wide], good: vec![0; wide] };
+            // Outside `x0..x1` nothing is looked at.
+            let mut looked = vec![0u8; wide];
+            looked[x0.min(x1)..x1].fill(1);
             for y in if x0 < x1 { y0..y1 } else { 0..0 } {
                 let from = |o: isize| {
                     let i = ((y * w + x0) as isize + o) as usize;
-                    &m.data[i..i + (x1 - x0)]
+                    &m.data[i..i + n]
                 };
-                let taps = offs.map(|(o, k)| (from(o), k));
-                diff.fill(0.0);
-                for (line, k) in taps {
-                    diff.iter_mut().zip(line).for_each(|(d, v)| *d += k * v);
-                }
-                let line = from(0);
+                row(from(0), &offs.map(|(o, k)| (from(o), k)), floor, &mut s, x0);
+                let places = &places[y % BLOCK];
                 for (bx, (sum, count)) in sums.iter_mut().zip(&mut counts).enumerate() {
-                    let (a, b) = ((bx * BLOCK).max(x0), ((bx + 1) * BLOCK).min(x1));
-                    for x in a..b {
-                        let (c, s, d) = (colour[y % BLOCK][x % BLOCK] as usize, line[x - x0], diff[x - x0]);
-                        if s < 0.97 && s > floor && d.is_finite() {
-                            count[c][0] += 1.0;
-                            sum[c][0] += s as f64;
-                            sum[c][1] += (d * d) as f64;
-                            sum[c][2] += (s * s) as f64;
-                        } else {
-                            count[c][1] += 1.0;
+                    let at = bx * BLOCK..(bx + 1) * BLOCK;
+                    let (level, rough, square) = (&s.level[at.clone()], &s.rough[at.clone()], &s.square[at.clone()]);
+                    let (good, looked) = (&s.good[at.clone()], &looked[at]);
+                    for c in 0..3 {
+                        let [mut a, mut b, mut d] = sum[c];
+                        let [mut fine, mut all] = count[c];
+                        for x in &places[c] {
+                            let x = *x as usize;
+                            a += level[x];
+                            b += rough[x];
+                            d += square[x];
+                            fine += good[x] as u32;
+                            all += looked[x] as u32;
                         }
+                        (sum[c], count[c]) = ([a, b, d], [fine, all]);
                     }
                 }
             }
             let mut out = Vec::new();
             for (bx, (sum, count)) in sums.iter().zip(&counts).enumerate() {
                 for c in 0..3 {
-                    let ([n, cut], [sum, sq, all]) = (count[c], sum[c]);
+                    let ([fine, all], [sum, sq, all_sq]) = (count[c], sum[c]);
+                    let (n, cut) = (fine as f32, (all - fine) as f32);
                     if n >= 40.0 && cut < 0.01 * n {
                         let k = n as f64;
                         let (mean, var) = ((sum / k) as f32, (sq / k) as f32);
-                        let all = (all / k - (sum / k).powi(2)) as f32;
-                        let place = (by * w.div_ceil(BLOCK) + bx) as u32;
+                        let all = (all_sq / k - (sum / k).powi(2)) as f32;
+                        let place = (by * across + bx) as u32;
                         out.push((c, Block { mean, var, dof: n / DOF_LOSS, all, place }));
                     }
                 }

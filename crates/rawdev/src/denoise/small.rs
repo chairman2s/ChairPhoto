@@ -4,11 +4,13 @@
 //!
 //! It answers with the noise, not the picture: an untrained or unsure network changes nothing.
 
-use super::layers::{Conv, Map, Step};
+use super::layers::{leak, Conv, Field, Level, Lists, Step};
 use super::{box_mean, utnet::half};
 use crate::Cfa;
 use rayon::prelude::*;
-use std::sync::OnceLock;
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 /// Tile side in photosites (a multiple of 16 for Bayer and 24 for X-Trans) and what two
 /// neighbouring tiles share.
@@ -30,12 +32,37 @@ const XTRANS: [[u8; 6]; 6] = [
     [0, 2, 1, 2, 0, 1],
 ];
 
+/// Two convolutions with a ReLU between, added to what went in.
 struct Block(Conv, Conv);
 
 impl Block {
-    fn run(&self, x: Map) -> Map {
-        self.1.run(&self.0.run(&x).leak(0.0)).add(&x)
+    /// In place. What the ReLU leaves is mostly zero, so it is kept as lists only.
+    fn run(&self, level: Level, x: &mut Field, lists: &mut Lists, row: &mut [f32]) {
+        let (w, h, pw) = (x.w, x.h, x.w + 2);
+        let row = &mut row[..w * self.0.stride()];
+        lists.begin(pw, h + 2, self.0.outputs(), self.1.scale());
+        lists.empty(pw + 1);
+        for y in 0..h {
+            self.0.same_row(level, x, y, row);
+            lists.push(level, row, self.0.stride());
+            lists.empty(2);
+        }
+        lists.empty(pw - 1);
+        let row = &mut row[..w * self.1.stride()];
+        for y in 0..h {
+            self.1.listed_row(level, lists, y * pw, row);
+            x.row(y).iter_mut().zip(row.iter()).for_each(|(x, v)| *x += *v);
+        }
     }
+}
+
+/// What one tile needs to run, made once per thread and frame.
+struct Bench {
+    /// What the network reads, then its three sizes.
+    x: Field,
+    at: [Field; 3],
+    lists: Lists,
+    row: Vec<f32>,
 }
 
 pub struct Small {
@@ -106,7 +133,7 @@ impl Small {
         for (l, b) in blocks.iter_mut().enumerate() {
             let k = c[[0, 1, 2, 1, 0][l]];
             for _ in 0..n[l] {
-                b.push(Block(conv(Step::Same, 3, k, k)?, conv(Step::Same, 3, k, k)?));
+                b.push(Block(conv(Step::Same, 3, k, k)?, conv(Step::Same, 3, k, k)?.listed()));
             }
         }
         if rest.next().is_some() {
@@ -148,8 +175,8 @@ impl Small {
         };
         let (xs, ys) = (starts(w, ox), starts(h, oy));
         let tiles: Vec<(isize, isize)> = ys.iter().flat_map(|y| xs.iter().map(move |x| (*x, *y))).collect();
-        let mut sum = vec![0f32; w * h];
-        let mut weight = vec![0f32; w * h];
+        let sum = vec![0f32; w * h];
+        let weight = vec![0f32; w * h];
         let ramp = |i: isize| {
             let edge = (i.min(TILE as isize - 1 - i) - TRIM).max(0) as f32 + 0.5;
             (edge / (SHARED as isize - 2 * TRIM) as f32).min(1.0)
@@ -163,44 +190,74 @@ impl Small {
         if tiles.is_empty() {
             return None;
         }
-        for some in tiles.chunks(rayon::current_num_threads().max(1)) {
-            if (f.stop)() {
-                return None;
+        let ramps: Vec<f32> = (0..TILE as isize).map(ramp).collect();
+        // Tiles finish in any order and are added in their own, so that the sums round the
+        // same way however many threads there are.
+        struct Sums {
+            next: usize,
+            waiting: BTreeMap<usize, Vec<f32>>,
+            sum: Vec<f32>,
+            weight: Vec<f32>,
+        }
+        let sums = Mutex::new(Sums { next: 0, waiting: BTreeMap::new(), sum, weight });
+        let benches: Mutex<Vec<Bench>> = Mutex::new(Vec::new());
+        let stopped = AtomicBool::new(false);
+        let level = Level::here();
+        tiles.par_iter().enumerate().with_max_len(1).for_each(|(i, t)| {
+            if stopped.load(Ordering::Relaxed) || (f.stop)() {
+                return stopped.store(true, Ordering::Relaxed);
             }
-            let done: Vec<Vec<f32>> = some.par_iter().map(|t| self.tile(f, &mean, *t, period)).collect();
-            for ((tx, ty), noise) in some.iter().zip(done) {
-                for y in 0..TILE as isize {
-                    let py = ty + y;
-                    if py < 0 || py >= h as isize {
-                        continue;
-                    }
-                    for x in 0..TILE as isize {
-                        let px = tx + x;
-                        if px >= 0 && px < w as isize {
-                            let (i, k) = (py as usize * w + px as usize, ramp(x) * ramp(y));
-                            sum[i] += k * noise[y as usize * TILE + x as usize];
-                            weight[i] += k;
-                        }
+            let bench = benches.lock().expect("no panic with the benches").pop();
+            let mut bench = bench.unwrap_or_else(|| self.bench());
+            let noise = self.tile(level, f, &mean, *t, period, &mut bench);
+            benches.lock().expect("no panic with the benches").push(bench);
+            let mut sums = sums.lock().expect("no panic with the sums");
+            sums.waiting.insert(i, noise);
+            while let Some(noise) = { let next = sums.next; sums.waiting.remove(&next) } {
+                let (tx, ty) = tiles[sums.next];
+                sums.next += 1;
+                let Sums { sum, weight, .. } = &mut *sums;
+                let xs = (-tx).max(0) as usize..((w as isize - tx).min(TILE as isize)).max(0) as usize;
+                for y in (-ty).max(0) as usize..((h as isize - ty).min(TILE as isize)).max(0) as usize {
+                    let at = ((ty + y as isize) as usize * w) as isize + tx;
+                    let to = (at + xs.start as isize) as usize..(at + xs.end as isize) as usize;
+                    let from = noise[y * TILE..][xs.clone()].iter().zip(&ramps[xs.clone()]);
+                    for ((s, k), (v, r)) in sum[to.clone()].iter_mut().zip(&mut weight[to]).zip(from) {
+                        let part = r * ramps[y];
+                        *s += part * v;
+                        *k += part;
                     }
                 }
             }
+        });
+        if stopped.load(Ordering::Relaxed) {
+            return None;
         }
+        let Sums { mut sum, weight, .. } = sums.into_inner().expect("no panic with the sums");
         sum.par_iter_mut().zip(&weight).zip(f.stable).for_each(|((s, k), v)| *s = v - *s / k.max(1e-6));
         Some(sum)
     }
 
+    fn bench(&self) -> Bench {
+        let n = TILE / self.cell;
+        let at = [Field::new(n, n, self.head.stride()), Field::new(n / 2, n / 2, self.halve[0].stride()), Field::new(n / 4, n / 4, self.halve[1].stride())];
+        let row = [n * at[0].s, n * self.tail.stride(), n / 2 * at[1].s, n / 4 * at[2].s, n / 4 * self.double[0].stride(), n / 2 * self.double[1].stride()];
+        Bench { x: Field::new(n, n, 2 * self.cell * self.cell + 1), at, lists: Lists::default(), row: vec![0.0; row.into_iter().max().unwrap_or(0)] }
+    }
+
     /// The noise in one tile.
-    fn tile(&self, f: &Input, mean: &[f32], (tx, ty): (isize, isize), period: usize) -> Vec<f32> {
+    fn tile(&self, level: Level, f: &Input, mean: &[f32], (tx, ty): (isize, isize), period: usize, bench: &mut Bench) -> Vec<f32> {
         let (s, n) = (self.cell, TILE / self.cell);
-        let mut x = Map::new(n, n, 2 * s * s + 1);
+        let Bench { x, at: [a, b, c], lists, row } = bench;
         let xs: Vec<usize> = (0..TILE).map(|i| repeat(tx + i as isize, f.width, period)).collect();
         for y in 0..TILE {
-            let row = repeat(ty + y as isize, f.height, period) * f.width;
+            let from = repeat(ty + y as isize, f.height, period) * f.width;
+            let to = x.row(y / s);
             for (i, px) in xs.iter().enumerate() {
-                let at = row + px;
+                let at = from + px;
                 let range = f.range / f.unit.map_or(1.0, |u| u[at]);
                 let k = (y % s) * s + i % s;
-                let to = x.at(i / s, y / s);
+                let to = &mut to[i / s * (2 * s * s + 1).next_multiple_of(16)..][..2 * s * s + 1];
                 let v = (f.stable[at] - mean[at]) / 4.0;
                 to[k] = if v.is_finite() { v.clamp(-4.0, 4.0) } else { 0.0 };
                 // Rebuilt highlights go far above white, where it was never trained.
@@ -210,21 +267,47 @@ impl Small {
                 }
             }
         }
-        let all = |b: &[Block], x: Map| b.iter().fold(x, |x, b| b.run(x));
         let [d0, d1, mid, u1, u0] = &self.blocks;
-        let a = all(d0, self.head.run(&x).leak(0.0));
-        let b = all(d1, self.halve[0].run(&a));
-        let c = all(mid, self.halve[1].run(&b));
-        let b = all(u1, self.double[0].run(&c).spread().add(&b));
-        let a = all(u0, self.double[1].run(&b).spread().add(&a));
-        let mut y = self.tail.run(&a);
+        for y in 0..n {
+            self.head.same_row(level, x, y, a.row(y));
+            leak(a.row(y), 0.0);
+        }
+        d0.iter().for_each(|k| k.run(level, a, lists, row));
+        (0..n / 2).for_each(|y| self.halve[0].halve_row(level, a, y, b.row(y)));
+        d1.iter().for_each(|k| k.run(level, b, lists, row));
+        (0..n / 4).for_each(|y| self.halve[1].halve_row(level, b, y, c.row(y)));
+        mid.iter().for_each(|k| k.run(level, c, lists, row));
+        double(level, &self.double[0], c, b, row);
+        u1.iter().for_each(|k| k.run(level, b, lists, row));
+        double(level, &self.double[1], b, a, row);
+        u0.iter().for_each(|k| k.run(level, a, lists, row));
         let mut out = vec![0f32; TILE * TILE];
-        for (i, o) in out.iter_mut().enumerate() {
-            let (px, py) = (i % TILE, i / TILE);
-            let v = y.at(px / s, py / s)[(py % s) * s + px % s];
-            *o = if v.is_finite() { v } else { 0.0 };
+        let (row, os) = (&mut row[..n * self.tail.stride()], self.tail.stride());
+        for y in 0..n {
+            self.tail.same_row(level, a, y, row);
+            for (i, o) in out[y * s * TILE..(y + 1) * s * TILE].iter_mut().enumerate() {
+                let (px, py) = (i % TILE, i / TILE);
+                let v = row[px / s * os + py * s + px % s];
+                *o = if v.is_finite() { v } else { 0.0 };
+            }
         }
         out
+    }
+}
+
+/// `to` plus `from` at twice the size: a 1×1 convolution whose every four channels are the
+/// four pixels of one.
+fn double(level: Level, k: &Conv, from: &Field, to: &mut Field, row: &mut [f32]) {
+    let (os, c) = (k.stride(), to.s.min(k.stride() / 4));
+    let row = &mut row[..from.w * os];
+    for y in 0..from.h {
+        k.same_row(level, from, y, row);
+        for (x, v) in row.chunks_exact(os).enumerate() {
+            for sub in 0..4 {
+                let at = to.at(2 * x + sub % 2, 2 * y + sub / 2);
+                to.d[at..at + c].iter_mut().zip(v[sub..].iter().step_by(4)).for_each(|(t, v)| *t = *v + *t);
+            }
+        }
     }
 }
 

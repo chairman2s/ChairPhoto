@@ -537,15 +537,15 @@ pub(crate) fn match_camera(path: &std::path::Path, image: &mut WorkingImage, loo
 }
 
 /// How far this frame's camera JPEG sits from the camera transform's as-shot render, in EV
-/// (`linear::camera_match_ev` on a 256 px copy against the app's own preview, which is
-/// oriented and already converted to sRGB). `None` when there is no preview or the frames
-/// differ in shape; the caller's records then carry no offset.
+/// (`linear::camera_match_ev` on a 256 px copy of the camera's frame against the app's own
+/// preview, which is oriented and already converted to sRGB). `None` when there is no
+/// preview or the frames differ in shape; the caller's records then carry no offset.
 fn measure_camera_ev(path: &std::path::Path, image: &WorkingImage) -> Option<f32> {
     let t = std::time::Instant::now();
     let preview = crate::thumbnails::preview_bytes(path).ok()?;
     let camera = image::load_from_memory(&preview).ok()?.to_rgb8();
     let t_prev = t.elapsed();
-    let small = crate::plugins::edit::linear::downscale_linear(&image.linear, 256);
+    let small = crate::plugins::edit::linear::downscale_linear(&image.picture(crate::framing::Framing::Camera), 256);
     let t_down = t.elapsed();
     let ev = crate::plugins::edit::linear::camera_match_ev(&small, &camera);
     eprintln!("develop: camera match {ev:?} EV in {:.2?} (preview {t_prev:.2?}, downscale {:.2?}, match {:.2?})", t.elapsed(), t_down - t_prev, t.elapsed() - t_down);
@@ -559,14 +559,13 @@ pub fn working_image_from(d: crate::raw::LinearDecode) -> WorkingImage {
     use rayon::prelude::*;
     // 200 million values for a 67 MP decode: across cores, it is part of every cache hit.
     let f: Vec<f32> = d.rgb16.par_iter().map(|&v| v as f32 / 65535.0).collect();
+    let frames = d.frames.oriented(d.orientation, d.width, d.height);
     let img = Rgb32FImage::from_raw(d.width, d.height, f).expect("rgb16 length matches its dimensions");
     let mut dynimg = DynamicImage::ImageRgb32F(img);
     dynimg.apply_orientation(d.orientation);
-    let linear = dynimg.into_rgb32f();
     WorkingImage {
-        width: linear.width(),
-        height: linear.height(),
-        linear,
+        area: dynimg.into_rgb32f(),
+        frames,
         made_by: MadeBy::Engine2 { instead: None },
         cam_mul: d.cam_mul,
         pre_mul: d.pre_mul,
@@ -1049,6 +1048,7 @@ mod tests {
         let d = crate::raw::LinearDecode {
             width: 4,
             height: 2,
+            frames: crate::framing::Frames::whole(4, 2),
             rgb16: (0..24).collect(),
             orientation: image::metadata::Orientation::NoTransforms,
             cam_mul: [1.0; 4],

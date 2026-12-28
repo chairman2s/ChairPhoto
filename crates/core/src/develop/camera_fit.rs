@@ -14,7 +14,8 @@
 //! body's JPEG is compared after the thumbnail pipeline's conversion to sRGB. Point
 //! `XDG_CACHE_HOME` somewhere disposable: the previews go through the thumbnail cache.
 //!
-//! For each photo: the working image and the embedded preview are brought to the same
+//! For each photo: the working image on the camera's own frame (`framing::Framing::Camera`,
+//! the one the JPEG shows) and the embedded preview are brought to the same
 //! small size and orientation, the centre 80 % is kept (the camera corrects vignetting and
 //! distortion into its JPEG; the plain decode does not), and every channel of every pixel
 //! is a pair (linear value × baseline lift, camera JPEG value). The pooled pairs give a
@@ -145,7 +146,7 @@ fn fit_camera_transform() {
             }
         };
         let image = crate::develop::working_image_from(d);
-        let small = linear::downscale_linear(&image.linear, EDGE);
+        let small = linear::downscale_linear(&image.picture(crate::framing::Framing::Camera), EDGE);
         let preview = image::load_from_memory(&crate::thumbnails::preview_bytes(f).unwrap()).unwrap().to_rgb8();
         let pv = matched_preview(&preview, &small);
         let (w, h) = small.dimensions();

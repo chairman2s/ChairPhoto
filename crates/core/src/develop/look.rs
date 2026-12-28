@@ -87,7 +87,7 @@ pub fn teacher(jpeg: &RgbImage) -> Display {
 pub fn of_photo(image: &WorkingImage, camera: Option<&CameraLook>, jpeg: Option<&RgbImage>) -> Option<String> {
     let base = camera.cloned().unwrap_or_else(CameraLook::general);
     let refined = jpeg.and_then(|jpeg| {
-        let small = crate::plugins::edit::linear::downscale_linear(&image.linear, 1024);
+        let small = crate::plugins::edit::linear::downscale_linear(&image.picture(crate::framing::Framing::Camera), 1024);
         let linear = Linear { width: small.width() as usize, height: small.height() as usize, rgb: small.into_raw() };
         let mut matched = colour::match_photo(&linear, &teacher(jpeg)).ok()?;
         matched.light = light_of(&image.cam_mul);
@@ -184,12 +184,12 @@ mod tests {
         corpus("corpus_looks_come_closer_to_the_jpeg", |path, name| {
             let Ok((image, _)) = crate::develop::session::load_image(path, &crate::develop::Want::Engine3(plain()), &idle, 0) else { return };
             let jpeg = image::load_from_memory(&crate::thumbnails::preview_bytes(path).unwrap()).unwrap().to_rgb8();
-            let small = linear::downscale_linear(&image.linear, 1024);
+            let small = linear::downscale_linear(&image.picture(crate::framing::Framing::Camera), 1024);
             let l = Linear { width: small.width() as usize, height: small.height() as usize, rgb: small.as_raw().clone() };
             let light = light_of(&image.cam_mul);
             let mut m = colour::match_photo(&l, &teacher(&jpeg)).unwrap();
             m.light = light;
-            let ev = linear::camera_match_ev(&linear::downscale_linear(&image.linear, 256), &jpeg).unwrap_or(0.0);
+            let ev = linear::camera_match_ev(&linear::downscale_linear(&image.picture(crate::framing::Framing::Camera), 256), &jpeg).unwrap_or(0.0);
             let half = |i: usize| (i % m.width / BLOCK + i / m.width / BLOCK) % 2;
             let grid = Rgb32FImage::from_raw(m.width as u32, m.height as u32, m.linear.clone()).unwrap();
             // Summed difference and count over the pixels of one half, or of both.

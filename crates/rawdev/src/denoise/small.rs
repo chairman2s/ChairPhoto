@@ -50,7 +50,7 @@ pub struct Small {
 }
 
 /// Weight files that ship with the engine, one per kind of sensor.
-const BUILT_IN: &[&[u8]] = &[include_bytes!("../../denoise_bayer.bin")];
+const BUILT_IN: &[&[u8]] = &[include_bytes!("../../denoise_bayer.bin"), include_bytes!("../../denoise_xtrans.bin")];
 
 /// The network that comes with the engine for this pattern.
 pub fn built_in(cfa: &Cfa) -> Option<&'static Small> {
@@ -315,6 +315,10 @@ mod tests {
             let share: Vec<f32> = (0..w * h).map(|i| if i % w < 40 && i / w < 40 { 1.0 } else { 0.0 }).collect();
             let corner = net.clean(&Input { share: &share, ..f }).unwrap();
             assert!((0..w * h).filter(|i| share[*i] > 0.0).all(|i| corner[i] == out[i]));
+        }
+        // One that ships for each kind of sensor.
+        for cfa in [Cfa::Bayer([0, 1, 1, 2]), Cfa::XTrans(x), Cfa::XTrans(turned)] {
+            assert!(built_in(&cfa).is_some(), "{cfa:?}");
         }
         assert!(Small::read(&random(3)[..300]).is_err());
         assert!(!Small::read(&random(3)).unwrap().suits(&Cfa::XTrans(x)));

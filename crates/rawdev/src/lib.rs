@@ -35,7 +35,8 @@ pub use types::{Cfa, Linear, Mosaic};
 /// unequal sharpness and give up when nothing is gained; very dark photos get their full noise
 /// removal. 7: a burst counts every steady frame in full and leaves fewer dots. 8: texture in
 /// the lights no longer bends the noise read in the shadows. 9: a larger network in the dark.
-pub const REVISION: u32 = 9;
+/// 10: a network for X-Trans sensors as well.
+pub const REVISION: u32 = 10;
 
 /// What the caller may choose. `Default` is what a new photo gets.
 #[derive(Clone, Debug, PartialEq)]

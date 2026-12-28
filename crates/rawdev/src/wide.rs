@@ -71,3 +71,34 @@ macro_rules! wide {
     };
 }
 pub(crate) use wide;
+
+#[cfg(test)]
+mod tests {
+    use crate::noise::{tests::scene, NoiseModel};
+    use crate::testing::CFAS;
+    use crate::{develop_measured, sharpen, Options};
+
+    /// A noisy frame with a clipped corner, a dead photosite and one that is no number, of an
+    /// odd size, comes out the same to the bit whichever version of every loop is taken.
+    #[test]
+    fn every_width_develops_the_same() {
+        let model = NoiseModel { gain: [4e-4, 3e-4, 5e-4], read: [2e-5, 1e-5, 3e-5], ..NoiseModel::none() };
+        for cfa in CFAS {
+            let (mut m, _) = scene(cfa, 251, 218, &model, 3);
+            for (i, v) in m.data.iter_mut().enumerate() {
+                let (x, y) = (i % 251, i / 251);
+                *v = if x < 60 && y < 50 { 1.0 } else { *v };
+            }
+            (m.data[150 * 251 + 90], m.data[70 * 251 + 200]) = (0.9, f32::NAN);
+            let at = |tier| {
+                super::at_most(tier);
+                let (mut p, about) = develop_measured(&m, &Options::default(), None, &|| false).unwrap();
+                sharpen::run(&mut p, &about, 1.0);
+                (p.rgb.iter().map(|v| v.to_bits()).collect::<Vec<u32>>(), format!("{about:?}"))
+            };
+            let plain = at(0);
+            assert!(at(1) == plain, "{cfa:?}: AVX2 differs");
+            assert!(at(2) == plain, "{cfa:?}: AVX-512 differs");
+        }
+    }
+}

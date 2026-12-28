@@ -15,12 +15,14 @@ pub mod colour;
 mod conv;
 pub mod demosaic;
 pub mod denoise;
+pub mod draft;
 pub mod dump;
 pub mod half;
 pub mod highlights;
 pub mod ingest;
 mod level;
 pub mod noise;
+pub mod region;
 pub mod sharpen;
 #[cfg(test)]
 mod testing;

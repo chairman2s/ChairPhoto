@@ -119,10 +119,15 @@ impl RawSettings {
 }
 
 /// Whether a photo showing the record `a` and one showing `b` (`None`: the Original) open on the
-/// same picture of the RAW, when new edits are made with `new_engine`.
+/// same picture of the RAW, when new edits are made with `new_engine`. How much it is sharpened
+/// does not count: the decode cache has the picture for every amount, so the develop of one is
+/// worth waiting for.
 pub fn opens_alike(a: Option<&str>, b: Option<&str>, new_engine: u32) -> bool {
     #[cfg(all(feature = "raw", feature = "edit"))]
-    return crate::develop::Want::for_open(a, new_engine).engine3() == crate::develop::Want::for_open(b, new_engine).engine3();
+    {
+        let developed = |record| crate::develop::Want::for_open(record, new_engine).engine3().map(|s| s.unsharpened());
+        developed(a) == developed(b)
+    }
     #[cfg(not(all(feature = "raw", feature = "edit")))]
     {
         let _ = (a, b, new_engine);
@@ -254,6 +259,19 @@ mod tests {
         for other in [None, Some(""), Some("1"), Some("4"), Some("on")] {
             assert_eq!(new_edit_engine(other), DEFAULT_NEW_EDIT_ENGINE);
         }
+    }
+
+    /// The sharpening is no reason to start a develop over: the cache has the picture for both.
+    #[cfg(all(feature = "raw", feature = "edit"))]
+    #[test]
+    fn records_that_differ_in_sharpening_open_alike() {
+        let rev = chairphoto_rawdev::REVISION;
+        let record = |more: &str| format!(r#"{{"engine":3,"raw":{{"rev":{rev}{more}}}}}"#);
+        let (off, at_40) = (record(""), record(r#","sharpen":{"amount":40,"method":1}"#));
+        let alike = |a: Option<&str>, b: &str| opens_alike(a, Some(b), 3);
+        assert!(alike(None, &off) && alike(None, &at_40) && alike(Some(&off), &at_40));
+        assert!(!alike(None, &record(r#","denoise":0.5"#)) && !alike(Some(&at_40), r#"{"engine":2}"#));
+        assert!(!opens_alike(None, Some(&at_40), 2));
     }
 
     #[test]

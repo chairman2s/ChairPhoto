@@ -11,6 +11,7 @@ use crate::image_tests::{pixels, FakePool};
 use crate::shell::state::Surface;
 use crate::storage::Runner;
 use crate::tests::{click, colliding_catalog, core_switch, open_catalog_with_photos, start_with_pool, App, TempDir};
+use chairphoto_core::app::editing::Shown;
 use chairphoto_core::app::{CoreEvent, CATALOG_CHANGED};
 #[cfg(feature = "raw")]
 use chairphoto_core::app::EventSink as _;
@@ -917,8 +918,8 @@ fn the_shown_versions_engine_decides_the_raw_prepared(cx: &mut TestAppContext) {
     // names the engine that made the image.
     let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
     let log = asked.clone();
-    let open = move |_: &_, _, _, photo_id: i64, record: Option<&str>, _: &[i64]| {
-        let named = parse_edit(record).engine.get();
+    let open = move |_: &_, _, _, photo_id: i64, shown: &Shown, _: &[i64]| {
+        let named = parse_edit(shown.record()).engine.get();
         log.lock().unwrap().push(named);
         let mut source = resident_raw(photo_id);
         if let DevelopSource::Raw { token, engine, raw_settings, .. } = &mut source {
@@ -980,8 +981,8 @@ fn a_new_edit_beside_a_merged_burst_starts_from_one_frame(cx: &mut TestAppContex
         c.set_setting(NEW_EDIT_ENGINE_KEY, "3").unwrap();
         c.create_version_with(photo, "Merged burst (2 of 2)", &merged, chairphoto_core::catalog::NewVersion::Change).unwrap()
     });
-    let open = |_: &_, _, _, photo_id: i64, record: Option<&str>, _: &[i64]| {
-        let named = parse_edit(record).raw.value().cloned();
+    let open = |_: &_, _, _, photo_id: i64, shown: &Shown, _: &[i64]| {
+        let named = parse_edit(shown.record()).raw.value().cloned();
         let mut source = resident_raw(photo_id);
         if let DevelopSource::Raw { token, engine, raw_settings, .. } = &mut source {
             *engine = 3;
@@ -1020,8 +1021,8 @@ fn a_new_edit_beside_a_merged_burst_starts_from_one_frame(cx: &mut TestAppContex
     assert_eq!(new["raw"], json!({"rev": 1, "sharpen": {"amount": 100, "method": 1}}));
 }
 
-/// A photo opens before its versions are read, so its Original is what the session is first asked
-/// for. When the version turns out to need another picture, that is asked for at once, not after
+/// A photo opens before its versions are read, so its Library face, here the original, is what the
+/// session is first asked for. When the version turns out to need another picture, that is asked for at once, not after
 /// the first one is made: on engine 3 that can take minutes. One that needs the same picture
 /// restarts nothing.
 #[cfg(all(feature = "raw", feature = "edit"))]
@@ -1037,13 +1038,14 @@ fn a_version_does_not_wait_for_the_originals_picture(cx: &mut TestAppContext) {
         let photo = rig.ids[0];
         rig.catalog(|c| {
             c.set_setting(NEW_EDIT_ENGINE_KEY, new_engine).unwrap();
-            c.create_version_with(photo, "V", json, chairphoto_core::catalog::NewVersion::Change).unwrap()
+            c.create_version_with(photo, "V", json, chairphoto_core::catalog::NewVersion::Change).unwrap();
+            c.set_cover_pin(photo, CoverPin::Original).unwrap()
         });
         let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
         let log = asked.clone();
         let calls = super::session::DevelopCalls {
-            open: Arc::new(move |_: &_, _, _, _, record: Option<&str>, _: &[i64]| {
-                log.lock().unwrap().push(record.map(str::to_string));
+            open: Arc::new(move |_: &_, _, _, _, shown: &Shown, _: &[i64]| {
+                log.lock().unwrap().push(shown.record().map(str::to_string));
                 Ok(DevelopSource::Preview { preparing: true })
             }),
             close: Arc::new(|_, _| Ok(())),
@@ -1074,7 +1076,7 @@ fn a_raw_version_shows_the_camera_picture_while_it_is_prepared(cx: &mut TestAppC
     let json = r#"{"tone":{"ev":0.5},"engine":2,"display":"camera.2"}"#;
     let version = rig.catalog(|c| c.create_version_with(photo, "Two", json, chairphoto_core::catalog::NewVersion::Change).unwrap());
     let calls = super::session::DevelopCalls {
-        open: Arc::new(|_: &_, _, _, _, _: Option<&str>, _: &[i64]| Ok(DevelopSource::Preview { preparing: true })),
+        open: Arc::new(|_: &_, _, _, _, _: &Shown, _: &[i64]| Ok(DevelopSource::Preview { preparing: true })),
         close: Arc::new(|_, _| Ok(())),
     };
     rig.darkroom(cx).update(cx, |d, _| d.set_develop_calls(calls));

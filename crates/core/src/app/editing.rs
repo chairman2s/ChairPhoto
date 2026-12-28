@@ -118,13 +118,49 @@ pub fn develop_ticket(state: &AppState) -> DevelopTicket {
     state.jobs.develop_order.ticket()
 }
 
+/// What the Darkroom shows of the photo it opens the develop session for.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Shown {
+    /// This record: a version's, or a change not saved yet.
+    Version(String),
+    /// The photo without an edit, where new ones start.
+    Original,
+    /// Its versions are not read yet. Its Library face is prepared, as it was if the photo is a
+    /// preloaded neighbour.
+    Unread,
+}
+
+impl Shown {
+    pub fn record(&self) -> Option<&str> {
+        match self {
+            Shown::Version(json) => Some(json),
+            Shown::Original | Shown::Unread => None,
+        }
+    }
+}
+
+/// The record of `photo_id`'s Library face; None when that is the original.
+#[cfg_attr(not(all(feature = "raw", feature = "edit")), allow(dead_code))]
+fn face_record(state: &AppState, catalog: CatalogIdentity, photo_id: i64) -> Option<String> {
+    with_catalog_as(state, catalog, |c| c.cover_of(photo_id)).ok().flatten().map(|(_, _, json)| json)
+}
+
+/// The record to prepare for `photo_id`.
+#[cfg_attr(not(all(feature = "raw", feature = "edit")), allow(dead_code))]
+fn record_to_prepare(state: &AppState, catalog: CatalogIdentity, photo_id: i64, shown: &Shown) -> Option<String> {
+    match shown {
+        Shown::Unread => face_record(state, catalog, photo_id),
+        other => other.record().map(str::to_string),
+    }
+}
+
 /// The Darkroom opened `photo_id`: claim the develop session and start preparing its
 /// working image, then — at lower priority, silently — its `neighbours` (N+1 first).
 /// Returns the state right now; changes arrive as `develop:source`. A neighbour that is not
 /// a RAW or whose original is unreachable is simply not preloaded. A JPEG claims nothing; a
 /// previous photo's image is released by the next open or by [`develop_close`].
 ///
-/// `record` is the edit shown (`None`: the original). One that renders from the RAW gets the
+/// `shown` is the edit shown. One that renders from the RAW gets the
 /// working image of its own engine; anything else gets what new edits are made with
 /// (`develop_source::NEW_EDIT_ENGINE_KEY`). A neighbour's is its Library face's.
 ///
@@ -134,7 +170,7 @@ pub fn develop_open(
     state: &AppState,
     from: Option<CatalogIdentity>,
     photo_id: i64,
-    record: Option<&str>,
+    shown: &Shown,
     neighbours: &[i64],
     ticket: DevelopTicket,
 ) -> Result<DevelopSource, String> {
@@ -159,7 +195,6 @@ pub fn develop_open(
     #[cfg(all(feature = "raw", feature = "edit"))]
     {
         use crate::develop::session::ToPrepare;
-        let face = |id: i64| with_catalog_as(state, catalog, |c| c.cover_of(id)).ok().flatten().map(|(_, _, json)| json);
         let look = |id: i64| with_catalog_as(state, catalog, |c| Ok(super::camera_looks::of_photo(c, id))).ok().flatten();
         let neighbours: Vec<ToPrepare> = neighbours
             .iter()
@@ -167,14 +202,15 @@ pub fn develop_open(
             .filter(|&n| n != photo_id)
             .filter_map(|n| original_path(state, Some(catalog), n).ok().map(|p| (n, p)))
             .filter(|(_, p)| crate::scanner::is_raw(p))
-            .map(|(photo_id, path)| ToPrepare { photo_id, path, record: face(photo_id), look: look(photo_id) })
+            .map(|(photo_id, path)| ToPrepare { photo_id, path, record: face_record(state, catalog, photo_id), look: look(photo_id) })
             .collect();
-        let photo = ToPrepare { photo_id, path, record: record.map(str::to_string), look: look(photo_id) };
+        let record = record_to_prepare(state, catalog, photo_id, shown);
+        let photo = ToPrepare { photo_id, path, record, look: look(photo_id) };
         crate::develop::session::open(state, ticket, catalog, photo, probe, neighbours)
     }
     #[cfg(not(all(feature = "raw", feature = "edit")))]
     {
-        let _ = (record, neighbours, catalog);
+        let _ = (shown, neighbours, catalog);
         order.settle(ticket)?;
         Ok(probe)
     }
@@ -623,6 +659,27 @@ mod tests {
         (c, photo, version)
     }
 
+    // --- what an open prepares ---------------------------------------------------------------
+
+    /// Stepping to a photo asks before its versions are read: for the picture its preload made,
+    /// not for a new edit's. A photo known to show its original gets a new edit's.
+    #[test]
+    fn an_open_before_the_versions_are_read_is_for_the_photos_face() {
+        let dir = TestTmpDir::new("app-editing-shown");
+        let state = AppState::default();
+        let (a, photo, version) = catalog(&dir, "a");
+        let json = r#"{"engine":3,"raw":{"rev":10,"sharpen":{"amount":40,"method":1}}}"#;
+        a.set_version_edit(version, json).unwrap();
+        *state.catalog.lock().unwrap() = Some(a);
+        let from = catalog_identity(&state).unwrap();
+        let of = |shown: Shown| record_to_prepare(&state, from, photo, &shown);
+        assert_eq!(of(Shown::Unread).as_deref(), Some(json));
+        assert_eq!(of(Shown::Original), None);
+        assert_eq!(of(Shown::Version("{}".into())).as_deref(), Some("{}"));
+        with_catalog_as(&state, from, |c| c.set_cover_pin(photo, crate::catalog::CoverPin::Original)).unwrap();
+        assert_eq!(of(Shown::Unread), None);
+    }
+
     // --- the develop session's order (#225) ------------------------------------------------
 
     /// A develop open older than a call that already took effect answers
@@ -638,13 +695,13 @@ mod tests {
         *state.catalog.lock().unwrap() = Some(a);
         let (older, newer) = (develop_ticket(&state), develop_ticket(&state));
         assert!(older < newer);
-        assert_eq!(develop_open(&state, None, photo, None, &[], newer).unwrap(), DevelopSource::Jpeg);
-        assert_eq!(develop_open(&state, None, photo, None, &[], older).unwrap_err(), DEVELOP_SUPERSEDED);
-        assert_eq!(develop_open(&state, None, photo, None, &[], newer).unwrap_err(), DEVELOP_SUPERSEDED, "once");
+        assert_eq!(develop_open(&state, None, photo, &Shown::Original, &[], newer).unwrap(), DevelopSource::Jpeg);
+        assert_eq!(develop_open(&state, None, photo, &Shown::Original, &[], older).unwrap_err(), DEVELOP_SUPERSEDED);
+        assert_eq!(develop_open(&state, None, photo, &Shown::Original, &[], newer).unwrap_err(), DEVELOP_SUPERSEDED, "once");
 
         let next = develop_ticket(&state);
         std::fs::remove_file(dir.join("a").join("p.jpg")).unwrap();
-        assert!(develop_open(&state, None, photo, None, &[], next).unwrap_err().starts_with("no reachable copy"));
+        assert!(develop_open(&state, None, photo, &Shown::Original, &[], next).unwrap_err().starts_with("no reachable copy"));
         assert!(state.jobs.develop_order.superseded(next).unwrap(), "an unreachable open still took its turn");
 
         let order = DevelopOrder::default();
@@ -670,7 +727,7 @@ mod tests {
         *state.catalog.lock().unwrap() = Some(b);
 
         assert_eq!(original_path(&state, Some(from), photo).unwrap_err(), CATALOG_CHANGED);
-        assert_eq!(develop_open(&state, Some(from), photo, None, &[], develop_ticket(&state)).unwrap_err(), CATALOG_CHANGED);
+        assert_eq!(develop_open(&state, Some(from), photo, &Shown::Original, &[], develop_ticket(&state)).unwrap_err(), CATALOG_CHANGED);
         #[cfg(feature = "edit")]
         {
             assert_eq!(zone_masses(&state, Some(from), photo, "{}", None).unwrap_err(), CATALOG_CHANGED);

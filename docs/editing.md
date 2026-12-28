@@ -539,9 +539,11 @@ same pixels give the same picture
   for the Original or an engine-1 version, what new edits use; for a preloaded neighbour, its
   Library face. Switching to a version of the other RAW engine (or stepping to it in history)
   prepares its image; until it is there the stage has no RAW, as when a photo opens
-  (`Darkroom::follow_engine`). A photo opens before its versions are read; if the shown version
-  then needs another picture, the develop under way is dropped, not waited for
-  (`develop_source::opens_alike`).
+  (`Darkroom::follow_engine`). A photo opens before its versions are read
+  (`editing::Shown::Unread`), so for its Library face, which is what its preload was made for; if
+  the shown version then needs another picture, the develop under way is dropped, not waited for
+  (`develop_source::opens_alike`). One that differs only in its sharpening is waited for, and the
+  right amount is then made from the cache (with the cache off that is a second develop).
 - **Time.** A first develop can take a minute or more, nearly all of it in the denoiser. The
   Darkroom shows the camera's preview at once and its badge says it is preparing. Opening another
   photo stops the running develop between two blocks (`chairphoto_rawdev::develop_unless`), and a
@@ -615,6 +617,7 @@ the key. `method` names what makes the picture from an amount, the measuring of 
 and the reading of the pitch included: **a change to any of them, once released, needs a new
 number** with the old code kept. A
 number this build does not have is refused with the reason.
+`crates/rawdev/tests/sharpening.rs` holds what method 1 measures and draws.
 
 **In the working image** (`engine3::image_from`): the cached picture is unpacked, sharpened in
 place at full size, then turned. So another amount costs a read of the cache and the

@@ -4,7 +4,8 @@
 
 use super::super::session::{DevelopCalls, Sharpening, RESHARPEN_QUIET};
 use super::*;
-use chairphoto_core::app::editing::DevelopTicket;
+use chairphoto_core::app::editing::{DevelopTicket, Shown};
+use chairphoto_core::app::with_catalog_as;
 use chairphoto_core::develop::engine3::new_settings;
 use chairphoto_core::develop_source::{RawSettings, NEW_EDIT_ENGINE_KEY};
 use chairphoto_model::editing::{sharpening, VersionEdit};
@@ -20,8 +21,11 @@ impl Session {
     fn calls(&self) -> DevelopCalls {
         let asked = self.0.clone();
         DevelopCalls {
-            open: Arc::new(move |_, ticket, _, _, record, _| {
-                asked.lock().unwrap().push((ticket, parse_edit(record)));
+            open: Arc::new(move |state, ticket, from, photo, shown, _| {
+                // As core does it (`record_to_prepare`).
+                let face = || with_catalog_as(state, from, |c| c.cover_of(photo)).unwrap().map(|(_, _, json)| json);
+                let record = if *shown == Shown::Unread { face() } else { shown.record().map(str::to_string) };
+                asked.lock().unwrap().push((ticket, parse_edit(record.as_deref())));
                 Ok(DevelopSource::Preview { preparing: true })
             }),
             close: Arc::new(|_, _| Ok(())),
@@ -367,6 +371,76 @@ fn the_clipping_layer_and_the_proof_sheet_follow_the_version(cx: &mut TestAppCon
     rig.slide(Control::Sharpening, 70., cx);
     d.update(cx, |d, cx| d.set_clipping(false, cx));
     assert_eq!(clip(cx), (false, false));
+    session.assert_paired(&rig);
+}
+
+/// A photo opens before its versions are read. The version it then shows is the one its preload
+/// was made for, so it is asked for once, whatever its sharpening: when the image is there at
+/// once, when it comes later, and when it cannot be made.
+#[gpui_kit::test]
+fn opening_a_version_asks_for_its_image_once(cx: &mut TestAppContext) {
+    for (tag, json, amount) in [("dk-sharp-once-40", at_40(), 40), ("dk-sharp-once-old", old(), 0)] {
+        let (rig, session) = open(tag, Some(&json), cx);
+        assert_eq!((session.len(), session.amount(0)), (1, amount), "{tag}");
+        session.land(&rig, 0, cx);
+        work(cx);
+        show(&rig, cx);
+        assert_eq!((session.len(), slider(&rig, cx)), (1, Sharpening::Amount(amount)), "{tag}");
+        session.assert_paired(&rig);
+        // The Original is another picture, and known to be one.
+        let d = rig.darkroom(cx);
+        d.update(cx, |d, cx| d.switch_version(None, cx));
+        work(cx);
+        assert_eq!((session.len(), session.amount(1)), (2, 100), "{tag}");
+        session.land(&rig, 1, cx);
+        work(cx);
+        assert_eq!((session.len(), slider(&rig, cx)), (2, Sharpening::Amount(100)), "{tag}");
+
+        // Resident already: the image comes before the versions do.
+        rig.app.wired.shell.update(cx, |s, cx| s.show_library(cx));
+        work(cx);
+        let resident = Session::default();
+        let (calls, answers) = (resident.calls(), resident.clone());
+        let calls = DevelopCalls {
+            open: Arc::new(move |state, ticket, from, photo, shown, near| {
+                (calls.open)(state, ticket, from, photo, shown, near)?;
+                Ok(answers.source(photo, answers.len() - 1))
+            }),
+            close: calls.close,
+        };
+        d.update(cx, |d, _| d.set_develop_calls(calls));
+        rig.app.wired.shell.update(cx, |s, cx| {
+            s.set_active_version(None, cx);
+            s.open_develop(cx)
+        });
+        work_newest_first(cx);
+        work(cx);
+        assert_eq!((resident.len(), resident.amount(0), slider(&rig, cx)), (1, amount, Sharpening::Amount(amount)), "{tag}");
+
+        let (rig, session) = open(&format!("{tag}-failed"), Some(&json), cx);
+        session.send(&rig, 0, DevelopSource::Failed { reason: "unreadable".into() }, cx);
+        work(cx);
+        assert_eq!(session.len(), 1, "{tag}");
+    }
+}
+
+/// While the first image is made, a version that differs in nothing but the sharpening waits for
+/// it: the noise reduction is not started over. The right amount then comes from the cache.
+#[gpui_kit::test]
+fn switching_to_another_amount_does_not_start_the_develop_over(cx: &mut TestAppContext) {
+    let (rig, session) = open("dk-sharp-switch", Some(&old()), cx);
+    let asks = session.len();
+    let photo = rig.ids[0];
+    let other = rig.catalog(|c| c.create_version_with(photo, "W", &at_40(), chairphoto_core::catalog::NewVersion::Change).unwrap());
+    let d = rig.darkroom(cx);
+    d.update(cx, |d, cx| d.switch_version(Some(other), cx));
+    work(cx);
+    assert_eq!((slider(&rig, cx), session.len()), (Sharpening::Amount(40), asks));
+    session.land(&rig, asks - 1, cx);
+    work(cx);
+    assert_eq!((session.len(), session.amount(asks)), (asks + 1, 40));
+    session.land(&rig, asks, cx);
+    show(&rig, cx);
     session.assert_paired(&rig);
 }
 

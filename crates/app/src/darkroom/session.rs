@@ -100,7 +100,7 @@ use crate::image_store::{ClaimId, ImageStore, Submit};
 use crate::model::{AppModel, AppModelEvent};
 use crate::shell::state::{RowsLanded, ShellState, Surface};
 use crate::storage::Runner;
-use chairphoto_core::app::editing::{self, DevelopTicket};
+use chairphoto_core::app::editing::{self, DevelopTicket, Shown};
 use chairphoto_core::app::{with_catalog_as, AppState, CatalogIdentity, CoreEvent};
 use chairphoto_core::catalog::{CoverPin, NewVersion, Photo, PhotoVersion, VersionHistory};
 use chairphoto_core::develop_source::{new_edit_engine, opens_alike, DevelopSource, Sharpen, NEW_EDIT_ENGINE_KEY};
@@ -141,9 +141,9 @@ struct SettingChain {
 
 /// A call on the develop session (`Darkroom::session_call`).
 enum SessionCall {
-    /// Claim it for open `seq`'s photo, showing `record`, with the neighbours to preload.
+    /// Claim it for open `seq`'s photo, for what is `shown`, with the neighbours to preload.
     /// `ask` numbers the calls for one photo ([`OpenPhoto::asks`]).
-    Open { seq: u64, ask: u64, from: CatalogIdentity, photo_id: i64, record: Option<String>, neighbours: Vec<i64> },
+    Open { seq: u64, ask: u64, from: CatalogIdentity, photo_id: i64, shown: Shown, neighbours: Vec<i64> },
     Close,
 }
 
@@ -155,6 +155,15 @@ pub const AUTOSAVE_QUIET: Duration = Duration::from_millis(600);
 
 /// How long the sharpening must be still before the RAW is made again with it.
 pub const RESHARPEN_QUIET: Duration = Duration::from_millis(300);
+
+/// What decides the RAW's image for `record`: its engine and settings, nothing for one that is on
+/// no RAW engine.
+fn raw_engine(record: &VersionEdit) -> (Field<f64>, Field<serde_json::Value>) {
+    match is_linear(record) {
+        true => (record.engine.clone(), record.raw.clone()),
+        false => (Field::Absent, Field::Absent),
+    }
+}
 
 /// The resident image has another amount of sharpening than the working record (see the module
 /// docs): the stage is held until the record's own is there.
@@ -187,15 +196,15 @@ pub type LutsDir = Arc<dyn Fn() -> Result<PathBuf, String> + Send + Sync>;
 /// made. `editing::develop_open` / `develop_close` in the app; tests record what took effect.
 #[derive(Clone)]
 pub struct DevelopCalls {
-    pub open: Arc<dyn Fn(&AppState, DevelopTicket, CatalogIdentity, i64, Option<&str>, &[i64]) -> Result<DevelopSource, String> + Send + Sync>,
+    pub open: Arc<dyn Fn(&AppState, DevelopTicket, CatalogIdentity, i64, &Shown, &[i64]) -> Result<DevelopSource, String> + Send + Sync>,
     pub close: Arc<dyn Fn(&AppState, DevelopTicket) -> Result<(), String> + Send + Sync>,
 }
 
 impl Default for DevelopCalls {
     fn default() -> Self {
         DevelopCalls {
-            open: Arc::new(|state, ticket, from, photo_id, record, neighbours| {
-                editing::develop_open(state, Some(from), photo_id, record, neighbours, ticket)
+            open: Arc::new(|state, ticket, from, photo_id, shown, neighbours| {
+                editing::develop_open(state, Some(from), photo_id, shown, neighbours, ticket)
             }),
             close: Arc::new(editing::develop_close),
         }
@@ -253,8 +262,11 @@ pub struct OpenPhoto {
     pub history: Option<VersionHistory>,
     pub source: SourceState,
     /// The engine the develop session was last asked to prepare for (`raw_engine`).
+    /// None: before the versions were read, so for the photo's Library face, which only the
+    /// image itself tells for sure (`Shown::Unread`).
     asked_for: Option<(Field<f64>, Field<serde_json::Value>)>,
-    /// The record that open named (`None`: the Original).
+    /// The record that open named (`None`: the Original); once the versions are read, the
+    /// Library face's for one made before.
     asked_record: Option<String>,
     /// How many times the session was asked to prepare this photo: only the last one's answer
     /// counts. An earlier one's may hold the image of the other engine.
@@ -308,10 +320,7 @@ impl OpenPhoto {
 
     /// The RAW engine and settings the working record names; absent for one with none.
     fn raw_engine(&self) -> (Field<f64>, Field<serde_json::Value>) {
-        match is_linear(&self.working) {
-            true => (self.working.engine.clone(), self.working.raw.clone()),
-            false => (Field::Absent, Field::Absent),
-        }
+        raw_engine(&self.working)
     }
 
     /// The record shown, as the session is asked to prepare it; none for the Original until a
@@ -808,13 +817,14 @@ impl Darkroom {
                         Some(v) => Some(c.version_history(v.id)?),
                         None => None,
                     };
-                    Ok((versions, v, history))
+                    let face = c.cover_of(photo_id)?.map(|(_, _, json)| json);
+                    Ok((versions, v, history, face))
                 })
             },
             move |this, result, cx| {
                 let Some(open) = this.open.as_mut() else { return };
                 match result {
-                    Ok((versions, v, history)) => {
+                    Ok((versions, v, history, face)) => {
                         let before = (open.source_token().map(str::to_string), open.stage_json());
                         open.versions_len = versions.len();
                         open.versions = versions;
@@ -835,6 +845,13 @@ impl Darkroom {
                         open.version_id = v.map(|v| v.id);
                         open.history = history;
                         open.loaded = true;
+                        if open.asked_for.is_none() {
+                            // Now it is known what was asked for: surely, where that is a new
+                            // edit's; else as far as the image agrees (`follow_engine`).
+                            let of_face = raw_engine(&parse_edit(face.as_deref()));
+                            open.asked_for = (of_face == Default::default()).then_some(of_face);
+                            open.asked_record = face;
+                        }
                         let waiting = !open.ops.is_empty();
                         this.follow_engine(false, cx);
                         this.restage(before, cx);
@@ -875,13 +892,17 @@ impl Darkroom {
             None => Vec::new(),
         };
         self.session_held = true;
-        open.asked_for = Some(open.raw_engine());
-        // The Original starts new versions: no record, so what new edits are made with.
-        let record = open.shown_record();
-        open.asked_record = record.clone();
+        let shown = match open.shown_record() {
+            Some(record) => Shown::Version(record),
+            // The Original starts new versions: what new edits are made with.
+            None if open.loaded => Shown::Original,
+            None => Shown::Unread,
+        };
+        open.asked_for = (shown != Shown::Unread).then(|| open.raw_engine());
+        open.asked_record = shown.record().map(str::to_string);
         open.asks += 1;
         let ask = open.asks;
-        self.session_call(SessionCall::Open { seq, ask, from, photo_id, record, neighbours }, cx);
+        self.session_call(SessionCall::Open { seq, ask, from, photo_id, shown, neighbours }, cx);
     }
 
     /// The working record was replaced (a version switch, a history step, the versions read):
@@ -894,6 +915,9 @@ impl Darkroom {
     /// picture meanwhile ([`Resharpen`]).
     fn follow_engine(&mut self, keep: bool, cx: &mut Context<Self>) {
         let Some(open) = self.open.as_mut() else { return };
+        if open.shown_record().is_none() && !open.loaded {
+            return; // nobody knows yet what is shown; reading the versions asks again
+        }
         let released = open.resharpen.as_ref().is_some_and(|r| r.asked);
         if !keep && open.resharpen.take().is_some() && released {
             // Another version: its picture is not the one held.
@@ -920,7 +944,9 @@ impl Darkroom {
                 self.new_edit_engine.is_none_or(|n| stamp.engine == f64::from(n)) && stamp.sharpening().is_none_or(|p| p == Sharpen::AUTOMATIC.amount)
             }
             // The other record's image could not be made; this one's may.
-            (None, Some(DevelopSource::Unsupported { .. } | DevelopSource::Failed { .. })) => false,
+            (None, Some(DevelopSource::Unsupported { .. } | DevelopSource::Failed { .. })) => {
+                open.asked_for.is_none() && raw_engine(&parse_edit(open.asked_record.as_deref())) == open.raw_engine()
+            }
             // Another picture is being prepared, which on engine 3 can take minutes: it is not
             // waited for. (A photo opens before its versions are read, so this is common.)
             // Until the engine chosen is known nobody can say; reading it asks again.
@@ -932,6 +958,9 @@ impl Darkroom {
         };
         if fits {
             open.resharpen = None;
+            if !is_preparing(open.source.source.as_ref()) && open.source.source.is_some() {
+                open.asked_for.get_or_insert_with(|| raw_engine(&open.working));
+            }
             return;
         }
         if keep && open.same_but_for_sharpening() {
@@ -978,11 +1007,11 @@ impl Darkroom {
         let state = self.app.clone();
         let develop = self.develop.clone();
         match call {
-            SessionCall::Open { seq, ask, from, photo_id, record, neighbours } => {
+            SessionCall::Open { seq, ask, from, photo_id, shown, neighbours } => {
                 if let Some(open) = self.open.as_mut() {
                     open.asked_ticket = Some(ticket);
                 }
-                let rx = Runner::get(cx).run(move || (develop.open)(&state, ticket, from, photo_id, record.as_deref(), &neighbours));
+                let rx = Runner::get(cx).run(move || (develop.open)(&state, ticket, from, photo_id, &shown, &neighbours));
                 cx.spawn(async move |this, cx| {
                     let result = rx.await.unwrap_or_else(|_| Err("the worker stopped".into()));
                     this.update(cx, |this, cx| {

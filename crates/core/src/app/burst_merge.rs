@@ -391,7 +391,7 @@ mod tests {
 
         let settings = crate::plugins::edit::record_raw_settings(&v.edit_json).unwrap();
         let again = |frames: &[crate::develop_source::FrameAt]| burst::again(&path, &settings, frames, &idle, &read);
-        assert!(engine3::image_from(again(&frames).unwrap(), &settings).linear == kept.linear, "merged again, another picture");
+        assert!(engine3::image_from(again(&frames).unwrap(), &settings).area == kept.area, "merged again, another picture");
         std::fs::write(&frames[1].places[0].path, "edited").unwrap();
         let e = again(&frames).err().unwrap().to_string();
         assert!(e.starts_with(&frames[1].frame.name) && e.contains("has changed"), "{e}");

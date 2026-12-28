@@ -13,8 +13,9 @@
 //! # File format (little-endian)
 //!
 //! ```text
-//! magic    8  b"CPRAWF03"
+//! magic    8  b"CPRAWF04"
 //! width    u32 · height u32 · orientation u8 (EXIF 1–8)
+//! frames   8×u32 (the camera's rectangle, then the V1 one: x, y, w, h; `crate::framing`)
 //! cam_mul  4×f32 · pre_mul 4×f32 · rgb_cam 9×f32
 //! wbct     u8 rows + rows×4 f32 (K, R, G, B)
 //! lens     u32 len + JSON of `lens::LensCorrection` (len 0 = none)
@@ -41,19 +42,22 @@
 //! Everything here is best-effort: a cache that cannot be read or written just means a
 //! decode. It never fails an open.
 
-use crate::raw::{LinearDecode, PictureInfo};
 use crate::develop_source::RawSettings;
+use crate::framing::{Frames, Rect};
+use crate::raw::{LinearDecode, PictureInfo};
 use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 
 /// Bumped when the file format or the decode contract changes (the decode contract lives in
-/// `raw::decode_linear`: bit depth, white balance, clipping, inset crop).
+/// `raw::decode_linear`: bit depth, white balance, clipping, the area and its frames).
 /// 2: `pre_mul` and the camera's white-balance table joined the header (Kelvin white
 /// balance); format-1 directories are unreachable and trimmed.
 /// 3: the camera's lens-correction tables joined the header, so a cache hit with the
 /// original unmounted still corrects (docs/plans/lens-corrections).
-const FORMAT: u32 = 3;
-const MAGIC: &[u8; 8] = b"CPRAWF03";
+/// 4: both frames of the picture joined the header and the pixels cover both: a format-3
+/// decode of a camera with a masked border was cut to the wrong rectangle.
+const FORMAT: u32 = 4;
+const MAGIC: &[u8; 8] = b"CPRAWF04";
 /// Engine 3's format, counted on its own: `e` keeps it apart from every number of engine 2's.
 const FLOAT_FORMAT: &str = "e1";
 const FLOAT_MAGIC: &[u8; 8] = b"CPRAWFE1";
@@ -163,16 +167,16 @@ pub fn read(key: &CacheKey) -> Option<LinearDecode> {
 }
 
 pub(crate) fn read_in(root: &Path, key: &CacheKey) -> Option<LinearDecode> {
-    let (info, rgb16, _) = read_file(&path_in(root, key), MAGIC, key, |_| 0)?;
+    let Body { info, frames, samples: rgb16, .. } = read_file(&path_in(root, key), MAGIC, key, |_| 0)?;
     let PictureInfo { width, height, orientation, cam_mul, pre_mul, rgb_cam, wbct, lens } = info;
-    Some(LinearDecode { width, height, rgb16, orientation, cam_mul, pre_mul, rgb_cam, wbct, lens })
+    Some(LinearDecode { width, height, frames: frames?, rgb16, orientation, cam_mul, pre_mul, rgb_cam, wbct, lens })
 }
 
 /// Engine 3's cached picture of `file` with `settings`, or `None` as for [`read`].
 pub(crate) fn read_float_in(root: &Path, file: &CacheKey, settings: &RawSettings) -> Option<FloatDecode> {
     let key = file.developed_with(settings);
     let path = file_in(&float_dir_for(root, &key.decoder), &key);
-    let (info, half, clipped) = read_file(&path, FLOAT_MAGIC, &key, clip_bytes)?;
+    let Body { info, samples: half, tail: clipped, .. } = read_file(&path, FLOAT_MAGIC, &key, clip_bytes)?;
     Some(FloatDecode { info, half, clipped })
 }
 
@@ -187,8 +191,18 @@ fn clip_bytes(n: u64) -> u64 {
     n.div_ceil(8)
 }
 
-/// A cache file's header, its samples, and the `tail(pixels)` bytes after them.
-fn read_file(path: &Path, magic: &[u8; 8], key: &CacheKey, tail: fn(u64) -> u64) -> Option<(PictureInfo, Vec<u16>, Vec<u8>)> {
+/// What a cache file holds.
+struct Body {
+    info: PictureInfo,
+    /// Engine 2's files only: engine 3 develops the camera's rectangle and nothing else.
+    frames: Option<Frames>,
+    samples: Vec<u16>,
+    /// What follows the samples.
+    tail: Vec<u8>,
+}
+
+/// A cache file, with `tail(pixels)` bytes after its samples.
+fn read_file(path: &Path, magic: &[u8; 8], key: &CacheKey, tail: fn(u64) -> u64) -> Option<Body> {
     let file = std::fs::File::open(path).ok()?;
     let len = file.metadata().ok()?.len();
     let mut r = std::io::BufReader::with_capacity(1 << 20, file);
@@ -206,7 +220,7 @@ fn read_body(
     key: &CacheKey,
     file_len: u64,
     tail: fn(u64) -> u64,
-) -> Option<(PictureInfo, Vec<u16>, Vec<u8>)> {
+) -> Option<Body> {
     let mut magic = [0u8; 8];
     r.read_exact(&mut magic).ok()?;
     if &magic != want_magic {
@@ -217,6 +231,10 @@ fn read_body(
     let mut o = [0u8; 1];
     r.read_exact(&mut o).ok()?;
     let orientation = image::metadata::Orientation::from_exif(o[0])?;
+    let frames = if want_magic == MAGIC { Some(Frames { camera: read_rect(r)?, v1: read_rect(r)? }) } else { None };
+    if frames.is_some_and(|f| !f.fit(width, height)) {
+        return None; // damaged: a miss, never pixels from outside the decode
+    }
     let mut cam_mul = [0f32; 4];
     for v in &mut cam_mul {
         *v = read_f32(r)?;
@@ -263,14 +281,15 @@ fn read_body(
     }
     let pixels = (width as u64).checked_mul(height as u64)?;
     let (n, tail) = (pixels.checked_mul(3)?, tail(pixels));
-    let header = 8 + 4 + 4 + 1 + 16 + 16 + 36 + 1 + 16 * wbct.len() as u64 + 4 + lens_len as u64 + 2 + decoder.len() as u64 + 4 + stored_key.len() as u64;
+    let placed = if frames.is_some() { 32 } else { 0 };
+    let header = 8 + 4 + 4 + 1 + placed + 16 + 16 + 36 + 1 + 16 * wbct.len() as u64 + 4 + lens_len as u64 + 2 + decoder.len() as u64 + 4 + stored_key.len() as u64;
     if header + n * 2 + tail != file_len {
         return None; // truncated or padded: not a file this writer produced
     }
     let samples = read_u16s(r, n as usize)?;
     let mut rest = vec![0u8; tail as usize];
     r.read_exact(&mut rest).ok()?;
-    Some((PictureInfo { width, height, orientation, cam_mul, pre_mul, rgb_cam, wbct, lens }, samples, rest))
+    Some(Body { info: PictureInfo { width, height, orientation, cam_mul, pre_mul, rgb_cam, wbct, lens }, frames, samples, tail: rest })
 }
 
 /// Read `n` little-endian `u16`s. On a little-endian machine the file's bytes already are
@@ -321,6 +340,9 @@ fn read_u32(r: &mut impl Read) -> Option<u32> {
     r.read_exact(&mut b).ok()?;
     Some(u32::from_le_bytes(b))
 }
+fn read_rect(r: &mut impl Read) -> Option<Rect> {
+    Some(Rect { x: read_u32(r)?, y: read_u32(r)?, w: read_u32(r)?, h: read_u32(r)? })
+}
 fn read_f32(r: &mut impl Read) -> Option<f32> {
     read_u32(r).map(f32::from_bits)
 }
@@ -349,17 +371,26 @@ pub(crate) fn write_in(root: &Path, key: &CacheKey, d: &LinearDecode) -> Result<
         wbct: d.wbct.clone(),
         lens: d.lens.clone(),
     };
-    write_file(&path_in(root, key), MAGIC, key, &info, &d.rgb16, &[])
+    write_file(&path_in(root, key), MAGIC, key, &info, Some(&d.frames), &d.rgb16, &[])
 }
 
 /// Write engine 3's picture of `file` with `settings`.
 pub(crate) fn write_float_in(root: &Path, file: &CacheKey, settings: &RawSettings, d: &FloatDecode) -> Result<(), String> {
     let key = file.developed_with(settings);
     let path = file_in(&float_dir_for(root, &key.decoder), &key);
-    write_file(&path, FLOAT_MAGIC, &key, &d.info, &d.half, &d.clipped)
+    write_file(&path, FLOAT_MAGIC, &key, &d.info, None, &d.half, &d.clipped)
 }
 
-fn write_file(path: &Path, magic: &[u8; 8], key: &CacheKey, d: &PictureInfo, samples: &[u16], tail: &[u8]) -> Result<(), String> {
+/// `frames` for engine 2's files, none for engine 3's ([`Body`]).
+fn write_file(
+    path: &Path,
+    magic: &[u8; 8],
+    key: &CacheKey,
+    d: &PictureInfo,
+    frames: Option<&Frames>,
+    samples: &[u16],
+    tail: &[u8],
+) -> Result<(), String> {
     let lens_json = match &d.lens {
         Some(l) => serde_json::to_vec(l).map_err(|e| format!("could not encode the lens tables: {e}"))?,
         None => Vec::new(),
@@ -379,6 +410,11 @@ fn write_file(path: &Path, magic: &[u8; 8], key: &CacheKey, d: &PictureInfo, sam
         w.write_all(&d.width.to_le_bytes())?;
         w.write_all(&d.height.to_le_bytes())?;
         w.write_all(&[d.orientation.to_exif()])?;
+        for f in frames.iter().flat_map(|f| [f.camera, f.v1]) {
+            for v in [f.x, f.y, f.w, f.h] {
+                w.write_all(&v.to_le_bytes())?;
+            }
+        }
         for v in d.cam_mul {
             w.write_all(&v.to_bits().to_le_bytes())?;
         }
@@ -520,6 +556,7 @@ mod tests {
         LinearDecode {
             width: w,
             height: h,
+            frames: Frames::whole(w, h),
             rgb16: (0..w * h * 3).map(|i| (i as u16).wrapping_mul(31).wrapping_add(seed)).collect(),
             orientation: Orientation::Rotate90,
             cam_mul: [2.1, 1.0, 1.6, 1.0],
@@ -595,6 +632,21 @@ mod tests {
         // No temp file is left behind.
         let dir = dir_for(&r, "0.22.0-test");
         assert!(std::fs::read_dir(&dir).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().ends_with(".tmp")));
+        std::fs::remove_dir_all(&r).ok();
+    }
+
+    /// Both frames ride in the header; ones that do not lie in the pixels are a miss.
+    #[test]
+    fn cache_roundtrip_keeps_the_frames_and_refuses_impossible_ones() {
+        let r = root("frames");
+        let frames = Frames { camera: Rect::whole(8, 5), v1: Rect { x: 3, y: 2, w: 6, h: 4 } };
+        let d = LinearDecode { frames, ..decode(9, 6, 2) };
+        let k = key("/photos/c.CR2|1|2", "dec");
+        write_in(&r, &k, &d).unwrap();
+        assert_eq!(read_in(&r, &k).expect("a hit").frames, frames);
+        let outside = Frames { v1: Rect { x: 4, y: 2, w: 6, h: 4 }, ..frames };
+        write_in(&r, &k, &LinearDecode { frames: outside, ..decode(9, 6, 2) }).unwrap();
+        assert!(read_in(&r, &k).is_none());
         std::fs::remove_dir_all(&r).ok();
     }
 

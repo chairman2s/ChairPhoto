@@ -3,7 +3,7 @@
 //! no colour. A file whose readout is not one value per photosite behind a Bayer or X-Trans
 //! filter is refused with the reason, and the caller develops it with engine 2.
 
-use super::{c_field, crash_block_reason, crash_subject, ffi, KIND_DECODE, KIND_UNPACK};
+use super::{c_field, camera_rect, crash_block_reason, crash_subject, ffi, KIND_DECODE, KIND_UNPACK};
 use chairphoto_rawdev::ingest::Readout;
 use chairphoto_rawdev::{Cfa, Mosaic};
 use std::ffi::{CStr, CString};
@@ -147,27 +147,11 @@ unsafe fn read_unpacked(lr: *mut ffi::libraw_data_t) -> Result<RawMosaic, Mosaic
         return unsupported("the sensor's pixels are laid out diagonally");
     }
 
-    // The camera's own picture rectangle — the frame of its JPEG — or LibRaw's active area
-    // without one. The rectangle is in readout coordinates, margins included, and indexes the
-    // readout directly here. (Engines 1 and 2 apply it to LibRaw's processed picture, which
-    // already starts at the margins, so on bodies with margins their frame is shifted and
-    // smaller. Saved versions depend on that, so it stays there.)
-    let inset = &sizes.raw_inset_crops[0];
-    // Only its part inside the active area counts: some files state a pixel more.
-    let (x0, y0, width, height) = {
-        let within = |at: u16, len: u16, from: usize, size: usize| {
-            let (a, b) = (at as usize, at as usize + len as usize);
-            (a.clamp(from, from + size), b.clamp(from, from + size))
-        };
-        let (l, r) = within(inset.cleft, inset.cwidth, left, sizes.width as usize);
-        let (t, b) = within(inset.ctop, inset.cheight, top, sizes.height as usize);
-        let stated = [inset.cleft, inset.ctop, inset.cwidth, inset.cheight].iter().all(|v| *v != u16::MAX);
-        if stated && r > l && b > t {
-            (l, t, r - l, b - t)
-        } else {
-            (left, top, sizes.width as usize, sizes.height as usize)
-        }
-    };
+    // The camera's own picture rectangle — the frame of its JPEG, and engine 2's frame 2
+    // (`crate::framing`) — or LibRaw's active area without one, as it lies in the readout.
+    let picture = camera_rect(sizes, sizes.width as u32, sizes.height as u32);
+    let (x0, y0) = (left + picture.x as usize, top + picture.y as usize);
+    let (width, height) = (picture.w as usize, picture.h as usize);
 
     let period = match idata.filters {
         9 => 6,
@@ -386,23 +370,6 @@ mod tests {
         assert_eq!(synthetic(RGGB, (12, 6), (13, 6, 20, 16)).cfa.at(0, 0), 1, "one pixel in: green");
     }
 
-    /// How far engine 2's frame starts from engine 3's: LibRaw's margins, where the file
-    /// gives a picture rectangle.
-    fn engine2_offset(path: &Path) -> (usize, usize) {
-        let c = CString::new(path.to_string_lossy().as_bytes()).unwrap();
-        // SAFETY: as `probe`.
-        unsafe {
-            let lr = ffi::libraw_init(0);
-            assert_eq!(ffi::libraw_open_file(lr, c.as_ptr()), 0);
-            let s = &(*lr).sizes;
-            let inset = &s.raw_inset_crops[0];
-            let some = inset.cwidth > 0 && inset.cheight > 0 && inset.cwidth != u16::MAX;
-            let at = if some { (s.left_margin as usize, s.top_margin as usize) } else { (0, 0) };
-            ffi::libraw_close(lr);
-            at
-        }
-    }
-
     /// Real files (`CHAIRPHOTO_RAW_CORPUS`): on flat patches, the mosaic's own averages taken
     /// through its white balance and matrix are LibRaw's linear picture, up to one factor per
     /// file — LibRaw scales by the brightest value it saw when that is below the stated white.
@@ -437,14 +404,14 @@ mod tests {
             }
             let e2 = super::super::decode_linear(path, &idle()).unwrap();
             assert_eq!((e2.cam_mul, e2.pre_mul, e2.rgb_cam, &e2.wbct), (raw.info.cam_mul, raw.info.pre_mul, raw.info.rgb_cam, &raw.info.wbct), "{name}");
-            let (dx, dy) = engine2_offset(path);
+            // Engine 2's frame 2 is engine 3's picture; its pixels may reach further, for frame 1.
+            let camera = e2.frames.camera;
+            assert_eq!((camera.w as usize, camera.h as usize), (m.width, m.height), "{name}: one frame");
+            let (dx, dy) = (camera.x as usize, camera.y as usize);
             // (predicted, LibRaw's) per flat patch.
             let mut pairs: Vec<([f32; 3], [f32; 3])> = Vec::new();
-            for by in (dy..m.height.saturating_sub(N)).step_by(N) {
-                for bx in (dx..m.width.saturating_sub(N)).step_by(N) {
-                    if by - dy + N > e2.height as usize || bx - dx + N > e2.width as usize {
-                        continue;
-                    }
+            for by in (0..m.height.saturating_sub(N)).step_by(N) {
+                for bx in (0..m.width.saturating_sub(N)).step_by(N) {
                     let (mut sum, mut sq, mut n) = ([0f64; 3], [0f64; 3], [0f64; 3]);
                     for y in by..by + N {
                         for x in bx..bx + N {
@@ -465,8 +432,8 @@ mod tests {
                     let bal: [f32; 3] = std::array::from_fn(|c| mean[c] as f32 * m.wb[c]);
                     let want: [f32; 3] = std::array::from_fn(|r| (0..3).map(|c| m.cam_to_srgb[r][c] * bal[c]).sum());
                     let mut got = [0f64; 3];
-                    for y in by - dy..by - dy + N {
-                        for x in bx - dx..bx - dx + N {
+                    for y in by + dy..by + dy + N {
+                        for x in bx + dx..bx + dx + N {
                             for (c, g) in got.iter_mut().enumerate() {
                                 *g += e2.rgb16[(y * e2.width as usize + x) * 3 + c] as f64;
                             }

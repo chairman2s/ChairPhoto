@@ -6,7 +6,9 @@
 //! engine-3 record only from a working image engine 3 made with that record's settings.
 
 use crate::develop_source::RawSettings;
+use crate::framing::{Frames, Framing, Rect};
 use image::{DynamicImage, Rgb32FImage};
+use std::borrow::Cow;
 use std::sync::Arc;
 
 /// Names the pixels a URL renders from. `Preview` is the camera JPEG (the path that always
@@ -58,7 +60,7 @@ pub enum MadeBy {
     Engine3 { settings: RawSettings, clipped: Arc<ClipMap> },
 }
 
-/// Where the sensor clipped, a bit per pixel of the working image it belongs to.
+/// Where the sensor clipped, a bit per pixel of the `area` of the working image it belongs to.
 #[derive(Debug, PartialEq)]
 pub struct ClipMap {
     /// Row-major, most significant bit first, rows not padded.
@@ -81,12 +83,16 @@ impl ClipMap {
 
 /// The RAW working image: scene-linear RGB (0.0 = black, 1.0 = sensor white; engine 2's is
 /// clipped there — docs/plans/raw-foundation decision 3 — engine 3's is not), Rec.709/sRGB primaries, as-shot
-/// white balance applied, the camera's visible rectangle, display orientation. The
-/// as-shot multipliers and the camera matrix ride along for the Kelvin slice.
+/// white balance applied, display orientation. The as-shot multipliers and the camera
+/// matrix ride along for the Kelvin slice.
+///
+/// Engine 2's `area` can be a little larger than the picture: it holds both frames a record
+/// can be on (`crate::framing`). Engine 3's is the camera's rectangle, its only frame. Read the
+/// picture through [`picture`](Self::picture).
 pub struct WorkingImage {
-    pub width: u32,
-    pub height: u32,
-    pub linear: Rgb32FImage,
+    pub area: Rgb32FImage,
+    /// Where each frame lies in `area`.
+    pub frames: Frames,
     pub made_by: MadeBy,
     pub cam_mul: [f32; 4],
     /// The daylight multipliers `rgb_cam` is normalized to (`raw::LinearDecode::pre_mul`).
@@ -102,10 +108,14 @@ pub struct WorkingImage {
     /// Engine 3's counterpart (`develop::look::of_photo`): what new records carry as
     /// `cameraLook`, measured when the image was prepared.
     pub camera_look: Option<String>,
-    /// The camera's lens-correction tables (`raw::LinearDecode::lens`). Radial about this
-    /// image's centre, so orientation does not move them.
+    /// The camera's lens-correction tables (`raw::LinearDecode::lens`). Radial about the
+    /// centre of the record's frame, so orientation does not move them.
     #[cfg(feature = "raw")]
     pub lens: Option<crate::lens::LensCorrection>,
+}
+
+fn cut(area: &Rgb32FImage, r: Rect) -> Rgb32FImage {
+    Rgb32FImage::from_raw(r.w, r.h, r.copy_rgb(area.as_raw(), area.width())).expect("the frame lies in the area")
 }
 
 impl WorkingImage {
@@ -113,9 +123,8 @@ impl WorkingImage {
     #[cfg(test)]
     pub fn clone_for_test(&self) -> WorkingImage {
         WorkingImage {
-            width: self.width,
-            height: self.height,
-            linear: self.linear.clone(),
+            area: self.area.clone(),
+            frames: self.frames,
             made_by: self.made_by.clone(),
             cam_mul: self.cam_mul,
             pre_mul: self.pre_mul,
@@ -129,12 +138,36 @@ impl WorkingImage {
         }
     }
 
+    /// The picture on `framing`'s frame: what a record's geometry is measured against.
+    pub fn picture(&self, framing: Framing) -> Cow<'_, Rgb32FImage> {
+        let r = self.frames.of(framing);
+        if r == Rect::whole(self.area.width(), self.area.height()) {
+            return Cow::Borrowed(&self.area);
+        }
+        Cow::Owned(cut(&self.area, r))
+    }
+
+    /// Where the sensor clipped, on `framing`'s frame, as a picture that is white (1.0) there:
+    /// engine 2's own, which is clipped where the sensor is, or engine 3's map.
+    pub fn clip_picture(&self, framing: Framing) -> Cow<'_, Rgb32FImage> {
+        let MadeBy::Engine3 { clipped, .. } = &self.made_by else { return self.picture(framing) };
+        let (w, h) = self.area.dimensions();
+        let (map, r) = (clipped.as_picture(w, h), self.frames.of(framing));
+        Cow::Owned(if r == Rect::whole(w, h) { map } else { cut(&map, r) })
+    }
+
+    /// [`picture`](Self::picture)'s size.
+    pub fn size(&self, framing: Framing) -> (u32, u32) {
+        let r = self.frames.of(framing);
+        (r.w, r.h)
+    }
+
     pub fn bytes(&self) -> usize {
         let clipped = match &self.made_by {
             MadeBy::Engine3 { clipped, .. } => clipped.bits.len(),
             MadeBy::Engine2 { .. } => 0,
         };
-        self.linear.as_raw().len() * std::mem::size_of::<f32>() + clipped
+        self.area.as_raw().len() * std::mem::size_of::<f32>() + clipped
     }
 
     /// The least record this image renders: its engine and settings, nothing else.

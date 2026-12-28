@@ -26,6 +26,8 @@ pub mod export;
 pub mod external_edit;
 #[cfg(feature = "flickr")]
 pub mod flickr;
+#[cfg(any(feature = "raw", feature = "edit"))]
+pub mod framing;
 pub mod image_pool;
 #[cfg(feature = "instagram")]
 pub mod instagram;

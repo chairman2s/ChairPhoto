@@ -588,6 +588,12 @@ pub struct VersionEdit {
     /// stamped: they say how the RAW was developed, and nothing here changes them.
     #[serde(default, skip_serializing_if = "Field::is_absent")]
     pub raw: Field<Value>,
+    /// Engine 2: which frame the geometry is drawn on. Absent or 1 = the one every version
+    /// had before the camera's rectangle was placed right (core's `framing`), 2 = the
+    /// camera's own ([`FRAME_CAMERA`]). A record keeps the frame it was made on. Engine 3's
+    /// records have none: it knows only the camera's.
+    #[serde(default, skip_serializing_if = "Field::is_absent")]
+    pub frame: Field<f64>,
     /// Engines 2 and 3: the display transform ("srgb", "soft", "camera", "camera.2", "camera.3").
     #[serde(default, skip_serializing_if = "Field::is_absent")]
     pub display: Field<String>,
@@ -626,7 +632,7 @@ impl VersionEdit {
         macro_rules! take {
             ($($f:ident),*) => { $( out.$f = out.$f.overlaid(&over.$f); )* };
         }
-        take!(crop, tone, perspective, straighten, bw, split, grain, fade, vignette, lut, zones, engine, raw, display, camera_ev, camera_look, lens);
+        take!(crop, tone, perspective, straighten, bw, split, grain, fade, vignette, lut, zones, engine, raw, frame, display, camera_ev, camera_look, lens);
         for (k, v) in &over.extra {
             out.extra.insert(k.clone(), v.clone());
         }
@@ -684,6 +690,16 @@ impl RawStamp {
         RawStamp { engine: ENGINE_LINEAR, raw: Field::Absent, camera_ev, camera_look: None }
     }
 
+    /// The frame a record starting on this stamp is drawn on, where `named` is the one its
+    /// geometry came with. Only engine 2 has more than one, so only its records name it.
+    fn frame(&self, named: &Field<f64>) -> Field<f64> {
+        if self.engine == ENGINE_LINEAR {
+            named.or_set(FRAME_CAMERA)
+        } else {
+            Field::Absent
+        }
+    }
+
     /// `record`, just put on this stamp's engine, with the display transform it starts on: the
     /// camera's look when there is one, else the default transform and the camera match (left
     /// off when 0). A record that already names a transform keeps it and gets neither.
@@ -722,14 +738,38 @@ pub const DEFAULT_LINEAR_DISPLAY: &str = "camera.2";
 /// The display transform of a record that carries its camera's look ([`VersionEdit::camera_look`]).
 pub const CAMERA_LOOK_DISPLAY: &str = "camera.3";
 
+/// The frame new engine-2 records are drawn on: the camera's own rectangle.
+pub const FRAME_CAMERA: f64 = 2.0;
+
+/// The frame engine-2 records without a `frame` are drawn on.
+pub const FRAME_V1: f64 = 1.0;
+
+/// The frame `record`'s geometry is drawn on, said aloud: an engine-2 record without a
+/// `frame` answers 1. For a record built from another's geometry alone — it has no engine
+/// stamp of its own, so [`as_linear_record`] would otherwise take it for a new one and put
+/// the same fractions on the other frame.
+pub fn frame_of(record: &VersionEdit) -> Field<f64> {
+    if record.engine.value() == Some(&ENGINE_LINEAR) {
+        record.frame.or_set(FRAME_V1)
+    } else {
+        record.frame.clone()
+    }
+}
+
 /// `record` as one that renders from the RAW. One that already does is returned as is,
-/// whatever engine it names; one becoming so now gets `stamp`'s engine and, unless it names a
+/// whatever engine it names and on the frame it was made on; one becoming so now gets `stamp`'s
+/// engine, that engine's frame unless it names one ([`frame_of`]) and, unless it names a
 /// display transform of its own, the stamp's look or camera match.
 pub fn as_linear_record(record: &VersionEdit, stamp: &RawStamp) -> VersionEdit {
     if is_linear(record) {
         return record.clone();
     }
-    stamp.with_display(VersionEdit { engine: Field::Set(stamp.engine), raw: stamp.raw.clone(), ..record.clone() })
+    stamp.with_display(VersionEdit {
+        engine: Field::Set(stamp.engine),
+        raw: stamp.raw.clone(),
+        frame: stamp.frame(&record.frame),
+        ..record.clone()
+    })
 }
 
 fn names_frames(raw: &Field<Value>) -> bool {
@@ -747,7 +787,9 @@ pub fn is_linear(e: &VersionEdit) -> bool {
 }
 
 /// A fresh record on the RAW from an engine-1 one: geometry (crop, perspective, straighten)
-/// copied, tone and look reset, and the stamp's camera look or camera match. Lens corrections are not copied (as in TS). A `null` framing
+/// copied, tone and look reset, and the stamp's camera look or camera match. Engine-1 geometry
+/// was drawn on the camera's JPEG, so it is on the camera's frame. Lens corrections are not
+/// copied (as in TS). A `null` framing
 /// field is copied as `null`, as `crop: e.crop` did.
 pub fn for_linear_engine(e: &VersionEdit, stamp: &RawStamp) -> VersionEdit {
     stamp.with_display(VersionEdit {
@@ -756,6 +798,7 @@ pub fn for_linear_engine(e: &VersionEdit, stamp: &RawStamp) -> VersionEdit {
         straighten: e.straighten.clone(),
         engine: Field::Set(stamp.engine),
         raw: stamp.raw.clone(),
+        frame: stamp.frame(&Field::Absent),
         ..VersionEdit::default()
     })
 }
@@ -1058,7 +1101,7 @@ mod tests {
             })),
             &RawStamp::engine2(0.0),
         );
-        assert_eq!(out, rec(json!({"crop": {"x": 0.1, "y": 0.1, "w": 0.8, "h": 0.8, "aspect": "1:1"}, "straighten": 2, "engine": 2, "display": "camera.2"})));
+        assert_eq!(out, rec(json!({"crop": {"x": 0.1, "y": 0.1, "w": 0.8, "h": 0.8, "aspect": "1:1"}, "straighten": 2, "engine": 2, "frame": 2, "display": "camera.2"})));
     }
 
     /// Engine 3 (`rawdev`): the same stamp plus the engine's settings, and a saved record of
@@ -1083,19 +1126,44 @@ mod tests {
 
     #[test]
     fn a_record_becoming_engine_2_gets_the_camera_look_an_engine_2_record_keeps_its_own() {
-        assert_eq!(as_linear_record(&rec(json!({"tone": {"ev": 0.5}})), &RawStamp::engine2(0.0)), rec(json!({"tone": {"ev": 0.5}, "engine": 2, "display": "camera.2"})));
-        assert_eq!(as_linear_record(&rec(json!({"engine": 1, "fade": 0.1})), &RawStamp::engine2(0.0)), rec(json!({"engine": 2, "fade": 0.1, "display": "camera.2"})));
+        assert_eq!(as_linear_record(&rec(json!({"tone": {"ev": 0.5}})), &RawStamp::engine2(0.0)), rec(json!({"tone": {"ev": 0.5}, "engine": 2, "frame": 2, "display": "camera.2"})));
+        assert_eq!(as_linear_record(&rec(json!({"engine": 1, "fade": 0.1})), &RawStamp::engine2(0.0)), rec(json!({"engine": 2, "frame": 2, "fade": 0.1, "display": "camera.2"})));
         // Saved before the default changed: no display means plain sRGB, forever.
         let old = parse_edit(Some(r#"{"engine":2,"fade":0.1}"#));
         assert_eq!(as_linear_record(&old, &RawStamp::engine2(0.0)), old);
         assert_eq!(as_linear_record(&parse_edit(Some(r#"{"engine":2,"display":"soft"}"#)), &RawStamp::engine2(0.0)).display.as_deref(), Some("soft"));
     }
 
+    /// The promise to versions saved before the camera's frame: nothing stamps them with it,
+    /// and a record rebuilt from their geometry says which frame that geometry is on.
+    #[test]
+    fn a_record_keeps_the_frame_it_was_made_on() {
+        for saved in [r#"{"engine":2,"display":"camera.2","crop":{"x":0.1,"y":0,"w":0.8,"h":1}}"#, r#"{"engine":2,"frame":2,"fade":0.1}"#] {
+            let r = parse_edit(Some(saved));
+            assert_eq!(as_linear_record(&r, &RawStamp::engine2(-0.5)), r);
+            let edited = VersionEdit { fade: Field::Set(0.4), ..r.clone() };
+            assert_eq!(as_linear_record(&edited, &RawStamp::engine2(-0.5)).frame, r.frame);
+        }
+        let frame = |json: &str| frame_of(&parse_edit(Some(json)));
+        assert_eq!(frame(r#"{"engine":2,"fade":0.1}"#), Field::Set(FRAME_V1));
+        assert_eq!(frame(r#"{"engine":2,"frame":null}"#), Field::Set(FRAME_V1));
+        assert_eq!(frame(r#"{"engine":2,"frame":2}"#), Field::Set(FRAME_CAMERA));
+        assert_eq!(frame("{}"), Field::Absent, "a new record: the stamp decides");
+        let rebuilt = VersionEdit { frame: frame_of(&parse_edit(Some(r#"{"engine":2}"#))), ..VersionEdit::default() };
+        assert_eq!(as_linear_record(&rebuilt, &RawStamp::engine2(0.0)).frame, Field::Set(FRAME_V1), "not the new default");
+        // Engine 3 knows only the camera's: its records say nothing, whatever they came from.
+        let three = RawStamp { engine: ENGINE_RAWDEV, raw: Field::Set(json!({"rev": 1})), camera_ev: 0.0, camera_look: None };
+        let made = as_linear_record(&rec(json!({"straighten": 1})), &three);
+        assert_eq!((&made.frame, frame_of(&made)), (&Field::Absent, Field::Absent));
+        let rebuilt = VersionEdit { frame: frame_of(&made), ..VersionEdit::default() };
+        assert_eq!(as_linear_record(&rebuilt, &three).frame, Field::Absent);
+    }
+
     #[test]
     fn stamps_this_frames_camera_match_on_a_new_record_only_and_leaves_0_off() {
         assert_eq!(
             as_linear_record(&rec(json!({"fade": 0.1})), &RawStamp::engine2(-1.6)),
-            rec(json!({"fade": 0.1, "engine": 2, "display": "camera.2", "cameraEv": -1.6}))
+            rec(json!({"fade": 0.1, "engine": 2, "frame": 2, "display": "camera.2", "cameraEv": -1.6}))
         );
         assert_eq!(as_linear_record(&rec(json!({"fade": 0.1})), &RawStamp::engine2(0.0)).camera_ev, Field::Absent);
         let saved = parse_edit(Some(r#"{"engine":2,"display":"camera","cameraEv":-0.5}"#));
@@ -1118,7 +1186,7 @@ mod tests {
         ));
         assert_eq!(
             for_linear_engine(&old, &RawStamp::engine2(-1.6)),
-            rec(json!({"crop": {"x": 0.1, "y": 0, "w": 0.8, "h": 1, "aspect": "4:5"}, "straighten": 1.2, "engine": 2, "display": "camera.2", "cameraEv": -1.6}))
+            rec(json!({"crop": {"x": 0.1, "y": 0, "w": 0.8, "h": 1, "aspect": "4:5"}, "straighten": 1.2, "engine": 2, "frame": 2, "display": "camera.2", "cameraEv": -1.6}))
         );
         assert_eq!(for_linear_engine(&old, &RawStamp::engine2(0.0)).camera_ev, Field::Absent);
     }
@@ -1300,7 +1368,7 @@ mod tests {
             "fade": 0.1, "vignette": -0.2,
             "lut": {"file": "portra.cube", "amount": 0.8},
             "zones": [0, 0.1, 0, 0, 0, 0, 0, 0],
-            "engine": 2, "display": "camera.2", "cameraEv": -1.6,
+            "engine": 2, "frame": 2, "display": "camera.2", "cameraEv": -1.6,
             "lens": {"builtin": true},
         }));
         let written = full.to_json();

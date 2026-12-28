@@ -51,6 +51,9 @@ Not taken, deliberately:
   centre, half = half its diagonal — in any orientation, since the model is radial.
   RAWmakase normalizes to LibRaw's `sizes.width/height` instead; on padded rasters that
   would stretch every table. Slice 1 checks inset = DefaultCrop on the corpus.
+  *Later:* the inset is in raw-readout coordinates, so its margins come off first, and the
+  working image keeps two frames; the centre is the record's own frame's (`docs/editing.md`,
+  *Frame*).
 - **Where the tables live.** Read from the original when it is decoded (a few KB of TIFF,
   no LibRaw), carried on `raw::LinearDecode` and `WorkingImage`, and stored in the `.rawf`
   header (format 3). A cache hit with the original unmounted must still correct.

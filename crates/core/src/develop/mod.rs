@@ -299,10 +299,10 @@ impl Drop for Serial {
 /// A small synthetic working image for ownership tests (`w`×`h`, all black).
 #[cfg(test)]
 pub(crate) fn test_image(w: u32, h: u32) -> Arc<WorkingImage> {
+    use crate::framing::Frames;
     Arc::new(WorkingImage {
-        width: w,
-        height: h,
-        linear: image::Rgb32FImage::new(w, h),
+        frames: Frames::whole(w, h),
+        area: image::Rgb32FImage::new(w, h),
         made_by: crate::plugins::edit::MadeBy::Engine2 { instead: None },
         cam_mul: [1.0; 4],
         pre_mul: [1.0; 4],
@@ -318,6 +318,7 @@ pub(crate) fn test_image(w: u32, h: u32) -> Arc<WorkingImage> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::framing::Framing;
     use crate::plugins::edit::ClipMap;
 
     /// Runs only with a real RAW at `CHAIRPHOTO_RAW_FIXTURE`: the distance between the
@@ -335,10 +336,11 @@ mod tests {
         let d = crate::raw::decode_linear(path, &std::sync::atomic::AtomicBool::new(false)).unwrap();
         let mean16 = d.rgb16.iter().map(|&v| v as f64).sum::<f64>() / d.rgb16.len() as f64 / 65535.0;
         let image = Arc::new(working_image_from(d));
-        let src = &image.linear;
+        let picture = image.picture(Framing::Camera);
+        let src = &*picture;
         let mean_lin = src.as_raw().iter().map(|&v| v as f64).sum::<f64>() / src.as_raw().len() as f64;
         let max_lin = src.as_raw().iter().cloned().fold(0.0f32, f32::max);
-        println!("linear: mean16={mean16:.4} mean_f32={mean_lin:.4} max_f32={max_lin:.3} {}x{}", image.width, image.height);
+        println!("linear: mean16={mean16:.4} mean_f32={mean_lin:.4} max_f32={max_lin:.3} {}x{}", src.width(), src.height());
         // Stage by stage: the downscale, the display transform, and both together.
         {
             use crate::plugins::edit::linear::{to_display, DisplayTransform, BASELINE_EV};
@@ -354,7 +356,7 @@ mod tests {
             let _ = BASELINE_EV;
         }
         let token = SourceToken::Working { photo_id: 1, generation: 1 };
-        let out = render_proxy(RenderSource::Working { token, image: image.clone() }, r#"{"engine": 2}"#, 720, RenderOpts::default()).unwrap().to_rgb8();
+        let out = render_proxy(RenderSource::Working { token, image: image.clone() }, r#"{"engine": 2, "frame": 2}"#, 720, RenderOpts::default()).unwrap().to_rgb8();
         let mean_out = out.as_raw().iter().map(|&v| v as f64).sum::<f64>() / out.as_raw().len() as f64;
         let preview = crate::thumbnails::preview_bytes(path).unwrap();
         let pv = image::load_from_memory(&preview).unwrap().to_rgb8();
@@ -420,9 +422,9 @@ mod tests {
             let image = Arc::new(working_image_from(d));
             let preview = crate::thumbnails::preview_bytes(path).unwrap();
             let camera = image::load_from_memory(&preview).unwrap().to_rgb8();
-            let ev = linear::camera_match_ev(&linear::downscale_linear(&image.linear, 256), &camera).unwrap_or(0.0);
+            let ev = linear::camera_match_ev(&linear::downscale_linear(&image.picture(Framing::Camera), 256), &camera).unwrap_or(0.0);
             let render = |lens: bool| {
-                let json = format!(r#"{{"engine":2,"display":"camera.2","cameraEv":{ev}{}}}"#, if lens { r#","lens":{"builtin":true}"# } else { "" });
+                let json = format!(r#"{{"engine":2,"frame":2,"display":"camera.2","cameraEv":{ev}{}}}"#, if lens { r#","lens":{"builtin":true}"# } else { "" });
                 let token = SourceToken::Working { photo_id: 900 + i as i64, generation: lens as u64 };
                 render_proxy(RenderSource::Working { token, image: image.clone() }, &json, 720, RenderOpts::default()).unwrap().to_rgb8()
             };
@@ -452,18 +454,19 @@ mod tests {
         use crate::plugins::edit::{clip_overlay_png, SourceToken};
         let d = crate::raw::decode_linear(std::path::Path::new(&fixture), &std::sync::atomic::AtomicBool::new(false)).unwrap();
         let image = Arc::new(working_image_from(d));
-        let full = image.linear.as_raw().chunks_exact(3).filter(|p| p.iter().any(|&c| c >= 1.0)).count();
+        let picture = image.picture(Framing::Camera);
+        let full = picture.as_raw().chunks_exact(3).filter(|p| p.iter().any(|&c| c >= 1.0)).count();
         let token = SourceToken::Working { photo_id: 1, generation: 77 };
         let marked = |json: &str| {
             let png = clip_overlay_png(token.clone(), image.clone(), json, 1400).unwrap();
             let m = image::load_from_memory(&png).unwrap().to_rgba8();
             (m.pixels().filter(|p| p.0[3] > 0).count(), m.width() * m.height())
         };
-        let (a, n) = marked(r#"{"engine":2,"display":"camera.2"}"#);
-        let (b, _) = marked(r#"{"engine":2,"display":"camera.2","tone":{"ev":-3}}"#);
+        let (a, n) = marked(r#"{"engine":2,"frame":2,"display":"camera.2"}"#);
+        let (b, _) = marked(r#"{"engine":2,"frame":2,"display":"camera.2","tone":{"ev":-3}}"#);
         println!(
             "clip: full-res clipped {:.3}% ; overlay at 1400 marks {:.3}% ({a} of {n})",
-            100.0 * full as f64 / (image.width as f64 * image.height as f64),
+            100.0 * full as f64 / (picture.width() as f64 * picture.height() as f64),
             100.0 * a as f64 / n as f64
         );
         assert_eq!(a, b, "no slider moves the sensor's clipping");

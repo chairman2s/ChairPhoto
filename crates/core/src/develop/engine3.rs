@@ -21,6 +21,7 @@
 
 use super::cache::{self, CacheKey, FloatDecode};
 use crate::develop_source::{FrameAt, RawSettings};
+use crate::framing::Frames;
 use crate::plugins::edit::{ClipMap, MadeBy, WorkingImage};
 use crate::raw::MosaicError;
 use chairphoto_rawdev::{half, ingest};
@@ -173,11 +174,11 @@ pub(crate) fn image_from(d: FloatDecode, settings: &RawSettings) -> WorkingImage
     let (mut linear, mut flags) = (DynamicImage::ImageRgb32F(linear), DynamicImage::ImageLuma8(flags));
     linear.apply_orientation(info.orientation);
     flags.apply_orientation(info.orientation);
-    let linear = linear.into_rgb32f();
+    let area = linear.into_rgb32f();
     WorkingImage {
-        width: linear.width(),
-        height: linear.height(),
-        linear,
+        // `raw::decode_mosaic` reads the camera's rectangle and nothing else.
+        frames: Frames::whole(area.width(), area.height()),
+        area,
         made_by: MadeBy::Engine3 {
             settings: settings.clone(),
             clipped: Arc::new(ClipMap { bits: ingest::pack_bits(flags.into_luma8().as_raw()) }),
@@ -220,9 +221,9 @@ pub(super) mod tests {
         let rgb: Vec<f32> = (0..w * h).flat_map(|i| if i == 4 { [3.0, -0.5, 1.0] } else { [0.25; 3] }).collect();
         let d = FloatDecode { info: info(w, h, Orientation::Rotate90), half: half::pack(&rgb), clipped: ingest::pack_bits(&flags) };
         let img = image_from(d, &new_settings());
-        assert_eq!((img.width, img.height, img.engine()), (3, 5, 3));
+        assert_eq!((img.area.dimensions(), img.engine()), ((3, 5), 3));
         // A quarter turn clockwise takes the top right to the bottom right.
-        assert_eq!(img.linear.get_pixel(2, 4).0, [3.0, -0.5, 1.0], "unclamped");
+        assert_eq!(img.area.get_pixel(2, 4).0, [3.0, -0.5, 1.0], "unclamped");
         let MadeBy::Engine3 { clipped, .. } = &img.made_by else { panic!() };
         let map = clipped.as_picture(3, 5);
         let marked: Vec<_> = map.enumerate_pixels().filter(|(_, _, p)| p.0 == [1.0; 3]).map(|(x, y, _)| (x, y)).collect();
@@ -295,12 +296,12 @@ pub(super) mod tests {
             let t = std::time::Instant::now();
             let (again, from) = load(path, &Want::Engine3(plain())).unwrap();
             assert_eq!(from, "cache", "{name}");
-            assert!(again.linear == img.linear, "{name}: the cache gives other pixels");
+            assert!(again.area == img.area, "{name}: the cache gives other pixels");
             let (MadeBy::Engine3 { clipped, .. }, MadeBy::Engine3 { clipped: b, .. }) = (&img.made_by, &again.made_by) else { panic!() };
             assert_eq!(clipped, b);
             let n = clipped.bits.iter().map(|b| b.count_ones()).sum::<u32>();
-            let (lo, hi) = img.linear.iter().fold((0f32, 0f32), |(l, h), v| (l.min(*v), h.max(*v)));
-            println!("{name}: {}x{} in {fresh:.2?}, cached {:.2?}; values {lo:.3}..{hi:.3}, {n} px clipped", img.width, img.height, t.elapsed());
+            let (lo, hi) = img.area.iter().fold((0f32, 0f32), |(l, h), v| (l.min(*v), h.max(*v)));
+            println!("{name}: {}x{} in {fresh:.2?}, cached {:.2?}; values {lo:.3}..{hi:.3}, {n} px clipped", img.area.width(), img.area.height(), t.elapsed());
         });
     }
 
@@ -317,7 +318,7 @@ pub(super) mod tests {
             let load = |want: &Want| crate::develop::session::load_image(path, want, &idle, 0).map(|(i, _)| Arc::new(i));
             let Ok(three) = load(&Want::Engine3(plain())) else { return };
             let MadeBy::Engine3 { clipped, .. } = &three.made_by else { panic!() };
-            let (w, h) = (three.width, three.height);
+            let (w, h) = three.area.dimensions();
             let map = crate::plugins::edit::linear::downscale_linear(&clipped.as_picture(w, h), 1600);
             let area = map.pixels().filter(|p| p.0[0] >= 0.999).count();
             if area < 2000 {
@@ -338,7 +339,7 @@ pub(super) mod tests {
                 println!("{name}: {ev:+} EV, {area} px clipped: green {} / {} / {} (5, 50, 95 %), {:.1} % at 255", at(0.05), at(0.5), at(0.95), white * 100.0);
                 if let Some((dir, two)) = &two {
                     out.save(format!("{dir}/{name}.e3{ev:+}.png")).unwrap();
-                        render(two, r#""engine": 2"#).save(format!("{dir}/{name}.e2{ev:+}.png")).unwrap();
+                        render(two, r#""engine": 2, "frame": 2"#).save(format!("{dir}/{name}.e2{ev:+}.png")).unwrap();
                 }
             }
         });

@@ -710,7 +710,7 @@ mod tests {
         let settings = engine3::new_settings();
         let two = by(MadeBy::Engine2 { instead: None });
         let fell_back = by(MadeBy::Engine2 { instead: Some("not a mosaic".into()) });
-        let three = by(MadeBy::Engine3 { settings: settings.clone(), clipped: Arc::new(ClipMap { bits: vec![0; 2] }) });
+        let three = by(MadeBy::Engine3 { settings: settings.clone(), clipped: Arc::new(ClipMap { bits: vec![0; 2] }), no_sharpening: false });
         let new = |n: u32| Want::for_open(None, n);
         let saved = |json: &str| Want::for_open(Some(json), 3);
         let e3 = serde_json::json!({ "engine": 3, "raw": settings }).to_string();

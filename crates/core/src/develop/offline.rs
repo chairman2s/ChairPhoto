@@ -264,7 +264,7 @@ mod tests {
         assert!(e.contains("not been made"), "{e}");
 
         let mut image = Arc::into_inner(test_image(4, 4)).unwrap();
-        image.made_by = crate::plugins::edit::MadeBy::Engine3 { settings, clipped: Arc::new(crate::plugins::edit::ClipMap { bits: vec![0; 2] }) };
+        image.made_by = crate::plugins::edit::MadeBy::Engine3 { settings, clipped: Arc::new(crate::plugins::edit::ClipMap { bits: vec![0; 2] }), no_sharpening: false };
         let token = SourceToken::Working { photo_id: 7, generation: 3 };
         assert!(with_resident(|r| r.insert(cat(), token, Arc::new(image))));
         assert!(!would_develop(cat(), 7, &file, &want));

@@ -101,6 +101,16 @@ pub fn badge_for_undrawn(reason: &str) -> SourceBadge {
     )
 }
 
+/// The badge while the RAW is made once more with another amount of sharpening: the picture shown
+/// is still the one before.
+pub fn badge_for_sharpening() -> SourceBadge {
+    badge(
+        "RAW · updating sharpening",
+        "The picture is being made again with the new sharpening. Until it is ready the previous one is shown.",
+        BadgeTone::Raw,
+    )
+}
+
 /// `reason` for the bar: cut after a word when it would make the badge longer than its longest
 /// other label, which would push the buttons beside it away. The hover text has it whole.
 fn in_short(reason: &str) -> String {
@@ -154,6 +164,11 @@ impl Default for SourceState {
 }
 
 impl SourceState {
+    /// The resident RAW is one that engine 3 does not sharpen.
+    pub fn no_sharpening(&self) -> bool {
+        matches!(&self.source, Some(DevelopSource::Raw { no_sharpening: true, .. }))
+    }
+
     /// What a record starting on the resident RAW is stamped with; `None` on the preview.
     pub fn stamp(&self) -> Option<RawStamp> {
         (self.engine >= 2).then(|| RawStamp { engine: self.engine.into(), raw: self.raw.clone(), camera_ev: self.camera_ev, camera_look: self.camera_look.clone() })
@@ -201,6 +216,7 @@ mod tests {
             as_shot_wb: None,
             engine: 2,
             raw_settings: None,
+            no_sharpening: false,
             engine_note: None,
             lens: None,
         };
@@ -237,6 +253,7 @@ mod tests {
             as_shot_wb: None,
             engine: 2,
             raw_settings: None,
+            no_sharpening: false,
             engine_note: None,
             lens: None,
         });
@@ -251,7 +268,7 @@ mod tests {
         assert!(!badge_for(&raw()).label.contains("engine"), "the default needs no mention");
         let three = raw_with(|s| {
             if let DevelopSource::Raw { engine, raw_settings, .. } = s {
-                (*engine, *raw_settings) = (3, Some(RawSettings { rev: 1, denoise: 1.0, burst: Vec::new() }));
+                (*engine, *raw_settings) = (3, Some(RawSettings { rev: 1, denoise: 1.0, burst: Vec::new(), sharpen: None }));
             }
         });
         assert_eq!(badge_for(&three).label, "RAW · 16-bit · 66.5 MP · engine 3");

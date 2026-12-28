@@ -518,8 +518,9 @@ same pixels give the same picture
   record. A saved engine-3 version is drawn by engine 3 or not at all.
 - **The record** carries `"engine": 3` and `"raw"`, the settings that decided the pixels
   (`develop_source::RawSettings`): `rev`, the engine's revision, `denoise` when it is not
-  1, and `burst`, the frames a merged burst was made from. A working image renders only the record with its exact settings. A key this build does not
-  know, or another revision, is an error with a reason. **Every push that changes the pixels
+  1, `sharpen`, the capture sharpening when there is any (below), and `burst`, the frames a
+  merged burst was made from. A working image renders only the record with its exact settings. A
+  key this build does not know, or another revision, is an error with a reason. **Every push that changes the pixels
   engine 3 makes from an unchanged file bumps `chairphoto_rawdev::REVISION`** — the decode
   cache is keyed by it as well, so without a bump an old picture would pass for the new
   engine's. **Revision 10 is the first that new edits use by default, so it must stay
@@ -530,9 +531,10 @@ same pixels give the same picture
   1; exposure, white balance and geometry keep them, and the display transform brings them into
   range. So a value of 1 does not mean the sensor clipped: *◩ Clipping* reads a one-bit map
   made from the sensor data (`edit::ClipMap`).
-- **Cache.** Half floats plus the clip map, in a directory of their own beside engine 2's
+- **Cache.** Half floats of the unsharpened picture, the clip map and what sharpening needs, in a directory of their own beside engine 2's
   (`rawfe1-…`; `develop::cache`), under the same size limit. A fresh develop goes through the
   same half floats, so it equals the cache hit after it.
+  Settings that only say how much to sharpen are not part of the key.
 - **Which image a photo opens with** (`develop::Want`): the shown version's engine and settings;
   for the Original or an engine-1 version, what new edits use; for a preloaded neighbour, its
   Library face. Switching to a version of the other RAW engine (or stepping to it in history)
@@ -587,7 +589,8 @@ new edits use engine 3: for the selection (grid menu, bench, More menu) and for 
 #### Capture sharpening
 
 The engine can take back the blur that lens, filter stack, pixels and demosaic put into every
-photo (`rawdev/sharpen.rs`). **Nothing in the app calls it yet**, and `develop` never sharpens.
+photo (`rawdev/sharpen.rs`). New engine-3 edits, merged bursts included, start with it;
+`develop` itself never sharpens.
 
 - **A step of its own.** `develop_measured` and a burst's `Developed::capture` return a
   `sharpen::Capture` with the unsharpened picture; `sharpen::run(picture, capture, amount)`
@@ -604,6 +607,24 @@ photo (`rawdev/sharpen.rs`). **Nothing in the app calls it yet**, and `develop` 
 - **It runs before any other change**: `Capture` describes the picture as developed, at full
   size, before white balance, exposure or scaling.
 - X-Trans pictures get `Capture::NONE`.
+
+**On the record**: `"sharpen": {"amount": 100, "method": 1}` in `raw`
+(`develop_source::Sharpen`). `amount` is percent of the automatic amount. **No `sharpen` means
+off**, so versions saved before there was sharpening stay as they are; turning it off removes
+the key. `method` names what makes the picture from an amount, the measuring of the radius
+and the reading of the pitch included: **a change to any of them, once released, needs a new
+number** with the old code kept. A
+number this build does not have is refused with the reason.
+
+**In the working image** (`engine3::image_from`): the cached picture is unpacked, sharpened in
+place at full size, then turned. So another amount costs a read of the cache and the
+sharpening, not the denoiser, and a merged burst's needs none of its frames. Exports, thumbnails
+and Library renders take the same way. A cache file from before (`CPRAWFE1`) has no `Capture`:
+it serves versions without sharpening, and one with it develops the photo again. With the
+decode cache set to 0 GB, or a directory that cannot be written, **every** change of the amount
+develops again. The f-number and the pitch come from the file alone (`raw/optics.rs`), so a develop
+repeated later measures the same; the pitch counts only where two things
+the file says agree (of an Olympus or a Nikon file one is enough).
 
 #### The camera's look
 

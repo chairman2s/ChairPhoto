@@ -292,6 +292,7 @@ fn the_bar_items_do_not_move_when_the_rendering_hint_clears(cx: &mut TestAppCont
     rig.app.state.send(CoreEvent::DevelopSource(DevelopSourceEvent {
         photo_id: photo,
         job: 7,
+        ticket: None,
         source: DevelopSource::Raw {
             camera: "Sony ILCE-7RM5".into(),
             megapixels: 61.0,
@@ -303,6 +304,7 @@ fn the_bar_items_do_not_move_when_the_rendering_hint_clears(cx: &mut TestAppCont
             as_shot_wb: Some([5300.0, 2.0]),
             engine: 2,
             raw_settings: None,
+            no_sharpening: false,
             engine_note: None,
             lens: None,
         },
@@ -530,10 +532,11 @@ fn a_restage_resets_the_masses_generation(cx: &mut TestAppContext) {
         as_shot_wb: Some([5300.0, 2.0]),
         engine: 2,
         raw_settings: None,
+        no_sharpening: false,
         engine_note: None,
         lens: None,
     };
-    rig.app.state.send(CoreEvent::DevelopSource(DevelopSourceEvent { photo_id: photo, job: 7, source: raw }));
+    rig.app.state.send(CoreEvent::DevelopSource(DevelopSourceEvent { photo_id: photo, job: 7, ticket: None, source: raw }));
     cx.run_until_parked();
     let key = rig.pool.last_batch()[0].clone();
     assert_eq!(rig.last_edit_job().source, SourceToken::Working { photo_id: photo, generation: 7 });
@@ -854,6 +857,7 @@ fn resident_raw(photo_id: i64) -> DevelopSource {
         as_shot_wb: None,
         engine: 2,
         raw_settings: None,
+        no_sharpening: false,
         engine_note: None,
         lens: None,
     }
@@ -898,7 +902,7 @@ fn record_session_calls(rig: &Rig, cx: &mut TestAppContext) -> Arc<std::sync::Mu
 /// is ever asked for that pairs one engine's record with the other's image.
 #[gpui_kit::test]
 fn the_shown_versions_engine_decides_the_raw_prepared(cx: &mut TestAppContext) {
-    use chairphoto_core::develop_source::{RawSettings, NEW_EDIT_ENGINE_KEY};
+    use chairphoto_core::develop_source::{RawSettings, Sharpen, NEW_EDIT_ENGINE_KEY};
     let rig = rig("dk-engines", 1, cx);
     let photo = rig.ids[0];
     let two = r#"{"tone":{"ev":0.5},"engine":2,"display":"camera.2"}"#;
@@ -917,7 +921,7 @@ fn the_shown_versions_engine_decides_the_raw_prepared(cx: &mut TestAppContext) {
         if let DevelopSource::Raw { token, engine, raw_settings, .. } = &mut source {
             *engine = named.map_or(3, |n| n as u32);
             *token = Some(format!("w:{photo_id}:{engine}"));
-            *raw_settings = (*engine == 3).then_some(RawSettings { rev: 1, denoise: 1.0, burst: Vec::new() });
+            *raw_settings = (*engine == 3).then_some(RawSettings { rev: 1, denoise: 1.0, burst: Vec::new(), sharpen: Some(Sharpen::AUTOMATIC) });
         }
         Ok(source)
     };
@@ -949,7 +953,7 @@ fn the_shown_versions_engine_decides_the_raw_prepared(cx: &mut TestAppContext) {
     let versions = rig.catalog(|c| c.list_versions(photo).unwrap());
     let new = versions.iter().find(|v| v.id != version).expect("the change made a version");
     let saved: Value = serde_json::from_str(&new.edit_json).unwrap();
-    assert_eq!((&saved["engine"], &saved["raw"]), (&json!(3), &json!({"rev": 1})));
+    assert_eq!((&saved["engine"], &saved["raw"]), (&json!(3), &json!({"rev": 1, "sharpen": {"amount": 100, "method": 1}})), "a new edit is sharpened");
     assert_eq!(versions.iter().find(|v| v.id == version).unwrap().edit_json, two, "the saved version is untouched");
 
     let before = asked.lock().unwrap().len();
@@ -964,11 +968,11 @@ fn the_shown_versions_engine_decides_the_raw_prepared(cx: &mut TestAppContext) {
 /// the merged picture unasked.
 #[gpui_kit::test]
 fn a_new_edit_beside_a_merged_burst_starts_from_one_frame(cx: &mut TestAppContext) {
-    use chairphoto_core::develop_source::{RawSettings, NEW_EDIT_ENGINE_KEY};
+    use chairphoto_core::develop_source::{RawSettings, Sharpen, NEW_EDIT_ENGINE_KEY};
     let rig = rig("dk-burst", 1, cx);
     let photo = rig.ids[0];
     let frame = |n: u32| json!({"uuid": format!("u{n}"), "sha256": "0", "name": format!("{n}.ARW")});
-    let merged = json!({"engine": 3, "raw": {"rev": 1, "burst": [frame(1), frame(2)]}, "display": "camera.2"}).to_string();
+    let merged = json!({"engine": 3, "raw": {"rev": 1, "burst": [frame(1), frame(2)], "sharpen": {"amount": 100, "method": 1}}, "display": "camera.2"}).to_string();
     let version = rig.catalog(|c| {
         c.set_setting(NEW_EDIT_ENGINE_KEY, "3").unwrap();
         c.create_version_with(photo, "Merged burst (2 of 2)", &merged, chairphoto_core::catalog::NewVersion::Change).unwrap()
@@ -979,7 +983,8 @@ fn a_new_edit_beside_a_merged_burst_starts_from_one_frame(cx: &mut TestAppContex
         if let DevelopSource::Raw { token, engine, raw_settings, .. } = &mut source {
             *engine = 3;
             *token = Some(format!("w:{photo_id}:{}", if named.is_some() { 5 } else { 1 }));
-            *raw_settings = Some(RawSettings::from_record(named.as_ref()).unwrap());
+            let of_a_new_edit = RawSettings { sharpen: Some(Sharpen::AUTOMATIC), ..RawSettings::from_record(None).unwrap() };
+            *raw_settings = Some(named.map_or(of_a_new_edit, |raw| RawSettings::from_record(Some(&raw)).unwrap()));
         }
         Ok(source)
     };
@@ -1009,7 +1014,7 @@ fn a_new_edit_beside_a_merged_burst_starts_from_one_frame(cx: &mut TestAppContex
     work(cx);
     let versions = rig.catalog(|c| c.list_versions(photo).unwrap());
     let new: Value = serde_json::from_str(&versions.iter().find(|v| v.id != version).expect("a version").edit_json).unwrap();
-    assert_eq!(new["raw"], json!({"rev": 1}));
+    assert_eq!(new["raw"], json!({"rev": 1, "sharpen": {"amount": 100, "method": 1}}));
 }
 
 /// A photo opens before its versions are read, so its Original is what the session is first asked
@@ -1083,7 +1088,7 @@ fn a_raw_version_shows_the_camera_picture_while_it_is_prepared(cx: &mut TestAppC
     assert!(!rig.edit_jobs().is_empty());
     assert!(of_version(rig.edit_jobs()).is_empty(), "nothing renders the version yet");
 
-    rig.app.state.send(CoreEvent::DevelopSource(DevelopSourceEvent { photo_id: photo, job: 7, source: resident_raw(photo) }));
+    rig.app.state.send(CoreEvent::DevelopSource(DevelopSourceEvent { photo_id: photo, job: 7, ticket: None, source: resident_raw(photo) }));
     work(cx);
     advance(cx, super::stage::SETTLE);
     work(cx);
@@ -1226,11 +1231,12 @@ fn the_raw_source_moves_the_stage_and_stamps_the_record(cx: &mut TestAppContext)
         as_shot_wb: Some([5300.0, 2.0]),
         engine: 2,
         raw_settings: None,
+        no_sharpening: false,
         engine_note: None,
         lens: None,
     };
     let send = |photo_id: i64, source: DevelopSource, cx: &mut TestAppContext| {
-        rig.app.state.send(CoreEvent::DevelopSource(DevelopSourceEvent { photo_id, job: 7, source }));
+        rig.app.state.send(CoreEvent::DevelopSource(DevelopSourceEvent { photo_id, job: 7, ticket: None, source }));
         cx.run_until_parked();
     };
     send(rig.ids[1], raw(rig.ids[1], 7), cx);
@@ -1285,10 +1291,11 @@ fn a_version_of_the_old_frame_stays_on_it(cx: &mut TestAppContext) {
         as_shot_wb: None,
         engine: 2,
         raw_settings: None,
+        no_sharpening: false,
         engine_note: None,
         lens: None,
     };
-    rig.app.state.send(CoreEvent::DevelopSource(DevelopSourceEvent { photo_id: photo, job: 3, source }));
+    rig.app.state.send(CoreEvent::DevelopSource(DevelopSourceEvent { photo_id: photo, job: 3, ticket: None, source }));
     cx.run_until_parked();
     // The frame core renders a record on: absent is 1.
     let frame = |json: &str| parse_edit(Some(json)).frame.get().unwrap_or(1.0);
@@ -1354,7 +1361,7 @@ fn the_badge_says_why_a_version_cannot_be_drawn(cx: &mut TestAppContext) {
         })
     };
     let send = |job: u64, source: DevelopSource, cx: &mut TestAppContext| {
-        rig.app.state.send(CoreEvent::DevelopSource(DevelopSourceEvent { photo_id: photo, job, source }));
+        rig.app.state.send(CoreEvent::DevelopSource(DevelopSourceEvent { photo_id: photo, job, ticket: None, source }));
         work(cx);
         advance(cx, SETTLE);
     };
@@ -2073,10 +2080,11 @@ fn changes_during_a_switch_or_a_new_engine_fork_are_refused_not_dropped(cx: &mut
         as_shot_wb: None,
         engine: 2,
         raw_settings: None,
+        no_sharpening: false,
         engine_note: None,
         lens: None,
     };
-    rig.app.state.send(CoreEvent::DevelopSource(DevelopSourceEvent { photo_id: photo, job: 3, source }));
+    rig.app.state.send(CoreEvent::DevelopSource(DevelopSourceEvent { photo_id: photo, job: 3, ticket: None, source }));
     cx.run_until_parked();
     assert!(d.read_with(cx, |d, _| d.open.as_ref().unwrap().engine1_version));
     d.update(cx, |d, cx| d.develop_with_new_engine(cx));
@@ -2134,10 +2142,11 @@ fn develop_with_the_new_engine_forks_the_framing_onto_the_raw(cx: &mut TestAppCo
         as_shot_wb: None,
         engine: 2,
         raw_settings: None,
+        no_sharpening: false,
         engine_note: None,
         lens: None,
     };
-    rig.app.state.send(CoreEvent::DevelopSource(DevelopSourceEvent { photo_id: photo, job: 3, source }));
+    rig.app.state.send(CoreEvent::DevelopSource(DevelopSourceEvent { photo_id: photo, job: 3, ticket: None, source }));
     cx.run_until_parked();
     assert!(rig.darkroom(cx).read_with(cx, |d, _| d.open.as_ref().unwrap().engine1_version));
     assert!(rig.present("dk-new-engine", cx));

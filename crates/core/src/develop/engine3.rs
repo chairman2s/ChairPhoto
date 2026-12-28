@@ -5,6 +5,10 @@
 //! The picture always passes through half floats, on a fresh develop as on a cache hit, so
 //! the two give the same pixels.
 //!
+//! Capture sharpening ([`RawSettings::sharpen`]) comes after the cache, every time the picture is
+//! read from it ([`image_from`]). The cache keeps the picture without it and what it needs to
+//! know, so another amount costs a read and a second of work, never the noise reduction again.
+//!
 //! # Room for what comes next
 //!
 //! A later stage has its place here. It is part of what the pixels are, so it adds a field to
@@ -20,20 +24,20 @@
 //! it is on the record beside the settings and not in the cache key.
 
 use super::cache::{self, CacheKey, FloatDecode};
-use crate::develop_source::{FrameAt, RawSettings};
+use crate::develop_source::{FrameAt, RawSettings, Sharpen};
 use crate::framing::Frames;
 use crate::plugins::edit::{ClipMap, MadeBy, WorkingImage};
 use crate::raw::MosaicError;
-use chairphoto_rawdev::{half, ingest};
+use chairphoto_rawdev::{half, ingest, sharpen, Linear};
 use image::{DynamicImage, GrayImage, Rgb32FImage};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, TryLockError};
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use std::time::Duration;
 
 /// What a new edit is developed with.
 pub fn new_settings() -> RawSettings {
-    RawSettings { rev: chairphoto_rawdev::REVISION, denoise: 1.0, burst: Vec::new() }
+    RawSettings { rev: chairphoto_rawdev::REVISION, denoise: 1.0, burst: Vec::new(), sharpen: Some(Sharpen::AUTOMATIC) }
 }
 
 /// Refuse settings this build would not draw as they were saved.
@@ -51,12 +55,40 @@ pub fn check(settings: &RawSettings) -> Result<(), String> {
     if settings.burst.len() == 1 {
         return Err("this version was merged from a burst, but names only one frame".into());
     }
+    if let Some(s) = &settings.sharpen {
+        if s.method != Sharpen::METHOD {
+            return Err(format!("this version was sharpened by method {}, which this build does not have (it has method {})", s.method, Sharpen::METHOD));
+        }
+        if s.amount > Sharpen::AUTOMATIC.amount {
+            return Err("this version's sharpening setting is out of range".into());
+        }
+    }
     Ok(())
 }
 
 /// One develop at a time: it holds the sensor data and the picture at once and uses every
 /// core, so two side by side (the session and a Library render) would only cost memory.
 static TURN: Mutex<()> = Mutex::new(());
+
+/// One picture at a time on its way from the cache's half floats to the finished image: a load
+/// that was superseded while sharpening does not hold a second one in memory. Taken after `TURN`.
+static FINISHING: Mutex<()> = Mutex::new(());
+
+fn aborted() -> MosaicError {
+    MosaicError::Failed("decode aborted".into())
+}
+
+/// `lock`, unless `abort` comes first.
+fn wait_for<'a>(lock: &'a Mutex<()>, abort: &AtomicBool) -> Result<MutexGuard<'a, ()>, MosaicError> {
+    loop {
+        match lock.try_lock() {
+            Ok(g) => return Ok(g),
+            Err(TryLockError::Poisoned(e)) => return Ok(e.into_inner()),
+            Err(TryLockError::WouldBlock) if abort.load(Ordering::Relaxed) => return Err(aborted()),
+            Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(15)),
+        }
+    }
+}
 
 /// What the last develop took, in milliseconds; 0 before the first.
 static LAST_TOOK: AtomicU64 = AtomicU64::new(0);
@@ -94,36 +126,38 @@ pub(super) fn load(
 ) -> Result<(WorkingImage, &'static str), MosaicError> {
     check(settings).map_err(MosaicError::Unsupported)?;
     let key = CacheKey::for_file(path);
-    let from_cache = || key.as_ref().and_then(|k| cache::read_float_in(root, k, settings));
-    if let Some(d) = from_cache() {
-        return Ok((image_from(d, settings), "cache"));
-    }
-    let aborted = || MosaicError::Failed("decode aborted".into());
-    let _turn = loop {
-        match TURN.try_lock() {
-            Ok(g) => break g,
-            Err(TryLockError::Poisoned(e)) => break e.into_inner(),
-            Err(TryLockError::WouldBlock) if abort.load(Ordering::Relaxed) => return Err(aborted()),
-            Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(15)),
+    let from_cache = || -> Result<Option<WorkingImage>, MosaicError> {
+        let Some(key) = key.as_ref().filter(|k| cache::has_float_in(root, k, settings)) else { return Ok(None) };
+        let _one = wait_for(&FINISHING, abort)?;
+        if abort.load(Ordering::Relaxed) {
+            return Err(aborted());
         }
+        Ok(cache::read_float_in(root, key, settings).map(|d| image_from(d, settings)))
     };
+    if let Some(image) = from_cache()? {
+        return Ok((image, "cache"));
+    }
+    let _turn = wait_for(&TURN, abort)?;
     // Whoever had the turn may have developed this very file.
-    if let Some(d) = from_cache() {
-        return Ok((image_from(d, settings), "cache"));
+    if let Some(image) = from_cache()? {
+        return Ok((image, "cache"));
     }
     let t = std::time::Instant::now();
     let d = if settings.burst.is_empty() {
-        let d = develop(path, settings, abort)?;
+        let d = develop(path, settings, abort, &crate::raw::decode_mosaic)?;
         LAST_TOOK.store(t.elapsed().as_millis().max(1) as u64, Ordering::Relaxed);
         d
     } else {
         super::burst::again(path, settings, frames, abort, &crate::raw::decode_mosaic)?
     };
+    // Even when nobody waits for it any more: the work is done, and whoever asked instead may
+    // want this picture with another amount of sharpening.
+    if let Some(key) = &key {
+        remember(root, key, settings, &d, cache_budget_bytes);
+    }
+    let _one = wait_for(&FINISHING, abort)?;
     if abort.load(Ordering::Relaxed) {
         return Err(aborted());
-    }
-    if let Some(key) = key {
-        remember(root, &key, settings, &d, cache_budget_bytes);
     }
     Ok((image_from(d, settings), "engine 3"))
 }
@@ -139,37 +173,48 @@ pub(crate) fn remember(root: &Path, key: &CacheKey, settings: &RawSettings, d: &
     cache::trim_in(root, crate::raw::decoder_version(), cache_budget_bytes);
 }
 
-fn develop(path: &Path, settings: &RawSettings, abort: &AtomicBool) -> Result<FloatDecode, MosaicError> {
-    let crate::raw::RawMosaic { mosaic, info } = crate::raw::decode_mosaic(path, abort)?;
+fn develop(path: &Path, settings: &RawSettings, abort: &AtomicBool, read: &super::burst::Read) -> Result<FloatDecode, MosaicError> {
+    let crate::raw::RawMosaic { mosaic, info, optics } = read(path, abort)?;
     if abort.load(Ordering::Relaxed) {
         return Err(MosaicError::Failed("decode aborted before develop".into()));
     }
     let clipped = ingest::pack_bits(&ingest::clipped(&mosaic.data, mosaic.width, mosaic.height));
     let options = chairphoto_rawdev::Options { denoise: settings.denoise };
     let stop = || abort.load(Ordering::Relaxed);
-    let picture = chairphoto_rawdev::develop_unless(&mosaic, &options, &stop).map_err(|e| {
-        if stop() { MosaicError::Failed("decode aborted".into()) } else { MosaicError::Unsupported(e) }
-    })?;
+    let (picture, capture) = chairphoto_rawdev::develop_measured(&mosaic, &options, optics, &stop)
+        .map_err(|e| if stop() { aborted() } else { MosaicError::Unsupported(e) })?;
     drop(mosaic);
-    decode_of(info, clipped, picture)
+    decode_of(info, clipped, picture, capture)
 }
 
 /// The engine's picture as the cache keeps it.
-pub(super) fn decode_of(info: crate::raw::PictureInfo, clipped: Vec<u8>, picture: chairphoto_rawdev::Linear) -> Result<FloatDecode, MosaicError> {
+pub(super) fn decode_of(
+    info: crate::raw::PictureInfo,
+    clipped: Vec<u8>,
+    picture: Linear,
+    capture: sharpen::Capture,
+) -> Result<FloatDecode, MosaicError> {
     if (picture.width, picture.height) != (info.width as usize, info.height as usize)
         || picture.rgb.len() != picture.width * picture.height * 3
     {
         return Err(MosaicError::Failed("the RAW engine returned a picture of another size".into()));
     }
-    Ok(FloatDecode { info, half: half::pack(&picture.rgb), clipped })
+    Ok(FloatDecode { info, half: half::pack(&picture.rgb), clipped, capture: Some(capture) })
 }
 
-/// The picture as the pipeline takes it, turned for display.
+/// The picture as the pipeline takes it, sharpened as `settings` say and turned for display.
+///
+/// Settings that sharpen come with a decode that was measured for it: a fresh develop is, and the
+/// cache gives no other ([`cache::read_float_in`]).
 pub(crate) fn image_from(d: FloatDecode, settings: &RawSettings) -> WorkingImage {
-    let FloatDecode { info, half, clipped } = d;
+    let FloatDecode { info, half, clipped, capture } = d;
     let (w, h) = (info.width, info.height);
-    let linear = Rgb32FImage::from_raw(w, h, half::unpack(&half)).expect("length checked by develop and the cache");
+    let mut picture = Linear { width: w as usize, height: h as usize, rgb: half::unpack(&half) };
     drop(half);
+    if let Some(s) = settings.sharpen {
+        sharpen::run(&mut picture, &capture.expect("measured"), s.amount as f32 / Sharpen::AUTOMATIC.amount as f32);
+    }
+    let linear = Rgb32FImage::from_raw(w, h, picture.rgb).expect("length checked by develop and the cache");
     let flags = GrayImage::from_raw(w, h, ingest::unpack_bits(&clipped, w as usize * h as usize)).expect("one flag per pixel");
     let (mut linear, mut flags) = (DynamicImage::ImageRgb32F(linear), DynamicImage::ImageLuma8(flags));
     linear.apply_orientation(info.orientation);
@@ -182,6 +227,8 @@ pub(crate) fn image_from(d: FloatDecode, settings: &RawSettings) -> WorkingImage
         made_by: MadeBy::Engine3 {
             settings: settings.clone(),
             clipped: Arc::new(ClipMap { bits: ingest::pack_bits(flags.into_luma8().as_raw()) }),
+            // `Capture::NONE`, or as good as. Unknown (an old cache file) is not "no".
+            no_sharpening: capture.is_some_and(|c| !(c.radius > 0.0)),
         },
         cam_mul: info.cam_mul,
         pre_mul: info.pre_mul,
@@ -219,7 +266,7 @@ pub(super) mod tests {
         let (w, h) = (5u32, 3u32);
         let flags: Vec<u8> = (0..w * h).map(|i| (i == 4) as u8).collect(); // top right
         let rgb: Vec<f32> = (0..w * h).flat_map(|i| if i == 4 { [3.0, -0.5, 1.0] } else { [0.25; 3] }).collect();
-        let d = FloatDecode { info: info(w, h, Orientation::Rotate90), half: half::pack(&rgb), clipped: ingest::pack_bits(&flags) };
+        let d = FloatDecode { info: info(w, h, Orientation::Rotate90), half: half::pack(&rgb), clipped: ingest::pack_bits(&flags), capture: Some(sharpen::Capture::NONE) };
         let img = image_from(d, &new_settings());
         assert_eq!((img.area.dimensions(), img.engine()), ((3, 5), 3));
         // A quarter turn clockwise takes the top right to the bottom right.
@@ -243,8 +290,98 @@ pub(super) mod tests {
         let next = RawSettings { rev: chairphoto_rawdev::REVISION + 1, ..new_settings() };
         assert!(check(&next).unwrap_err().contains("revision"));
         assert!(check(&RawSettings { denoise: f32::NAN, ..new_settings() }).is_err());
+        let sharpened = |amount, method| RawSettings { sharpen: Some(Sharpen { amount, method }), ..new_settings() };
+        assert!(check(&sharpened(1, Sharpen::METHOD)).is_ok());
+        assert!(check(&sharpened(101, Sharpen::METHOD)).unwrap_err().contains("out of range"));
+        assert!(check(&sharpened(50, Sharpen::METHOD + 1)).unwrap_err().contains("method 2"));
+        let json = r#"{"engine":3,"raw":{"rev":10,"sharpen":{"amount":50,"method":2}}}"#;
+        assert!(crate::develop::Want::for_record(json).unwrap_err().contains("method 2"), "refused, not drawn with method 1");
         let json = format!(r#"{{"engine":3,"raw":{{"rev":{}}}}}"#, next.rev);
         assert!(crate::develop::Want::for_record(&json).is_err());
+    }
+
+    /// A Bayer frame with edges, noise and a corner beyond the sensor's ceiling, on its side.
+    fn frame(_: &Path, _: &AtomicBool) -> Result<crate::raw::RawMosaic, MosaicError> {
+        const W: usize = 160;
+        const H: usize = 128;
+        let cfa = chairphoto_rawdev::Cfa::Bayer([0, 1, 1, 2]);
+        let value = |p: usize| {
+            let (x, y) = (p % W, p / W);
+            let bars = if (x + y / 5) / 12 % 2 == 0 { 0.08 } else { 0.4 };
+            let noise = ((p as u32).wrapping_mul(0x9e37_79b9) >> 8) as f32 / (1 << 24) as f32 - 0.5;
+            if x < 30 && y < 30 { 1.0 } else { bars * [0.6, 1.0, 0.7][cfa.at(x, y)] + 0.01 * noise }
+        };
+        let mosaic = chairphoto_rawdev::Mosaic {
+            width: W,
+            height: H,
+            data: (0..W * H).map(value).collect(),
+            cfa,
+            wb: [2.0, 1.0, 1.5],
+            cam_to_srgb: [[1.6, -0.5, -0.1], [-0.2, 1.5, -0.3], [0.0, -0.4, 1.4]],
+            iso: Some(400.0),
+            camera: "Sony A".into(),
+        };
+        Ok(crate::raw::RawMosaic { mosaic, info: info(W as u32, H as u32, Orientation::Rotate90), optics: Some(sharpen::Optics { f_number: 16.0, pitch_um: 3.3 }) })
+    }
+
+    fn with(percent: u8) -> RawSettings {
+        RawSettings { sharpen: Sharpen::of(percent), ..plain() }
+    }
+
+    /// One develop serves every amount: from the cache as from the develop itself, bit for bit.
+    /// Without sharpening it is the picture the engine gave before there was any.
+    #[test]
+    fn a_fresh_develop_and_the_cache_give_the_same_bytes_at_every_amount() {
+        let idle = AtomicBool::new(false);
+        let dir = crate::test_support::TestTmpDir::new("engine3-sharpened");
+        let file = dir.join("a.ARW");
+        std::fs::write(&file, b"stands for a RAW").unwrap();
+        let key = CacheKey::for_file(&file).unwrap();
+        let fresh = develop(&file, &with(100), &idle, &frame).unwrap_or_else(|e| panic!("{e}"));
+        remember(&dir, &key, &with(100), &fresh, 1 << 30);
+        // Made again when the cache has lost it, at whatever amount; and the aperture counts.
+        let again = develop(&file, &with(40), &idle, &frame).unwrap_or_else(|e| panic!("{e}"));
+        assert!(again.half == fresh.half && again.capture == fresh.capture);
+        let no_lens = |p: &Path, a: &AtomicBool| frame(p, a).map(|f| crate::raw::RawMosaic { optics: None, ..f });
+        let blind = develop(&file, &with(100), &idle, &no_lens).unwrap_or_else(|e| panic!("{e}"));
+        assert!(blind.half == fresh.half && blind.capture.unwrap().radius < fresh.capture.unwrap().radius);
+        let mut seen = Vec::new();
+        for percent in [0, 40, 100] {
+            let settings = with(percent);
+            let made = image_from(fresh.clone(), &settings);
+            // The file is no RAW: a develop would fail.
+            let (kept, from) = load(&dir, &file, &settings, &[], &idle, 1 << 30).unwrap_or_else(|e| panic!("{percent}: {e}"));
+            assert_eq!(from, "cache");
+            assert!(kept.area == made.area, "{percent}: the cache gives other pixels");
+            for image in [&kept, &made] {
+                assert!(Want::Engine3(settings.clone()).fits(image) && !Want::Engine3(with(41)).fits(image));
+                assert!(matches!(image.made_by, MadeBy::Engine3 { no_sharpening: false, .. }));
+            }
+            assert!(!seen.contains(&made.area), "{percent} looks like another amount");
+            seen.push(made.area);
+        }
+        let crate::raw::RawMosaic { mosaic, info, .. } = frame(&file, &idle).unwrap_or_else(|e| panic!("{e}"));
+        let before = chairphoto_rawdev::develop(&mosaic, &chairphoto_rawdev::Options { denoise: 0.0 }).unwrap();
+        let before = FloatDecode { info, half: half::pack(&before.rgb), clipped: fresh.clipped.clone(), capture: None };
+        assert!(image_from(before.clone(), &with(0)).area == seen[0], "off is not off");
+
+        // As that build cached it: still served to a version without sharpening, while one with
+        // it is developed again (which fails here).
+        remember(&dir, &key, &with(0), &before, 1 << 30);
+        let (kept, from) = load(&dir, &file, &with(0), &[], &idle, 1 << 30).unwrap_or_else(|e| panic!("{e}"));
+        assert!(from == "cache" && kept.area == seen[0]);
+        assert!(!cached(&dir, &file, &with(40)));
+        assert!(load(&dir, &file, &with(40), &[], &idle, 1 << 30).is_err());
+    }
+
+    #[test]
+    fn a_picture_that_is_not_sharpened_says_so_and_stays_as_it_is() {
+        let idle = AtomicBool::new(false);
+        let mut d = develop(Path::new("x"), &with(100), &idle, &frame).unwrap_or_else(|e| panic!("{e}"));
+        d.capture = Some(sharpen::Capture::NONE); // an X-Trans frame's
+        let images = [0, 100].map(|percent| image_from(d.clone(), &with(percent)));
+        assert!(images[0].area == images[1].area);
+        assert!(images.iter().all(|i| matches!(i.made_by, MadeBy::Engine3 { no_sharpening: true, .. })));
     }
 
     /// Real RAWs, one after another, with a decode cache of the test's own.
@@ -302,6 +439,14 @@ pub(super) mod tests {
             let n = clipped.bits.iter().map(|b| b.count_ones()).sum::<u32>();
             let (lo, hi) = img.area.iter().fold((0f32, 0f32), |(l, h), v| (l.min(*v), h.max(*v)));
             println!("{name}: {}x{} in {fresh:.2?}, cached {:.2?}; values {lo:.3}..{hi:.3}, {n} px clipped", img.area.width(), img.area.height(), t.elapsed());
+            // Sharpened: from the cache, and developed once more from the file.
+            let t = std::time::Instant::now();
+            let (sharp, from) = load(path, &Want::Engine3(with(100))).unwrap();
+            let took = t.elapsed();
+            assert_eq!(from, "cache", "{name}");
+            let d = develop(path, &with(100), &idle, &crate::raw::decode_mosaic).unwrap_or_else(|e| panic!("{e}"));
+            println!("{name}: sharpened from the cache in {took:.2?}, radius {:.3}", d.capture.unwrap().radius);
+            assert!(image_from(d, &with(100)).area == sharp.area, "{name}: sharpened, a new develop gives other pixels");
         });
     }
 

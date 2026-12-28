@@ -189,7 +189,7 @@ fn spread(ids: &[i64]) -> Vec<i64> {
 
 /// One photo as a teacher: its RAW, small and linear, matched with its camera's JPEG.
 fn matched(path: &Path, abort: &AtomicBool) -> Result<Matched, String> {
-    let crate::raw::RawMosaic { mut mosaic, info } = crate::raw::decode_mosaic(path, abort).map_err(|e| e.to_string())?;
+    let crate::raw::RawMosaic { mut mosaic, info, .. } = crate::raw::decode_mosaic(path, abort).map_err(|e| e.to_string())?;
     highlights::rebuild(&mut mosaic);
     let small = ingest::reduced(&mosaic)?;
     let light = colour::light(mosaic.wb);

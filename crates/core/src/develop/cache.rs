@@ -39,12 +39,20 @@
 //! after them the clip map, one bit per pixel ([`ClipMap`](crate::plugins::edit::ClipMap)).
 //! Both kinds count toward the one budget.
 //!
+//! The picture in them is **not sharpened**, and the key leaves the sharpening out: another
+//! amount is the same file. What sharpening it needs ([`Capture`], 13 f32) follows the clip map,
+//! after the number of the method that measured it (u32). Files written before there was any
+//! sharpening have the magic `CPRAWFE1` and end with the clip map. They still serve every
+//! version without sharpening; for one with it they are a miss, and the develop that follows
+//! replaces them.
+//!
 //! Everything here is best-effort: a cache that cannot be read or written just means a
 //! decode. It never fails an open.
 
-use crate::develop_source::RawSettings;
+use crate::develop_source::{RawSettings, Sharpen};
 use crate::framing::{Frames, Rect};
 use crate::raw::{LinearDecode, PictureInfo};
+use chairphoto_rawdev::sharpen::Capture;
 use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 
@@ -60,7 +68,11 @@ const FORMAT: u32 = 4;
 const MAGIC: &[u8; 8] = b"CPRAWF04";
 /// Engine 3's format, counted on its own: `e` keeps it apart from every number of engine 2's.
 const FLOAT_FORMAT: &str = "e1";
-const FLOAT_MAGIC: &[u8; 8] = b"CPRAWFE1";
+/// Without a [`Capture`]: what was written before there was sharpening.
+const FLOAT_MAGIC_1: &[u8; 8] = b"CPRAWFE1";
+const FLOAT_MAGIC: &[u8; 8] = b"CPRAWFE2";
+/// The sharpening method and the [`Capture`].
+const CAPTURE_BYTES: usize = 4 + 13 * 4;
 /// Far above any real table set (a few KB of JSON); a larger length is a damaged file.
 const MAX_LENS_JSON: usize = 256 * 1024;
 const EXT: &str = "rawf";
@@ -70,14 +82,17 @@ pub const BUDGET_KEY: &str = "develop.decodeCacheGb";
 /// 20 GB ≈ 50 photos from a 67 MP Sony, ~250 from a 20 MP camera.
 pub const DEFAULT_BUDGET_GB: u64 = 20;
 
-/// Engine 3's finished picture as it is kept, in memory for a moment and on disk.
-#[derive(Debug)]
+/// Engine 3's picture before sharpening as it is kept, in memory for a moment and on disk.
+#[derive(Clone, Debug)]
 pub struct FloatDecode {
     pub info: PictureInfo,
     /// Interleaved RGB half floats, row-major, in sensor orientation.
     pub half: Vec<u16>,
     /// The clip map's bits, in sensor orientation.
     pub clipped: Vec<u8>,
+    /// What sharpening it needs to know. None from a file that does not say: one written before
+    /// there was any, or measured by a method this build does not have.
+    pub capture: Option<Capture>,
 }
 
 /// What a cached decode is keyed on.
@@ -108,9 +123,9 @@ impl CacheKey {
         })
     }
 
-    /// The same file developed by engine 3 with `settings`.
+    /// The same file developed by engine 3 with `settings`, however sharpened.
     fn developed_with(&self, settings: &RawSettings) -> CacheKey {
-        let settings = serde_json::to_string(settings).unwrap_or_default();
+        let settings = serde_json::to_string(&settings.unsharpened()).unwrap_or_default();
         CacheKey { key: format!("{}|{settings}", self.key), decoder: self.decoder.clone() }
     }
 }
@@ -167,23 +182,50 @@ pub fn read(key: &CacheKey) -> Option<LinearDecode> {
 }
 
 pub(crate) fn read_in(root: &Path, key: &CacheKey) -> Option<LinearDecode> {
-    let Body { info, frames, samples: rgb16, .. } = read_file(&path_in(root, key), MAGIC, key, |_| 0)?;
+    let Body { info, frames, samples: rgb16, .. } = read_file(&path_in(root, key), &[MAGIC], key)?;
     let PictureInfo { width, height, orientation, cam_mul, pre_mul, rgb_cam, wbct, lens } = info;
     Some(LinearDecode { width, height, frames: frames?, rgb16, orientation, cam_mul, pre_mul, rgb_cam, wbct, lens })
 }
 
-/// Engine 3's cached picture of `file` with `settings`, or `None` as for [`read`].
+/// Engine 3's cached picture of `file` with `settings` — not sharpened yet — or `None` as for
+/// [`read`]. A file that cannot be sharpened as `settings` ask is a miss.
 pub(crate) fn read_float_in(root: &Path, file: &CacheKey, settings: &RawSettings) -> Option<FloatDecode> {
     let key = file.developed_with(settings);
     let path = file_in(&float_dir_for(root, &key.decoder), &key);
-    let Body { info, samples: half, tail: clipped, .. } = read_file(&path, FLOAT_MAGIC, &key, clip_bytes)?;
-    Some(FloatDecode { info, half, clipped })
+    let magics: &[_] = if settings.sharpen.is_some() { &[FLOAT_MAGIC] } else { &[FLOAT_MAGIC, FLOAT_MAGIC_1] };
+    let Body { info, samples: half, tail: mut clipped, .. } = read_file(&path, magics, &key)?;
+    let measured = clipped.split_off(clip_bytes(info.width as u64 * info.height as u64) as usize);
+    let capture = capture_from(&measured);
+    if settings.sharpen.is_some() && capture.is_none() {
+        return None;
+    }
+    Some(FloatDecode { info, half, clipped, capture })
 }
 
 /// Whether [`read_float_in`] has a file to read; it may still turn out damaged.
 pub(crate) fn has_float_in(root: &Path, file: &CacheKey, settings: &RawSettings) -> bool {
     let key = file.developed_with(settings);
-    file_in(&float_dir_for(root, &key.decoder), &key).is_file()
+    let Ok(mut f) = std::fs::File::open(file_in(&float_dir_for(root, &key.decoder), &key)) else { return false };
+    let mut magic = [0u8; 8];
+    settings.sharpen.is_none() || f.read_exact(&mut magic).is_ok() && &magic == FLOAT_MAGIC
+}
+
+fn capture_bytes(c: &Capture) -> Vec<u8> {
+    let values = [c.radius].into_iter().chain(c.noise).chain(c.full.into_iter().flatten());
+    Sharpen::METHOD.to_le_bytes().into_iter().chain(values.flat_map(|v| v.to_bits().to_le_bytes())).collect()
+}
+
+/// `None` when there is nothing, or another method measured it.
+fn capture_from(mut b: &[u8]) -> Option<Capture> {
+    if read_u32(&mut b)? != Sharpen::METHOD {
+        return None;
+    }
+    let mut v = [0f32; 13];
+    for v in &mut v {
+        *v = read_f32(&mut b)?;
+    }
+    let row = |i: usize| [v[i], v[i + 1], v[i + 2]];
+    Some(Capture { radius: v[0], noise: row(1), full: [row(4), row(7), row(10)] })
 }
 
 /// The clip map's length for a picture of `n` pixels.
@@ -201,12 +243,21 @@ struct Body {
     tail: Vec<u8>,
 }
 
-/// A cache file, with `tail(pixels)` bytes after its samples.
-fn read_file(path: &Path, magic: &[u8; 8], key: &CacheKey, tail: fn(u64) -> u64) -> Option<Body> {
+/// How many bytes follow the samples of a picture of `n` pixels.
+fn tail_bytes(magic: &[u8; 8], n: u64) -> u64 {
+    match magic {
+        FLOAT_MAGIC => clip_bytes(n) + CAPTURE_BYTES as u64,
+        FLOAT_MAGIC_1 => clip_bytes(n),
+        _ => 0,
+    }
+}
+
+/// A cache file with one of `magics`.
+fn read_file(path: &Path, magics: &[&[u8; 8]], key: &CacheKey) -> Option<Body> {
     let file = std::fs::File::open(path).ok()?;
     let len = file.metadata().ok()?.len();
     let mut r = std::io::BufReader::with_capacity(1 << 20, file);
-    let decoded = read_body(&mut r, magic, key, len, tail)?;
+    let decoded = read_body(&mut r, magics, key, len)?;
     // Least-recently-used: a hit counts as a use.
     if let Ok(f) = std::fs::File::options().write(true).open(path) {
         let _ = f.set_modified(std::time::SystemTime::now());
@@ -214,16 +265,10 @@ fn read_file(path: &Path, magic: &[u8; 8], key: &CacheKey, tail: fn(u64) -> u64)
     Some(decoded)
 }
 
-fn read_body(
-    r: &mut impl Read,
-    want_magic: &[u8; 8],
-    key: &CacheKey,
-    file_len: u64,
-    tail: fn(u64) -> u64,
-) -> Option<Body> {
+fn read_body(r: &mut impl Read, magics: &[&[u8; 8]], key: &CacheKey, file_len: u64) -> Option<Body> {
     let mut magic = [0u8; 8];
     r.read_exact(&mut magic).ok()?;
-    if &magic != want_magic {
+    if !magics.contains(&&magic) {
         return None;
     }
     let width = read_u32(r)?;
@@ -231,7 +276,7 @@ fn read_body(
     let mut o = [0u8; 1];
     r.read_exact(&mut o).ok()?;
     let orientation = image::metadata::Orientation::from_exif(o[0])?;
-    let frames = if want_magic == MAGIC { Some(Frames { camera: read_rect(r)?, v1: read_rect(r)? }) } else { None };
+    let frames = if &magic == MAGIC { Some(Frames { camera: read_rect(r)?, v1: read_rect(r)? }) } else { None };
     if frames.is_some_and(|f| !f.fit(width, height)) {
         return None; // damaged: a miss, never pixels from outside the decode
     }
@@ -280,7 +325,7 @@ fn read_body(
         return None; // another decoder, or an fnv collision: a miss, never other pixels
     }
     let pixels = (width as u64).checked_mul(height as u64)?;
-    let (n, tail) = (pixels.checked_mul(3)?, tail(pixels));
+    let (n, tail) = (pixels.checked_mul(3)?, tail_bytes(&magic, pixels));
     let placed = if frames.is_some() { 32 } else { 0 };
     let header = 8 + 4 + 4 + 1 + placed + 16 + 16 + 36 + 1 + 16 * wbct.len() as u64 + 4 + lens_len as u64 + 2 + decoder.len() as u64 + 4 + stored_key.len() as u64;
     if header + n * 2 + tail != file_len {
@@ -374,11 +419,15 @@ pub(crate) fn write_in(root: &Path, key: &CacheKey, d: &LinearDecode) -> Result<
     write_file(&path_in(root, key), MAGIC, key, &info, Some(&d.frames), &d.rgb16, &[])
 }
 
-/// Write engine 3's picture of `file` with `settings`.
+/// Write engine 3's picture of `file` with `settings`, as it is before sharpening.
 pub(crate) fn write_float_in(root: &Path, file: &CacheKey, settings: &RawSettings, d: &FloatDecode) -> Result<(), String> {
     let key = file.developed_with(settings);
     let path = file_in(&float_dir_for(root, &key.decoder), &key);
-    write_file(&path, FLOAT_MAGIC, &key, &d.info, None, &d.half, &d.clipped)
+    let Some(capture) = &d.capture else {
+        return write_file(&path, FLOAT_MAGIC_1, &key, &d.info, None, &d.half, &d.clipped);
+    };
+    let tail = [d.clipped.as_slice(), &capture_bytes(capture)].concat();
+    write_file(&path, FLOAT_MAGIC, &key, &d.info, None, &d.half, &tail)
 }
 
 /// `frames` for engine 2's files, none for engine 3's ([`Body`]).
@@ -693,7 +742,14 @@ mod tests {
             },
             half: chairphoto_rawdev::half::pack(&(0..w * h * 3).map(|i| i as f32 * 0.03 - 0.5).collect::<Vec<_>>()),
             clipped: (0..(w * h).div_ceil(8)).map(|i| i as u8).collect(),
+            capture: Some(measured()),
         }
+    }
+
+    /// Thirteen different numbers.
+    fn measured() -> Capture {
+        let v: [f32; 13] = std::array::from_fn(|i| 0.8 + i as f32 / 7.0);
+        Capture { radius: v[0], noise: [v[1], v[2], v[3]], full: [[v[4], v[5], v[6]], [v[7], v[8], v[9]], [v[10], v[11], v[12]]] }
     }
 
     /// Engine 3's entry: lossless, its own file beside engine 2's of the same photo, and only
@@ -709,6 +765,7 @@ mod tests {
         write_in(&r, &k, &decode(13, 7, 1)).unwrap();
         let back = read_float_in(&r, &k, &made).expect("a hit");
         assert_eq!((back.info, back.half, back.clipped), (d.info.clone(), d.half.clone(), d.clipped.clone()));
+        assert_eq!(back.capture, d.capture);
         assert_eq!(read_in(&r, &k).unwrap().rgb16, decode(13, 7, 1).rgb16);
         for other in [RawSettings { rev: made.rev + 1, ..made.clone() }, RawSettings { denoise: 0.5, ..made.clone() }] {
             assert!(read_float_in(&r, &k, &other).is_none(), "{other:?} is another picture");
@@ -718,6 +775,55 @@ mod tests {
         let bytes = std::fs::read(&path).unwrap();
         std::fs::write(&path, &bytes[..bytes.len() - 1]).unwrap();
         assert!(read_float_in(&r, &k, &made).is_none());
+        std::fs::remove_dir_all(&r).ok();
+    }
+
+    /// Every amount is the same file, so changing it develops nothing.
+    #[test]
+    fn a_float_decode_serves_every_amount_of_sharpening() {
+        let r = root("float-amounts");
+        let (k, d) = (key("/photos/a.ARW|1|2", "dec"), floats(13, 7));
+        let with = |percent| RawSettings { sharpen: Sharpen::of(percent), ..crate::develop::engine3::new_settings() };
+        write_float_in(&r, &k, &with(100), &d).unwrap();
+        for percent in [0, 1, 40, 100] {
+            assert!(has_float_in(&r, &k, &with(percent)), "{percent}");
+            let back = read_float_in(&r, &k, &with(percent)).expect("a hit");
+            assert_eq!((back.half, back.capture), (d.half.clone(), d.capture), "{percent}");
+        }
+        assert_eq!(std::fs::read_dir(float_dir_for(&r, "dec")).unwrap().count(), 1);
+        std::fs::remove_dir_all(&r).ok();
+    }
+
+    /// A file from before there was sharpening: found under the same name, by versions without
+    /// it only, and replaced by the develop another one needs. So is one another method measured.
+    #[test]
+    fn a_float_decode_that_was_never_measured_serves_only_versions_without_sharpening() {
+        let r = root("float-old");
+        let k = key("/photos/a.ARW|1|2", "dec");
+        let old = RawSettings::from_record(Some(&serde_json::json!({ "rev": 1 }))).unwrap();
+        let new = RawSettings { sharpen: Some(Sharpen::AUTOMATIC), ..old.clone() };
+        let (d, unmeasured) = (floats(13, 7), FloatDecode { capture: None, ..floats(13, 7) });
+        write_float_in(&r, &k, &old, &unmeasured).unwrap();
+        // The name and the bytes the versions before this one wrote.
+        let name = format!("{:016x}.rawf", fnv1a(r#"/photos/a.ARW|1|2|{"rev":1}"#));
+        let path = r.join("rawfe1-dec").join(name);
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(bytes.starts_with(b"CPRAWFE1") && bytes.ends_with(&d.clipped));
+        let back = read_float_in(&r, &k, &old).expect("a hit");
+        assert_eq!((back.half, back.clipped, back.capture), (d.half.clone(), d.clipped.clone(), None));
+        assert!(has_float_in(&r, &k, &old) && !has_float_in(&r, &k, &new));
+        assert!(read_float_in(&r, &k, &new).is_none());
+
+        write_float_in(&r, &k, &new, &d).unwrap();
+        assert!(path.is_file() && read_float_in(&r, &k, &new).is_some());
+        assert_eq!(read_float_in(&r, &k, &old).unwrap().half, d.half);
+
+        let mut bytes = std::fs::read(&path).unwrap();
+        let at = bytes.len() - CAPTURE_BYTES;
+        bytes[at..at + 4].copy_from_slice(&(Sharpen::METHOD + 1).to_le_bytes());
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(read_float_in(&r, &k, &new).is_none(), "another method's measurement");
+        assert!(read_float_in(&r, &k, &old).is_some());
         std::fs::remove_dir_all(&r).ok();
     }
 

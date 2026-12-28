@@ -57,7 +57,12 @@ pub enum MadeBy {
     /// Engine 3 (`chairphoto-rawdev`): **not clipped** — a colour outside sRGB has negative
     /// channels and a rebuilt highlight is above 1, so a value of 1 does not say the sensor
     /// clipped; `clipped` does.
-    Engine3 { settings: RawSettings, clipped: Arc<ClipMap> },
+    Engine3 {
+        settings: RawSettings,
+        clipped: Arc<ClipMap>,
+        /// This photo is one the engine does not sharpen, whatever the settings say.
+        no_sharpening: bool,
+    },
 }
 
 /// Where the sensor clipped, a bit per pixel of the `area` of the working image it belongs to.

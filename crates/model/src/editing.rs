@@ -36,6 +36,7 @@
 //!   `undefined`) and spells integral numbers as integers — core reads `engine` and
 //!   `grain.seed` as integers and rejects `2.0`. See [`crate::js_compat::to_json_string`].
 
+use chairphoto_core::develop_source::Sharpen;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -730,6 +731,57 @@ impl RawStamp {
     pub fn fits(&self, record: &VersionEdit) -> bool {
         !is_linear(record) || (record.engine.value() == Some(&self.engine) && record.raw == self.raw)
     }
+
+    /// The image's capture sharpening in percent, 0 for none; `None` for an engine without any.
+    pub fn sharpening(&self) -> Option<u8> {
+        (self.engine == ENGINE_RAWDEV).then(|| sharpening_of(&self.raw))
+    }
+
+    /// This stamp for the same picture sharpened to `percent`.
+    pub fn with_sharpening(&self, percent: u8) -> RawStamp {
+        RawStamp { raw: sharpened(&self.raw, percent), ..self.clone() }
+    }
+
+    /// Whether the image would be `record`'s but for the amount of sharpening: the same develop,
+    /// so the other amount is a moment's work.
+    pub fn fits_but_for_sharpening(&self, record: &VersionEdit) -> bool {
+        self.engine == ENGINE_RAWDEV
+            && record.engine.value() == Some(&self.engine)
+            && record.raw != self.raw
+            && sharpened(&record.raw, 0) == sharpened(&self.raw, 0)
+    }
+}
+
+/// A `raw` block's capture sharpening in percent of the automatic amount. Absent is off: that is
+/// every version saved before there was any.
+fn sharpening_of(raw: &Field<Value>) -> u8 {
+    let amount = raw.value().and_then(|r| r.get("sharpen")?.get("amount")?.as_u64());
+    amount.map_or(0, |a| a.min(Sharpen::AUTOMATIC.amount.into()) as u8)
+}
+
+/// `raw` with another amount of sharpening, by this build's method.
+fn sharpened(raw: &Field<Value>, percent: u8) -> Field<Value> {
+    let Some(Value::Object(block)) = raw.value() else { return raw.clone() };
+    let mut block = block.clone();
+    match Sharpen::of(percent).and_then(|s| serde_json::to_value(s).ok()) {
+        Some(s) => block.insert("sharpen".into(), s),
+        None => block.remove("sharpen"),
+    };
+    Field::Set(Value::Object(block))
+}
+
+/// The capture sharpening an engine-3 record is drawn with, in percent (0 = off); `None` for
+/// every other record.
+pub fn sharpening(record: &VersionEdit) -> Option<u8> {
+    (record.engine.value() == Some(&ENGINE_RAWDEV)).then(|| sharpening_of(&record.raw))
+}
+
+/// `record` with its sharpening set to `percent`; one that is not engine 3's is returned as is.
+pub fn with_sharpening(record: &VersionEdit, percent: u8) -> VersionEdit {
+    match sharpening(record) {
+        Some(_) => VersionEdit { raw: sharpened(&record.raw, percent), ..record.clone() },
+        None => record.clone(),
+    }
 }
 
 /// The display transform new records on the RAW start with.
@@ -1169,6 +1221,37 @@ mod tests {
         let saved = parse_edit(Some(r#"{"engine":2,"display":"camera","cameraEv":-0.5}"#));
         assert_eq!(as_linear_record(&saved, &RawStamp::engine2(-1.6)), saved);
         assert_eq!(as_linear_record(&rec(json!({"display": "srgb"})), &RawStamp::engine2(-1.6)).camera_ev, Field::Absent);
+    }
+
+    #[test]
+    fn sharpening_is_read_and_set_on_engine_3_records_only() {
+        let old = rec(json!({"engine": 3, "raw": {"rev": 10}, "tone": {"ev": 0.5}}));
+        assert_eq!(sharpening(&old), Some(0), "saved before there was sharpening: off");
+        let set = with_sharpening(&old, 40);
+        assert_eq!(set.to_json(), rec(json!({"engine": 3, "raw": {"rev": 10, "sharpen": {"amount": 40, "method": 1}}, "tone": {"ev": 0.5}})).to_json());
+        assert_eq!(sharpening(&parse_edit(Some(&set.to_json()))), Some(40));
+        assert_eq!(with_sharpening(&set, 0), old, "off leaves nothing behind");
+        for other in [json!({}), json!({"tone": {"ev": 0.5}}), json!({"engine": 2, "display": "camera.2"})] {
+            let other = rec(other);
+            assert_eq!((sharpening(&other), with_sharpening(&other, 40)), (None, other));
+        }
+    }
+
+    #[test]
+    fn an_image_of_another_amount_is_not_the_records() {
+        let raw = |v: Value| RawStamp { engine: ENGINE_RAWDEV, raw: Field::Set(v), camera_ev: 0.0, camera_look: None };
+        let stamp = raw(json!({"rev": 10, "sharpen": {"amount": 100, "method": 1}}));
+        let of = |v: Value| rec(json!({"engine": 3, "raw": v}));
+        let (same, less, none) = (of(json!({"rev": 10, "sharpen": {"amount": 100, "method": 1}})), of(json!({"rev": 10, "sharpen": {"amount": 99, "method": 1}})), of(json!({"rev": 10})));
+        assert!(stamp.fits(&same) && !stamp.fits_but_for_sharpening(&same));
+        for r in [&less, &none] {
+            assert!(!stamp.fits(r) && stamp.fits_but_for_sharpening(r), "{r:?}");
+            assert!(stamp.with_sharpening(sharpening(r).unwrap()).fits(r));
+        }
+        for r in [of(json!({"rev": 9})), of(json!({"rev": 10, "burst": [{"uuid": "a"}, {"uuid": "b"}]})), rec(json!({"engine": 2}))] {
+            assert!(!stamp.fits(&r) && !stamp.fits_but_for_sharpening(&r), "{r:?}");
+        }
+        assert_eq!((stamp.sharpening(), RawStamp::engine2(0.0).sharpening()), (Some(100), None));
     }
 
     #[test]

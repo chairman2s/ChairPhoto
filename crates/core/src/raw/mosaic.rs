@@ -3,9 +3,10 @@
 //! no colour. A file whose readout is not one value per photosite behind a Bayer or X-Trans
 //! filter is refused with the reason, and the caller develops it with engine 2.
 
+use super::optics::Said;
 use super::{c_field, camera_rect, crash_block_reason, crash_subject, ffi, KIND_DECODE, KIND_UNPACK};
 use chairphoto_rawdev::ingest::Readout;
-use chairphoto_rawdev::{Cfa, Mosaic};
+use chairphoto_rawdev::{sharpen, Cfa, Mosaic};
 use std::ffi::{CStr, CString};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -30,6 +31,8 @@ pub struct PictureInfo {
 pub struct RawMosaic {
     pub mosaic: Mosaic,
     pub info: PictureInfo,
+    /// For `chairphoto_rawdev::sharpen`; None when the file does not say enough ([`super::optics`]).
+    pub optics: Option<sharpen::Optics>,
 }
 
 /// Why there is no mosaic.
@@ -85,7 +88,7 @@ pub fn decode_mosaic(path: &Path, abort: &AtomicBool) -> Result<RawMosaic, Mosai
                 check("unpack")?;
                 ok("libraw_unpack", ffi::libraw_unpack(lr))?;
                 check("copy")?;
-                read_unpacked(lr)
+                read_unpacked(lr, path)
             })();
             ffi::libraw_recycle(lr);
             ffi::libraw_close(lr);
@@ -133,7 +136,7 @@ fn check_header(lr: &ffi::libraw_data_t) -> Result<(), MosaicError> {
 ///
 /// # Safety
 /// `lr` is a live handle on which `libraw_unpack` succeeded.
-unsafe fn read_unpacked(lr: *mut ffi::libraw_data_t) -> Result<RawMosaic, MosaicError> {
+unsafe fn read_unpacked(lr: *mut ffi::libraw_data_t, path: &Path) -> Result<RawMosaic, MosaicError> {
     // Again: unpacking may have changed what the header said.
     check_header(&*lr)?;
     let (idata, sizes, color, rawdata) = (&(*lr).idata, &(*lr).sizes, &(*lr).color, &(*lr).rawdata);
@@ -227,6 +230,7 @@ unsafe fn read_unpacked(lr: *mut ffi::libraw_data_t) -> Result<RawMosaic, Mosaic
     let data = readout.normalize().map_err(MosaicError::Unsupported)?;
     let wbct = super::white_balance_table(color);
     let iso = (*lr).other.iso_speed;
+    let optics = Said::of(&*lr, path).optics((width as u32, height as u32));
     Ok(RawMosaic {
         mosaic: Mosaic {
             width,
@@ -248,6 +252,7 @@ unsafe fn read_unpacked(lr: *mut ffi::libraw_data_t) -> Result<RawMosaic, Mosaic
             wbct,
             lens: None,
         },
+        optics,
     })
 }
 
@@ -327,7 +332,7 @@ mod tests {
                 }
             }
             let own = std::mem::replace(&mut (*lr).rawdata.raw_image, samples.as_mut_ptr());
-            let got = read_unpacked(lr);
+            let got = read_unpacked(lr, Path::new(""));
             (*lr).rawdata.raw_image = own;
             ffi::libraw_close(lr);
             got.map(|r| r.mosaic).unwrap_or_else(|e| panic!("{e}"))

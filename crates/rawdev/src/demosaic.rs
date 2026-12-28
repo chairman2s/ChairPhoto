@@ -32,16 +32,24 @@ impl Planes {
         let w = self.width;
         let mut rgb = vec![0f32; w * self.height * 3];
         rgb.par_chunks_mut(w * 3).enumerate().for_each(|(y, row)| {
-            let [r, g, b] = [0, 1, 2].map(|c| &self.rgb[c][y * w..(y + 1) * w]);
-            for (x, o) in row.chunks_exact_mut(3).enumerate() {
-                for (o, k) in o.iter_mut().zip(k) {
-                    *o = k[0] * r[x] + k[1] * g[x] + k[2] * b[x];
-                }
-            }
+            mixed([0, 1, 2].map(|c| &self.rgb[c][y * w..(y + 1) * w]), k, row);
         });
         Linear { width: w, height: self.height, rgb }
     }
 }
+
+/// A row of pixels through the matrix `k`.
+#[inline(always)]
+fn mixed_all([r, g, b]: [&[f32]; 3], k: &[[f32; 3]; 3], row: &mut [f32]) {
+    let n = row.len() / 3;
+    let (r, g, b) = (&r[..n], &g[..n], &b[..n]);
+    for (x, o) in row.chunks_exact_mut(3).enumerate() {
+        o[0] = k[0][0] * r[x] + k[0][1] * g[x] + k[0][2] * b[x];
+        o[1] = k[1][0] * r[x] + k[1][1] * g[x] + k[1][2] * b[x];
+        o[2] = k[2][0] * r[x] + k[2][1] * g[x] + k[2][2] * b[x];
+    }
+}
+crate::wide::wide!(fn mixed(rgb: [&[f32]; 3], k: &[[f32; 3]; 3], row: &mut [f32]) = mixed_all);
 
 /// Interpolate a frame. Never fails: a filter pattern the nets do not know, or a sliver of a
 /// frame, is averaged from its neighbours instead.

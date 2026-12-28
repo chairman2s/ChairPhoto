@@ -581,11 +581,13 @@ pub(crate) fn first_picture(
         return first;
     }
     eprintln!(
-        "develop: photo {photo_id} draft ready from {} in {:.2?}, {:.2?} after it was asked for (read {:.2?}, draft {:.2?}, look {} {:.2?}, hand-over {:.2?})",
+        "develop: photo {photo_id} draft ready from {} in {:.2?}, {:.2?} after it was asked for (read {:.2?}: unpack {:.2?} beside the camera's JPEG {:.2?}; draft {:.2?}, look {} {:.2?}, hand-over {:.2?})",
         how.0,
         t.elapsed(),
         asked.elapsed(),
         took[0],
+        took[3],
+        took[4],
         took[1],
         how.1,
         took[2],
@@ -601,8 +603,9 @@ struct Drafted {
     unpacked: Option<crate::raw::RawMosaic>,
     /// Where the draft came from, and whether its look was kept with it or measured now.
     how: (&'static str, &'static str),
-    /// Reading (the cache, or unpacking), making the draft, the look.
-    took: [std::time::Duration; 3],
+    /// Reading (the cache; or unpacking, with the camera's JPEG read beside it), making the
+    /// draft, the look; and of the reading, the unpack and the camera's JPEG, each alone.
+    took: [std::time::Duration; 5],
 }
 
 /// The draft of the file at `path` for a develop with `settings`, with the look a new edit
@@ -621,12 +624,17 @@ fn drafted(
     let aborted = || abort.load(Ordering::Relaxed);
     let t = std::time::Instant::now();
     let (mut kept, mut jpeg, mut unpacked) = (super::draft::kept(root, path, settings), None, None);
+    let (mut t_unpack, mut t_jpeg) = Default::default();
     let from = if kept.is_some() { "the cache" } else { "the sensor data" };
     if kept.is_none() {
         // The camera's own JPEG, which the look is measured against, is decoded meanwhile.
         let (raw, teacher) = std::thread::scope(|s| {
-            let teacher = s.spawn(|| camera_jpeg(path));
-            (crate::raw::decode_mosaic(path, abort), teacher.join().ok().flatten())
+            let teacher = s.spawn(|| (camera_jpeg(path), t.elapsed()));
+            let raw = crate::raw::decode_mosaic(path, abort);
+            t_unpack = t.elapsed();
+            let (teacher, took) = teacher.join().unwrap_or_default();
+            t_jpeg = took;
+            (raw, teacher)
         });
         jpeg = Some(teacher);
         unpacked = Some(raw.ok()?);
@@ -660,7 +668,7 @@ fn drafted(
             "measured"
         }
     };
-    Some(Drafted { image, unpacked, how: (from, how), took: [t_read, t_draft - t_read, t.elapsed() - t_draft] })
+    Some(Drafted { image, unpacked, how: (from, how), took: [t_read, t_draft - t_read, t.elapsed() - t_draft, t_unpack, t_jpeg] })
 }
 
 /// Photos further along the filmstrip than the neighbours, whose drafts are made ahead.

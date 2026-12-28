@@ -87,6 +87,7 @@ unsafe fn apart<const D: usize>(set: &[[f32; D]], centre: &[f32; D], to: &mut [[
 }
 
 /// `B` rows of `Σ d·dᵀ / n` from row `i0`, `A` registers of each from column `j0`: B·A sums at once.
+/// More than sixteen registers in use would send a sum through memory at every step.
 #[inline]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn square_part<const D: usize, const B: usize, const A: usize>(
@@ -121,20 +122,44 @@ unsafe fn square<const N: usize, const D: usize>(ds: &[[f32; D]], out: &mut [[f3
     let n = _mm256_set1_ps(ds.len() as f32);
     for g in 0..D / 8 {
         let (from, to) = (8 * g, (8 * g + 8).min(N));
-        match D / 8 - g {
-            5 => (from..to).step_by(2).for_each(|i| square_part::<D, 2, 5>(ds, n, i, from, out)),
-            4 => (from..to).step_by(2).for_each(|i| square_part::<D, 2, 4>(ds, n, i, from, out)),
-            3 => (from..to).step_by(4).for_each(|i| square_part::<D, 4, 3>(ds, n, i, from, out)),
-            2 => (from..to).step_by(4).for_each(|i| square_part::<D, 4, 2>(ds, n, i, from, out)),
-            _ if to - from == 8 => square_part::<D, 8, 1>(ds, n, from, from, out),
-            _ => (from..to).step_by(4).for_each(|i| square_part::<D, 4, 1>(ds, n, i, from, out)),
+        // Sixteen registers hold eight sums, what they are of and by what: four registers of
+        // two rows, two of four or one of eight.
+        let mut j = from;
+        while j < D {
+            match (D - j) / 8 {
+                4.. => (from..to).step_by(2).for_each(|i| square_part::<D, 2, 4>(ds, n, i, j, out)),
+                2 | 3 => (from..to).step_by(4).for_each(|i| square_part::<D, 4, 2>(ds, n, i, j, out)),
+                _ if to - from == 8 => square_part::<D, 8, 1>(ds, n, from, j, out),
+                _ => (from..to).step_by(4).for_each(|i| square_part::<D, 4, 1>(ds, n, i, j, out)),
+            }
+            j += match (D - j) / 8 {
+                4.. => 32,
+                2 | 3 => 16,
+                _ => 8,
+            };
         }
     }
-    for i in 8..N {
-        for j in 0..i / 8 * 8 {
-            out[i][j] = out[j][i];
+    for g in 1..N.div_ceil(8) {
+        for j in 0..g {
+            let from: [M; 8] = std::array::from_fn(|k| _mm256_loadu_ps(out[8 * j + k].as_ptr().add(8 * g)));
+            for (k, v) in transposed(from).into_iter().enumerate().take(N - 8 * g) {
+                _mm256_storeu_ps(out[8 * g + k].as_mut_ptr().add(8 * j), v);
+            }
         }
     }
+}
+
+/// Eight rows of eight as eight columns.
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn transposed(r: [M; 8]) -> [M; 8] {
+    let pair = |a: usize| (_mm256_unpacklo_ps(r[a], r[a + 1]), _mm256_unpackhi_ps(r[a], r[a + 1]));
+    let ((a, b), (c, d), (e, f), (g, h)) = (pair(0), pair(2), pair(4), pair(6));
+    let four = |a: M, c: M| (_mm256_shuffle_ps::<0x44>(a, c), _mm256_shuffle_ps::<0xEE>(a, c));
+    let ((a, c), (b, d), (e, g), (f, h)) = (four(a, c), four(b, d), four(e, g), four(f, h));
+    let lo = |a: M, e: M| _mm256_permute2f128_ps::<0x20>(a, e);
+    let hi = |a: M, e: M| _mm256_permute2f128_ps::<0x31>(a, e);
+    [lo(a, e), lo(c, g), lo(b, f), lo(d, h), hi(a, e), hi(c, g), hi(b, f), hi(d, h)]
 }
 
 /// `q = (p / its largest variance) · p`, four rows at a time.
@@ -316,40 +341,111 @@ static BUT: [[u32; 8]; 8] = {
     m
 };
 
+/// 1 in one lane.
+static ONE: [[f32; 8]; 8] = {
+    let mut m = [[0f32; 8]; 8];
+    let mut i = 0;
+    while i < 8 {
+        m[i][i] = 1.0;
+        i += 1;
+    }
+    m
+};
+
 /// Four turns of the Gauss–Jordan inversion in `wiener` of the plain code, those of the rows from
-/// `8·J + L`. Every other row is read and written once for the four, not once for each: what a
-/// row has in a turn's column is taken out of the register as soon as the turn before is in it.
+/// `8·J + L`. Every other row is read and written once for the four, not once for each.
+///
+/// By what a row is taken off another in a turn depends only on what the two have in the four
+/// columns of these turns. Those few numbers are worked out first, the same way as the whole
+/// rows are, so that no long sum waits for a division. Nothing is written into a row as a single
+/// number either, which a register read after it would have to wait for.
 #[inline]
 #[target_feature(enable = "avx2,fma")]
-unsafe fn four_turns<const N: usize, const D: usize, const J: usize, const L: usize>(c: &mut [[f32; D]; D]) {
+unsafe fn four_turns<const N: usize, const D: usize, const J: usize, const L: usize>(
+    c: &mut [[f32; D]; D],
+    times: &mut [[f32; D]; 4],
+) {
     let first = 8 * J + L;
-    // Each of the four rows as it was in its own turn.
-    let mut rows = [[0f32; D]; 4];
+    // The four rows in the four columns: by what each is scaled in its turn and taken off the
+    // other three.
+    let mut x: [[f32; 4]; 4] = std::array::from_fn(|u| std::array::from_fn(|l| c[first + u][first + l]));
+    let (mut scale, mut off, mut turn) = ([0f32; 4], [[0f32; 4]; 4], [[0f32; 4]; 4]);
     for t in 0..4 {
-        let i = first + t;
-        let k = _mm256_set1_ps(1.0 / c[i][i].max(1e-6));
-        c[i][i] = 1.0;
-        for j in 0..D / 8 {
-            let v = _mm256_mul_ps(_mm256_loadu_ps(c[i].as_ptr().add(8 * j)), k);
-            _mm256_storeu_ps(c[i].as_mut_ptr().add(8 * j), v);
-            _mm256_storeu_ps(rows[t].as_mut_ptr().add(8 * j), v);
+        scale[t] = 1.0 / x[t][t].max(1e-6);
+        x[t][t] = 1.0;
+        for l in 0..4 {
+            x[t][l] *= scale[t];
         }
-        for r in (first..first + 4).filter(|r| *r != i) {
-            let f = _mm256_set1_ps(-std::mem::replace(&mut c[r][i], 0.0));
-            for j in 0..D / 8 {
-                let line = c[r].as_mut_ptr().add(8 * j);
-                _mm256_storeu_ps(line, _mm256_fmadd_ps(f, _mm256_loadu_ps(rows[t].as_ptr().add(8 * j)), _mm256_loadu_ps(line)));
+        turn[t] = x[t];
+        for u in (0..4).filter(|u| *u != t) {
+            off[t][u] = -std::mem::replace(&mut x[u][t], 0.0);
+            for l in 0..4 {
+                x[u][l] = off[t][u].mul_add(x[t][l], x[u][l]);
             }
         }
     }
+    // Each of the four rows as it was in its own turn.
+    let mut rows = [[0f32; D]; 4];
+    for t in 0..4 {
+        let (i, but, one) = (first + t, _mm256_loadu_ps(BUT[L + t].as_ptr().cast()), _mm256_loadu_ps(ONE[L + t].as_ptr()));
+        let k = _mm256_set1_ps(scale[t]);
+        for j in 0..D / 8 {
+            let mut v = _mm256_loadu_ps(c[i].as_ptr().add(8 * j));
+            if j == J {
+                v = _mm256_or_ps(_mm256_and_ps(v, but), one);
+            }
+            v = _mm256_mul_ps(v, k);
+            _mm256_storeu_ps(c[i].as_mut_ptr().add(8 * j), v);
+            _mm256_storeu_ps(rows[t].as_mut_ptr().add(8 * j), v);
+        }
+        for u in (0..4).filter(|u| *u != t) {
+            let f = _mm256_set1_ps(off[t][u]);
+            for j in 0..D / 8 {
+                let line = c[first + u].as_mut_ptr().add(8 * j);
+                let mut v = _mm256_loadu_ps(line);
+                if j == J {
+                    v = _mm256_and_ps(v, but);
+                }
+                _mm256_storeu_ps(line, _mm256_fmadd_ps(f, _mm256_loadu_ps(rows[t].as_ptr().add(8 * j)), v));
+            }
+        }
+    }
+    // The same for every other row: first by what, from its four columns alone, eight rows at
+    // a time. (The four rows themselves and those past the last come out as numbers that nothing
+    // reads.)
     let sign = _mm256_set1_ps(-0.0);
-    for r in (0..N).filter(|r| !(first..first + 4).contains(r)) {
+    for r in (0..D).step_by(8) {
+        let two = |k: usize| {
+            let lo = _mm256_castps128_ps256(_mm_loadu_ps(c[r + k].as_ptr().add(first)));
+            _mm256_insertf128_ps::<1>(lo, _mm_loadu_ps(c[r + k + 4].as_ptr().add(first)))
+        };
+        let (a, b) = (two(0), two(1));
+        let (lo, hi) = (_mm256_unpacklo_ps(a, b), _mm256_unpackhi_ps(a, b));
+        let (a, b) = (two(2), two(3));
+        let (lo2, hi2) = (_mm256_unpacklo_ps(a, b), _mm256_unpackhi_ps(a, b));
+        // The eight rows' values in each of the four columns.
+        let mut v = [
+            _mm256_shuffle_ps::<0x44>(lo, lo2),
+            _mm256_shuffle_ps::<0xEE>(lo, lo2),
+            _mm256_shuffle_ps::<0x44>(hi, hi2),
+            _mm256_shuffle_ps::<0xEE>(hi, hi2),
+        ];
+        for t in 0..4 {
+            let f = _mm256_xor_ps(v[t], sign);
+            _mm256_storeu_ps(times[t].as_mut_ptr().add(r), f);
+            for l in t + 1..4 {
+                v[l] = _mm256_fmadd_ps(f, _mm256_broadcast_ss(&turn[t][l]), v[l]);
+            }
+        }
+    }
+    let others = || (0..N).filter(|r| !(first..first + 4).contains(r));
+    for r in others() {
         let mut v = [_mm256_setzero_ps(); 5];
         for j in 0..D / 8 {
             v[j] = _mm256_loadu_ps(c[r].as_ptr().add(8 * j));
         }
         for t in 0..4 {
-            let f = _mm256_xor_ps(_mm256_permutevar8x32_ps(v[J], _mm256_set1_epi32((L + t) as i32)), sign);
+            let f = _mm256_broadcast_ss(&times[t][r]);
             v[J] = _mm256_and_ps(v[J], _mm256_loadu_ps(BUT[L + t].as_ptr().cast()));
             for j in 0..D / 8 {
                 v[j] = _mm256_fmadd_ps(f, _mm256_loadu_ps(rows[t].as_ptr().add(8 * j)), v[j]);
@@ -367,10 +463,11 @@ unsafe fn wiener<const N: usize, const D: usize>(c: &mut [[f32; D]; D]) {
     for i in 0..N {
         c[i][i] += 1.0;
     }
+    let mut times = [[0f32; D]; 4];
     macro_rules! turns {
         ($($j:literal $l:literal)*) => {$(
             if 8 * $j + $l < N {
-                four_turns::<N, D, $j, $l>(c);
+                four_turns::<N, D, $j, $l>(c, &mut times);
             }
         )*};
     }
@@ -497,6 +594,38 @@ unsafe fn distances<const P: usize, const D: usize>(here: &[f32; D], de: &[[[f32
     d
 }
 
+/// The `most`-th smallest of `keys`, which are more than that: first by their upper sixteen bits,
+/// halving the range sixteen times with all keys counted at once, then among the few that share
+/// those bits with it.
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn nearest(keys: &[i64], most: usize, coarse: &mut Vec<i16>, few: &mut Vec<i64>) -> i64 {
+    coarse.clear();
+    coarse.extend(keys.iter().map(|k| (k >> 48) as i16));
+    coarse.resize(keys.len().next_multiple_of(16), i16::MAX);
+    let below = |than: i16| -> usize {
+        let than = _mm256_set1_epi16(than);
+        let mut n = 0;
+        for at in (0..coarse.len()).step_by(16) {
+            let less = _mm256_cmpgt_epi16(than, _mm256_loadu_si256(coarse.as_ptr().add(at).cast()));
+            n += _mm256_movemask_epi8(less).count_ones() as usize;
+        }
+        n / 2
+    };
+    // The largest value that fewer than `most` lie below, counted from the least of all.
+    let mut top = 0u16;
+    for bit in (0..16).rev() {
+        let higher = top | 1 << bit;
+        if below((higher ^ 0x8000) as i16) < most {
+            top = higher;
+        }
+    }
+    let top = (top ^ 0x8000) as i16;
+    few.clear();
+    few.extend(keys.iter().filter(|k| (**k >> 48) as i16 == top));
+    *few.select_nth_unstable(most - 1 - below(top)).1
+}
+
 /// The photosites `from[0], from[2], …` and `from[1], from[3], …`, `lanes` of each (8 to 16).
 #[inline]
 #[target_feature(enable = "avx2,fma")]
@@ -530,7 +659,8 @@ pub(super) unsafe fn run<const P: usize, const N: usize, const D: usize>(band: &
     // Every candidate of a group as distance and place, in the order of their places.
     let mut keys: Vec<i64> = Vec::with_capacity(by_row.len());
     let mut sorted: Vec<i64> = Vec::with_capacity(by_row.len());
-    let mut found: Vec<u32> = Vec::with_capacity(most);
+    let mut coarse: Vec<i16> = Vec::with_capacity(by_row.len() + 16);
+    let mut found: Vec<u32> = Vec::with_capacity(by_row.len());
     // Where patches lie two photosites apart both ways: how far they reach, how many a row
     // holds, and how many photosites of each phase those take.
     let even = band.even.map(|m| (m, m + 1, m + 1 + (P - 1) / 2)).filter(|e| (8..=ACROSS).contains(&e.2));
@@ -583,19 +713,28 @@ pub(super) unsafe fn run<const P: usize, const N: usize, const D: usize>(band: &
         }
         found.clear();
         if keys.len() > most {
-            sorted.clear();
-            sorted.extend_from_slice(&keys);
-            let last = *sorted.select_nth_unstable(most - 1).1;
-            found.extend(keys.iter().filter(|k| **k <= last).map(|k| *k as u32));
+            let last = nearest(&keys, most, &mut coarse, &mut sorted);
+            // Every place is written; the next one goes over it unless it is kept.
+            let mut k = 0;
+            for key in &keys {
+                *found.as_mut_ptr().add(k) = *key as u32;
+                k += usize::from(*key <= last);
+            }
+            found.set_len(k);
         } else {
             found.extend(keys.iter().map(|k| *k as u32));
         }
         let k = found.len();
         for (i, at) in found.iter().enumerate() {
-            let (px, py) = (*at as usize % w, *at as usize / w);
-            desk.group[i] = take::<P, D>(noisy, w, px, py);
+            let at = *at as usize;
+            for r in 0..P {
+                desk.group[i][r * P..r * P + P].copy_from_slice(&noisy[at + r * w..at + r * w + P]);
+            }
+            desk.group[i][P * P..].fill(0.0);
             if task == Task::Again {
-                desk.like[i] = take::<P, D>(guide, w, px, py);
+                for r in 0..P {
+                    desk.like[i][r * P..r * P + P].copy_from_slice(&guide[at + r * w..at + r * w + P]);
+                }
             }
         }
         let trust = desk.shrink::<N>(k, task, g.shared);

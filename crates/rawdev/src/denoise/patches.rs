@@ -91,8 +91,10 @@ pub(crate) fn denoise(noisy: &[f32], g: &Grid) -> Vec<f32> {
         return first;
     }
     let mut out = refine(noisy, &first, g);
-    out.par_iter_mut().zip(&first).enumerate().for_each(|(i, (o, f))| {
-        *o = f + (*o - f) * g.second(i % g.width, i / g.width);
+    out.par_chunks_mut(g.width).zip(first.par_chunks(g.width)).enumerate().for_each(|(y, (out, first))| {
+        for (x, (o, f)) in out.iter_mut().zip(first).enumerate() {
+            *o = f + (*o - f) * g.second(x, y);
+        }
     });
     out
 }
@@ -109,14 +111,13 @@ pub(crate) fn recover(noisy: &[f32], estimate: &[f32], g: &Grid) -> Vec<f32> {
     let raw: Vec<f32> = noisy.par_iter().zip(estimate).map(|(n, e)| n - e).collect();
     // One wild photosite must not pass for a pattern that its whole group shares: no difference
     // may stand more than three deviations out of those around it.
-    let lost: Vec<f32> = raw
-        .par_iter()
-        .enumerate()
-        .map(|(i, v)| {
-            let (lo, hi) = g.around(&raw, i % g.width, i / g.width);
-            v.clamp(lo.min(0.0) - 3.0, hi.max(0.0) + 3.0)
-        })
-        .collect();
+    let mut lost = vec![0f32; raw.len()];
+    lost.par_chunks_mut(g.width).zip(raw.par_chunks(g.width)).enumerate().for_each(|(y, (lost, raw_row))| {
+        for (x, (o, v)) in lost.iter_mut().zip(raw_row).enumerate() {
+            let (lo, hi) = g.around(&raw, x, y);
+            *o = v.clamp(lo.min(0.0) - 3.0, hi.max(0.0) + 3.0);
+        }
+    });
     let back = groups::<4, 16, 16>(&lost, estimate, Task::Residual, g, 72, 11, 3);
     estimate.par_iter().zip(&back).map(|(e, b)| e + b).collect()
 }

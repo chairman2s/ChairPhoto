@@ -26,6 +26,10 @@ const LUMA: [f32; 3] = [0.2126, 0.7152, 0.0722];
 const RADIUS: std::ops::RangeInclusive<f32> = 0.5..=1.05;
 /// For a photo without a clean edge to measure.
 const USUAL: f32 = 0.55;
+/// The blur of one pixel's area, 1/√12: with the aperture's, less than this cannot be.
+const PIXEL: f32 = 0.289;
+/// And that of all but the aperture in a usual good photo: pixels, filter stack, lens, demosaic.
+const REST: f32 = 0.5;
 /// How far each step goes: as far as two plain ones.
 const STRIDE: f32 = 2.0;
 /// Pixels are worked on in squares, with a border for what reaches in from outside.
@@ -33,6 +37,31 @@ const TILE: usize = 192;
 const PAD: usize = 12;
 /// How close to its ceiling a filter counts as clipped; interpolation spreads the edge.
 const NEAR: f32 = 0.95;
+
+/// What the photo's own data say of the lens and the sensor, for a better [`Capture::radius`].
+/// Rounded values will do. One that no camera has makes the whole of it count as unknown.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Optics {
+    /// The aperture set, 8 for f/8.
+    pub f_number: f32,
+    /// From one pixel of the RAW file to the next, in micrometres. Files the camera made smaller
+    /// have larger pixels than its sensor.
+    pub pitch_um: f32,
+}
+
+impl Optics {
+    /// The blur of light bent at the aperture, as the radius of the Gaussian that leaves the same
+    /// contrast at four pixels per line pair. No lens can be sharper.
+    fn diffraction(&self) -> Option<f32> {
+        if !(0.7..=64.0).contains(&self.f_number) || !(0.5..=20.0).contains(&self.pitch_um) {
+            return None;
+        }
+        // Contrast of a perfect lens with a round aperture, in green light (0.54 µm).
+        let x = (0.25 * 0.54 * f64::from(self.f_number) / f64::from(self.pitch_um)).min(0.99);
+        let contrast = 2.0 / std::f64::consts::PI * (x.acos() - x * (1.0 - x * x).sqrt());
+        Some(((-contrast.ln() / 2.0).sqrt() / (std::f64::consts::PI * 0.25)) as f32)
+    }
+}
 
 /// What sharpening needs to know about a photo, measured while it was developed: 13 numbers for
 /// the caller to keep beside the unsharpened picture.
@@ -53,11 +82,18 @@ impl Capture {
     /// `frame` as it was before its highlights were rebuilt, `picture` developed from it.
     /// `left` = the share of the noise's variance that is left to see, 1 for a denoised frame.
     /// X-Trans pictures are not sharpened.
-    pub fn measure(frame: &Mosaic, model: &NoiseModel, left: f32, picture: &Linear) -> Capture {
-        Capture::with(frame, model, highlights::ceilings(frame), left, picture)
+    pub fn measure(frame: &Mosaic, model: &NoiseModel, left: f32, picture: &Linear, optics: Option<Optics>) -> Capture {
+        Capture::with(frame, model, highlights::ceilings(frame), left, picture, optics)
     }
 
-    pub(crate) fn with(frame: &Mosaic, model: &NoiseModel, ceilings: [f32; 3], left: f32, picture: &Linear) -> Capture {
+    pub(crate) fn with(
+        frame: &Mosaic,
+        model: &NoiseModel,
+        ceilings: [f32; 3],
+        left: f32,
+        picture: &Linear,
+        optics: Option<Optics>,
+    ) -> Capture {
         if matches!(frame.cfa, Cfa::XTrans(_)) || !left.is_finite() {
             return Capture::NONE;
         }
@@ -79,7 +115,7 @@ impl Capture {
         if noise.iter().chain(full.as_flattened()).any(|v| !v.is_finite()) {
             return Capture::NONE;
         }
-        Capture { radius: radius(picture, &noise), noise, full }
+        Capture { radius: radius(picture, &noise, optics), noise, full }
     }
 
     fn is_usable(&self) -> bool {
@@ -136,16 +172,37 @@ fn inverse(m: &[[f32; 3]; 3]) -> [[f32; 3]; 3] {
 
 // ── The radius ──────────────────────────────────────────────────────────────
 
-/// The blur of the sharpest clean edges: steps that are level on both sides, so that lines and
-/// texture, which look sharper than they are, do not take part.
+/// The blur to undo. The photo's edges decide; `optics` only ever makes it larger, since a lens
+/// may be as soft as it likes (pulling such readings down cost up to 9 points of detail error in
+/// simulations of soft lenses) but no sharper than its aperture allows.
+fn radius(picture: &Linear, noise: &[f32; 3], optics: Option<Optics>) -> f32 {
+    let (sharp, n) = seen(picture, noise).unwrap_or((USUAL, 0));
+    // What is wide is mostly the lens aperture's own blur, which has longer tails than a Gaussian
+    // of the same steepness: a wider one undoes it better (0.72 to 1.1 in simulations of f/2 to
+    // f/16).
+    let wide = sharp + 0.5 * (sharp - 0.72).max(0.0);
+    // Few edges only nudge the usual value.
+    let trust = n as f32 / (n as f32 + 40.0);
+    let mut radius = USUAL + (wide - USUAL) * trust;
+    if let Some(bent) = optics.and_then(|o| o.diffraction()) {
+        // Fine texture passes for sharper edges than there are: a reading below what is usual at
+        // this aperture is met half-way, one from few edges further.
+        radius += (bent.hypot(REST) - radius).max(0.0) * (1.0 - 0.5 * trust);
+        radius = radius.max(bent.hypot(PIXEL));
+    }
+    radius.clamp(*RADIUS.start(), *RADIUS.end())
+}
+
+/// The blur of the sharpest clean edges, and how many there were: steps that are level on both
+/// sides, so that lines and texture, which look sharper than they are, do not take part.
 ///
 /// At its steepest point a step blurred by `s` rises by 1/√(s² + 1/12) from one pixel to the next
 /// (the twelfth is the pixel distance itself). Blurred once more by 1 it rises less, and the two
 /// rises give `s` whatever the step's height.
-fn radius(picture: &Linear, noise: &[f32; 3]) -> f32 {
+fn seen(picture: &Linear, noise: &[f32; 3]) -> Option<(f32, usize)> {
     let (w, h) = (picture.width, picture.height);
     if w < 32 || h < 32 || picture.rgb.len() != w * h * 3 {
-        return USUAL;
+        return None;
     }
     let blur = Blur::new(1.0);
     // Every second strip is plenty.
@@ -168,16 +225,11 @@ fn radius(picture: &Linear, noise: &[f32; 3]) -> f32 {
         .collect();
     let n = found.len();
     if n == 0 {
-        return USUAL;
+        return None;
     }
-    // Photos have depth: the sharpest tenth lies in focus. Few edges only nudge the usual value.
+    // Photos have depth: the sharpest tenth lies in focus.
     let (_, sharp, _) = found.select_nth_unstable_by(n / 10, f32::total_cmp);
-    // What is wide is mostly the lens aperture's own blur, which has longer tails than a
-    // Gaussian of the same steepness: a wider one undoes it better (0.72 to 1.1 in simulations
-    // of f/2 to f/16).
-    let wide = *sharp + 0.5 * (*sharp - 0.72).max(0.0);
-    let trust = n as f32 / (n as f32 + 40.0);
-    (USUAL + (wide - USUAL) * trust).clamp(*RADIUS.start(), *RADIUS.end())
+    Some((*sharp, n))
 }
 
 /// Rows looked at together, and as many skipped.
@@ -550,7 +602,7 @@ mod tests {
     fn nothing_changes_at_zero() {
         for cfa in CFAS {
             let m = boxes(cfa);
-            let (picture, about) = develop_measured(&m, &Options::default(), &|| false).unwrap();
+            let (picture, about) = develop_measured(&m, &Options::default(), None, &|| false).unwrap();
             assert_eq!(picture, develop(&m, &Options::default()).unwrap());
             for amount in [0.0, -1.0, f32::NAN] {
                 let mut p = picture.clone();
@@ -567,7 +619,7 @@ mod tests {
     #[test]
     fn threads_make_no_difference() {
         let all = || {
-            let (mut p, about) = develop_measured(&boxes(CFAS[0]), &Options::default(), &|| false).unwrap();
+            let (mut p, about) = develop_measured(&boxes(CFAS[0]), &Options::default(), None, &|| false).unwrap();
             run(&mut p, &about, 1.0);
             (p, about)
         };
@@ -594,7 +646,7 @@ mod tests {
                 p.rgb.chunks_exact_mut(3).enumerate().for_each(|(i, v)| v.iter_mut().for_each(|v| *v += noise * bell(i)));
                 // The scene's own edges are a pixel wide: that much blur more.
                 let there = (sigma * sigma + 1.0 / 12.0).sqrt();
-                let got = radius(&p, &[noise * noise, 0.0, 0.0]);
+                let got = radius(&p, &[noise * noise, 0.0, 0.0], None);
                 assert!((got - there).abs() < 0.12 && got > last, "{got} for {there}, noise {noise}");
                 last = got;
             }
@@ -681,7 +733,7 @@ mod tests {
         });
         m.cam_to_srgb = [[1.6, -0.5, -0.1], [-0.2, 1.5, -0.3], [0.0, -0.4, 1.4]];
         m.data.iter_mut().enumerate().for_each(|(i, v)| *v = (*v + bell(i) * (*v / 20_000.0).sqrt()).min(1.0));
-        let (p, about) = develop_measured(&m, &Options::default(), &|| false).unwrap();
+        let (p, about) = develop_measured(&m, &Options::default(), None, &|| false).unwrap();
         let mut q = p.clone();
         run(&mut q, &about, 1.0);
         assert!(p != q);
@@ -705,6 +757,30 @@ mod tests {
             let (before, after) = (strength(&q) - strength(&p), strength(&sharpened(&q, &about(0.7, 1e-4))) - strength(&sharpened(&p, &about(0.7, 1e-4))));
             assert!(before > 0.0039 && after < 1.1 * before, "{before} to {after}");
         }
+    }
+
+    /// f/11 and f/16 cannot read as sharp; what no camera has is as good as nothing; and a soft
+    /// lens stays as soft as it was seen.
+    #[test]
+    fn the_aperture_sets_the_least_radius() {
+        let scene = |x: usize, y: usize| if (x / 24 + y / 24) % 2 == 0 { 0.6 } else { 0.1 };
+        let optics = |f_number, pitch_um| Some(Optics { f_number, pitch_um });
+        let of = |p: &Linear, o| radius(p, &[1e-8, 0.0, 0.0], o);
+        let (sharp, soft) = (blurred(256, 256, 0.5, scene), blurred(256, 256, 0.8, scene));
+        let alone = of(&sharp, None);
+        assert!(of(&sharp, optics(11.0, 3.33)) > alone + 0.15 && of(&sharp, optics(16.0, 5.36)) > alone + 0.15);
+        assert!(of(&sharp, optics(8.0, 4.35)) >= of(&sharp, optics(7.1, 4.35)));
+        assert_eq!(of(&soft, optics(2.0, 5.93)), of(&soft, None));
+        assert_eq!(of(&sharp, optics(64.0, 1.0)), *RADIUS.end());
+        let odd = [0.0, -8.0, 0.5, 1000.0, f32::INFINITY, f32::NAN];
+        for v in odd {
+            assert_eq!(of(&sharp, optics(v, 5.0)), alone, "f/{v}");
+            assert_eq!(of(&sharp, optics(8.0, if v == 0.5 { 0.1 } else { v })), alone, "pitch {v}");
+        }
+        // No edges at all: what the aperture lets expect.
+        let flat = blurred(64, 64, 0.5, |_, _| 0.3);
+        assert_eq!(of(&flat, None), USUAL);
+        assert!((of(&flat, optics(8.0, 5.97)) - 0.68).abs() < 0.01);
     }
 
     /// Squares are worked on one by one and must not show: the picture moved by 50 pixels comes
@@ -732,11 +808,11 @@ mod tests {
         let q = sharpened(&p, &about(0.7, 0.001));
         let odd = |p: &Linear| p.rgb.iter().filter(|v| !v.is_finite()).count();
         assert_eq!((odd(&q), q == p), (2, false));
-        assert!(radius(&p, &[1e-6, 0.0, 0.0]).is_finite());
+        assert!(radius(&p, &[1e-6, 0.0, 0.0], None).is_finite());
         for (w, h) in [(1, 1), (3, 1), (1, 40), (17, 5), (0, 0)] {
             let p = Linear { width: w, height: h, rgb: (0..w * h * 3).map(|i| (i % 2) as f32).collect() };
             assert!(sharpened(&p, &about(0.7, 0.001)).rgb.iter().all(|v| v.is_finite()));
-            assert_eq!(radius(&p, &[0.0; 3]), USUAL);
+            assert_eq!(radius(&p, &[0.0; 3], None), USUAL);
         }
         for bad in [f32::NAN, f32::INFINITY, -1.0, 1e9] {
             assert!(sharpened(&p, &about(bad, 0.001)).rgb.iter().zip(&p.rgb).all(|(a, b)| a.to_bits() == b.to_bits()));
@@ -754,7 +830,7 @@ mod tests {
             m
         };
         let frames: Vec<Mosaic> = (0..4).map(shot).collect();
-        let one = develop_measured(&frames[0], &Options::default(), &|| false).unwrap().1;
+        let one = develop_measured(&frames[0], &Options::default(), None, &|| false).unwrap().1;
         let made = develop_burst_unless(frames, Some(0), &Options::default(), &|| false).unwrap();
         let burst = made.capture;
         assert!((burst.radius - one.radius).abs() < 0.15, "{burst:?} {one:?}");

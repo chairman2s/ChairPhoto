@@ -592,6 +592,11 @@ photo (`rawdev/sharpen.rs`). **Nothing in the app calls it yet**, and `develop` 
 - **A step of its own.** `develop_measured` and a burst's `Developed::capture` return a
   `sharpen::Capture` with the unsharpened picture; `sharpen::run(picture, capture, amount)`
   sharpens a copy later. Amount 0 changes no byte.
+- **What a caller passes in**: the photo's f-number and pixel pitch (`sharpen::Optics`), or `None`
+  when either is unknown (manual lens, no EXIF); bursts take it through `develop_burst_measured`.
+  The pitch is that of the RAW file's pixels, so larger than the sensor's in a reduced-size RAW.
+  Both only ever raise the radius, because diffraction sets the least blur there can be. Values
+  no camera has count as unknown.
 - **What a caller keeps** beside a cached picture is the `Capture`: 13 `f32` (blur radius, three
   for the noise by brightness, nine for clipping). It cannot be measured again from the picture
   alone. Without one, use `Capture::NONE`, which leaves the picture as it is.

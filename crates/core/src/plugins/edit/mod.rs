@@ -1356,7 +1356,8 @@ mod tests {
         assert!(worst <= 1, "the same light either way (max |Δ| {worst})");
     }
 
-    /// `img` as engine 3 would hand it over, the sensor clipped where `at` says.
+    /// `img` as engine 3 would hand it over for a version without sharpening, the sensor clipped
+    /// where `at` says.
     #[cfg(feature = "raw")]
     fn by_engine3(img: std::sync::Arc<WorkingImage>, at: impl Fn(u32, u32) -> bool) -> std::sync::Arc<WorkingImage> {
         let mut img = img.clone_for_test();
@@ -1365,8 +1366,8 @@ mod tests {
         for i in (0..w * h).filter(|i| at(i % w, i / w)) {
             bits[i as usize / 8] |= 0x80 >> (i % 8);
         }
-        let settings = crate::develop::engine3::new_settings();
-        img.made_by = MadeBy::Engine3 { settings, clipped: std::sync::Arc::new(ClipMap { bits }) };
+        let settings = crate::develop::engine3::new_settings().unsharpened();
+        img.made_by = MadeBy::Engine3 { settings, clipped: std::sync::Arc::new(ClipMap { bits }), no_sharpening: false };
         std::sync::Arc::new(img)
     }
 
@@ -1425,6 +1426,11 @@ mod tests {
         assert!(render(&three, e2, 2).unwrap_err().contains("engine-2 record"));
         assert!(render(&two, e3, 1).unwrap_err().contains("engine-3 record"));
         assert!(render(&three, &record(r#", "denoise": 0.5"#), 2).unwrap_err().contains("other RAW settings"));
+        // Nor with another amount of sharpening; and one by a method this build does not have is
+        // refused as such, whatever image is there.
+        let sharpen = |amount: u32, method: u32| record(&format!(r#", "sharpen": {{"amount": {amount}, "method": {method}}}"#));
+        assert!(render(&three, &sharpen(100, 1), 2).unwrap_err().contains("other RAW settings"));
+        assert!(render(&three, &sharpen(100, 2), 2).unwrap_err().contains("sharpened by method 2"));
         // Engine 3 has one frame, the camera's: a "frame" beside its settings changes nothing.
         assert_eq!(render(&three, &e3.replacen('{', r#"{"frame": 2, "#, 1), 2).unwrap(), render(&three, e3, 2).unwrap());
         // Another revision's says so, whichever image the photo opened on.

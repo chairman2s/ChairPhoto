@@ -300,7 +300,11 @@ mod tests {
             wbct: Vec::new(),
             lens: None,
         };
-        Ok(RawMosaic { mosaic: mosaic(&path.file_name().unwrap().to_string_lossy()), info })
+        let name = path.file_name().unwrap().to_string_lossy();
+        // Each at another aperture, and the odd one from a lens that says nothing.
+        let f_number = [("b0", 22.0), ("b1", 16.0), ("b2", 11.0)].iter().find(|(n, _)| name.starts_with(n)).map(|(_, f)| *f);
+        let optics = f_number.map(|f_number| chairphoto_rawdev::sharpen::Optics { f_number, pitch_um: 2.4 });
+        Ok(RawMosaic { mosaic: mosaic(&name), info, optics })
     }
 
     fn identify(path: &Path) -> Result<RawIdentity, String> {
@@ -390,7 +394,13 @@ mod tests {
         assert!(!Want::New { engine3: true }.fits(&kept), "a new edit starts from the single frame");
 
         let settings = crate::plugins::edit::record_raw_settings(&v.edit_json).unwrap();
+        assert_eq!(settings.sharpen, Some(crate::develop_source::Sharpen::AUTOMATIC), "as every new edit");
+        let off = crate::develop_source::RawSettings { sharpen: None, ..settings.clone() };
         let again = |frames: &[crate::develop_source::FrameAt]| burst::again(&path, &settings, frames, &idle, &read);
+        let soft = engine3::image_from(again(&frames).unwrap(), &off).area;
+        assert!(soft != kept.area, "it is sharpened");
+        let (cached, from) = crate::develop::session::load_image(&path, &Want::Burst(off, Vec::new()), &idle, 1 << 30).unwrap();
+        assert!(from == "cache" && cached.area == soft, "turned off without merging again");
         assert!(engine3::image_from(again(&frames).unwrap(), &settings).area == kept.area, "merged again, another picture");
         std::fs::write(&frames[1].places[0].path, "edited").unwrap();
         let e = again(&frames).err().unwrap().to_string();

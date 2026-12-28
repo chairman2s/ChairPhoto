@@ -90,6 +90,10 @@ impl JobStatus for DevelopStatus {
 pub struct DevelopSourceEvent {
     pub photo_id: i64,
     pub job: u64,
+    /// The ticket of the open that this answers, so that a front end that has asked again since
+    /// (another version, another amount of sharpening) can leave it. None: not known.
+    #[serde(skip)]
+    pub ticket: Option<DevelopTicket>,
     #[serde(flatten)]
     pub source: DevelopSource,
 }
@@ -199,7 +203,7 @@ pub fn open(
     let state = state.clone();
     std::thread::Builder::new()
         .name(format!("develop-decode-{photo_id}"))
-        .spawn(move || prepare(claim, state, catalog, (photo, want), probe, current_ready, neighbours, prep))
+        .spawn(move || prepare(claim, state, catalog, ticket, (photo, want), probe, current_ready, neighbours, prep))
         .map_err(|e| format!("could not start the decode thread: {e}"))?;
     Ok(answer)
 }
@@ -261,6 +265,7 @@ fn with_token(probe: DevelopSource, token: &SourceToken) -> DevelopSource {
                 MadeBy::Engine3 { settings, .. } => Some(settings.clone()),
                 MadeBy::Engine2 { .. } => None,
             }),
+            no_sharpening: resident_image.as_ref().is_some_and(|i| matches!(i.made_by, MadeBy::Engine3 { no_sharpening: true, .. })),
             engine_note: resident_image.as_ref().and_then(|i| match &i.made_by {
                 MadeBy::Engine2 { instead } => instead.clone(),
                 MadeBy::Engine3 { .. } => None,
@@ -339,6 +344,7 @@ fn prepare(
     claim: JobClaim<DevelopStatus>,
     state: AppState,
     catalog: CatalogIdentity,
+    ticket: DevelopTicket,
     (ToPrepare { photo_id, path, look, .. }, want): (ToPrepare, Want),
     probe: DevelopSource,
     current_ready: bool,
@@ -349,7 +355,7 @@ fn prepare(
     let abort = claim.abort.clone();
     let aborted = || abort.load(Ordering::Relaxed);
     let emit = |source: DevelopSource| {
-        state.send(CoreEvent::DevelopSource(DevelopSourceEvent { photo_id, job: generation, source }));
+        state.send(CoreEvent::DevelopSource(DevelopSourceEvent { photo_id, job: generation, ticket: Some(ticket), source }));
     };
     // Terminal for a failure: the slot goes (only if still ours), then the event.
     let fail = || claim.slot.clear();
@@ -598,7 +604,7 @@ mod tests {
     }
 
     fn raw_probe() -> DevelopSource {
-        DevelopSource::Raw { camera: "Test".into(), megapixels: 1.0, bits: 16, decoder: "test".into(), token: None, camera_ev: None, camera_look: None, as_shot_wb: None, engine: 2, raw_settings: None, engine_note: None, lens: None }
+        DevelopSource::Raw { camera: "Test".into(), megapixels: 1.0, bits: 16, decoder: "test".into(), token: None, camera_ev: None, camera_look: None, as_shot_wb: None, engine: 2, raw_settings: None, no_sharpening: false, engine_note: None, lens: None }
     }
 
     /// The open catalog's identity: the one the tests' photo ids are read from.
@@ -640,7 +646,7 @@ mod tests {
         assert!(state.set_events(seen.clone()));
         let photo = ToPrepare { photo_id: 1, path: dir.join("gone.ARW"), look: None, record: None };
         let claim = decode_claim(&state, 1);
-        prepare(claim, state.clone(), cat(&state), (photo, Want::Engine2), raw_probe(), false, Vec::new(), Prep { cache_budget_bytes: 0, preload: false, new_engine: 2 });
+        prepare(claim, state.clone(), cat(&state), state.jobs.develop_order.ticket(), (photo, Want::Engine2), raw_probe(), false, Vec::new(), Prep { cache_budget_bytes: 0, preload: false, new_engine: 2 });
         let seen = seen.0.lock().unwrap();
         assert!(matches!(&seen[..], [DevelopSource::Failed { reason }] if !reason.is_empty()), "{seen:?}");
         assert!(state.jobs.develop.status().unwrap().is_none(), "the slot is free");
@@ -663,13 +669,49 @@ mod tests {
         assert_eq!(resident_bytes(), 0);
 
         let mut image = test_image(8, 8).clone_for_test();
-        image.made_by = MadeBy::Engine3 { settings, clipped: Arc::new(crate::plugins::edit::ClipMap { bits: vec![0; 8] }) };
+        image.made_by = MadeBy::Engine3 { settings, clipped: Arc::new(crate::plugins::edit::ClipMap { bits: vec![0; 8] }), no_sharpening: false };
         assert_eq!(publish(&b, cat(&state), 1, &token_of(&b, 1), Arc::new(image)), Published::Resident);
         assert!(matches!(
             claim(&state, cat(&state), 1, &three, raw_probe(), &[]).unwrap(),
             Claimed::Ready(DevelopSource::Raw { engine: 3, raw_settings: Some(_), engine_note: None, token: Some(_), .. })
         ));
         assert!(matches!(claim(&state, cat(&state), 1, &Want::Engine2, raw_probe(), &[]).unwrap(), Claimed::Decode(_)));
+    }
+
+    /// The same with another amount of sharpening: the resident image is released and the older
+    /// token names nothing, so neither a frame nor a Library render pairs one amount's record
+    /// with the other's image.
+    #[test]
+    fn another_amount_of_sharpening_never_gets_the_resident_image() {
+        let _serial = serial();
+        let (state, _dir) = state();
+        let with = |percent| crate::develop_source::RawSettings {
+            sharpen: crate::develop_source::Sharpen::of(percent),
+            ..crate::develop::engine3::new_settings()
+        };
+        let made = |percent| {
+            let mut image = test_image(8, 8).clone_for_test();
+            let clipped = Arc::new(crate::plugins::edit::ClipMap { bits: vec![0; 8] });
+            image.made_by = MadeBy::Engine3 { settings: with(percent), clipped, no_sharpening: percent == 0 };
+            Arc::new(image)
+        };
+        let open = |percent| claim(&state, cat(&state), 1, &Want::Engine3(with(percent)), raw_probe(), &[]).unwrap();
+        let Claimed::Decode(a) = open(100) else { panic!("nothing is resident") };
+        let ta = token_of(&a, 1);
+        assert_eq!(publish(&a, cat(&state), 1, &ta, made(100)), Published::Resident);
+        assert!(with_resident(|r| r.find_photo(cat(&state), 1, &Want::Engine3(with(40)))).is_none());
+        let Claimed::Decode(b) = open(40) else { panic!("the other amount's image was handed over") };
+        assert!(a.abort.load(Ordering::Relaxed) && resident(&ta).is_none());
+        // The superseded worker lands late: its image goes nowhere.
+        assert_ne!(publish(&a, cat(&state), 1, &ta, made(100)), Published::Resident);
+        assert_eq!(resident_bytes(), 0);
+        assert_eq!(publish(&b, cat(&state), 1, &token_of(&b, 1), made(40)), Published::Resident);
+        let Claimed::Ready(DevelopSource::Raw { raw_settings, no_sharpening, .. }) = open(40) else { panic!("resident") };
+        assert_eq!((raw_settings, no_sharpening), (Some(with(40)), false));
+        // The front end hears that a photo is one that is not sharpened.
+        let Claimed::Decode(c) = open(0) else { panic!("off is an amount like any other") };
+        assert_eq!(publish(&c, cat(&state), 1, &token_of(&c, 1), made(0)), Published::Resident);
+        assert!(matches!(open(0), Claimed::Ready(DevelopSource::Raw { no_sharpening: true, .. })));
     }
 
     /// **Forced.** Opening another photo trips the first claim, releases its image, and

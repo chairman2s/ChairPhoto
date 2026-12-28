@@ -1,5 +1,5 @@
 //! A merged burst's working image (docs/editing.md "Merging a burst"): several RAWs of one
-//! moment through `chairphoto_rawdev::develop_burst_unless`, kept in the decode cache like any
+//! moment through `chairphoto_rawdev::develop_burst_measured`, kept in the decode cache like any
 //! engine-3 develop.
 //!
 //! The record names every frame by its photo's UUID and its file's SHA-256
@@ -50,12 +50,13 @@ pub(crate) fn develop(
 ) -> Result<Made, MosaicError> {
     let stopped = || MosaicError::Failed("decode aborted".into());
     let (mut frames, mut about) = (Vec::with_capacity(paths.len()), Vec::with_capacity(paths.len()));
+    let mut lenses = Vec::with_capacity(paths.len());
     for (i, path) in paths.iter().enumerate() {
         if abort.load(Ordering::Relaxed) {
             return Err(stopped());
         }
         step(i);
-        let RawMosaic { mosaic, info } = read(path, abort)?;
+        let RawMosaic { mosaic, info, optics } = read(path, abort)?;
         let clipped = ingest::pack_bits(&ingest::clipped(&mosaic.data, mosaic.width, mosaic.height));
         if i == 0 {
             // Now the size is known, and only one frame is in memory.
@@ -63,14 +64,15 @@ pub(crate) fn develop(
         }
         frames.push(mosaic);
         about.push((info, clipped));
+        lenses.push(optics);
     }
     step(paths.len());
     let stop = || abort.load(Ordering::Relaxed);
     let options = chairphoto_rawdev::Options { denoise };
-    let made = chairphoto_rawdev::develop_burst_unless(frames, reference, &options, &stop)
+    let made = chairphoto_rawdev::develop_burst_measured(frames, reference, &options, &lenses, &stop)
         .map_err(|e| if stop() { stopped() } else { MosaicError::Unsupported(e) })?;
     let (info, clipped) = about.swap_remove(made.report.reference);
-    Ok(Made { decode: engine3::decode_of(info, clipped, made.picture)?, report: made.report, needed: made.needed })
+    Ok(Made { decode: engine3::decode_of(info, clipped, made.picture, made.capture)?, report: made.report, needed: made.needed })
 }
 
 /// Merge a saved burst again: the photo at `path`, whose version it is, and the other frames
@@ -179,6 +181,7 @@ mod tests {
         if again.len() > 1 {
             let again = develop(&again, Some(0), 1.0, &idle, &crate::raw::decode_mosaic, &|_| {}).unwrap_or_else(|e| panic!("{e}"));
             assert!(again.decode.half == made.decode.half && again.decode.clipped == made.decode.clipped, "another picture");
+            assert_eq!(again.decode.capture, made.decode.capture);
         }
     }
 }

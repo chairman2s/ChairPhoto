@@ -14,13 +14,14 @@
 //! over the frame; the proof sheet and duel (`crate::loupe`) over the whole view.
 
 use crate::shell::style::{RADIUS_CONTROL, RADIUS_PANEL, TEXT_BODY, TEXT_META};
-use super::session::Darkroom;
+use super::session::{Darkroom, Sharpening};
 use super::stage::FrameTier;
 use crate::image_store::ImageState;
 use crate::shell::style::Colors;
 use crate::storage::ui::{chip, clickable, icon_label_chip, truncating_chip};
 use crate::loupe::zoom::fitted;
 use chairphoto_core::catalog::Photo;
+use chairphoto_core::develop_source::Sharpen;
 use chairphoto_core::image_pool::ImageKind;
 use chairphoto_model::darkroom::controls::{
     self as ctl, EffectKey, SliderDef, SplitKey, ToneKey, COLOR_SLIDERS, EFFECT_SLIDERS, SPLIT_SLIDERS, TONE_SLIDERS,
@@ -29,7 +30,7 @@ use chairphoto_model::darkroom::develop_source::{BadgeTone, SourceBadge};
 use chairphoto_model::darkroom::filmstrip::{step_target, KeyTarget, STRIP_LAYOUT};
 use chairphoto_model::darkroom::kelvin::{kelvin_to_slider, KelvinContext, WbShown, KELVIN_TINT_RANGE, SLIDER_STEPS};
 use chairphoto_model::darkroom::tone_strip::{self, ZONE_COUNT, ZONE_FILLS, ZONE_LABELS};
-use chairphoto_model::editing::{bw_filters, VersionEdit};
+use chairphoto_model::editing::{bw_filters, sharpening, with_sharpening, VersionEdit};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::prelude::*;
@@ -46,6 +47,9 @@ pub use rails::Overlay;
 
 // --- controls ------------------------------------------------------------------------------
 
+/// The Sharpening slider's right end, and where new edits start.
+const AUTOMATIC: f64 = Sharpen::AUTOMATIC.amount as f64;
+
 /// A slider on the rails.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Control {
@@ -56,6 +60,8 @@ pub enum Control {
     /// Kelvin white balance: the log slider position (0..SLIDER_STEPS) and the tint.
     KelvinTemp,
     KelvinTint,
+    /// Capture sharpening, in percent of the automatic amount.
+    Sharpening,
     Effect(EffectKey),
     Split(SplitKey),
     LutAmount,
@@ -66,6 +72,7 @@ impl Control {
     pub fn all() -> Vec<Control> {
         let mut v = vec![Control::WbTemp, Control::WbTint, Control::KelvinTemp, Control::KelvinTint];
         v.extend(TONE_SLIDERS.iter().chain(&COLOR_SLIDERS).map(|d| Control::Tone(d.key)));
+        v.push(Control::Sharpening);
         v.extend(EFFECT_SLIDERS.iter().map(|d| Control::Effect(d.key)));
         v.extend(SPLIT_SLIDERS.iter().map(|d| Control::Split(d.key)));
         v.push(Control::LutAmount);
@@ -87,6 +94,7 @@ impl Control {
             Control::WbTint => ("Tint", -1.0, 1.0, 0.05),
             Control::KelvinTemp => ("Temperature", 0.0, SLIDER_STEPS, 1.0),
             Control::KelvinTint => ("Tint", -KELVIN_TINT_RANGE, KELVIN_TINT_RANGE, 1.0),
+            Control::Sharpening => ("Sharpening", 0.0, AUTOMATIC, 1.0),
             Control::Effect(k) => of(&EFFECT_SLIDERS, k),
             Control::Split(k) => of(&SPLIT_SLIDERS, k),
             Control::LutAmount => ("LUT amount", 0.0, 1.0, 0.05),
@@ -101,6 +109,7 @@ impl Control {
             Control::WbTint => "dk-wb-tint".into(),
             Control::KelvinTemp => "dk-kelvin".into(),
             Control::KelvinTint => "dk-kelvin-tint".into(),
+            Control::Sharpening => "dk-sharpening".into(),
             Control::Effect(k) => format!("dk-{}", k.key()),
             Control::Split(k) => format!("dk-split-{}", k.key()),
             Control::LutAmount => "dk-lut-amount".into(),
@@ -125,6 +134,8 @@ impl Control {
                 }
                 WbShown::Relative => 0.0,
             },
+            // An edit on no engine yet will be engine 3's when the slider is there.
+            Control::Sharpening => sharpening(working).map_or(AUTOMATIC, f64::from),
             Control::Effect(k) => ctl::effect_value(&ctl::look_of(working), k),
             Control::Split(k) => ctl::split_value(&ctl::look_of(working), k),
             Control::LutAmount => ctl::look_of(working).lut.value().map_or(1.0, |l| l.amount),
@@ -139,6 +150,8 @@ impl Control {
             Control::WbTint => ctl::set_wb_relative(working, true, v),
             Control::KelvinTemp => ctl::set_kelvin_slider(working, kelvin, v),
             Control::KelvinTint => ctl::set_kelvin_tint(working, kelvin, v),
+            // `Darkroom::set_sharpening` puts an edit on its engine first.
+            Control::Sharpening => with_sharpening(working, v as u8),
             Control::Effect(k) => ctl::set_effect(working, k, v),
             Control::Split(k) => ctl::set_split(working, k, v),
             Control::LutAmount => ctl::set_lut_amount(working, v),
@@ -149,6 +162,7 @@ impl Control {
     pub fn reset(self, working: &VersionEdit, kelvin: Option<&KelvinContext>) -> Option<VersionEdit> {
         Some(match self {
             Control::KelvinTemp | Control::KelvinTint => ctl::wb_as_shot(working),
+            Control::Sharpening => with_sharpening(working, AUTOMATIC as u8),
             Control::Effect(k) => ctl::set_effect(working, k, k.reset_value()),
             Control::Split(k) if k.is_hue() => return None,
             Control::LutAmount => ctl::set_lut_amount(working, 1.0),
@@ -165,6 +179,9 @@ impl Control {
                 WbShown::Kelvin { kelvin, .. } => format!("{} K", round(kelvin)),
                 WbShown::Relative => String::new(),
             },
+            Control::Sharpening if v == 0.0 => "0 (off)".into(),
+            Control::Sharpening if v == AUTOMATIC => "100 (automatic)".into(),
+            Control::Sharpening => to_fixed(v, 0),
             Control::KelvinTint => format!("{}{}", if v >= 0.0 { "+" } else { "−" }, to_fixed(v.abs(), 0)),
             Control::Split(k) if k.is_hue() => format!("{}°", round(v)),
             _ => to_fixed(v, 2),
@@ -346,6 +363,9 @@ impl DarkroomView {
         let (_, min, max, step) = control.def();
         let v = snap(v, min, max, step);
         self.darkroom.update(cx, |d, cx| {
+            if control == Control::Sharpening {
+                return d.set_sharpening(v as u8, cx);
+            }
             let kelvin = d.kelvin();
             if let Some(open) = &d.open {
                 let next = control.apply(&open.working, kelvin.as_ref(), v);
@@ -357,6 +377,9 @@ impl DarkroomView {
     /// A double-click on a slider.
     pub fn reset_control(&mut self, control: Control, cx: &mut Context<Self>) {
         self.darkroom.update(cx, |d, cx| {
+            if control == Control::Sharpening {
+                return d.set_sharpening(AUTOMATIC as u8, cx);
+            }
             let kelvin = d.kelvin();
             if let Some(next) = d.open.as_ref().and_then(|o| control.reset(&o.working, kelvin.as_ref())) {
                 d.apply(next, None, cx);
@@ -992,6 +1015,25 @@ impl DarkroomView {
         div().flex().flex_col().gap(px(2.)).pb(px(10.)).child(crate::shell::style::heading(title.to_string(), colors).pb(px(4.)))
     }
 
+    /// Capture sharpening, on an engine-3 edit; nothing on any other.
+    fn render_detail(&self, sharpening: Sharpening, working: &VersionEdit, colors: Colors, cx: &Context<Self>) -> Option<AnyElement> {
+        let note = |id: &'static str, text: &'static str| div().id(id).text_size(TEXT_META).text_color(colors.mute).child(text).test_support();
+        let slider = || self.slider_row(Control::Sharpening, working, None, colors, cx);
+        let group = Self::group("Detail", colors);
+        Some(match sharpening {
+            Sharpening::Hidden => return None,
+            Sharpening::NotForThisPhoto => group.child(note(
+                "dk-sharpening-none",
+                "Sharpening is not available for this photo: its sensor's colour pattern (such as Fujifilm X-Trans) is left as it is.",
+            )),
+            Sharpening::Later => group
+                .child(div().opacity(0.5).child(slider()))
+                .child(note("dk-sharpening-later", "Can be changed once the RAW is ready.")),
+            Sharpening::Amount(_) => group.child(slider()),
+        }
+        .into_any_element())
+    }
+
     fn render_rail(&self, d: &Darkroom, colors: Colors, cx: &Context<Self>) -> AnyElement {
         let mut rail = div().id("dk-rail").flex().flex_col().flex_none().w(px(280.)).h_full().p(px(12.)).overflow_y_scroll().border_l_1().border_color(colors.line);
         let Some(open) = d.open.as_ref() else { return rail.into_any_element() };
@@ -1040,6 +1082,7 @@ impl DarkroomView {
             colour = colour.child(self.slider_row(Control::Tone(d.key), &working, k, colors, cx));
         }
         rail = rail.child(colour);
+        rail = rail.children(self.render_detail(d.sharpening(), &working, colors, cx));
         rail = rail.child(self.render_presets(d, colors, cx));
 
         // Effects.
@@ -1243,7 +1286,7 @@ mod tests {
     fn every_control_has_a_range_an_id_and_a_reset() {
         let w = VersionEdit::default();
         let all = Control::all();
-        assert_eq!(all.len(), 4 + 8 + 4 + 5 + 1);
+        assert_eq!(all.len(), 4 + 8 + 1 + 4 + 5 + 1);
         let ids: std::collections::HashSet<_> = all.iter().map(|c| c.id()).collect();
         assert_eq!(ids.len(), all.len(), "ids are unique");
         for c in all {
@@ -1261,5 +1304,18 @@ mod tests {
         assert_eq!(Control::KelvinTint.label_value(-3.0, &w, None), "−3");
         assert_eq!(Control::KelvinTint.label_value(2.0, &w, None), "+2");
         assert_eq!(Control::Split(SplitKey::ShadowHue).label_value(35.0, &w, None), "35°");
+        let sharp = |v| Control::Sharpening.label_value(v, &w, None);
+        assert_eq!((sharp(0.0), sharp(40.0), sharp(100.0)), ("0 (off)".into(), "40".into(), "100 (automatic)".into()));
+    }
+
+    #[test]
+    fn the_sharpening_slider_reads_and_writes_the_records_amount() {
+        let old = chairphoto_model::editing::parse_edit(Some(r#"{"engine":3,"raw":{"rev":10}}"#));
+        assert_eq!(Control::Sharpening.value(&old, None), 0.0, "saved before there was sharpening");
+        let set = Control::Sharpening.apply(&old, None, 40.0);
+        assert_eq!(Control::Sharpening.value(&set, None), 40.0);
+        assert_eq!(Control::Sharpening.apply(&set, None, 0.0), old, "off");
+        assert_eq!(Control::Sharpening.value(&Control::Sharpening.reset(&old, None).unwrap(), None), 100.0);
+        assert_eq!(Control::Sharpening.value(&VersionEdit::default(), None), 100.0, "a new edit");
     }
 }

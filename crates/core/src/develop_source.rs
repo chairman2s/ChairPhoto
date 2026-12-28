@@ -33,6 +33,33 @@ pub struct RawSettings {
     /// The frames a merged burst was made of, the photo's own first. Empty for one frame.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub burst: Vec<BurstFrame>,
+    /// Capture sharpening. None is off, as on every version saved before there was any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sharpen: Option<Sharpen>,
+}
+
+/// The capture sharpening of a version (`chairphoto_rawdev::sharpen`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Sharpen {
+    /// Percent of the automatic amount, 1 to [`Sharpen::AUTOMATIC`]`.amount`. A whole number, so
+    /// two records of one amount are equal however often they were written and read.
+    pub amount: u8,
+    /// How the amount is turned into a picture: [`Sharpen::METHOD`]. A change to the measuring
+    /// or the sharpening that alters any pixel needs another number.
+    pub method: u32,
+}
+
+impl Sharpen {
+    /// The method this build has.
+    pub const METHOD: u32 = 1;
+    /// What new edits get.
+    pub const AUTOMATIC: Sharpen = Sharpen { amount: 100, method: Self::METHOD };
+
+    /// `percent` of the automatic amount with this build's method; none for 0.
+    pub fn of(percent: u8) -> Option<Sharpen> {
+        (percent > 0).then_some(Sharpen { amount: percent.min(Self::AUTOMATIC.amount), method: Self::METHOD })
+    }
 }
 
 /// One frame of a merged burst: the photo, found through the catalog, and the file it was then.
@@ -76,18 +103,31 @@ impl RawSettings {
     /// The settings an engine-3 record holds; without a `raw` block, the first revision's.
     pub fn from_record(raw: Option<&serde_json::Value>) -> Result<RawSettings, String> {
         match raw {
-            None | Some(serde_json::Value::Null) => Ok(RawSettings { rev: 1, denoise: 1.0, burst: Vec::new() }),
-            Some(v) => serde_json::from_value(v.clone())
+            None | Some(serde_json::Value::Null) => Ok(RawSettings { rev: 1, denoise: 1.0, burst: Vec::new(), sharpen: None }),
+            Some(v) => serde_json::from_value::<RawSettings>(v.clone())
+                // An amount of 0 is off, by whichever method.
+                .map(|s| RawSettings { sharpen: s.sharpen.filter(|s| s.amount > 0), ..s })
                 .map_err(|e| format!("this version was made with RAW settings this build does not know ({e})")),
         }
+    }
+
+    /// The settings of the picture before it is sharpened — what the decode cache keeps, so
+    /// another amount is not another develop.
+    pub fn unsharpened(&self) -> RawSettings {
+        RawSettings { sharpen: None, ..self.clone() }
     }
 }
 
 /// Whether a photo showing the record `a` and one showing `b` (`None`: the Original) open on the
-/// same picture of the RAW, when new edits are made with `new_engine`.
+/// same picture of the RAW, when new edits are made with `new_engine`. How much it is sharpened
+/// does not count: the decode cache has the picture for every amount, so the develop of one is
+/// worth waiting for.
 pub fn opens_alike(a: Option<&str>, b: Option<&str>, new_engine: u32) -> bool {
     #[cfg(all(feature = "raw", feature = "edit"))]
-    return crate::develop::Want::for_open(a, new_engine).engine3() == crate::develop::Want::for_open(b, new_engine).engine3();
+    {
+        let developed = |record| crate::develop::Want::for_open(record, new_engine).engine3().map(|s| s.unsharpened());
+        developed(a) == developed(b)
+    }
     #[cfg(not(all(feature = "raw", feature = "edit")))]
     {
         let _ = (a, b, new_engine);
@@ -133,6 +173,10 @@ pub enum DevelopSource {
         engine: u32,
         #[serde(rename = "rawSettings", skip_serializing_if = "Option::is_none")]
         raw_settings: Option<RawSettings>,
+        /// Engine 3 does not sharpen this photo, whatever the settings say: its colour filter is
+        /// not a Bayer one (Fujifilm's X-Trans), or no blur could be measured.
+        #[serde(rename = "noSharpening", skip_serializing_if = "std::ops::Not::not")]
+        no_sharpening: bool,
         /// Why this RAW is on engine 2 although new edits are set to use engine 3.
         #[serde(rename = "engineNote", skip_serializing_if = "Option::is_none")]
         engine_note: Option<String>,
@@ -179,6 +223,7 @@ pub fn probe_source(path: &std::path::Path) -> DevelopSource {
             as_shot_wb: None,
             engine: 2,
             raw_settings: None,
+            no_sharpening: false,
             engine_note: None,
             lens: None,
         },
@@ -216,16 +261,49 @@ mod tests {
         }
     }
 
+    /// The sharpening is no reason to start a develop over: the cache has the picture for both.
+    #[cfg(all(feature = "raw", feature = "edit"))]
+    #[test]
+    fn records_that_differ_in_sharpening_open_alike() {
+        let rev = chairphoto_rawdev::REVISION;
+        let record = |more: &str| format!(r#"{{"engine":3,"raw":{{"rev":{rev}{more}}}}}"#);
+        let (off, at_40) = (record(""), record(r#","sharpen":{"amount":40,"method":1}"#));
+        let alike = |a: Option<&str>, b: &str| opens_alike(a, Some(b), 3);
+        assert!(alike(None, &off) && alike(None, &at_40) && alike(Some(&off), &at_40));
+        assert!(!alike(None, &record(r#","denoise":0.5"#)) && !alike(Some(&at_40), r#"{"engine":2}"#));
+        assert!(!opens_alike(None, Some(&at_40), 2));
+    }
+
     #[test]
     fn raw_settings_round_trip_and_refuse_what_this_build_does_not_know() {
         let read = |j: &str| RawSettings::from_record(Some(&serde_json::from_str(j).unwrap()));
-        let plain = RawSettings { rev: 1, denoise: 1.0, burst: Vec::new() };
+        let plain = RawSettings { rev: 1, denoise: 1.0, burst: Vec::new(), sharpen: None };
         assert_eq!(serde_json::to_string(&plain).unwrap(), r#"{"rev":1}"#);
         assert_eq!(read(r#"{"rev":1}"#).unwrap(), plain);
         assert_eq!(RawSettings::from_record(None).unwrap(), plain);
-        assert_eq!(read(r#"{"rev":2,"denoise":0.5}"#).unwrap(), RawSettings { denoise: 0.5, rev: 2, burst: Vec::new() });
+        assert_eq!(read(r#"{"rev":2,"denoise":0.5}"#).unwrap(), RawSettings { denoise: 0.5, rev: 2, burst: Vec::new(), sharpen: None });
         assert!(read(r#"{"rev":1,"neural":"x"}"#).unwrap_err().contains("does not know"));
         assert!(read(r#"{"denoise":1}"#).is_err(), "a block without a revision says nothing");
+    }
+
+    #[test]
+    fn a_record_without_sharpening_reads_as_off_and_an_amount_round_trips() {
+        let read = |j: &str| RawSettings::from_record(Some(&serde_json::from_str(j).unwrap()));
+        assert_eq!(read(r#"{"rev":1}"#).unwrap().sharpen, None, "absent is off, not automatic");
+        assert_eq!(RawSettings::from_record(None).unwrap().sharpen, None);
+        for amount in 1..=100 {
+            let s = RawSettings { sharpen: Sharpen::of(amount), ..read(r#"{"rev":1}"#).unwrap() };
+            let json = serde_json::to_string(&s).unwrap();
+            assert_eq!(json, format!(r#"{{"rev":1,"sharpen":{{"amount":{amount},"method":1}}}}"#));
+            assert_eq!(read(&json).unwrap(), s);
+            assert_eq!(serde_json::to_string(&s.unsharpened()).unwrap(), r#"{"rev":1}"#, "the old cache key");
+        }
+        assert_eq!(Sharpen::of(0), None);
+        assert_eq!(read(r#"{"rev":1,"sharpen":{"amount":0,"method":9}}"#).unwrap().sharpen, None);
+        for unknown in [r#"{"amount":50}"#, r#"{"amount":50,"method":1,"radius":2}"#, r#"{"amount":-5,"method":1}"#, r#"{"amount":0.5,"method":1}"#] {
+            let e = read(&format!(r#"{{"rev":1,"sharpen":{unknown}}}"#)).unwrap_err();
+            assert!(e.contains("does not know"), "{unknown}: {e}");
+        }
     }
 
     /// Runs only with a real RAW at `CHAIRPHOTO_RAW_FIXTURE`: prints the exact payload the

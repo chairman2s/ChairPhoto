@@ -13,7 +13,7 @@
 use serde::{Deserialize, Serialize};
 
 pub mod embedded;
-mod tiff;
+pub(crate) mod tiff;
 
 /// A radial function sampled at increasing radii. Radius 0 is the image centre and
 /// 1 is half of the image diagonal. Values are linearly interpolated and held constant

@@ -248,6 +248,8 @@ pub struct DarkroomStage {
     stats: FrameStats,
     /// Set by [`close`](Self::close): frames of earlier generations are stale.
     closed_at: Option<u64>,
+    /// Set by [`hold`](Self::hold), until the record changes again.
+    held: bool,
     /// Requests not yet answered: generation and pool key.
     outstanding: Vec<(u64, JobKey)>,
     /// Ask for the sensor-clipping overlay instead of the render.
@@ -296,6 +298,7 @@ impl DarkroomStage {
             done,
             stats: FrameStats::default(),
             closed_at: None,
+            held: false,
             outstanding: Vec::new(),
             clip: false,
             clock0: cx.background_executor().now(),
@@ -386,6 +389,7 @@ impl DarkroomStage {
     /// settle timer for the full one. Both replace any still-waiting timer of their kind.
     pub fn edit_changed(&mut self, edit_json: String, cx: &mut Context<Self>) {
         self.edit_json = edit_json;
+        self.held = false;
         self.generation += 1;
         let wait = fast_wait(self.last_fast, self.last_fast_render, cx.background_executor().now());
         self.fast_timer = Some(self.after(wait, FrameTier::Fast, cx));
@@ -451,6 +455,33 @@ impl DarkroomStage {
             // stale when it answers.
             !pool.cancel(key)
         });
+    }
+
+    /// The pixels this stage renders from are being replaced: ask for nothing more and keep the
+    /// frame shown, which from now on is an older one. What is still on its way may land (it was
+    /// asked before) or fail (its source may be gone by now): neither is news.
+    pub fn hold(&mut self, cx: &mut Context<Self>) {
+        self.fast_timer = None;
+        self.settle_timer = None;
+        self.generation += 1;
+        self.cancel_older(self.generation, None);
+        self.failure = None;
+        self.held = true;
+        cx.notify();
+    }
+
+    pub fn held(&self) -> bool {
+        self.held
+    }
+
+    /// Hand the shown frame to the stage that takes this one's place.
+    pub fn take_frame(&mut self) -> Option<StageFrame> {
+        self.frame.take()
+    }
+
+    /// Show `frame` until this stage's own first one: any that it asks for is newer.
+    pub fn start_from(&mut self, frame: StageFrame) {
+        self.frame = Some(StageFrame { generation: 0, tier: FrameTier::Fast, ..frame });
     }
 
     /// Leaving the Darkroom: stop the timers, make every in-flight frame stale, and remove
@@ -550,6 +581,43 @@ mod tests {
             cx.new(|cx| DarkroomStage::new(pool, 42, identity(1), SourceToken::Preview, "{}".into(), cx))
         });
         (pool, stage)
+    }
+
+    /// Held, the frame shown stays; a request made before may still land or fail without a word,
+    /// and the stage that follows shows that frame until its own.
+    #[gpui_kit::test]
+    fn a_held_stage_keeps_its_frame_and_hands_it_on(cx: &mut TestAppContext) {
+        let (pool, stage) = stage(cx);
+        let ask = |stage: &Entity<DarkroomStage>, cx: &mut TestAppContext| {
+            stage.update(cx, |s, cx| s.edit_changed("{}".into(), cx));
+            cx.executor().advance_clock(SETTLE);
+            cx.run_until_parked();
+            pool.last_batch()[0].clone()
+        };
+        let first = ask(&stage, cx);
+        pool.finish(&first, Ok(pixels(4, 4)));
+        cx.run_until_parked();
+        let running = ask(&stage, cx);
+        pool.start(running.clone());
+        stage.update(cx, |s, cx| s.hold(cx));
+        let asked = pool.batches.lock().unwrap().len();
+        pool.finish(&running, Err("its image is gone".into()));
+        cx.executor().advance_clock(SETTLE * 4);
+        cx.run_until_parked();
+        assert_eq!(pool.batches.lock().unwrap().len(), asked, "nothing more is asked for");
+        stage.read_with(cx, |s, _| assert!(s.held() && s.failure().is_none() && s.frame().is_some()));
+
+        let next: Entity<DarkroomStage> = cx.update(|cx| {
+            let pool: Arc<dyn Submit> = pool.clone();
+            cx.new(|cx| DarkroomStage::new(pool, 42, identity(1), SourceToken::Preview, "{}".into(), cx))
+        });
+        let frame = stage.update(cx, |s, _| s.take_frame()).unwrap();
+        next.update(cx, |s, _| s.start_from(frame));
+        assert!(next.read_with(cx, |s, _| s.frame().is_some()));
+        let own = ask(&next, cx);
+        pool.finish(&own, Ok(pixels(5, 5)));
+        cx.run_until_parked();
+        assert_eq!(next.read_with(cx, |s, _| s.frame().unwrap().tier), FrameTier::Full);
     }
 
     fn edge(key: &JobKey) -> u32 {

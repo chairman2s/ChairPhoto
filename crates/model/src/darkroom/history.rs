@@ -9,7 +9,9 @@
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::editing::{Field, Tone, VersionEdit, Wb};
+use chairphoto_core::develop_source::Sharpen;
+
+use crate::editing::{is_linear, sharpening, Field, Tone, VersionEdit, Wb};
 use crate::js_compat::{self, number_to_string, to_fixed};
 
 /// How long the same control may keep moving and still amend the step it started.
@@ -150,6 +152,13 @@ fn changed_controls(prev: &VersionEdit, next: &VersionEdit) -> Vec<(String, Stri
     let lens_on = |e: &VersionEdit| js_compat::truthy(member(&e.lens, "builtin").as_ref());
     if lens_on(prev) != lens_on(next) {
         push("lens", if lens_on(next) { "Lens correction on" } else { "Lens correction off" }.into());
+    }
+    // A record with no engine yet will start on what new edits get, which is the automatic amount.
+    let sharpen = |e: &VersionEdit| if is_linear(e) { sharpening(e) } else { Some(Sharpen::AUTOMATIC.amount) };
+    if let (Some(p), Some(n)) = (sharpen(prev), sharpen(next)) {
+        if p != n {
+            push("sharpen", if n == 0 { "Sharpening off".into() } else { format!("Sharpening {n}") });
+        }
     }
     if !same(&prev.bw, &next.bw) {
         let bw_on = js_compat::truthy(member(&next.bw, "enabled").as_ref());
@@ -323,6 +332,21 @@ mod tests {
             Change { label: "Lens correction on".into(), key: "lens".into() }
         );
         assert_eq!(label(json!({"lens": {"builtin": true}}), json!({})), "Lens correction off");
+    }
+
+    #[test]
+    fn names_sharpening_and_counts_a_new_edit_as_automatic() {
+        let e3 = |percent: u8| match percent {
+            0 => json!({"engine": 3, "raw": {"rev": 10}}),
+            n => json!({"engine": 3, "raw": {"rev": 10, "sharpen": {"amount": n, "method": 1}}}),
+        };
+        assert_eq!(label(e3(100), e3(40)), "Sharpening 40");
+        assert_eq!(label(e3(40), e3(0)), "Sharpening off");
+        assert_eq!(label(json!({}), e3(40)), "Sharpening 40");
+        assert_eq!(describe_change(&rec(json!({})), &rec(e3(100)), None).key, "none", "the stamp alone is no change");
+        assert_eq!(describe_change(&rec(e3(0)), &rec(json!({"engine": 2})), None).key, "none");
+        let c = describe_change(&rec(e3(100)), &rec(e3(40)), None);
+        assert!(should_amend(Some(&LastStep { key: c.key.clone(), at: 0 }), &c, 10, true), "a drag is one step");
     }
 
     #[test]

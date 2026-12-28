@@ -34,6 +34,18 @@
 //! change. While the RAW is being prepared the autosave waits (the engine a save is stamped
 //! with is not decided yet); leaving saves whatever is pending regardless.
 //!
+//! # Sharpening (engine 3)
+//!
+//! Capture sharpening is part of the RAW's working image, not of the frame render, so another
+//! amount (`OpenPhoto::sharpening`, [`Darkroom::set_sharpening`]) needs another image. From the
+//! change until that image is there the stage is **held** (`Resharpen`): it keeps the picture
+//! before the change, asks for no frame — no request ever pairs a record with the image of
+//! another amount — and the badge says that the sharpening is being updated. The session is
+//! asked once the amount has been still for [`RESHARPEN_QUIET`]; core has the unsharpened
+//! picture in its cache. An amount changed back before that is simply drawn again. While the
+//! photo's first image is still being made, a change waits for it, so a drag never starts the
+//! noise reduction over.
+//!
 //! # Catalog identity
 //!
 //! Every read and write keyed by the photo or its version is bound to the [`CatalogIdentity`]
@@ -88,19 +100,21 @@ use crate::image_store::{ClaimId, ImageStore, Submit};
 use crate::model::{AppModel, AppModelEvent};
 use crate::shell::state::{RowsLanded, ShellState, Surface};
 use crate::storage::Runner;
-use chairphoto_core::app::editing::{self, DevelopTicket};
+use chairphoto_core::app::editing::{self, DevelopTicket, Shown};
 use chairphoto_core::app::{with_catalog_as, AppState, CatalogIdentity, CoreEvent};
 use chairphoto_core::catalog::{CoverPin, NewVersion, Photo, PhotoVersion, VersionHistory};
-use chairphoto_core::develop_source::{new_edit_engine, opens_alike, DevelopSource, NEW_EDIT_ENGINE_KEY};
+use chairphoto_core::develop_source::{new_edit_engine, opens_alike, DevelopSource, Sharpen, NEW_EDIT_ENGINE_KEY};
 use chairphoto_core::plugins::edit::SourceToken;
-use chairphoto_model::darkroom::develop_source::{badge_for, badge_for_undrawn, is_preparing, reduce_source, BadgeTone, SourceBadge, SourceState};
+use chairphoto_model::darkroom::develop_source::{badge_for, badge_for_sharpening, badge_for_undrawn, is_preparing, reduce_source, BadgeTone, SourceBadge, SourceState};
 use chairphoto_model::darkroom::filmstrip::{cover_look, nearest_first, window_around, CoverLook, STRIP_RADIUS};
 use chairphoto_model::darkroom::history::{describe_change, should_amend, LastStep};
 use chairphoto_model::darkroom::kelvin::{KelvinContext, WbPrefer, WB_SLIDER_KEY};
 use chairphoto_model::darkroom::render_timing::{RENDER_TIMING_KEY, RENDER_TIMING_SUMMARY_KEY};
 use chairphoto_model::darkroom::stage_json::stage_json_for;
 use chairphoto_model::darkroom::geometry::OVERLAY_KEY;
-use chairphoto_model::editing::{as_linear_record, frame_of, is_burst, is_linear, is_engine1_version, parse_edit, CropOverlay, Field, RawStamp, VersionEdit};
+use chairphoto_model::editing::{
+    as_linear_record, frame_of, is_burst, is_engine1_version, is_linear, parse_edit, sharpening, with_sharpening, CropOverlay, Field, RawStamp, VersionEdit, ENGINE_RAWDEV,
+};
 use chairphoto_model::presets::{parse_user_presets, DevelopPreset, USER_PRESETS_KEY};
 use gpui_kit::{AppContext as _, Context, Entity, Subscription, Task};
 use std::collections::{HashMap, VecDeque};
@@ -127,9 +141,9 @@ struct SettingChain {
 
 /// A call on the develop session (`Darkroom::session_call`).
 enum SessionCall {
-    /// Claim it for open `seq`'s photo, showing `record`, with the neighbours to preload.
+    /// Claim it for open `seq`'s photo, for what is `shown`, with the neighbours to preload.
     /// `ask` numbers the calls for one photo ([`OpenPhoto::asks`]).
-    Open { seq: u64, ask: u64, from: CatalogIdentity, photo_id: i64, record: Option<String>, neighbours: Vec<i64> },
+    Open { seq: u64, ask: u64, from: CatalogIdentity, photo_id: i64, shown: Shown, neighbours: Vec<i64> },
     Close,
 }
 
@@ -139,6 +153,41 @@ pub const PRINT_ON_LOUPE_KEY: &str = "basic-editor.printOnLoupe";
 /// Quiet time after a change before it is saved as a history step (React: 600 ms).
 pub const AUTOSAVE_QUIET: Duration = Duration::from_millis(600);
 
+/// How long the sharpening must be still before the RAW is made again with it.
+pub const RESHARPEN_QUIET: Duration = Duration::from_millis(300);
+
+/// What decides the RAW's image for `record`: its engine and settings, nothing for one that is on
+/// no RAW engine.
+fn raw_engine(record: &VersionEdit) -> (Field<f64>, Field<serde_json::Value>) {
+    match is_linear(record) {
+        true => (record.engine.clone(), record.raw.clone()),
+        false => (Field::Absent, Field::Absent),
+    }
+}
+
+/// The resident image has another amount of sharpening than the working record (see the module
+/// docs): the stage is held until the record's own is there.
+struct Resharpen {
+    /// Runs out when the amount has been still long enough to ask for it.
+    timer: Option<Task<()>>,
+    /// The session has been asked, and with that the resident image is released: its token
+    /// names nothing any more, whatever amount the record goes back to.
+    asked: bool,
+}
+
+/// What the Sharpening slider is for the open photo.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sharpening {
+    /// Not offered: the version is not engine 3's.
+    Hidden,
+    /// Engine 3 does not sharpen this photo.
+    NotForThisPhoto,
+    /// A new edit whose RAW is still being prepared: it will start on the automatic amount.
+    Later,
+    /// Percent of the automatic amount; 0 is off.
+    Amount(u8),
+}
+
 /// Where the `.cube` LUTs live: `app::luts_dir` in the app; a test's own folder in tests.
 pub type LutsDir = Arc<dyn Fn() -> Result<PathBuf, String> + Send + Sync>;
 
@@ -147,15 +196,15 @@ pub type LutsDir = Arc<dyn Fn() -> Result<PathBuf, String> + Send + Sync>;
 /// made. `editing::develop_open` / `develop_close` in the app; tests record what took effect.
 #[derive(Clone)]
 pub struct DevelopCalls {
-    pub open: Arc<dyn Fn(&AppState, DevelopTicket, CatalogIdentity, i64, Option<&str>, &[i64]) -> Result<DevelopSource, String> + Send + Sync>,
+    pub open: Arc<dyn Fn(&AppState, DevelopTicket, CatalogIdentity, i64, &Shown, &[i64]) -> Result<DevelopSource, String> + Send + Sync>,
     pub close: Arc<dyn Fn(&AppState, DevelopTicket) -> Result<(), String> + Send + Sync>,
 }
 
 impl Default for DevelopCalls {
     fn default() -> Self {
         DevelopCalls {
-            open: Arc::new(|state, ticket, from, photo_id, record, neighbours| {
-                editing::develop_open(state, Some(from), photo_id, record, neighbours, ticket)
+            open: Arc::new(|state, ticket, from, photo_id, shown, neighbours| {
+                editing::develop_open(state, Some(from), photo_id, shown, neighbours, ticket)
             }),
             close: Arc::new(editing::develop_close),
         }
@@ -213,12 +262,19 @@ pub struct OpenPhoto {
     pub history: Option<VersionHistory>,
     pub source: SourceState,
     /// The engine the develop session was last asked to prepare for (`raw_engine`).
+    /// None: before the versions were read, so for the photo's Library face, which only the
+    /// image itself tells for sure (`Shown::Unread`).
     asked_for: Option<(Field<f64>, Field<serde_json::Value>)>,
-    /// The record that open named (`None`: the Original).
+    /// The record that open named (`None`: the Original); once the versions are read, the
+    /// Library face's for one made before.
     asked_record: Option<String>,
     /// How many times the session was asked to prepare this photo: only the last one's answer
     /// counts. An earlier one's may hold the image of the other engine.
     asks: u64,
+    /// The last one's ticket: an event that answers an earlier one is dropped.
+    asked_ticket: Option<DevelopTicket>,
+    /// The stage is held for another amount of sharpening.
+    resharpen: Option<Resharpen>,
     /// The version was made on engine 1 (the camera preview): it keeps rendering there.
     pub engine1_version: bool,
     pub stage: Entity<DarkroomStage>,
@@ -264,20 +320,54 @@ impl OpenPhoto {
 
     /// The RAW engine and settings the working record names; absent for one with none.
     fn raw_engine(&self) -> (Field<f64>, Field<serde_json::Value>) {
-        match is_linear(&self.working) {
-            true => (self.working.engine.clone(), self.working.raw.clone()),
-            false => (Field::Absent, Field::Absent),
-        }
+        raw_engine(&self.working)
     }
 
-    /// The version shown, as the session is asked to prepare it; none for the Original.
+    /// The record shown, as the session is asked to prepare it; none for the Original until a
+    /// change has put it on an engine (its version is only made by the autosave).
     fn shown_record(&self) -> Option<String> {
-        self.version_id.is_some().then(|| self.working.to_json())
+        (self.version_id.is_some() || is_linear(&self.working)).then(|| self.working.to_json())
     }
 
     /// What a record starting now is stamped with: nothing on the preview.
     pub fn stamp(&self) -> Option<RawStamp> {
-        self.source.stamp().filter(|_| !self.engine1_version)
+        let stamp = self.source.stamp().filter(|_| !self.engine1_version)?;
+        // The resident image has the amount of the record before. One starting now has its own,
+        // which is being made.
+        Some(if self.held() { stamp.with_sharpening(Sharpen::AUTOMATIC.amount) } else { stamp })
+    }
+
+    /// The stage keeps an older picture until the RAW is made with the record's sharpening.
+    pub fn held(&self) -> bool {
+        self.resharpen.is_some()
+    }
+
+    /// The Sharpening slider for what is edited. `new_engine`: what new edits are made with.
+    fn sharpening(&self, new_engine: Option<u32>) -> Sharpening {
+        if self.engine1_version {
+            return Sharpening::Hidden;
+        }
+        let amount = match (is_linear(&self.working), self.stamp()) {
+            (true, _) => sharpening(&self.working),
+            (false, Some(stamp)) => stamp.sharpening(),
+            (false, None) if self.preparing() && new_engine == Some(3) => return Sharpening::Later,
+            (false, None) => None,
+        };
+        match amount {
+            None => Sharpening::Hidden,
+            Some(_) if self.source.no_sharpening() => Sharpening::NotForThisPhoto,
+            Some(percent) => Sharpening::Amount(percent),
+        }
+    }
+
+    /// Whether the picture held or shown is the working record's but, at most, for the
+    /// sharpening. (At most: a held one's image is gone, so its own amount needs a new one too.)
+    fn same_but_for_sharpening(&self) -> bool {
+        let Some(stamp) = self.source.stamp().filter(|_| self.source_token().is_some()) else { return false };
+        match is_linear(&self.working) {
+            true => stamp.fits(&self.working) || stamp.fits_but_for_sharpening(&self.working),
+            false => stamp.engine == ENGINE_RAWDEV && !stamp.is_burst(),
+        }
     }
 
     /// The engine a record starting now is made for: 1 for an engine-1 version, else the
@@ -302,6 +392,7 @@ impl OpenPhoto {
                 tone: BadgeTone::Warn,
             },
             Some(f) => badge_for_undrawn(&f.message),
+            None if self.held() => badge_for_sharpening(),
             None => badge_for(source),
         })
     }
@@ -605,6 +696,8 @@ impl Darkroom {
             asked_for: None,
             asked_record: None,
             asks: 0,
+            asked_ticket: None,
+            resharpen: None,
             engine1_version,
             stage,
             clip_stage: None,
@@ -724,13 +817,14 @@ impl Darkroom {
                         Some(v) => Some(c.version_history(v.id)?),
                         None => None,
                     };
-                    Ok((versions, v, history))
+                    let face = c.cover_of(photo_id)?.map(|(_, _, json)| json);
+                    Ok((versions, v, history, face))
                 })
             },
             move |this, result, cx| {
                 let Some(open) = this.open.as_mut() else { return };
                 match result {
-                    Ok((versions, v, history)) => {
+                    Ok((versions, v, history, face)) => {
                         let before = (open.source_token().map(str::to_string), open.stage_json());
                         open.versions_len = versions.len();
                         open.versions = versions;
@@ -751,8 +845,15 @@ impl Darkroom {
                         open.version_id = v.map(|v| v.id);
                         open.history = history;
                         open.loaded = true;
+                        if open.asked_for.is_none() {
+                            // Now it is known what was asked for: surely, where that is a new
+                            // edit's; else as far as the image agrees (`follow_engine`).
+                            let of_face = raw_engine(&parse_edit(face.as_deref()));
+                            open.asked_for = (of_face == Default::default()).then_some(of_face);
+                            open.asked_record = face;
+                        }
                         let waiting = !open.ops.is_empty();
-                        this.follow_engine(cx);
+                        this.follow_engine(false, cx);
                         this.restage(before, cx);
                         if waiting {
                             // Operations asked for while the version resolved: what is pending
@@ -791,13 +892,17 @@ impl Darkroom {
             None => Vec::new(),
         };
         self.session_held = true;
-        open.asked_for = Some(open.raw_engine());
-        // The Original starts new versions: no record, so what new edits are made with.
-        let record = open.shown_record();
-        open.asked_record = record.clone();
+        let shown = match open.shown_record() {
+            Some(record) => Shown::Version(record),
+            // The Original starts new versions: what new edits are made with.
+            None if open.loaded => Shown::Original,
+            None => Shown::Unread,
+        };
+        open.asked_for = (shown != Shown::Unread).then(|| open.raw_engine());
+        open.asked_record = shown.record().map(str::to_string);
         open.asks += 1;
         let ask = open.asks;
-        self.session_call(SessionCall::Open { seq, ask, from, photo_id, record, neighbours }, cx);
+        self.session_call(SessionCall::Open { seq, ask, from, photo_id, shown, neighbours }, cx);
     }
 
     /// The working record was replaced (a version switch, a history step, the versions read):
@@ -805,21 +910,43 @@ impl Darkroom {
     /// engine — prepare its own. Until that is there the stage has no RAW, as when the photo
     /// opened; never one engine's picture under the other's record. Asked once per record's
     /// engine: a record this build cannot draw is not asked for again and again.
-    fn follow_engine(&mut self, cx: &mut Context<Self>) {
+    ///
+    /// `keep`: the same version, so where only the sharpening differs the stage keeps its
+    /// picture meanwhile ([`Resharpen`]).
+    fn follow_engine(&mut self, keep: bool, cx: &mut Context<Self>) {
         let Some(open) = self.open.as_mut() else { return };
+        if open.shown_record().is_none() && !open.loaded {
+            return; // nobody knows yet what is shown; reading the versions asks again
+        }
+        let released = open.resharpen.as_ref().is_some_and(|r| r.asked);
+        if !keep && open.resharpen.take().is_some() && released {
+            // Another version: its picture is not the one held.
+            open.source = SourceState { source: Some(DevelopSource::Preview { preparing: true }), ..SourceState::default() };
+        }
+        let released = released && keep;
         if open.asked_for.as_ref() == Some(&open.raw_engine()) {
+            match open.resharpen.as_mut() {
+                // Back to the amount that is on its way.
+                Some(r) if r.asked => r.timer = None,
+                _ => open.resharpen = None,
+            }
             return;
         }
-        let fits = match (open.source.stamp(), &open.source.source) {
+        let fits = !released && match (open.source.stamp(), &open.source.source) {
             (Some(stamp), _) if is_linear(&open.working) => stamp.fits(&open.working),
             // A record that will start on the RAW starts on the engine chosen for new edits —
             // engine 2, where that one was tried and could not take the file — and on this photo
             // alone, not on the burst the version left was merged from.
             (Some(stamp), _) if stamp.is_burst() => false,
             (Some(_), Some(DevelopSource::Raw { engine_note: Some(_), .. })) => true,
-            (Some(stamp), _) => self.new_edit_engine.is_none_or(|n| stamp.engine == f64::from(n)),
+            // Nor on another version's sharpening.
+            (Some(stamp), _) => {
+                self.new_edit_engine.is_none_or(|n| stamp.engine == f64::from(n)) && stamp.sharpening().is_none_or(|p| p == Sharpen::AUTOMATIC.amount)
+            }
             // The other record's image could not be made; this one's may.
-            (None, Some(DevelopSource::Unsupported { .. } | DevelopSource::Failed { .. })) => false,
+            (None, Some(DevelopSource::Unsupported { .. } | DevelopSource::Failed { .. })) => {
+                open.asked_for.is_none() && raw_engine(&parse_edit(open.asked_record.as_deref())) == open.raw_engine()
+            }
             // Another picture is being prepared, which on engine 3 can take minutes: it is not
             // waited for. (A photo opens before its versions are read, so this is common.)
             // Until the engine chosen is known nobody can say; reading it asks again.
@@ -830,10 +957,42 @@ impl Darkroom {
             (None, _) => true,
         };
         if fits {
+            open.resharpen = None;
+            if !is_preparing(open.source.source.as_ref()) && open.source.source.is_some() {
+                open.asked_for.get_or_insert_with(|| raw_engine(&open.working));
+            }
             return;
         }
+        if keep && open.same_but_for_sharpening() {
+            let seq = open.seq;
+            let quiet = cx.background_executor().timer(RESHARPEN_QUIET);
+            let timer = cx.spawn(async move |this, cx| {
+                quiet.await;
+                this.update(cx, |this, cx| this.resharpen_now(seq, cx)).ok();
+            });
+            let first = open.resharpen.replace(Resharpen { timer: Some(timer), asked: released }).is_none();
+            if first {
+                open.stage.update(cx, |s, cx| s.hold(cx));
+                if let Some(clip) = &open.clip_stage {
+                    clip.update(cx, |s, cx| s.hold(cx));
+                    open.clip_shown.clear();
+                }
+                open.masses_timer = None;
+                open.print_timer = None;
+            }
+            return;
+        }
+        open.resharpen = None;
         open.source = SourceState { source: Some(DevelopSource::Preview { preparing: true }), ..SourceState::default() };
         let seq = open.seq;
+        self.open_session(seq, cx);
+    }
+
+    /// The amount of sharpening has been still: have the RAW made with it.
+    fn resharpen_now(&mut self, seq: u64, cx: &mut Context<Self>) {
+        let Some(r) = self.open.as_mut().filter(|o| o.seq == seq).and_then(|o| o.resharpen.as_mut()) else { return };
+        r.timer = None;
+        r.asked = true;
         self.open_session(seq, cx);
     }
 
@@ -848,15 +1007,24 @@ impl Darkroom {
         let state = self.app.clone();
         let develop = self.develop.clone();
         match call {
-            SessionCall::Open { seq, ask, from, photo_id, record, neighbours } => {
-                let rx = Runner::get(cx).run(move || (develop.open)(&state, ticket, from, photo_id, record.as_deref(), &neighbours));
+            SessionCall::Open { seq, ask, from, photo_id, shown, neighbours } => {
+                if let Some(open) = self.open.as_mut() {
+                    open.asked_ticket = Some(ticket);
+                }
+                let rx = Runner::get(cx).run(move || (develop.open)(&state, ticket, from, photo_id, &shown, &neighbours));
                 cx.spawn(async move |this, cx| {
                     let result = rx.await.unwrap_or_else(|_| Err("the worker stopped".into()));
                     this.update(cx, |this, cx| {
                         if this.open.as_ref().is_some_and(|o| o.seq == seq && o.asks == ask) {
                             match result {
                                 Ok(source) => this.on_source(&source, None, cx),
-                                Err(e) => eprintln!("darkroom: develop open photo {photo_id}: {e}"),
+                                Err(e) => {
+                                    eprintln!("darkroom: develop open photo {photo_id}: {e}");
+                                    // Not a picture that is held for good: say why there is no other.
+                                    if this.open.as_ref().is_some_and(|o| o.held()) {
+                                        this.on_source(&DevelopSource::Failed { reason: e }, None, cx);
+                                    }
+                                }
                             }
                         }
                     })
@@ -904,7 +1072,8 @@ impl Darkroom {
                 if let Ok((wb, timing, overlay, presets, print, engine, luts)) = result {
                     let engine = Some(new_edit_engine(engine.as_deref()));
                     if std::mem::replace(&mut this.new_edit_engine, engine) != engine {
-                        this.follow_engine(cx);
+                        let keep = this.open.as_ref().is_some_and(|o| o.held());
+                        this.follow_engine(keep, cx);
                     }
                     let writing = this.setting_writes.get(PRINT_ON_LOUPE_KEY).is_some_and(|w| w.running);
                     if this.print_clicks == print_clicks && !writing {
@@ -950,6 +1119,11 @@ impl Darkroom {
             }
             #[cfg(feature = "raw")]
             CoreEvent::DevelopSource(e) => {
+                // An earlier open's image, sent before a newer one released it.
+                let asked = self.open.as_ref().and_then(|o| o.asked_ticket);
+                if e.ticket.zip(asked).is_some_and(|(of, last)| of < last) {
+                    return;
+                }
                 let source = e.source.clone();
                 self.on_source(&source, Some(e.photo_id), cx);
             }
@@ -961,12 +1135,24 @@ impl Darkroom {
     /// RAW token moves the stage to the working image: a new stage, so no frame of the
     /// preview path can land after the switch.
     fn on_source(&mut self, source: &DevelopSource, event_photo: Option<i64>, cx: &mut Context<Self>) {
-        let Some(open) = self.open.as_mut() else { return };
+        let Some(open) = self.open.as_mut().filter(|o| event_photo.is_none_or(|id| id == o.photo.id)) else { return };
         let before = (open.source_token().map(str::to_string), open.stage_json());
         let was_preparing = open.preparing();
+        if open.held() && is_preparing(Some(source)) {
+            return; // the picture held stays
+        }
         open.source = reduce_source(std::mem::take(&mut open.source), source, event_photo, open.photo.id);
+        if let Some(r) = open.resharpen.as_mut() {
+            r.asked = false;
+            if open.source.token.is_none() {
+                open.resharpen = None;
+            } else if r.timer.is_some() {
+                return; // moved on meanwhile, and about to ask for the next amount
+            }
+        }
         // The version may have changed while this was prepared.
-        self.follow_engine(cx);
+        let keep = open.held();
+        self.follow_engine(keep, cx);
         self.restage(before, cx);
         if was_preparing && !self.open.as_ref().is_some_and(|o| o.preparing()) {
             // The RAW is decided: a change made while it prepared can be saved now.
@@ -978,28 +1164,41 @@ impl Darkroom {
     /// After the source or the engine may have changed (`before`: the token and stage record
     /// then): a new token moves the stage to the other pixels — a new stage, so no frame of the
     /// old source can land after the switch; a changed record re-renders.
+    ///
+    /// A held stage stays as it is.
     fn restage(&mut self, before: (Option<String>, String), cx: &mut Context<Self>) {
-        let Some(open) = self.open.as_ref() else { return };
+        let Some(open) = self.open.as_ref().filter(|o| !o.held()) else { return };
         let after = open.source_token().map(str::to_string);
-        if before.0 != after {
-            let token = after.as_deref().and_then(SourceToken::parse).unwrap_or(SourceToken::Preview);
+        // Held, the stage may have missed a token.
+        let held = open.stage.read(cx).held();
+        let token = after.as_deref().and_then(SourceToken::parse).unwrap_or(SourceToken::Preview);
+        if before.0 != after || held && *open.stage.read(cx).source() != token {
             let (photo_id, from) = (open.photo.id, open.from);
+            let from_raw = token != SourceToken::Preview;
             let stage = self.new_stage(photo_id, from, token, None, cx);
             let open = self.open.as_mut().expect("open");
+            if let Some(frame) = (held && from_raw).then(|| open.stage.update(cx, |s, _| s.take_frame())).flatten() {
+                // The same picture, sharpened otherwise: no blank stage in between.
+                stage.update(cx, |s, _| s.start_from(frame));
+            }
             let old = std::mem::replace(&mut open.stage, stage.clone());
             open._stage_watch = Self::watch_stage(&stage, cx);
             // The new stage counts its generations from zero.
             open.masses_gen = 0;
             old.update(cx, |s, cx| s.close(cx));
-            let had_clip = open.clip_stage.take().map(|c| c.update(cx, |s, cx| s.close(cx))).is_some();
-            open.show_clipping = false;
-            if had_clip {
+            if let Some(clip) = open.clip_stage.take() {
+                clip.update(cx, |s, cx| s.close(cx));
+            }
+            if std::mem::take(&mut open.show_clipping) {
                 self.set_clipping(true, cx);
             }
             self.rendered_changed(cx);
             // The auto-tone fragment is measured on what the stage shows.
             self.measure_auto_tone(cx);
-        } else if before.1 != open.stage_json() {
+        } else if held || before.1 != open.stage_json() {
+            if open.show_clipping && open.clip_stage.is_none() {
+                self.set_clipping(true, cx); // asked for while held
+            }
             self.rendered_changed(cx);
         } else {
             // The stage's record leaves the crop out: the print's full record may still differ.
@@ -1028,27 +1227,64 @@ impl Darkroom {
         if next == open.working {
             return;
         }
+        let before = (open.source_token().map(str::to_string), open.stage_json());
+        let sharpened = sharpening(&next).is_some() && next.raw != open.working.raw;
         open.working = next;
         if let Some(l) = label {
             open.next_label = Some(l.to_string());
         }
-        self.rendered_changed(cx);
+        // While the first image is made, the change waits for it (`on_source`).
+        if sharpened && open.source.source.is_some() && !open.preparing() {
+            self.follow_engine(true, cx);
+        }
+        let open = self.open.as_ref().expect("open");
+        if before.0.as_deref() != open.source_token() || !open.held() && open.stage.read(cx).held() {
+            self.restage(before, cx);
+        } else {
+            self.rendered_changed(cx);
+        }
         self.schedule_autosave(cx);
         cx.notify();
     }
 
-    /// "Reset": back to as shot — every adjustment cleared, framing included.
+    /// The Sharpening slider for the open photo.
+    pub fn sharpening(&self) -> Sharpening {
+        self.open.as_ref().map_or(Sharpening::Hidden, |o| o.sharpening(self.new_edit_engine))
+    }
+
+    /// Sharpen the photo's RAW to `percent` of the automatic amount, 0 for not at all. An edit
+    /// not on an engine yet gets its stamp now, since the amount is part of it.
+    pub fn set_sharpening(&mut self, percent: u8, cx: &mut Context<Self>) {
+        let (Some(open), Sharpening::Amount(now)) = (self.open.as_ref(), self.sharpening()) else {
+            cx.notify(); // the thumb goes back
+            return;
+        };
+        if percent != now {
+            let next = with_sharpening(&open.stamped(&open.working), percent);
+            self.apply(next, None, cx);
+        }
+    }
+
+    /// "Reset": back to as shot — every adjustment cleared, framing included. The sharpening is
+    /// one: it goes back to the automatic amount, which every new edit starts with. The version
+    /// stays on engine 3 while the picture there is its own, whatever new edits are made with;
+    /// one this build cannot draw becomes a new edit.
     /// A merged burst stays merged: the frames are what the version is, not an adjustment.
     pub fn reset(&mut self, cx: &mut Context<Self>) {
-        let blank = match self.open.as_ref().map(|o| &o.working) {
-            Some(w) if is_burst(w) => VersionEdit {
-                engine: w.engine.clone(),
-                raw: w.raw.clone(),
-                display: w.display.clone(),
-                camera_look: w.camera_look.clone(),
-                camera_ev: w.camera_ev.clone(),
+        const AUTOMATIC: u8 = Sharpen::AUTOMATIC.amount;
+        let blank = match self.open.as_ref() {
+            Some(o) if is_burst(&o.working) => VersionEdit {
+                engine: o.working.engine.clone(),
+                raw: with_sharpening(&o.working, AUTOMATIC).raw,
+                display: o.working.display.clone(),
+                camera_look: o.working.camera_look.clone(),
+                camera_ev: o.working.camera_ev.clone(),
                 ..VersionEdit::default()
             },
+            Some(o) if sharpening(&o.working).is_some() && o.same_but_for_sharpening() => {
+                let new = VersionEdit::default();
+                o.stamp().map_or(new.clone(), |s| as_linear_record(&new, &s.with_sharpening(AUTOMATIC)))
+            }
             _ => VersionEdit::default(),
         };
         self.apply(blank, Some("Reset"), cx);
@@ -1057,7 +1293,7 @@ impl Darkroom {
     /// The record the stage shows changed: a fast frame now (throttled), the full one after
     /// the settle, then the zone masses for the full record.
     fn rendered_changed(&mut self, cx: &mut Context<Self>) {
-        let Some(open) = self.open.as_mut() else { return };
+        let Some(open) = self.open.as_mut().filter(|o| !o.held()) else { return };
         let json = open.stage_json();
         open.stage.update(cx, |s, cx| s.edit_changed(json, cx));
         // The clipping layer follows the geometry (straighten, perspective) and the handles.
@@ -1077,7 +1313,7 @@ impl Darkroom {
     }
 
     fn measure_masses(&mut self, masses_seq: u64, cx: &mut Context<Self>) {
-        let Some(open) = self.open.as_ref() else { return };
+        let Some(open) = self.open.as_ref().filter(|o| !o.held()) else { return };
         let (seq, from, photo_id) = (open.seq, open.from, open.photo.id);
         let record_gen = open.stage.read(cx).generation();
         let full = open.stamped(&open.working).to_json();
@@ -1109,7 +1345,16 @@ impl Darkroom {
     /// The ◩ Clipping toggle: a second stage renders the sensor-clipping overlay for the
     /// geometry (tone does not move it, so slider drags do not refetch it).
     pub fn set_clipping(&mut self, on: bool, cx: &mut Context<Self>) {
-        let Some(open) = self.open.as_ref() else { return };
+        let Some(open) = self.open.as_mut() else { return };
+        if open.held() {
+            // There is no image to ask of: the layer comes with the next one (`restage`).
+            open.show_clipping = on;
+            if let Some(clip) = open.clip_stage.take_if(|_| !on) {
+                clip.update(cx, |s, cx| s.close(cx));
+            }
+            cx.notify();
+            return;
+        }
         let token = open.source_token().and_then(SourceToken::parse);
         let (photo_id, from) = (open.photo.id, open.from);
         let json = open.clip_json();

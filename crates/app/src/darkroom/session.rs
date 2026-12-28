@@ -1266,19 +1266,25 @@ impl Darkroom {
     }
 
     /// "Reset": back to as shot — every adjustment cleared, framing included. The sharpening is
-    /// one: it goes back to the automatic amount, which every new edit starts with.
+    /// one: it goes back to the automatic amount, which every new edit starts with. The version
+    /// stays on engine 3 while the picture there is its own, whatever new edits are made with;
+    /// one this build cannot draw becomes a new edit.
     /// A merged burst stays merged: the frames are what the version is, not an adjustment.
     pub fn reset(&mut self, cx: &mut Context<Self>) {
         const AUTOMATIC: u8 = Sharpen::AUTOMATIC.amount;
-        let blank = match self.open.as_ref().map(|o| &o.working) {
-            Some(w) if is_burst(w) || sharpening(w).is_some_and(|p| p != AUTOMATIC) => VersionEdit {
-                engine: w.engine.clone(),
-                raw: with_sharpening(w, AUTOMATIC).raw,
-                display: w.display.clone(),
-                camera_look: w.camera_look.clone(),
-                camera_ev: w.camera_ev.clone(),
+        let blank = match self.open.as_ref() {
+            Some(o) if is_burst(&o.working) => VersionEdit {
+                engine: o.working.engine.clone(),
+                raw: with_sharpening(&o.working, AUTOMATIC).raw,
+                display: o.working.display.clone(),
+                camera_look: o.working.camera_look.clone(),
+                camera_ev: o.working.camera_ev.clone(),
                 ..VersionEdit::default()
             },
+            Some(o) if sharpening(&o.working).is_some() && o.same_but_for_sharpening() => {
+                let new = VersionEdit::default();
+                o.stamp().map_or(new.clone(), |s| as_linear_record(&new, &s.with_sharpening(AUTOMATIC)))
+            }
             _ => VersionEdit::default(),
         };
         self.apply(blank, Some("Reset"), cx);

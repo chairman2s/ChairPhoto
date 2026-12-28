@@ -638,7 +638,10 @@ the file says agree (of an Olympus or a Nikon file one is enough).
   *updating sharpening*. (`Resharpen` in `darkroom/session.rs`: the stage is held, because its
   image has another amount than the record. An answer to an earlier ask is dropped by its
   `DevelopTicket`.) While a photo's first image is made, a change waits for it.
-- A double-click and *Reset* go back to 100, also on a version saved without sharpening. Undo,
+- A double-click and *Reset* go back to 100, also on a version saved without sharpening. *Reset*
+  leaves the version on engine 3 while the image there is the version's own but for the sharpening,
+  whatever new edits are made with; otherwise (its image is not there, or this build refuses the
+  record) it gives a new edit. A merged burst always stays one. Undo,
   history and *+ New version* carry the amount as they carry the other engine settings. A preset
   leaves it as it is, as does a cell adopted from the Proof sheet.
 

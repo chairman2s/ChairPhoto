@@ -444,6 +444,57 @@ fn switching_to_another_amount_does_not_start_the_develop_over(cx: &mut TestAppC
     session.assert_paired(&rig);
 }
 
+/// "Reset" gives a version this build cannot draw back to the engine for new edits.
+#[gpui_kit::test]
+fn reset_makes_a_refused_version_drawable(cx: &mut TestAppContext) {
+    let refused = r#"{"engine":3,"raw":{"rev":9},"display":"camera.2","tone":{"ev":0.5}}"#;
+    let (rig, _) = open("dk-sharp-refused", Some(refused), cx);
+    // Core gives a new edit's image instead, and the stage says why it cannot draw this one.
+    let source = {
+        let mut s = resident_raw(rig.ids[0]);
+        if let DevelopSource::Raw { engine, raw_settings, .. } = &mut s {
+            (*engine, *raw_settings) = (3, Some(new_settings()));
+        }
+        s
+    };
+    rig.app.state.send(CoreEvent::DevelopSource(DevelopSourceEvent { photo_id: rig.ids[0], job: 9, ticket: None, source }));
+    cx.run_until_parked();
+    let d = rig.darkroom(cx);
+    d.update(cx, |d, cx| d.reset(cx));
+    assert_eq!(rig.working(cx), json!({}));
+}
+
+/// "Reset" keeps a version on the engine whose picture is there, also while that is made again
+/// and whatever new edits are made with.
+#[gpui_kit::test]
+fn reset_keeps_the_engine_whose_picture_is_there(cx: &mut TestAppContext) {
+    let (rig, session) = open("dk-sharp-engine-2", Some(&at_40()), cx);
+    rig.catalog(|c| c.set_setting(NEW_EDIT_ENGINE_KEY, "2").unwrap());
+    rig.app.wired.shell.update(cx, |s, cx| s.show_library(cx));
+    work(cx);
+    rig.app.wired.shell.update(cx, |s, cx| s.open_develop(cx));
+    work(cx);
+    let first = session.len() - 1;
+    session.land(&rig, first, cx);
+    show(&rig, cx);
+    let d = rig.darkroom(cx);
+    let on_3 = |rig: &Rig, cx: &mut TestAppContext| rig.working(cx)["engine"] == json!(3) && slider(rig, cx) == Sharpening::Amount(100);
+    rig.view(cx).update(cx, |v, cx| v.reset_control(Control::Sharpening, cx));
+    d.update(cx, |d, cx| d.reset(cx));
+    assert!(on_3(&rig, cx), "before the new amount is asked for");
+    advance(cx, RESHARPEN_QUIET);
+    work(cx);
+    rig.slide(Control::Tone(ToneKey::Ev), 1.0, cx);
+    d.update(cx, |d, cx| d.reset(cx));
+    assert!(on_3(&rig, cx), "while it is made");
+    session.land(&rig, session.len() - 1, cx);
+    show(&rig, cx);
+    advance(cx, AUTOSAVE_QUIET);
+    work(cx);
+    assert!(on_3(&rig, cx) && saved(&rig)["engine"] == json!(3));
+    assert_eq!(session.amount(session.len() - 1), 100);
+}
+
 /// Only engine 3 sharpens, and not every photo.
 #[gpui_kit::test]
 fn the_slider_is_there_only_where_it_does_something(cx: &mut TestAppContext) {

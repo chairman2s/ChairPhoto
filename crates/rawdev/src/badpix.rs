@@ -7,6 +7,7 @@
 //! against the frame's own noise. When noise makes the two cases hard to tell apart the site
 //! is left alone: a weak defect is the denoiser's problem, an erased star is nobody's to undo.
 
+use crate::wide::wide;
 use crate::{Cfa, Mosaic};
 use rayon::prelude::*;
 
@@ -124,6 +125,23 @@ fn median(v: &mut [f32]) -> f32 {
     if n % 2 == 1 { v[n / 2] } else { 0.5 * (v[n / 2 - 1] + v[n / 2]) }
 }
 
+/// The cheap screen for a row of photosites `v` with the four nearest of their colour `n`:
+/// sets `out` where one stands beyond those four by a clear margin, or is no number, and is
+/// of the `kind` asked for. The noise is `shot * level + read`.
+#[inline(always)]
+fn screen_row_all(v: &[f32], n: [&[f32]; 4], [shot, read]: [f32; 2], (kind, k): (&[u8], u8), out: &mut [u8]) {
+    let len = out.len();
+    let (v, kind, [a, b, c, d]) = (&v[..len], &kind[..len], n.map(|n| &n[..len]));
+    for x in 0..len {
+        let lo = a[x].min(b[x]).min(c[x].min(d[x]));
+        let hi = a[x].max(b[x]).max(c[x].max(d[x]));
+        let far = (v[x] - hi).max(lo - v[x]);
+        let beyond = (far > 0.0) & (far * far > 100.0 * (shot * lo.max(0.0) + read));
+        out[x] |= ((beyond | !(v[x].abs() < f32::INFINITY)) & (kind[x] == k)) as u8;
+    }
+}
+wide!(fn screen_row(v: &[f32], n: [&[f32]; 4], noise: [f32; 2], kind: (&[u8], u8), out: &mut [u8]) = screen_row_all);
+
 /// Indices of the defective photosites, ascending.
 pub fn find(m: &Mosaic) -> Vec<usize> {
     let (w, h) = (m.width, m.height);
@@ -203,11 +221,29 @@ pub fn find(m: &Mosaic) -> Vec<usize> {
         let busy = 1.3 * floor + 0.8 * (spread - top);
         spill - worst < 1.8 * SPILL * excess.abs() + busy && signed < SPILL * excess.abs()
     };
+    // For each row of the pattern: the kinds of place in it (the four nearest of the own
+    // colour lie differently around each), and which kind every column is.
+    let rows: Vec<(Vec<[(i32, i32); 4]>, Vec<u8>)> = (0..same.side)
+        .map(|y| {
+            let mut kinds: Vec<[(i32, i32); 4]> = Vec::new();
+            let of: Vec<u8> = (0..same.side)
+                .map(|x| {
+                    let o: [(i32, i32); 4] = same.at(x, y)[..4].try_into().unwrap();
+                    let k = kinds.iter().position(|k| *k == o).unwrap_or_else(|| {
+                        kinds.push(o);
+                        kinds.len() - 1
+                    });
+                    k as u8
+                })
+                .collect();
+            (kinds, (0..w).map(|x| of[x % same.side]).collect())
+        })
+        .collect();
     (0..h)
         .into_par_iter()
         .flat_map_iter(|y| {
             let mut found = Vec::new();
-            let mut screen = |x: usize, v: f32, n: [f32; 4]| {
+            let screen = |found: &mut Vec<usize>, x: usize, v: f32, n: [f32; 4]| {
                 let lo = n[0].min(n[1]).min(n[2].min(n[3]));
                 let hi = n[0].max(n[1]).max(n[2].max(n[3]));
                 // Cheap screen: beyond the four nearest of its colour, by a clear margin.
@@ -226,24 +262,31 @@ pub fn find(m: &Mosaic) -> Vec<usize> {
                 n
             };
             if y < 4 || y + 4 >= h {
-                (0..w).for_each(|x| screen(x, m.data[y * w + x], edge(x)));
+                (0..w).for_each(|x| screen(&mut found, x, m.data[y * w + x], edge(x)));
                 return found;
             }
-            (0..4).for_each(|x| screen(x, m.data[y * w + x], edge(x)));
-            // Inside, the offsets repeat with the pattern and need no edge checks.
-            let win = &m.data[(y - 4) * w..(y + 5) * w];
-            let at: Vec<[usize; 5]> = (0..same.side)
-                .map(|x| {
-                    let o = &same.at(x, y)[..4];
-                    let i = |(dx, dy): (i32, i32)| ((dy + 4) * w as i32 + dx + 4) as usize;
-                    [i((0, 0)), i(o[0]), i(o[1]), i(o[2]), i(o[3])]
-                })
-                .collect();
-            for (x, o) in (4..w - 4).zip(at.iter().cycle().skip(4 % same.side)) {
-                let b = x - 4;
-                screen(x, win[b + o[0]], [win[b + o[1]], win[b + o[2]], win[b + o[3]], win[b + o[4]]]);
+            (0..4).for_each(|x| screen(&mut found, x, m.data[y * w + x], edge(x)));
+            // Inside, the offsets repeat with the pattern and need no edge checks: the whole
+            // row is screened once for each kind of place the pattern has in it, and every
+            // photosite keeps the answer of its own kind.
+            let n = w - 8;
+            let (kinds, kind) = &rows[y % same.side];
+            let mut out = vec![0u8; n.next_multiple_of(8)];
+            let from = |(dx, dy): (i32, i32)| &m.data[((y as i32 + dy) * w as i32 + 4 + dx) as usize..][..n];
+            for (k, o) in kinds.iter().enumerate() {
+                screen_row(from((0, 0)), o.map(from), [shot, read], (&kind[4..4 + n], k as u8), &mut out[..n]);
             }
-            (w - 4..w).for_each(|x| screen(x, m.data[y * w + x], edge(x)));
+            for (some, eight) in out.chunks_exact(8).enumerate() {
+                let mut left = u64::from_le_bytes(eight.try_into().unwrap());
+                while left != 0 {
+                    let x = 4 + some * 8 + left.trailing_zeros() as usize / 8;
+                    left &= left - 1;
+                    if judge(x, y) {
+                        found.push(y * w + x);
+                    }
+                }
+            }
+            (w - 4..w).for_each(|x| screen(&mut found, x, m.data[y * w + x], edge(x)));
             found
         })
         .collect()

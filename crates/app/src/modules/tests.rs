@@ -1285,7 +1285,7 @@ fn loupe_and_tag_editor_panels_are_built_once_per_window(cx: &mut TestAppContext
 /// gpui-component animates dialogs on the wall clock for `dialog::ANIMATION_DURATION` (250 ms
 /// in 0.7.0), which the test scheduler does not advance; until then a click on the panel's
 /// checkbox reached nothing.
-fn settle_dialog(cx: &mut TestAppContext) {
+pub(super) fn settle_dialog(cx: &mut TestAppContext) {
     std::thread::sleep(std::time::Duration::from_millis(450));
     cx.run_until_parked();
 }

@@ -584,6 +584,21 @@ new edits use engine 3: for the selection (grid menu, bench, More menu) and for 
 - A merge is never started ahead of time for a neighbour, and its duration does not count for
   `engine3::worth_ahead`.
 
+#### Capture sharpening
+
+The engine can take back the blur that lens, filter stack, pixels and demosaic put into every
+photo (`rawdev/sharpen.rs`). **Nothing in the app calls it yet**, and `develop` never sharpens.
+
+- **A step of its own.** `develop_measured` and a burst's `Developed::capture` return a
+  `sharpen::Capture` with the unsharpened picture; `sharpen::run(picture, capture, amount)`
+  sharpens a copy later. Amount 0 changes no byte.
+- **What a caller keeps** beside a cached picture is the `Capture`: 13 `f32` (blur radius, three
+  for the noise by brightness, nine for clipping). It cannot be measured again from the picture
+  alone. Without one, use `Capture::NONE`, which leaves the picture as it is.
+- **It runs before any other change**: `Capture` describes the picture as developed, at full
+  size, before white balance, exposure or scaling.
+- X-Trans pictures get `Capture::NONE`.
+
 #### The camera's look
 
 Engine 3's new edits start from how the camera that took the photo renders its own JPEGs, in

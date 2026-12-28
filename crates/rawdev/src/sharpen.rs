@@ -13,7 +13,9 @@
 //! - no pixel leaves the range its neighbours span, except where the picture already has a line
 //!   or a dot (`limit`): that is real detail getting its contrast back, while at the side of
 //!   an edge it would be a halo;
-//! - nothing changes at and beside clipped pixels, whose true brightness nobody knows.
+//! - nothing changes at and beside clipped pixels, whose true brightness nobody knows;
+//! - a weave from pixel to pixel, the filter mosaic showing through, does not grow
+//!   (`Room::unmesh`).
 
 use crate::{highlights, noise::NoiseModel, Cfa, Linear, Mosaic};
 use rayon::prelude::*;
@@ -369,7 +371,38 @@ impl Room {
                 *x *= (1.0 + STRIDE * (b - 1.0)).max(0.2);
             }
         }
+        self.unmesh(w, h);
         lift
+    }
+
+    /// Takes out of what sharpening added every pattern of light and dark lines that alternate
+    /// from one pixel to the next over a wider area. No lens draws that; it is the filter
+    /// mosaic showing through (seen on a Canon 7D; perhaps its two greens differ), and would
+    /// become a visible weave.
+    fn unmesh(&mut self, w: usize, h: usize) {
+        let wide = Blur::new(MESH);
+        // Pairs leave out the last column of an odd width: that is border, too far out to matter.
+        // Turning every other line over makes the pattern even and all else alternate, so that a
+        // blur keeps the pattern alone.
+        for turned in [[1.0, 1.0, -1.0, -1.0], [1.0, -1.0, 1.0, -1.0]] {
+            let signs = |row: usize| (turned[row % 2 * 2], turned[row % 2 * 2 + 1]);
+            for (row, a) in self.a.chunks_exact_mut(w).enumerate() {
+                let (even, odd) = signs(row);
+                let (x, c) = (&self.x[row * w..][..w], &self.c[row * w..][..w]);
+                for ((a, x), c) in a.chunks_exact_mut(2).zip(x.chunks_exact(2)).zip(c.chunks_exact(2)) {
+                    a[0] = even * (x[0] - c[0]);
+                    a[1] = odd * (x[1] - c[1]);
+                }
+            }
+            wide.run(&self.a, &mut self.b, &mut self.line, w, h);
+            for (row, x) in self.x.chunks_exact_mut(w).enumerate() {
+                let (even, odd) = signs(row);
+                for (x, b) in x.chunks_exact_mut(2).zip(self.b[row * w..][..w].chunks_exact(2)) {
+                    x[0] -= even * b[0];
+                    x[1] -= odd * b[1];
+                }
+            }
+        }
     }
 }
 
@@ -377,6 +410,9 @@ impl Room {
 fn steps(radius: f32) -> usize {
     (4.0 + (radius - 0.7) / 0.35 * 4.0).round().clamp(4.0, 8.0) as usize
 }
+
+/// How far a pattern must reach to count as one, as the deviation of a Gaussian.
+const MESH: f32 = 3.0;
 
 /// Fine detail (what a blur of 1 takes away) with this share of the noise's variance is trusted
 /// by half. White noise would leave more of itself there, interpolated noise about this.
@@ -651,6 +687,23 @@ mod tests {
         assert!(p != q);
         for (i, (a, b)) in p.rgb.chunks_exact(3).zip(q.rgb.chunks_exact(3)).enumerate() {
             assert!(m.data[i] < 0.999 || a == b, "{i}: {a:?} {b:?}");
+        }
+    }
+
+    /// A weave from pixel to pixel is the filter mosaic's, and must not grow with the detail.
+    #[test]
+    fn a_weave_does_not_grow() {
+        let scene = |x: usize, y: usize| 0.4 + 0.1 * ((x as f32 * 0.9).sin() * (y as f32 * 0.7).cos());
+        let p = blurred(128, 128, 0.7, scene);
+        for weave in [|_: usize, y: usize| y % 2, |x: usize, _: usize| x % 2] {
+            let mut q = p.clone();
+            q.rgb.iter_mut().enumerate().for_each(|(i, v)| *v += 0.004 * (weave(i / 3 % 128, i / 3 / 128) as f32 - 0.5));
+            let strength = |p: &Linear| {
+                let inner = (20..108).flat_map(|y| (20..108).map(move |x| (x, y)));
+                inner.map(|(x, y)| p.rgb[(y * 128 + x) * 3] * (weave(x, y) as f32 - 0.5)).sum::<f32>() / (88.0 * 88.0) * 4.0
+            };
+            let (before, after) = (strength(&q) - strength(&p), strength(&sharpened(&q, &about(0.7, 1e-4))) - strength(&sharpened(&p, &about(0.7, 1e-4))));
+            assert!(before > 0.0039 && after < 1.1 * before, "{before} to {after}");
         }
     }
 

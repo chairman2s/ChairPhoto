@@ -392,16 +392,17 @@ fn render_edit(
         return Err("the sensor-clipping overlay needs the RAW working image".into());
     }
     let opts = RenderOpts { skip_look: job.base_only };
-    // An engine-2 record with no session token (the Library loupe, a version outside
+    // An engine-2 or -3 record with no session token (the Library loupe, a version outside
     // Develop): the RAW through its pipeline from a bounded offline load, never the
-    // camera preview. `hi_res` needs nothing more — engine 2 is always the full decode.
+    // camera preview. `hi_res` needs nothing more — these are always the full decode.
     #[cfg(feature = "raw")]
-    if edit::record_engine(&job.edit_json) == 2 {
+    if edit::renders_from_raw(&job.edit_json) {
+        let want = crate::develop::Want::for_record(&job.edit_json)?.with_frames(|| crate::develop::burst::frames_as(state, job.catalog, &job.edit_json));
         let budget = crate::develop::session::cache_budget_bytes(state);
         // The resident or kept decode it may reuse is matched by the job's catalog as well as
         // the photo id (#259), so it is this catalog's photo whatever a switch left behind;
         // a fresh load reads `path`, which is this catalog's too.
-        let (token, image) = crate::develop::offline::working_image_for(job.catalog, job.photo_id, &path, budget)?;
+        let (token, image) = crate::develop::offline::working_image_for(job.catalog, job.photo_id, &path, &want, budget)?;
         #[cfg(test)]
         tests::after_working_image();
         // The load can take seconds. A switch that landed meanwhile closed the job's catalog:

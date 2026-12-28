@@ -2,8 +2,10 @@
 //! already-decoded 8-bit image (export, tests), or the RAW **working image** — the
 //! full-resolution linear decode the Develop session holds. The engine dispatches on the
 //! record's engine id and refuses a mismatch instead of substituting: an engine-2 record
-//! never renders from a JPEG, an engine-1 record never from the working image.
+//! never renders from a JPEG, an engine-1 record never from the working image, and an
+//! engine-3 record only from a working image engine 3 made with that record's settings.
 
+use crate::develop_source::RawSettings;
 use image::{DynamicImage, Rgb32FImage};
 use std::sync::Arc;
 
@@ -42,14 +44,50 @@ impl SourceToken {
     }
 }
 
-/// The RAW working image: scene-linear RGB (0.0 = black, 1.0 = sensor white; values are
-/// clipped there — docs/plans/raw-foundation decision 3), Rec.709/sRGB primaries, as-shot
+/// Which engine made a working image, and what only that engine's images carry.
+#[derive(Clone, Debug)]
+pub enum MadeBy {
+    /// Engine 2: LibRaw's own development, clipped to 0..=1.
+    Engine2 {
+        /// Why engine 3 did not make it, when it was asked first.
+        instead: Option<String>,
+    },
+    /// Engine 3 (`chairphoto-rawdev`): **not clipped** — a colour outside sRGB has negative
+    /// channels and a rebuilt highlight is above 1, so a value of 1 does not say the sensor
+    /// clipped; `clipped` does.
+    Engine3 { settings: RawSettings, clipped: Arc<ClipMap> },
+}
+
+/// Where the sensor clipped, a bit per pixel of the working image it belongs to.
+#[derive(Debug, PartialEq)]
+pub struct ClipMap {
+    /// Row-major, most significant bit first, rows not padded.
+    pub bits: Vec<u8>,
+}
+
+impl ClipMap {
+    /// White where the sensor clipped, black elsewhere.
+    pub fn as_picture(&self, width: u32, height: u32) -> Rgb32FImage {
+        use rayon::prelude::*;
+        let mut out = Rgb32FImage::new(width, height);
+        out.as_mut().par_chunks_mut(3).enumerate().for_each(|(i, px)| {
+            if self.bits.get(i / 8).is_some_and(|b| b >> (7 - i % 8) & 1 == 1) {
+                px.fill(1.0);
+            }
+        });
+        out
+    }
+}
+
+/// The RAW working image: scene-linear RGB (0.0 = black, 1.0 = sensor white; engine 2's is
+/// clipped there — docs/plans/raw-foundation decision 3 — engine 3's is not), Rec.709/sRGB primaries, as-shot
 /// white balance applied, the camera's visible rectangle, display orientation. The
 /// as-shot multipliers and the camera matrix ride along for the Kelvin slice.
 pub struct WorkingImage {
     pub width: u32,
     pub height: u32,
     pub linear: Rgb32FImage,
+    pub made_by: MadeBy,
     pub cam_mul: [f32; 4],
     /// The daylight multipliers `rgb_cam` is normalized to (`raw::LinearDecode::pre_mul`).
     pub pre_mul: [f32; 4],
@@ -61,6 +99,9 @@ pub struct WorkingImage {
     /// (`linear::camera_match_ev`), measured when the image was prepared. New engine-2
     /// records carry it as `cameraEv`; the image never applies it by itself.
     pub camera_ev: Option<f32>,
+    /// Engine 3's counterpart (`develop::look::of_photo`): what new records carry as
+    /// `cameraLook`, measured when the image was prepared.
+    pub camera_look: Option<String>,
     /// The camera's lens-correction tables (`raw::LinearDecode::lens`). Radial about this
     /// image's centre, so orientation does not move them.
     #[cfg(feature = "raw")]
@@ -75,19 +116,41 @@ impl WorkingImage {
             width: self.width,
             height: self.height,
             linear: self.linear.clone(),
+            made_by: self.made_by.clone(),
             cam_mul: self.cam_mul,
             pre_mul: self.pre_mul,
             rgb_cam: self.rgb_cam,
             wbct: self.wbct.clone(),
             decoder: self.decoder,
             camera_ev: self.camera_ev,
+            camera_look: self.camera_look.clone(),
             #[cfg(feature = "raw")]
             lens: self.lens.clone(),
         }
     }
 
     pub fn bytes(&self) -> usize {
-        self.linear.as_raw().len() * std::mem::size_of::<f32>()
+        let clipped = match &self.made_by {
+            MadeBy::Engine3 { clipped, .. } => clipped.bits.len(),
+            MadeBy::Engine2 { .. } => 0,
+        };
+        self.linear.as_raw().len() * std::mem::size_of::<f32>() + clipped
+    }
+
+    /// The least record this image renders: its engine and settings, nothing else.
+    pub fn as_shot_record(&self) -> String {
+        match &self.made_by {
+            MadeBy::Engine2 { .. } => r#"{"engine":2}"#.into(),
+            MadeBy::Engine3 { settings, .. } => serde_json::json!({ "engine": 3, "raw": settings }).to_string(),
+        }
+    }
+
+    /// The engine whose records this image renders.
+    pub fn engine(&self) -> u32 {
+        match self.made_by {
+            MadeBy::Engine2 { .. } => 2,
+            MadeBy::Engine3 { .. } => 3,
+        }
     }
 }
 

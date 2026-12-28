@@ -45,11 +45,15 @@
 //! [`ImagePool::submit_batch`] submits several keys under one lock, most urgent first, so no
 //! worker can pop between them: the first key ends on top of the stack. A key that is still
 //! queued moves to the top instead of staying where it was — the batch is the newest request.
+//! A job that must wait for minutes (a first engine-3 develop) says so with [`while_waiting`]:
+//! the pool then has one worker more until it goes on, so other pictures keep coming.
+//!
 //! [`ImagePool::cancel`] takes a queued (not yet started) job off the stack and answers every
 //! responder with [`CANCELLED`]; a job already rendering runs to completion.
 
 use std::collections::HashMap;
 use std::panic::{self, AssertUnwindSafe};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 /// Which cached tier of a photo a job renders. Lives here, beside the key that carries it,
@@ -163,6 +167,28 @@ pub type Respond<T> = Box<dyn FnOnce(Result<T, String>) + Send>;
 /// The render function. Must be `Send + Sync` so it can be shared across workers.
 pub type Runner<T> = Arc<dyn Fn(JobKey) -> Result<T, String> + Send + Sync>;
 
+thread_local! {
+    /// On a pool's worker: starts another worker of that pool, which ends when told.
+    static ANOTHER: std::cell::RefCell<Option<Another>> = const { std::cell::RefCell::new(None) };
+}
+
+type Another = std::rc::Rc<dyn Fn() -> Box<dyn FnOnce()>>;
+
+/// Run `f`, which can take minutes; on a pool's worker another one takes its place meanwhile.
+pub fn while_waiting<T>(f: impl FnOnce() -> T) -> T {
+    struct End(Option<Box<dyn FnOnce()>>);
+    impl Drop for End {
+        fn drop(&mut self) {
+            if let Some(end) = self.0.take() {
+                end();
+            }
+        }
+    }
+    let another = ANOTHER.with(|a| a.borrow().clone());
+    let _end = End(another.map(|start| start()));
+    f()
+}
+
 /// The error every responder of a [cancelled](ImagePool::cancel) job receives.
 pub const CANCELLED: &str = "cancelled";
 
@@ -197,7 +223,7 @@ impl<T: Clone + Send + 'static> ImagePool<T> {
             let runner_ref = Arc::clone(&runner);
             std::thread::Builder::new()
                 .name("image-pool-worker".into())
-                .spawn(move || pool_ref.worker_loop(runner_ref))
+                .spawn(move || pool_ref.worker_loop(runner_ref, None))
                 .expect("failed to spawn image pool worker");
         }
 
@@ -280,12 +306,38 @@ impl<T: Clone + Send + 'static> ImagePool<T> {
 
     // --- internals -----------------------------------------------------------
 
-    fn worker_loop(&self, runner: Runner<T>) {
+    /// What [`while_waiting`] calls on this pool's workers.
+    fn another(self: &Arc<Self>, runner: &Runner<T>) -> Another {
+        let (pool, runner) = (Arc::clone(self), Arc::clone(runner));
+        std::rc::Rc::new(move || {
+            let end = Arc::new(AtomicBool::new(false));
+            let (p, r, e) = (Arc::clone(&pool), Arc::clone(&runner), Arc::clone(&end));
+            // Without the thread the pool is one worker short, as it would have been.
+            let _ = std::thread::Builder::new().name("image-pool-extra".into()).spawn(move || p.worker_loop(r, Some(e)));
+            let pool = Arc::clone(&pool);
+            Box::new(move || {
+                let guard = pool.inner.lock().expect("image pool lock poisoned");
+                end.store(true, Ordering::Relaxed);
+                drop(guard);
+                pool.cond.notify_all();
+            })
+        })
+    }
+
+    /// Render jobs, for ever or until `end` is set.
+    fn worker_loop(self: Arc<Self>, runner: Runner<T>, end: Option<Arc<AtomicBool>>) {
+        ANOTHER.with(|a| *a.borrow_mut() = Some(self.another(&runner)));
         loop {
             // Acquire a key from the top of the stack.
             let key = {
                 let mut guard = self.inner.lock().expect("image pool lock poisoned");
                 loop {
+                    if end.as_ref().is_some_and(|e| e.load(Ordering::Relaxed)) {
+                        drop(guard);
+                        // A submit may have woken this one alone.
+                        self.cond.notify_one();
+                        return;
+                    }
                     if let Some(k) = guard.stack.pop() {
                         break k;
                     }
@@ -338,8 +390,51 @@ pub fn default_thread_count() -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::AtomicUsize;
     use std::sync::{Arc, Barrier};
+
+    /// A pool of one worker, whose job waits: the next job is rendered meanwhile, and once the
+    /// wait is over the pool has one worker again.
+    #[test]
+    fn a_waiting_job_does_not_hold_up_the_others() {
+        let (go, gone) = std::sync::mpsc::channel::<()>();
+        let gone = Mutex::new(gone);
+        let running = Arc::new(AtomicUsize::new(0));
+        let most = Arc::new(AtomicUsize::new(0));
+        let (r, m) = (running.clone(), most.clone());
+        let pool = ImagePool::start_with_runner(
+            1,
+            Arc::new(move |key: JobKey| {
+                if key.photo_id() == 1 {
+                    while_waiting(|| gone.lock().unwrap().recv().unwrap());
+                } else {
+                    m.fetch_max(r.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    r.fetch_sub(1, Ordering::SeqCst);
+                }
+                Ok(vec![key.photo_id() as u8])
+            }),
+        );
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ask = |id: i64| {
+            let tx = tx.clone();
+            pool.submit(JobKey::photo(id, ImageKind::Thumb), Box::new(move |res| tx.send(res.unwrap()[0]).unwrap()));
+        };
+        let next = || rx.recv_timeout(std::time::Duration::from_secs(20)).expect("held up");
+        ask(1);
+        ask(2);
+        assert_eq!(next(), 2, "while the first waits");
+        go.send(()).unwrap();
+        assert_eq!(next(), 1);
+        // The extra worker leaves: no two jobs at once any more.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        most.store(0, Ordering::SeqCst);
+        (10..20).for_each(&ask);
+        let mut got: Vec<u8> = (10..20).map(|_| next()).collect();
+        got.sort();
+        assert_eq!(got, (10..20).collect::<Vec<u8>>());
+        assert_eq!(most.load(Ordering::SeqCst), 1);
+    }
 
     // -----------------------------------------------------------------------
     // 1. Dedup: runner blocks; submit same key 5×; runner called exactly once.

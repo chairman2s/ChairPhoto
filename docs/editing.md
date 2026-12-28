@@ -374,13 +374,18 @@ implemented — the crop fixes shape, resize would fix pixels.
 - **Hand-off export (RAW + XMP) stays unedited** — you're giving the RAW to another editor;
   crop/exposure are not written into the sidecar (merge-safe invariant).
 
-### Two engines, one record shape (docs/plans/raw-foundation)
+### The engines, one record shape (docs/plans/raw-foundation)
 
 Every record carries an **engine id** — absent or `1`: the pipeline above, on the camera's
 embedded preview, rendered exactly as it always was; `2`: the scene-linear pipeline on the
-RAW **working image**. A version means one thing forever: the Darkroom never reinterprets
+RAW **working image** as LibRaw develops it; `3`: that same pipeline on a working image
+ChairPhoto develops itself (["Engine 3"](#engine-3-chairphotos-own-raw-development) below —
+until there, what is said of engine 2 holds for both). A version means one thing forever: the
+Darkroom never reinterprets
 an engine-1 record as engine 2 (an EV of +1 on gamma pixels is not the same picture as +1
-in linear light). New edits of a supported RAW are engine 2. A saved engine-1 version keeps
+in linear light), nor one RAW engine's as the other's. New edits of a supported RAW are
+engine 2, or engine 3 if Preferences › Darkroom says so (`develop.newEditEngine`; the default
+is the one constant `develop_source::DEFAULT_NEW_EDIT_ENGINE`). A saved engine-1 version keeps
 rendering on engine 1 even with the RAW open, and the bar offers **Develop with the new
 engine**, which forks "<name> (RAW)" with the framing copied and tone and look reset.
 
@@ -398,11 +403,14 @@ engine**, which forks "<name> (RAW)" with the framing copied and tone and look r
   lock is a leaf in the `commands::jobs` lock order. Each of those transitions is forced in
   `develop::session::tests` and `commands::jobs::tests`. The event
   `develop:source` carries the state — `preview` (preparing), `raw` with the **token**
-  `w:<photo>:<generation>`, `unsupported` with the camera, `jpeg`, `nodecoder`.
+  `w:<photo>:<generation>`, `unsupported` with the camera, `failed` with the reason, `jpeg`,
+  `nodecoder`.
 - **Decoder.** LibRaw, vendored as a pinned submodule and compiled in (`raw` feature; LGPL-2.1,
   see `MODULE_LICENSING.md`). Every call runs under the crash marker: a file that took the
   process down twice is skipped and Develop stays on its preview, saying so. A camera
   newer than the decoder is *RAW not supported yet* on the bar, never a silent fallback.
+  A picture that could not be made (a burst frame gone, another revision of engine 3, no memory for
+  it) gives its reason there instead, and so does a version that cannot be drawn from the RAW.
 - **Caches, each bounded.** The `.rawf` **decode cache** keeps each decoded RAW on disk
   (uncompressed, keyed by file size, mtime and decoder version; Preferences › Darkroom sets
   its size, default 20 GB, oldest first out), so a second open is a read. The **resident
@@ -458,6 +466,142 @@ engine**, which forks "<name> (RAW)" with the framing copied and tone and look r
   a detailed frame, below any other-source or other-pipeline mismatch) and tallied per
   catalog in `metrics.exportParity`; Preferences › Darkroom shows the count — the product's
   success metric, "0 exports that differ from the view".
+
+### Engine 3: ChairPhoto's own RAW development
+
+`crates/rawdev` (`chairphoto-rawdev`) turns sensor data into a scene-linear picture. It is
+pure code — no file access, no dependency but rayon, the same bytes for any thread count —
+and is compiled with the `raw` feature. Everything after the working image (exposure, white
+balance, look, geometry, export) is engine 2's pipeline, with one more display transform
+(["The camera's look"](#the-cameras-look)); the
+same pixels give the same picture
+(`an_engine3_record_renders_like_engine2_and_only_from_its_own_image`).
+
+- **Sensor data.** `raw::decode_mosaic` lets LibRaw open and unpack the file and nothing
+  more, under its own crash-marker kind (`libraw-unpack`; a file that crashed there is
+  skipped by the full decode too, and the reverse). It crops to the camera's picture
+  rectangle, subtracts the black level (per filter, plus the repeating pattern some bodies
+  have), scales so the clipping point is 1.0, and states the filter pattern after the crop, the
+  as-shot white balance and LibRaw's camera matrix. Orientation is applied to the finished
+  picture. The picture rectangle counts from the readout's corner. Engines 1 (full-size export)
+  and 2 apply it to a picture LibRaw has already cropped to the margins, so on bodies with
+  margins (Canon and some Fujifilm files) their frame is smaller and shifted; saved versions
+  depend on that, so it stays there. **So the two engines' frames differ on such a body**: a
+  crop, mask or spot placed on one engine's frame must not be carried to a version of the other
+  without mapping it, and a comparison of the two must allow for the shift. Nothing carries them
+  today: a copy of a version keeps its engine, and presets hold no framing.
+- **What it refuses**, each with its reason: files that hold no filter mosaic (sRAW, linear
+  DNG, lossless-compressed "M"/"S" sizes), sensors that are neither Bayer nor X-Trans in red,
+  green and blue, floating-point data, Phase One's own calibration, white balance already
+  applied, non-square or diagonal pixels, no known colour matrix.
+- **Falling back.** Only a **new** edit falls back: the photo opens on engine 2, the badge says
+  *engine 2 (fallback)* with the reason in its tooltip, and what is saved is an engine-2
+  record. A saved engine-3 version is drawn by engine 3 or not at all.
+- **The record** carries `"engine": 3` and `"raw"`, the settings that decided the pixels
+  (`develop_source::RawSettings`): `rev`, the engine's revision, `denoise` when it is not
+  1, and `burst`, the frames a merged burst was made from. A working image renders only the record with its exact settings. A key this build does not
+  know, or another revision, is an error with a reason. **Every push that changes the pixels
+  engine 3 makes from an unchanged file bumps `chairphoto_rawdev::REVISION`** — the decode
+  cache is keyed by it as well, so without a bump an old picture would pass for the new
+  engine's. While engine 3 is a test version, versions saved with an older revision then stop
+  opening, and Preferences says so; once it is not, the old revision must stay drawable.
+- **Not clipped.** Colours outside sRGB have negative channels and rebuilt highlights are above
+  1; exposure, white balance and geometry keep them, and the display transform brings them into
+  range. So a value of 1 does not mean the sensor clipped: *◩ Clipping* reads a one-bit map
+  made from the sensor data (`edit::ClipMap`).
+- **Cache.** Half floats plus the clip map, in a directory of their own beside engine 2's
+  (`rawfe1-…`; `develop::cache`), under the same size limit. A fresh develop goes through the
+  same half floats, so it equals the cache hit after it.
+- **Which image a photo opens with** (`develop::Want`): the shown version's engine and settings;
+  for the Original or an engine-1 version, what new edits use; for a preloaded neighbour, its
+  Library face. Switching to a version of the other RAW engine (or stepping to it in history)
+  prepares its image; until it is there the stage has no RAW, as when a photo opens
+  (`Darkroom::follow_engine`). A photo opens before its versions are read; if the shown version
+  then needs another picture, the develop under way is dropped, not waited for
+  (`develop_source::opens_alike`).
+- **Time.** A first develop can take a minute or more, nearly all of it in the denoiser. The
+  Darkroom shows the camera's preview at once and its badge says it is preparing. Opening another
+  photo stops the running develop between two blocks (`chairphoto_rawdev::develop_unless`), and a
+  neighbour is prepared ahead only if it is in the cache or the last develop took at most
+  4 seconds (`engine3::worth_ahead`).
+  A version seen elsewhere (Library loupe, Duel, export) is developed on its own
+  (`develop/offline.rs`), gives way to the Darkroom's photo, and does not hold up other pictures
+  (`image_pool::while_waiting`). A thumbnail never starts a develop: the grid shows the camera's
+  until the version was opened or exported on this computer.
+- **Reserved.** A neural stage has its place described in `develop/engine3.rs`. It adds a field
+  to `RawSettings`, so it is stamped on the version and versions saved before it stay as they are.
+
+#### Merging a burst
+
+*Merge burst* makes one picture with less noise out of 2 or more RAWs of one moment
+(`rawdev/burst/`). The result is a **new version of the reference photo**, the frame the engine
+finds best; no file is written beside the originals and none is changed. It is offered only while
+new edits use engine 3: for the selection (grid menu, bench, More menu) and for a group in
+*Stack bursts*.
+
+- **The job** (`app::burst_merge`) is a job family of its own: progress per frame read, *Cancel
+  merge*, and a second start is refused while one runs. It is bound to the catalog the photos were
+  picked in. Before the frames are read it checks the memory a merge of that size takes against
+  what is free (`develop::burst::room_for`) and refuses with both figures.
+- **What was used** is said in a sentence: "3 of 4 frames merged, without X (reason)". When no other
+  frame could be used, or the engine finds that merging gains nothing, nothing is saved, and the
+  sentence says that.
+- **The record** names every frame the picture depends on in `raw.burst`, reference first: the
+  photo's UUID, the file's SHA-256 and its name (for messages only). It is part of the settings, so
+  a merged image is never taken for the single photo's or for another merge's, and a new edit beside
+  it starts from the one photo. *Reset* keeps it: the frames are what the version is, not an
+  adjustment. Rejected frames are left out and may be deleted, except when
+  they had a say in the burst's black level (`Developed::needed`).
+- **Opening it again** reads the cache, else merges the same frames again, to the same bytes
+  (`a_burst_is_made_again_from_the_frames_it_needed`). A frame that cannot be found, or whose file
+  has changed, is an error that names it; the version is never drawn from fewer frames. So **deleting
+  a used frame ends the version once its picture leaves the cache**; export it first. So does
+  removing it from the catalog, which is where its file is looked up. Both confirmations name the
+  number of merged versions of other photos that need what goes (`catalog/merged.rs`). Moving a
+  frame to the trash ends nothing, and its status line says how many versions still need it. The same
+  goes for a `.chairphoto` bundle that carries only the reference photo.
+- A merge is never started ahead of time for a neighbour, and its duration does not count for
+  `engine3::worth_ahead`.
+
+#### The camera's look
+
+Engine 3's new edits start from how the camera that took the photo renders its own JPEGs, in
+place of engine 2's one `camera.2` transform and its exposure match. `rawdev/colour.rs` holds
+the model (a colour matrix that follows the light, one tone curve, a smooth colour shift that
+leaves greys alone) and the fit.
+
+- **On the record**: `"display": "camera.3"` and `"cameraLook"`, the whole look packed in about
+  4 KB of text (`develop::look::pack`), so the version needs nothing else to be drawn. Learning
+  again never changes it, and a merge, a `.chairphoto` bundle, a copy of the version and an
+  export carry it as they carry any settings. A missing or unreadable look is an error, never
+  another rendering. Presets leave it out: it belongs to the photo. Its prefix names the layout
+  and the maths that paint from it; changing either needs a new prefix with the old code kept.
+- **Where it comes from**: the camera's learned look, or `CameraLook::general()` for a body not
+  learned yet, refined by this photo's own JPEG (`look::of_photo`), which also settles the
+  exposure. Measured when the working image is prepared.
+- **Learning** (`app::camera_looks`): a background job at catalog open and when engine 3 is
+  chosen, only while new edits use engine 3. For each body with at least 4 RAWs it reads up to 36
+  that match their JPEG, spread over the body's dates, compares them at a small size without a
+  demosaic (`ingest::reduced`), and stores one look per body in the catalog
+  (`cameralook__looks`). A body is learned again after an engine revision, or when its library
+  has doubled and fewer than 36 ordinary photos taught it. The job stops before the next photo on a newer start or
+  a catalog switch, and waits while the Darkroom prepares a photo. It writes to no photo and
+  sends nothing anywhere. **Ordinary JPEGs teach** (`metadata::style`): none with a tone
+  mapping the photographer chose, and none in a creative or black-and-white style. Tone mapping
+  the camera sets by itself (Sony's DRO Auto, Canon's Auto Lighting Optimizer at Standard,
+  Nikon's Active D-Lighting Auto: some bodies' defaults) is second choice: those photos teach
+  only when a body has fewer than 4 usable ordinary ones, and then they fill up to the 36. On 22
+  photos of an A7C, all with DRO Auto, a look taught by its other shoots came within 2.3 levels
+  (of 255) of the camera's JPEG, the general look within 3.8. A body with neither kind keeps the
+  general look, refined per photo as above.
+- **Highlights** above display white roll off along the look's own curve, which ends 4 stops
+  above it; pulling exposure down brings rebuilt highlights back. Strongly coloured
+  light beyond white fades to white by a smooth law (`colour_kept`), so it has no hard edge.
+- Not learned per picture style: photos in another style than most lose their weight in the
+  fit, and the refinement by the photo's own JPEG takes in what differs.
+
+`crates/core/tests/engine_golden.rs` holds hashes of engine-1 and engine-2 renders written by
+the code before engine 3 existed; it must keep passing without regenerating them.
 
 ### Measuring the render path
 

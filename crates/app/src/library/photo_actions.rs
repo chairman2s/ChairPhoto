@@ -30,6 +30,7 @@ use super::grid_menu::PhotoCommand;
 use crate::storage::{ui, Runner};
 use crate::view::RootView;
 use chairphoto_core::app::{with_catalog_as, CatalogIdentity};
+use chairphoto_core::catalog::{merged_versions_needing, Catalog};
 use gpui_kit::{App, Context, FocusHandle, Global, PathPromptOptions, SharedString, Window};
 use std::path::Path;
 use std::rc::Rc;
@@ -48,8 +49,9 @@ fn reveal_path(path: &Path, cx: &mut App) {
     }
 }
 
-/// The open Remove confirm, so a catalog switch can close **it** — not whatever dialog is on
-/// top (gpui-component's `close_dialog` pops the top one and has no per-dialog handle).
+/// The Remove confirm, asked for or open (`dialog`), so a catalog switch can close **it** — not
+/// whatever dialog is on top (gpui-component's `close_dialog` pops the top one and has no
+/// per-dialog handle).
 ///
 /// gpui-component focuses a new dialog's own focus handle as it opens it, and focus stays
 /// inside the top dialog until that closes; the handle captured right after opening therefore
@@ -69,12 +71,33 @@ impl RemoveConfirm {
     }
 }
 
-/// React's Remove confirm text.
-pub fn remove_confirm_body(name: &str) -> String {
-    format!(
+/// React's Remove confirm text, and how many merged versions of other photos need this one
+/// (`needed`): the catalog finds their frames by its entry.
+pub fn remove_confirm_body(name: &str, needed: usize) -> String {
+    let body = format!(
         "Remove \"{name}\" from the catalog? This deletes its catalog entry (tags, rating, versions) \
          but never deletes the file on disk or the NAS."
-    )
+    );
+    match needed_line(needed, 1) {
+        Some(line) => format!("{body} {line}"),
+        None => body,
+    }
+}
+
+/// What the Remove confirm of photo `id` says. Reads every version's settings: on a worker.
+pub(crate) fn remove_question(c: &Catalog, id: i64, name: &str) -> chairphoto_core::catalog::Result<String> {
+    Ok(remove_confirm_body(name, merged_versions_needing(&c.merged_versions()?, &[id])))
+}
+
+/// What deleting `photos` photos does to the `needed` merged versions made from them.
+pub(crate) fn needed_line(needed: usize, photos: usize) -> Option<String> {
+    let them = if photos == 1 { "this photo" } else { "one or more of these photos" };
+    let it = if photos == 1 { "it" } else { "them" };
+    match needed {
+        0 => None,
+        1 => Some(format!("1 merged version of another photo needs {them} and cannot be developed again without {it}.")),
+        n => Some(format!("{n} merged versions of other photos need {them} and cannot be developed again without {it}.")),
+    }
 }
 
 impl RootView {
@@ -84,6 +107,7 @@ impl RootView {
             PhotoCommand::Reveal { id, from } => self.reveal_photo(id, from, cx),
             PhotoCommand::Relocate { id, from } => self.relocate_photo(id, from, cx),
             PhotoCommand::Retrieve { id, from } => self.retrieve_photo(id, from, cx),
+            PhotoCommand::MergeBurst { ids, from } => self.storage.update(cx, |s, cx| s.merge_burst(ids, from, cx)),
             PhotoCommand::Remove { id, name, from } => self.confirm_remove_photo(id, name, from, window, cx),
         }
     }
@@ -135,7 +159,12 @@ impl RootView {
                         this.shell.update(cx, |sh, cx| sh.select_with(cx, |l| l.unselect(&ids_done)));
                     }
                     let extra = if s.cascaded > 0 { format!(" (+{} stacked)", s.cascaded) } else { String::new() };
-                    this.photo_status(format!("Moved {} to the trash{extra}.", s.trashed), cx);
+                    let needed = match s.needed {
+                        0 => String::new(),
+                        1 => " 1 merged version still needs what you moved: keep it in the trash.".into(),
+                        n => format!(" {n} merged versions still need what you moved: keep it in the trash."),
+                    };
+                    this.photo_status(format!("Moved {} to the trash{extra}.{needed}", s.trashed), cx);
                     this.photos_changed(cx);
                 }
                 Err(e) => this.photo_status(format!("Could not trash: {e}"), cx),
@@ -229,8 +258,9 @@ impl RootView {
         .detach();
     }
 
-    /// Remove from catalog asks first. The confirm is bound to `from` (an OK after a switch
-    /// fails closed) and closes when `catalog:switched` arrives (`RootView::new`'s observer).
+    /// Remove from catalog asks first, once it is known which merged versions need the photo.
+    /// The confirm is bound to `from` (an OK after a switch fails closed) and closes, or does not
+    /// open any more, when `catalog:switched` arrives (`RootView::new`'s observer).
     pub(crate) fn confirm_remove_photo(
         &mut self,
         id: i64,
@@ -239,12 +269,29 @@ impl RootView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let answer =
-            ui::confirm(window, cx, "Remove from catalog".into(), remove_confirm_body(&name).into(), "Remove");
         self.confirm_serial += 1;
         let serial = self.confirm_serial;
-        self.remove_confirm = Some(RemoveConfirm { serial, dialog: window.focused(cx) });
-        cx.spawn(async move |this, cx| {
+        self.remove_confirm = Some(RemoveConfirm { serial, dialog: None });
+        let state = self.model.read(cx).state().clone();
+        let run = cx.background_executor().spawn(async move { with_catalog_as(&state, from, |c| remove_question(c, id, &name)) });
+        cx.spawn_in(window, async move |this, cx| {
+            let question = run.await;
+            let answer = this.update_in(cx, |this, window, cx| {
+                // Another catalog's by now, or another photo was asked for.
+                this.remove_confirm.as_ref().filter(|c| c.serial == serial)?;
+                let question = match question {
+                    Ok(question) => question,
+                    Err(e) => {
+                        this.remove_confirm = None;
+                        this.photo_status(format!("Couldn't remove: {e}"), cx);
+                        return None;
+                    }
+                };
+                let answer = ui::confirm(window, cx, "Remove from catalog".into(), question.into(), "Remove");
+                this.remove_confirm = Some(RemoveConfirm { serial, dialog: window.focused(cx) });
+                Some(answer)
+            });
+            let Ok(Some(answer)) = answer else { return };
             let ok = answer.await == Ok(true);
             this.update(cx, |this, cx| {
                 if this.remove_confirm.as_ref().is_some_and(|c| c.serial == serial) {

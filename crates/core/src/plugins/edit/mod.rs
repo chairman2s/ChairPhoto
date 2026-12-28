@@ -19,13 +19,14 @@ pub mod timing;
 mod zones;
 
 pub use auto::auto_tone_for;
-pub use source::{RenderSource, SourceToken, WorkingImage};
+pub use source::{ClipMap, MadeBy, RenderSource, SourceToken, WorkingImage};
 pub use zones::zone_masses;
 
 use image::codecs::jpeg::JpegEncoder;
 use image::{DynamicImage, GenericImageView, ImageBuffer, Pixel, Rgb, Rgb32FImage, RgbImage};
 use std::sync::Mutex;
 use look::{Bw, Grain, Split};
+use crate::develop_source::RawSettings;
 use serde::Deserialize;
 #[cfg(feature = "raw")]
 use crate::lens::Radial;
@@ -70,9 +71,16 @@ struct EditRecord {
     zones: Option<[f32; 8]>,
     /// Which engine this record was made for (docs/plans/raw-foundation). Absent = 1: the
     /// gamma-domain pipeline on the camera preview, rendered exactly as it always was.
-    /// 2: the scene-linear pipeline on the RAW working image. Never reinterpreted.
+    /// 2: the scene-linear pipeline on the RAW working image. 3: the same pipeline on the
+    /// working image ChairPhoto's own RAW engine made with `raw`'s settings. Never
+    /// reinterpreted.
     #[serde(default = "engine_v1")]
     engine: u32,
+    /// Engine 3's settings, read by [`RawSettings::from_record`] — kept as it stands here, so
+    /// a block from a newer build is refused by the render, with a reason, and not by the
+    /// parse.
+    #[serde(default)]
+    raw: Option<serde_json::Value>,
     /// Engine 2's rendering transform slot (`linear::DisplayTransform::from_record`).
     #[serde(default)]
     display: Option<String>,
@@ -81,6 +89,10 @@ struct EditRecord {
     /// shown on the Exposure slider. Absent = 0, so older records render as they did.
     #[serde(default, rename = "cameraEv")]
     camera_ev: f32,
+    /// The look [`linear::CAMERA_LOOK_DISPLAY`] paints with, whole (`develop::look::pack`).
+    #[serde(default, rename = "cameraLook")]
+    #[cfg_attr(not(feature = "raw"), allow(dead_code))]
+    camera_look: Option<String>,
     /// Engine 2: lens corrections from the camera's own tables (docs/plans/lens-corrections).
     /// Absent = none, so every version saved before renders as it did.
     #[serde(default)]
@@ -102,6 +114,17 @@ fn engine_v1() -> u32 {
 /// The engine a record asks for, without rendering anything (export dispatch).
 pub fn record_engine(edit_json: &str) -> u32 {
     parse_record(edit_json).map(|e| e.engine).unwrap_or(1)
+}
+
+/// Whether a record renders from the RAW working image (engine 2 and up) rather than from the
+/// camera preview.
+pub fn renders_from_raw(edit_json: &str) -> bool {
+    record_engine(edit_json) >= 2
+}
+
+/// The settings an engine-3 record was made with.
+pub fn record_raw_settings(edit_json: &str) -> Result<RawSettings, String> {
+    RawSettings::from_record(parse_record(edit_json)?.raw.as_ref())
 }
 
 /// Reference to a `.cube` LUT by bare filename, resolved against the app-data `luts/`
@@ -305,7 +328,8 @@ pub fn render_image(
 }
 
 /// Render `src` with the record, dispatching on the record's engine. Engine 1 takes a
-/// preview JPEG or a decoded 8-bit image; engine 2 takes the working image. A mismatch is
+/// preview JPEG or a decoded 8-bit image; engines 2 and 3 take their own working image. A
+/// mismatch is
 /// an error, never a silent substitution (docs/plans/raw-foundation).
 pub fn render_image_opts(
     src: RenderSource<'_>,
@@ -330,14 +354,15 @@ pub fn render_image_opts(
             let framed = frame_image(img, &edit, max_edge, &mut t);
             finish_look(framed.to_rgb8(), &edit, opts, &mut t)
         }
-        (2, RenderSource::Working { image, .. }) => {
+        (2 | 3, RenderSource::Working { image, .. }) => {
+            check_made_for(&image, &edit)?;
             let framed = frame_image(working_base(&image, &edit, BaseFor::Render, &mut t), &edit, max_edge, &mut t);
             finish_linear(framed.into_rgb32f(), &edit, &image, opts, &mut t)?
         }
         (1, RenderSource::Working { .. }) => {
             return Err("an engine-1 record renders from the camera preview, not the working image".into())
         }
-        (2, _) => return Err("an engine-2 record needs the RAW working image; none is resident".into()),
+        (n @ (2 | 3), _) => return Err(format!("an engine-{n} record needs the RAW working image; none is resident")),
         (n, _) => return Err(format!("unknown edit engine {n}")),
     };
     t.report(&format!("out={}x{}", rgb.width(), rgb.height()));
@@ -384,16 +409,37 @@ pub fn render_proxy(
             };
             finish_look(base, &edit, opts, &mut t)
         }
-        (2, RenderSource::Working { token, image }) => {
+        (2 | 3, RenderSource::Working { token, image }) => {
+            check_made_for(&image, &edit)?;
             let base = framed_linear(&token, &image, &edit, geometry, max_edge, BaseFor::Render, &mut t);
             finish_linear(base, &edit, &image, opts, &mut t)?
         }
         (1, _) => return Err("engine 1 renders from the camera preview".into()),
-        (2, _) => return Err("an engine-2 record needs the RAW working image; none is resident".into()),
+        (n @ (2 | 3), _) => return Err(format!("an engine-{n} record needs the RAW working image; none is resident")),
         (n, _) => return Err(format!("unknown edit engine {n}")),
     };
     t.report(&format!("out={}x{}", rgb.width(), rgb.height()));
     Ok(DynamicImage::ImageRgb8(rgb))
+}
+
+/// Refuse a working image another engine made, or engine 3 with other settings: the record
+/// says what its pixels are, and these are not they.
+fn check_made_for(image: &WorkingImage, edit: &EditRecord) -> Result<(), String> {
+    // First, whether this build has any image for it: then that is the reason, not that the
+    // photo opened on another one.
+    #[cfg(feature = "raw")]
+    if edit.engine == 3 {
+        crate::develop::engine3::check(&RawSettings::from_record(edit.raw.as_ref())?)?;
+    }
+    if image.engine() != edit.engine {
+        return Err(format!("an engine-{} record cannot render from engine {}'s working image", edit.engine, image.engine()));
+    }
+    if let MadeBy::Engine3 { settings, .. } = &image.made_by {
+        if *settings != RawSettings::from_record(edit.raw.as_ref())? {
+            return Err("the working image was developed with other RAW settings than this version's".into());
+        }
+    }
+    Ok(())
 }
 
 /// The working image after the record's geometry and the downscale, through the
@@ -437,22 +483,29 @@ enum BaseFor {
 /// one place both the stage (through the framed-base cache) and the export build their
 /// base, so the two cannot disagree.
 fn working_base(image: &WorkingImage, edit: &EditRecord, purpose: BaseFor, t: &mut timing::Stages) -> DynamicImage {
+    // Engine 3's values do not say where the sensor clipped; its map does. It goes through
+    // the same geometry as a picture that is white there and black elsewhere.
+    let clipped = match (&image.made_by, purpose) {
+        (MadeBy::Engine3 { clipped, .. }, BaseFor::SensorClip) => Some(clipped.as_picture(image.width, image.height)),
+        _ => None,
+    };
     #[cfg(feature = "raw")]
-    if let Some(corrected) = lens_corrected(image, edit, purpose) {
+    if let Some(corrected) = lens_corrected(image, clipped.as_ref().unwrap_or(&image.linear), edit, purpose) {
         t.mark("lens");
         return DynamicImage::ImageRgb32F(corrected);
     }
     #[cfg(not(feature = "raw"))]
-    let _ = (edit, purpose);
-    let linear = image.linear.clone();
+    let _ = edit;
+    let linear = clipped.unwrap_or_else(|| image.linear.clone());
     t.mark("working_clone");
     DynamicImage::ImageRgb32F(linear)
 }
 
-/// The working image with the record's lens corrections, or `None` when there is nothing
+/// `pixels` (the working image, or its clip map as a picture) with the record's lens
+/// corrections, or `None` when there is nothing
 /// to correct (the caller then copies the decode as it is).
 #[cfg(feature = "raw")]
-fn lens_corrected(image: &WorkingImage, edit: &EditRecord, purpose: BaseFor) -> Option<Rgb32FImage> {
+fn lens_corrected(image: &WorkingImage, pixels: &Rgb32FImage, edit: &EditRecord, purpose: BaseFor) -> Option<Rgb32FImage> {
     if !edit.lens.as_ref().is_some_and(|l| l.builtin) {
         return None;
     }
@@ -462,7 +515,7 @@ fn lens_corrected(image: &WorkingImage, edit: &EditRecord, purpose: BaseFor) -> 
     if !warp && gain.is_none() {
         return None;
     }
-    Some(radial_pass(&image.linear, lens, warp, gain))
+    Some(radial_pass(pixels, lens, warp, gain))
 }
 
 /// Entries of [`radial_pass`]'s tables over r² ∈ [0, 1].
@@ -545,7 +598,7 @@ pub const CLIP_AT: f32 = 0.999;
 /// The stage's sensor-clipping overlay (docs/plans/raw-foundation, mockup 02): for the
 /// same record geometry and `max_edge` as the stage render, a transparent PNG marked
 /// magenta wherever the RAW itself is clipped — the only white that is gone for good, and
-/// unmoved by any slider. Engine 2 only.
+/// unmoved by any slider. For the engines that render from the RAW.
 pub fn clip_overlay_png(
     token: SourceToken,
     image: std::sync::Arc<WorkingImage>,
@@ -553,9 +606,10 @@ pub fn clip_overlay_png(
     max_edge: u32,
 ) -> Result<Vec<u8>, String> {
     let edit = parse_record(edit_json)?;
-    if edit.engine != 2 {
-        return Err("the sensor-clipping overlay is for engine-2 records".into());
+    if edit.engine < 2 {
+        return Err("the sensor-clipping overlay is for records that render from the RAW".into());
     }
+    check_made_for(&image, &edit)?;
     let mut t = timing::Stages::start(format!("clip_overlay max_edge={max_edge}"));
     // The stage's geometry, lens distortion included, without the vignetting gain.
     let base = framed_linear(&token, &image, &edit, geometry_fingerprint(&edit), max_edge, BaseFor::SensorClip, &mut t);
@@ -603,8 +657,12 @@ fn finish_linear(
     let wb = linear::wb_matrix(&wb, &image.cam_mul, &image.pre_mul, &image.rgb_cam, &image.wbct)?;
     linear::apply_exposure_linear(&mut lin, edit.tone.ev, wb);
     t.mark("linear_exposure");
-    let transform = linear::DisplayTransform::from_record(edit.display.as_deref());
-    let mut rgb = linear::to_display(&lin, transform, linear::BASELINE_EV + edit.camera_ev);
+    let mut rgb = if edit.display.as_deref() == Some(linear::CAMERA_LOOK_DISPLAY) {
+        paint_camera_look(&lin, edit, image)?
+    } else {
+        let transform = linear::DisplayTransform::from_record(edit.display.as_deref());
+        linear::to_display(&lin, transform, linear::BASELINE_EV + edit.camera_ev)
+    };
     t.mark("display");
     let lut = edit.lut.as_ref().and_then(|l| {
         crate::app::luts_dir()
@@ -615,6 +673,19 @@ fn finish_linear(
     look::apply_look_with(&mut rgb, edit, lut.as_deref(), false);
     t.mark("look");
     Ok(rgb)
+}
+
+/// The display step of a record that carries its camera's look. A missing or unreadable look
+/// is an error: another rendering in its place would change a saved version.
+#[cfg(feature = "raw")]
+fn paint_camera_look(lin: &Rgb32FImage, edit: &EditRecord, image: &WorkingImage) -> Result<RgbImage, String> {
+    let text = edit.camera_look.as_deref().ok_or("this version's camera look is missing")?;
+    Ok(crate::develop::look::paint(lin, &crate::develop::look::unpack(text)?, edit.camera_ev, &image.cam_mul))
+}
+
+#[cfg(not(feature = "raw"))]
+fn paint_camera_look(_: &Rgb32FImage, _: &EditRecord, _: &WorkingImage) -> Result<RgbImage, String> {
+    Err("this build cannot render a camera look: it has no RAW support".into())
 }
 
 fn parse_record(edit_json: &str) -> Result<EditRecord, String> {
@@ -1091,12 +1162,14 @@ fn tests_support_working(w: u32, h: u32) -> WorkingImage {
         width: w,
         height: h,
         linear: Rgb32FImage::from_fn(w, h, |x, y| image::Rgb([x as f32 / w as f32, y as f32 / h as f32, 0.3])),
+        made_by: crate::plugins::edit::MadeBy::Engine2 { instead: None },
         cam_mul: [1.0; 4],
         pre_mul: [1.0; 4],
         rgb_cam: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
         wbct: Vec::new(),
         decoder: "bench",
         camera_ev: None,
+        camera_look: None,
         lens: None,
     }
 }
@@ -1211,12 +1284,14 @@ mod tests {
             width: 64,
             height: 48,
             linear,
+            made_by: crate::plugins::edit::MadeBy::Engine2 { instead: None },
             cam_mul: [1.0; 4],
             pre_mul: [1.0; 4],
             rgb_cam: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
             wbct: Vec::new(),
             decoder: "test",
             camera_ev: None,
+            camera_look: None,
             #[cfg(feature = "raw")]
             lens: None,
         })
@@ -1266,6 +1341,138 @@ mod tests {
         assert_ne!(matched.as_raw(), none.as_raw());
         let worst = matched.as_raw().iter().zip(by_slider.as_raw()).map(|(a, b)| (*a as i32 - *b as i32).abs()).max().unwrap();
         assert!(worst <= 1, "the same light either way (max |Δ| {worst})");
+    }
+
+    /// `img` as engine 3 would hand it over, the sensor clipped where `at` says.
+    #[cfg(feature = "raw")]
+    fn by_engine3(img: std::sync::Arc<WorkingImage>, at: impl Fn(u32, u32) -> bool) -> std::sync::Arc<WorkingImage> {
+        let mut img = img.clone_for_test();
+        let mut bits = vec![0u8; (img.width * img.height).div_ceil(8) as usize];
+        for i in (0..img.width * img.height).filter(|i| at(i % img.width, i / img.width)) {
+            bits[i as usize / 8] |= 0x80 >> (i % 8);
+        }
+        let settings = crate::develop::engine3::new_settings();
+        img.made_by = MadeBy::Engine3 { settings, clipped: std::sync::Arc::new(ClipMap { bits }) };
+        std::sync::Arc::new(img)
+    }
+
+    /// Engine 3 is engine 2's pipeline on another image: the same pixels give the same
+    /// picture. And neither record is ever drawn from the other's image, nor engine 3's from
+    /// one developed with other settings.
+    #[test]
+    #[cfg(feature = "raw")]
+    fn a_camera_look_is_painted_from_the_record_alone() {
+        use chairphoto_rawdev::REVISION;
+        use crate::develop::look;
+        let mut taught = chairphoto_rawdev::colour::CameraLook::general();
+        let general = look::pack(&taught).unwrap();
+        taught.baseline_ev += 1.0;
+        let brighter = look::pack(&taught).unwrap();
+        // What the photo's image would stamp on a new edit now is not what a saved one uses.
+        let mut image = (*by_engine3(synthetic_working(1.2), |_, _| false)).clone_for_test();
+        image.camera_look = Some(brighter.clone());
+        let image = std::sync::Arc::new(image);
+        let record = |look: &str, more: &str| format!(r#"{{"engine": 3, "raw": {{"rev": {REVISION}}}, "display": "camera.3", "cameraLook": "{look}"{more}}}"#);
+        let source = || RenderSource::Working { token: SourceToken::Working { photo_id: 53, generation: 1 }, image: image.clone() };
+        let export = |json: &str| render_image_opts(source(), json, 0, RenderOpts::default()).map(|i| i.to_rgb8());
+        let mean = |i: &RgbImage| i.as_raw().iter().map(|v| *v as f64).sum::<f64>() / i.as_raw().len() as f64;
+
+        let saved = export(&record(&general, "")).unwrap();
+        let other = export(&record(&brighter, "")).unwrap();
+        assert!(mean(&other) > mean(&saved) + 5.0, "each record paints with its own look");
+        // A look a stop brighter is the exposure slider a stop up: the slider works in light.
+        let slider = export(&record(&general, r#", "tone": {"ev": 1.0}"#)).unwrap();
+        assert!(slider.as_raw().iter().zip(other.as_raw()).all(|(a, b)| a.abs_diff(*b) <= 1));
+        // The view at full size is the export.
+        let edge = image.width.max(image.height);
+        let edited = record(&general, r#", "tone": {"ev": -0.7, "contrast": 0.3}, "straighten": 2"#);
+        let view = render_proxy(source(), &edited, edge, RenderOpts::default()).unwrap().to_rgb8();
+        assert_eq!(view, export(&edited).unwrap());
+
+        for bad in [record("", "").replace(r#""cameraLook""#, r#""other""#), record("2.abc", "")] {
+            assert!(export(&bad).unwrap_err().contains("camera look"), "no other rendering in its place");
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "raw")]
+    fn an_engine3_record_renders_like_engine2_and_only_from_its_own_image() {
+        use chairphoto_rawdev::REVISION;
+        let two = synthetic_working(1.2);
+        let three = by_engine3(two.clone(), |_, _| false);
+        let render = |img: &std::sync::Arc<WorkingImage>, json: &str, generation: u64| {
+            let token = SourceToken::Working { photo_id: 51, generation };
+            render_proxy(RenderSource::Working { token, image: img.clone() }, json, 48, RenderOpts::default()).map(|i| i.to_rgb8())
+        };
+        let e2 = r#"{"engine": 2, "display": "camera.2", "tone": {"ev": 0.5}, "straighten": 2}"#;
+        let record = |raw: &str| format!(r#"{{"engine": 3, "raw": {{"rev": {REVISION}{raw}}}, "display": "camera.2", "tone": {{"ev": 0.5}}, "straighten": 2}}"#);
+        let e3 = &record("");
+        assert_eq!(render(&two, e2, 1).unwrap(), render(&three, e3, 2).unwrap());
+        assert!(render(&three, e2, 2).unwrap_err().contains("engine-2 record"));
+        assert!(render(&two, e3, 1).unwrap_err().contains("engine-3 record"));
+        assert!(render(&three, &record(r#", "denoise": 0.5"#), 2).unwrap_err().contains("other RAW settings"));
+        // Engine 3 has one frame, the camera's: a "frame" beside its settings changes nothing.
+        assert_eq!(render(&three, &e3.replacen('{', r#"{"frame": 2, "#, 1), 2).unwrap(), render(&three, e3, 2).unwrap());
+        // Another revision's says so, whichever image the photo opened on.
+        for (image, generation) in [(&two, 1), (&three, 2)] {
+            let next = e3.replace(&format!(r#""rev": {REVISION}"#), &format!(r#""rev": {}"#, REVISION + 1));
+            assert!(render(image, &next, generation).unwrap_err().starts_with("version made by RAW engine revision"));
+        }
+        assert!(render(&three, &record(r#", "neural": 1"#), 2).unwrap_err().contains("does not know"));
+        // A merged burst's record is never drawn from the single frame's image.
+        let burst = r#", "burst": [{"uuid": "a", "sha256": "0", "name": "a"}, {"uuid": "b", "sha256": "1", "name": "b"}]"#;
+        assert!(render(&three, &record(burst), 2).unwrap_err().contains("other RAW settings"));
+        assert!(render_proxy(RenderSource::PreviewJpeg(&proxy_jpeg(3)), e3, 48, RenderOpts::default()).is_err());
+        assert_eq!(render(&three, &three.as_shot_record(), 2).unwrap(), render(&two, &two.as_shot_record(), 1).unwrap());
+    }
+
+    /// Engine 3's picture has negative channels and values above 1. Every stage of the
+    /// pipeline takes them: geometry keeps them, and the display brings them into range.
+    #[test]
+    #[cfg(feature = "raw")]
+    fn unclamped_values_pass_through_every_stage() {
+        let mut img = synthetic_working(6.0).clone_for_test();
+        for (i, p) in img.linear.pixels_mut().enumerate() {
+            if i % 5 == 0 {
+                p.0 = [-0.02, 0.3, -0.4];
+            }
+        }
+        let img = by_engine3(std::sync::Arc::new(img), |_, _| false);
+        let edit = parse_record(r#"{"engine": 3, "straighten": 3, "perspective": {"tl": [0.02, 0.0], "tr": [1, 0.03], "br": [0.97, 1], "bl": [0, 0.98]}}"#).unwrap();
+        let mut t = timing::Stages::start("test");
+        let framed = frame_image(working_base(&img, &edit, BaseFor::Render, &mut t), &edit, 24, &mut t).into_rgb32f();
+        assert!(framed.iter().any(|v| *v < -0.001) && framed.iter().any(|v| *v > 2.0), "geometry and downscale do not clamp");
+        for (i, more) in [
+            r#""display": "srgb""#,
+            r#""display": "soft""#,
+            r#""display": "camera""#,
+            r#""display": "camera.2""#,
+            r#""display": "camera.2", "tone": {"ev": -3, "contrast": 0.8, "highlights": -1, "shadows": 1, "saturation": 0.6}, "zones": [0.5,0.4,0,0,0,0,-0.4,-0.6]"#,
+        ]
+        .iter()
+        .enumerate()
+        {
+            let token = SourceToken::Working { photo_id: 52, generation: i as u64 };
+            let out = render_proxy(RenderSource::Working { token, image: img.clone() }, &format!(r#"{{"engine": 3, "raw": {{"rev": {}}}, {more}}}"#, chairphoto_rawdev::REVISION), 0, RenderOpts::default());
+            let out = out.unwrap().to_rgb8();
+            // The bright patch stays bright and neutral; no channel wrapped round.
+            let p = out.get_pixel(7, 20).0;
+            assert!(p.iter().all(|c| *c > 90 && c.abs_diff(p[0]) <= 1), "{more}: {p:?}");
+        }
+    }
+
+    /// Engine 3's clipping overlay reads its clip map, not the values: a rebuilt highlight
+    /// above 1 is not marked unless the sensor clipped there, and a clipped pixel is marked
+    /// however dark it was rebuilt.
+    #[test]
+    #[cfg(feature = "raw")]
+    fn engine3s_clip_overlay_reads_the_clip_map() {
+        let img = by_engine3(synthetic_working(1.4), |x, _| x >= 48);
+        let token = SourceToken::Working { photo_id: 53, generation: 1 };
+        let png = clip_overlay_png(token, img, &format!(r#"{{"engine": 3, "raw": {{"rev": {}}}}}"#, chairphoto_rawdev::REVISION), 32).unwrap();
+        let mask = image::load_from_memory(&png).unwrap().to_rgba8();
+        assert_eq!(mask.get_pixel(2, 10).0[3], 0, "above 1, not clipped");
+        assert_eq!(mask.get_pixel(30, 10).0, [255, 0, 255, 190]);
     }
 
     #[test]

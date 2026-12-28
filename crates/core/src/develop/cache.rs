@@ -28,10 +28,21 @@
 //! crash mid-write leaves no half file under the real name. A hit touches the file's mtime,
 //! so trimming by mtime is least-recently-used.
 //!
+//! # Engine 3's decodes
+//!
+//! Engine 3's picture is not clipped to 0..=1, so it cannot be 16-bit integers; it is kept as
+//! half floats (`chairphoto_rawdev::half`), the same size. Its files live in a directory of
+//! their own (`rawfe1-<decoder>`), so engine 2's stay valid as they are, and differ in: the
+//! magic; the key, which ends in the RAW settings (`RawSettings` as JSON, the engine's
+//! revision included), so a decode made another way is a miss; the pixels, half floats; and
+//! after them the clip map, one bit per pixel ([`ClipMap`](crate::plugins::edit::ClipMap)).
+//! Both kinds count toward the one budget.
+//!
 //! Everything here is best-effort: a cache that cannot be read or written just means a
 //! decode. It never fails an open.
 
-use crate::raw::LinearDecode;
+use crate::raw::{LinearDecode, PictureInfo};
+use crate::develop_source::RawSettings;
 use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 
@@ -43,6 +54,9 @@ use std::path::{Path, PathBuf};
 /// original unmounted still corrects (docs/plans/lens-corrections).
 const FORMAT: u32 = 3;
 const MAGIC: &[u8; 8] = b"CPRAWF03";
+/// Engine 3's format, counted on its own: `e` keeps it apart from every number of engine 2's.
+const FLOAT_FORMAT: &str = "e1";
+const FLOAT_MAGIC: &[u8; 8] = b"CPRAWFE1";
 /// Far above any real table set (a few KB of JSON); a larger length is a damaged file.
 const MAX_LENS_JSON: usize = 256 * 1024;
 const EXT: &str = "rawf";
@@ -51,6 +65,16 @@ const EXT: &str = "rawf";
 pub const BUDGET_KEY: &str = "develop.decodeCacheGb";
 /// 20 GB ≈ 50 photos from a 67 MP Sony, ~250 from a 20 MP camera.
 pub const DEFAULT_BUDGET_GB: u64 = 20;
+
+/// Engine 3's finished picture as it is kept, in memory for a moment and on disk.
+#[derive(Debug)]
+pub struct FloatDecode {
+    pub info: PictureInfo,
+    /// Interleaved RGB half floats, row-major, in sensor orientation.
+    pub half: Vec<u16>,
+    /// The clip map's bits, in sensor orientation.
+    pub clipped: Vec<u8>,
+}
 
 /// What a cached decode is keyed on.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -79,6 +103,12 @@ impl CacheKey {
             decoder: decoder.to_string(),
         })
     }
+
+    /// The same file developed by engine 3 with `settings`.
+    fn developed_with(&self, settings: &RawSettings) -> CacheKey {
+        let settings = serde_json::to_string(settings).unwrap_or_default();
+        CacheKey { key: format!("{}|{settings}", self.key), decoder: self.decoder.clone() }
+    }
 }
 
 fn fnv1a(s: &str) -> u64 {
@@ -98,15 +128,28 @@ pub(crate) fn root() -> PathBuf {
 /// The directory for this format and decoder. The decoder string is sanitized to a safe
 /// file-name component.
 fn dir_for(root: &Path, decoder: &str) -> PathBuf {
+    format_dir(root, &FORMAT.to_string(), decoder)
+}
+
+/// [`dir_for`] for engine 3's decodes.
+fn float_dir_for(root: &Path, decoder: &str) -> PathBuf {
+    format_dir(root, FLOAT_FORMAT, decoder)
+}
+
+fn format_dir(root: &Path, format: &str, decoder: &str) -> PathBuf {
     let safe: String = decoder
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' { c } else { '_' })
         .collect();
-    root.join(format!("rawf{FORMAT}-{safe}"))
+    root.join(format!("rawf{format}-{safe}"))
 }
 
 fn path_in(root: &Path, key: &CacheKey) -> PathBuf {
-    dir_for(root, &key.decoder).join(format!("{:016x}.{EXT}", fnv1a(&key.key)))
+    file_in(&dir_for(root, &key.decoder), key)
+}
+
+fn file_in(dir: &Path, key: &CacheKey) -> PathBuf {
+    dir.join(format!("{:016x}.{EXT}", fnv1a(&key.key)))
 }
 
 /// Where `key`'s decode lives (whether or not it exists yet).
@@ -120,22 +163,53 @@ pub fn read(key: &CacheKey) -> Option<LinearDecode> {
 }
 
 pub(crate) fn read_in(root: &Path, key: &CacheKey) -> Option<LinearDecode> {
-    let path = path_in(root, key);
-    let file = std::fs::File::open(&path).ok()?;
+    let (info, rgb16, _) = read_file(&path_in(root, key), MAGIC, key, |_| 0)?;
+    let PictureInfo { width, height, orientation, cam_mul, pre_mul, rgb_cam, wbct, lens } = info;
+    Some(LinearDecode { width, height, rgb16, orientation, cam_mul, pre_mul, rgb_cam, wbct, lens })
+}
+
+/// Engine 3's cached picture of `file` with `settings`, or `None` as for [`read`].
+pub(crate) fn read_float_in(root: &Path, file: &CacheKey, settings: &RawSettings) -> Option<FloatDecode> {
+    let key = file.developed_with(settings);
+    let path = file_in(&float_dir_for(root, &key.decoder), &key);
+    let (info, half, clipped) = read_file(&path, FLOAT_MAGIC, &key, clip_bytes)?;
+    Some(FloatDecode { info, half, clipped })
+}
+
+/// Whether [`read_float_in`] has a file to read; it may still turn out damaged.
+pub(crate) fn has_float_in(root: &Path, file: &CacheKey, settings: &RawSettings) -> bool {
+    let key = file.developed_with(settings);
+    file_in(&float_dir_for(root, &key.decoder), &key).is_file()
+}
+
+/// The clip map's length for a picture of `n` pixels.
+fn clip_bytes(n: u64) -> u64 {
+    n.div_ceil(8)
+}
+
+/// A cache file's header, its samples, and the `tail(pixels)` bytes after them.
+fn read_file(path: &Path, magic: &[u8; 8], key: &CacheKey, tail: fn(u64) -> u64) -> Option<(PictureInfo, Vec<u16>, Vec<u8>)> {
+    let file = std::fs::File::open(path).ok()?;
     let len = file.metadata().ok()?.len();
     let mut r = std::io::BufReader::with_capacity(1 << 20, file);
-    let decoded = read_body(&mut r, key, len)?;
+    let decoded = read_body(&mut r, magic, key, len, tail)?;
     // Least-recently-used: a hit counts as a use.
-    if let Ok(f) = std::fs::File::options().write(true).open(&path) {
+    if let Ok(f) = std::fs::File::options().write(true).open(path) {
         let _ = f.set_modified(std::time::SystemTime::now());
     }
     Some(decoded)
 }
 
-fn read_body(r: &mut impl Read, key: &CacheKey, file_len: u64) -> Option<LinearDecode> {
+fn read_body(
+    r: &mut impl Read,
+    want_magic: &[u8; 8],
+    key: &CacheKey,
+    file_len: u64,
+    tail: fn(u64) -> u64,
+) -> Option<(PictureInfo, Vec<u16>, Vec<u8>)> {
     let mut magic = [0u8; 8];
     r.read_exact(&mut magic).ok()?;
-    if &magic != MAGIC {
+    if &magic != want_magic {
         return None;
     }
     let width = read_u32(r)?;
@@ -187,13 +261,16 @@ fn read_body(r: &mut impl Read, key: &CacheKey, file_len: u64) -> Option<LinearD
     if decoder != key.decoder || stored_key != key.key {
         return None; // another decoder, or an fnv collision: a miss, never other pixels
     }
-    let n = (width as u64).checked_mul(height as u64)?.checked_mul(3)?;
+    let pixels = (width as u64).checked_mul(height as u64)?;
+    let (n, tail) = (pixels.checked_mul(3)?, tail(pixels));
     let header = 8 + 4 + 4 + 1 + 16 + 16 + 36 + 1 + 16 * wbct.len() as u64 + 4 + lens_len as u64 + 2 + decoder.len() as u64 + 4 + stored_key.len() as u64;
-    if header + n * 2 != file_len {
+    if header + n * 2 + tail != file_len {
         return None; // truncated or padded: not a file this writer produced
     }
-    let rgb16 = read_u16s(r, n as usize)?;
-    Some(LinearDecode { width, height, rgb16, orientation, cam_mul, pre_mul, rgb_cam, wbct, lens })
+    let samples = read_u16s(r, n as usize)?;
+    let mut rest = vec![0u8; tail as usize];
+    r.read_exact(&mut rest).ok()?;
+    Some((PictureInfo { width, height, orientation, cam_mul, pre_mul, rgb_cam, wbct, lens }, samples, rest))
 }
 
 /// Read `n` little-endian `u16`s. On a little-endian machine the file's bytes already are
@@ -262,6 +339,27 @@ pub fn write(key: &CacheKey, d: &LinearDecode) -> Result<(), String> {
 }
 
 pub(crate) fn write_in(root: &Path, key: &CacheKey, d: &LinearDecode) -> Result<(), String> {
+    let info = PictureInfo {
+        width: d.width,
+        height: d.height,
+        orientation: d.orientation,
+        cam_mul: d.cam_mul,
+        pre_mul: d.pre_mul,
+        rgb_cam: d.rgb_cam,
+        wbct: d.wbct.clone(),
+        lens: d.lens.clone(),
+    };
+    write_file(&path_in(root, key), MAGIC, key, &info, &d.rgb16, &[])
+}
+
+/// Write engine 3's picture of `file` with `settings`.
+pub(crate) fn write_float_in(root: &Path, file: &CacheKey, settings: &RawSettings, d: &FloatDecode) -> Result<(), String> {
+    let key = file.developed_with(settings);
+    let path = file_in(&float_dir_for(root, &key.decoder), &key);
+    write_file(&path, FLOAT_MAGIC, &key, &d.info, &d.half, &d.clipped)
+}
+
+fn write_file(path: &Path, magic: &[u8; 8], key: &CacheKey, d: &PictureInfo, samples: &[u16], tail: &[u8]) -> Result<(), String> {
     let lens_json = match &d.lens {
         Some(l) => serde_json::to_vec(l).map_err(|e| format!("could not encode the lens tables: {e}"))?,
         None => Vec::new(),
@@ -269,7 +367,6 @@ pub(crate) fn write_in(root: &Path, key: &CacheKey, d: &LinearDecode) -> Result<
     if lens_json.len() > MAX_LENS_JSON {
         return Err("lens tables too large for the decode cache".into());
     }
-    let path = path_in(root, key);
     let dir = path.parent().ok_or("cache path has no directory")?;
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     // Unique per process and call, so two writers of one key never share a temp file.
@@ -278,7 +375,7 @@ pub(crate) fn write_in(root: &Path, key: &CacheKey, d: &LinearDecode) -> Result<
     let tmp = dir.join(format!(".{:016x}.{}-{n}.tmp", fnv1a(&key.key), std::process::id()));
     let result = (|| -> std::io::Result<()> {
         let mut w = BufWriter::with_capacity(1 << 20, std::fs::File::create(&tmp)?);
-        w.write_all(MAGIC)?;
+        w.write_all(magic)?;
         w.write_all(&d.width.to_le_bytes())?;
         w.write_all(&d.height.to_le_bytes())?;
         w.write_all(&[d.orientation.to_exif()])?;
@@ -306,7 +403,8 @@ pub(crate) fn write_in(root: &Path, key: &CacheKey, d: &LinearDecode) -> Result<
         w.write_all(key.decoder.as_bytes())?;
         w.write_all(&(key.key.len() as u32).to_le_bytes())?;
         w.write_all(key.key.as_bytes())?;
-        write_u16s(&mut w, &d.rgb16)?;
+        write_u16s(&mut w, samples)?;
+        w.write_all(tail)?;
         w.flush()?;
         Ok(())
     })();
@@ -314,7 +412,7 @@ pub(crate) fn write_in(root: &Path, key: &CacheKey, d: &LinearDecode) -> Result<
         let _ = std::fs::remove_file(&tmp);
         return Err(format!("could not write the decode cache: {e}"));
     }
-    std::fs::rename(&tmp, &path).map_err(|e| {
+    std::fs::rename(&tmp, path).map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
         format!("could not install the decode cache file: {e}")
     })
@@ -355,18 +453,17 @@ pub fn trim_to(budget_bytes: u64) -> u64 {
 }
 
 pub(crate) fn trim_in(root: &Path, decoder: &str, budget_bytes: u64) -> u64 {
-    let current = dir_for(root, decoder);
+    let current = [dir_for(root, decoder), float_dir_for(root, decoder)];
     let mut freed = 0u64;
     for dir in cache_dirs(root) {
-        if dir != current {
+        if !current.contains(&dir) {
             freed += usage_in_dir(&dir);
             let _ = std::fs::remove_dir_all(&dir);
         }
     }
-    let Ok(entries) = std::fs::read_dir(&current) else { return freed };
     let now = std::time::SystemTime::now();
     let mut files: Vec<(std::time::SystemTime, u64, PathBuf)> = Vec::new();
-    for e in entries.flatten() {
+    for e in current.iter().flat_map(|d| std::fs::read_dir(d).into_iter().flatten().flatten()) {
         let p = e.path();
         let Ok(m) = e.metadata() else { continue };
         let name = e.file_name().to_string_lossy().into_owned();
@@ -526,6 +623,74 @@ mod tests {
         let bytes = std::fs::read(path_in(&r, &k)).unwrap();
         assert_eq!(&bytes[bytes.len() - 6..], &[0x02, 0x01, 0x04, 0x03, 0x06, 0x05]);
         assert_eq!(read_in(&r, &k).unwrap().rgb16, d.rgb16);
+        std::fs::remove_dir_all(&r).ok();
+    }
+
+    fn floats(w: u32, h: u32) -> FloatDecode {
+        let d = decode(w, h, 0);
+        FloatDecode {
+            info: PictureInfo {
+                width: w,
+                height: h,
+                orientation: d.orientation,
+                cam_mul: d.cam_mul,
+                pre_mul: d.pre_mul,
+                rgb_cam: d.rgb_cam,
+                wbct: d.wbct,
+                lens: Some(lens()),
+            },
+            half: chairphoto_rawdev::half::pack(&(0..w * h * 3).map(|i| i as f32 * 0.03 - 0.5).collect::<Vec<_>>()),
+            clipped: (0..(w * h).div_ceil(8)).map(|i| i as u8).collect(),
+        }
+    }
+
+    /// Engine 3's entry: lossless, its own file beside engine 2's of the same photo, and only
+    /// for the settings it was made with.
+    #[test]
+    fn a_float_decode_round_trips_beside_the_integer_one() {
+        let r = root("float");
+        let (k, d) = (key("/photos/a.ARW|1|2", "dec"), floats(13, 7));
+        let made = crate::develop::engine3::new_settings();
+        write_float_in(&r, &k, &made, &d).unwrap();
+        assert!(read_in(&r, &k).is_none(), "never read as engine 2's");
+        assert!(has_float_in(&r, &k, &made) && !has_float_in(&r, &k, &RawSettings { denoise: 0.5, ..made.clone() }));
+        write_in(&r, &k, &decode(13, 7, 1)).unwrap();
+        let back = read_float_in(&r, &k, &made).expect("a hit");
+        assert_eq!((back.info, back.half, back.clipped), (d.info.clone(), d.half.clone(), d.clipped.clone()));
+        assert_eq!(read_in(&r, &k).unwrap().rgb16, decode(13, 7, 1).rgb16);
+        for other in [RawSettings { rev: made.rev + 1, ..made.clone() }, RawSettings { denoise: 0.5, ..made.clone() }] {
+            assert!(read_float_in(&r, &k, &other).is_none(), "{other:?} is another picture");
+        }
+        // A file cut short by a byte is a miss.
+        let path = file_in(&float_dir_for(&r, "dec"), &k.developed_with(&made));
+        let bytes = std::fs::read(&path).unwrap();
+        std::fs::write(&path, &bytes[..bytes.len() - 1]).unwrap();
+        assert!(read_float_in(&r, &k, &made).is_none());
+        std::fs::remove_dir_all(&r).ok();
+    }
+
+    /// One budget for both kinds: the least recently used goes first, whichever it is.
+    #[test]
+    fn trimming_counts_both_engines_decodes() {
+        let r = root("trim-both");
+        let made = crate::develop::engine3::new_settings();
+        let keys: Vec<CacheKey> = (0..2).map(|i| key(&format!("/p{i}.ARW|1|1"), "dec")).collect();
+        let mut files = Vec::new();
+        for k in &keys {
+            write_float_in(&r, k, &made, &floats(10, 10)).unwrap();
+            files.push(file_in(&float_dir_for(&r, "dec"), &k.developed_with(&made)));
+            write_in(&r, k, &decode(10, 10, 0)).unwrap();
+            files.push(path_in(&r, k));
+        }
+        for (i, p) in files.iter().enumerate() {
+            let t = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000 + i as u64 * 60);
+            std::fs::File::options().write(true).open(p).unwrap().set_modified(t).unwrap();
+        }
+        let size = |p: &PathBuf| std::fs::metadata(p).unwrap().len();
+        let budget = size(&files[2]) + size(&files[3]);
+        trim_in(&r, "dec", budget);
+        assert_eq!(files.iter().map(|p| p.exists()).collect::<Vec<_>>(), [false, false, true, true]);
+        assert_eq!(usage_in(&r), budget);
         std::fs::remove_dir_all(&r).ok();
     }
 

@@ -177,6 +177,7 @@ impl Darkroom {
                     if shown.is_some() {
                         this.show_version(shown, cx);
                     }
+                    this.follow_engine(cx);
                     this.restage(before, cx);
                 }
                 Err(e) => this.error = Some(format!("Could not go to that step: {e}")),
@@ -232,6 +233,7 @@ impl Darkroom {
                     open.history = history;
                     open.adopted_label = None;
                     this.show_version(v, cx);
+                    this.follow_engine(cx);
                     this.restage(before, cx);
                 }
                 Err(e) => this.error = Some(format!("Could not switch versions: {e}")),
@@ -260,8 +262,8 @@ impl Darkroom {
         self.after_save(Box::new(|this, seq, cx| this.fork_now(seq, false, cx)), cx);
     }
 
-    /// "Develop with the new engine": an engine-1 version's framing as a fresh engine-2
-    /// version "<name> (RAW)" — tone and look start over (an old EV is not a new EV) — which
+    /// "Develop with the new engine": an engine-1 version's framing as a fresh
+    /// version on the RAW "<name> (RAW)" — tone and look start over (an old EV is not a new EV) — which
     /// the stage moves to. The engine-1 version stays as it was.
     pub fn develop_with_new_engine(&mut self, cx: &mut Context<Self>) {
         self.after_save(Box::new(|this, seq, cx| this.fork_now(seq, true, cx)), cx);
@@ -271,8 +273,10 @@ impl Darkroom {
         let Some(open) = self.open.as_ref() else { return };
         let (from, photo_id) = (open.from, open.photo.id);
         let (name, record) = if new_engine {
+            // Offered only while the RAW is resident; it may have gone since.
+            let Some(stamp) = open.source.stamp() else { return };
             let base = open.version().map_or("Version".to_string(), |v| v.name.clone());
-            (format!("{base} (RAW)"), for_linear_engine(&open.working, open.source.camera_ev))
+            (format!("{base} (RAW)"), for_linear_engine(&open.working, &stamp))
         } else {
             let name = open.adopted_label.clone().unwrap_or_else(|| format!("Version {}", open.versions_len + 1));
             (name, open.working.clone())
@@ -533,8 +537,11 @@ impl Darkroom {
         let open = self.open.as_ref()?;
         let token = open.source_token().and_then(SourceToken::parse).unwrap_or(SourceToken::Preview);
         let mut source = VariantSource::new(open.photo.id, open.from, token);
-        let (linear, camera_ev) = (open.engine() == 2, open.source.camera_ev);
-        source.encode = Rc::new(move |r: &VersionEdit| if linear { as_linear_record(r, camera_ev) } else { r.clone() }.to_json());
+        let stamp = open.stamp();
+        source.encode = Rc::new(move |r: &VersionEdit| match &stamp {
+            Some(stamp) => as_linear_record(r, stamp).to_json(),
+            None => r.to_json(),
+        });
         Some(source)
     }
 
@@ -717,7 +724,7 @@ impl Darkroom {
             return;
         }
         let Some(open) = self.open.as_ref() else { return };
-        let edit_json = open.stamped(&open.working).to_json();
+        let edit_json = if open.awaits_raw() { open.stage_json() } else { open.stamped(&open.working).to_json() };
         let source = open.source_token().and_then(SourceToken::parse).unwrap_or(SourceToken::Preview);
         let same = self
             .shell

@@ -69,6 +69,12 @@ core_events! {
     CatalogSwitched(String) = "catalog:switched",
     SharpnessProgress(SharpnessProgressEvent) = "sharpness:progress",
     SharpnessIndexDone(SharpnessIndexDone) = "sharpness:index_done",
+    /// Learning a camera's look (`app::camera_looks`): photos read of the ones wanted.
+    #[cfg(all(feature = "raw", feature = "edit"))]
+    CameraLookProgress(CameraLookProgress) = "camera_look:progress",
+    /// Merging a burst (`app::burst_merge`): the frame being read, then the merge.
+    #[cfg(all(feature = "raw", feature = "edit"))]
+    BurstMergeProgress(BurstMergeProgress) = "burst_merge:progress",
     PhashProgress(PhashProgressEvent) = "phash:progress",
     PhashIndexDone(PhashIndexDone) = "phash:index_done",
     IdentityRepairProgress(IdentityRepairProgress) = "identity:repair_progress",
@@ -218,6 +224,27 @@ pub struct GeocodeProgress {
 pub struct SharpnessProgressEvent {
     pub done: usize,
     pub total: usize,
+    pub job: u64,
+}
+
+/// Progress event payload for `camera_look:progress`. Carries the job id so the UI can ignore
+/// stragglers from a superseded run.
+#[cfg(all(feature = "raw", feature = "edit"))]
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct CameraLookProgress {
+    pub camera: String,
+    pub done: usize,
+    pub total: usize,
+    pub job: u64,
+}
+
+/// Event payload for `burst_merge:progress`: `read` of `frames` are read; all of them, and the
+/// merge itself runs, which has no steps to count. The run returns its own terminal result.
+#[cfg(all(feature = "raw", feature = "edit"))]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct BurstMergeProgress {
+    pub read: usize,
+    pub frames: usize,
     pub job: u64,
 }
 

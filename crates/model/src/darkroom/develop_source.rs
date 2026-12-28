@@ -9,6 +9,7 @@
 use chairphoto_core::develop_source::{DevelopSource, LensInfo};
 
 use crate::darkroom::kelvin::AsShotWb;
+use crate::editing::{Field, RawStamp};
 use crate::js_compat;
 
 /// The badge's visual weight: `Raw` is the developed state, `Warn` an honest exception,
@@ -25,7 +26,7 @@ pub enum BadgeTone {
 pub struct SourceBadge {
     /// Short text for the bar.
     pub label: String,
-    /// Hover text with the detail (decoder version, the reason a RAW is unsupported).
+    /// Hover text with the detail (decoder version, why a RAW is not used).
     pub title: String,
     pub tone: BadgeTone,
 }
@@ -47,17 +48,37 @@ pub fn badge_for(s: &DevelopSource) -> SourceBadge {
             "The camera's embedded preview: the RAW is not prepared for this photo.",
             BadgeTone::Plain,
         ),
-        DevelopSource::Raw { camera, megapixels, bits, decoder, .. } => badge(
-            format!("RAW · {bits}-bit · {} MP", format_megapixels(js_compat::f32_as_js(*megapixels))),
-            format!("{camera} — decoded by LibRaw {decoder}"),
-            BadgeTone::Raw,
-        ),
+        DevelopSource::Raw { camera, megapixels, bits, decoder, engine, raw_settings, engine_note, .. } => {
+            let how = match (raw_settings, engine_note) {
+                (Some(s), _) if *engine == 3 => {
+                    format!("developed by ChairPhoto's own RAW engine (engine 3, revision {}), read by LibRaw {decoder}", s.rev)
+                }
+                (_, Some(why)) => format!("developed by LibRaw {decoder} (engine 2). ChairPhoto's own RAW engine cannot take this file: {why}"),
+                _ => format!("decoded by LibRaw {decoder}"),
+            };
+            let engine = match (*engine, engine_note) {
+                (3, _) => " · engine 3",
+                (_, Some(_)) => " · engine 2 (fallback)",
+                _ => "",
+            };
+            badge(
+                format!("RAW · {bits}-bit · {} MP{engine}", format_megapixels(js_compat::f32_as_js(*megapixels))),
+                format!("{camera} — {how}"),
+                BadgeTone::Raw,
+            )
+        }
         DevelopSource::Unsupported { camera, reason } => badge(
             match camera.as_deref() {
                 Some(c) if !c.is_empty() => format!("camera preview · RAW not supported yet · {c}"),
                 _ => "camera preview · RAW not supported yet".to_string(),
             },
             format!("The bundled decoder cannot open this file yet ({reason}). Develop works on the camera's preview."),
+            BadgeTone::Warn,
+        ),
+        // Not the decoder's doing, so not "not supported yet": the reason is the news.
+        DevelopSource::Failed { reason } => badge(
+            format!("camera preview · {}", in_short(reason)),
+            format!("The RAW could not be developed: {reason}. The camera's preview is all there is to show."),
             BadgeTone::Warn,
         ),
         DevelopSource::Jpeg => {
@@ -69,6 +90,24 @@ pub fn badge_for(s: &DevelopSource) -> SourceBadge {
             BadgeTone::Warn,
         ),
     }
+}
+
+/// The badge while the RAW is there and the version shown cannot be drawn from it.
+pub fn badge_for_undrawn(reason: &str) -> SourceBadge {
+    badge(
+        format!("not drawn · {}", in_short(reason)),
+        format!("The RAW is ready, but this cannot be drawn from it: {reason}."),
+        BadgeTone::Warn,
+    )
+}
+
+/// `reason` for the bar: cut after a word when it would make the badge longer than its longest
+/// other label, which would push the buttons beside it away. The hover text has it whole.
+fn in_short(reason: &str) -> String {
+    const MOST: usize = 40;
+    let Some((end, _)) = reason.char_indices().nth(MOST) else { return reason.to_string() };
+    let cut = reason[..end].rfind(' ').filter(|c| *c > 0).unwrap_or(end);
+    format!("{}…", reason[..cut].trim_end_matches([',', ';', ' ']))
 }
 
 /// One decimal, trailing zero dropped: 66.45 → "66.5", 33.0 → "33", 9.62 → "9.6"
@@ -88,10 +127,17 @@ pub fn is_preparing(s: Option<&DevelopSource>) -> bool {
 pub struct SourceState {
     /// The token to put in render requests — `None` = the camera preview.
     pub token: Option<String>,
-    /// The engine the working record should be written for: 2 once the RAW is resident.
+    /// The engine the working record should be written for: 1 on the preview; once the RAW is
+    /// resident, the engine that made its working image (2 or 3).
     pub engine: u32,
+    /// That engine's settings, as a record carries them ([`VersionEdit::raw`]).
+    ///
+    /// [`VersionEdit::raw`]: crate::editing::VersionEdit::raw
+    pub raw: Field<serde_json::Value>,
     /// The resident RAW's camera match, in EV (0 when unmeasured or not on the RAW).
     pub camera_ev: f64,
+    /// The look a new engine-3 record is stamped with, instead of the match.
+    pub camera_look: Option<String>,
     /// The resident RAW's as-shot light, for Kelvin white balance.
     pub as_shot_wb: Option<AsShotWb>,
     /// The resident RAW's lens tables (none off the RAW or when the camera wrote none).
@@ -103,23 +149,32 @@ pub struct SourceState {
 impl Default for SourceState {
     /// `INITIAL_SOURCE`: the camera preview, engine 1, nothing known yet.
     fn default() -> Self {
-        SourceState { token: None, engine: 1, camera_ev: 0.0, as_shot_wb: None, lens: None, source: None }
+        SourceState { token: None, engine: 1, raw: Field::Absent, camera_ev: 0.0, camera_look: None, as_shot_wb: None, lens: None, source: None }
+    }
+}
+
+impl SourceState {
+    /// What a record starting on the resident RAW is stamped with; `None` on the preview.
+    pub fn stamp(&self) -> Option<RawStamp> {
+        (self.engine >= 2).then(|| RawStamp { engine: self.engine.into(), raw: self.raw.clone(), camera_ev: self.camera_ev, camera_look: self.camera_look.clone() })
     }
 }
 
 /// Fold a source event in. Events for another photo (`event_photo_id` set and different)
-/// return `prev` unchanged; a resident RAW (a non-empty token) yields its token and engine
-/// 2; anything else drops back to the preview path.
+/// return `prev` unchanged; a resident RAW (a non-empty token) yields its token and the
+/// engine that made it; anything else drops back to the preview path.
 pub fn reduce_source(prev: SourceState, e: &DevelopSource, event_photo_id: Option<i64>, photo_id: i64) -> SourceState {
     if event_photo_id.is_some_and(|id| id != photo_id) {
         return prev;
     }
-    if let DevelopSource::Raw { token: Some(token), camera_ev, as_shot_wb, lens, .. } = e {
+    if let DevelopSource::Raw { token: Some(token), camera_ev, camera_look, as_shot_wb, engine, raw_settings, lens, .. } = e {
         if !token.is_empty() {
             return SourceState {
                 token: Some(token.clone()),
-                engine: 2,
+                engine: *engine,
+                raw: raw_settings.as_ref().and_then(|s| serde_json::to_value(s).ok()).into(),
                 camera_ev: camera_ev.map(js_compat::f32_as_js).unwrap_or(0.0),
+                camera_look: camera_look.clone(),
                 as_shot_wb: as_shot_wb.map(|[k, t]| AsShotWb { kelvin: js_compat::f32_as_js(k), tint: js_compat::f32_as_js(t) }),
                 lens: lens.clone(),
                 source: Some(e.clone()),
@@ -142,7 +197,11 @@ mod tests {
             decoder: "x".into(),
             token: Some("w:5:3".into()),
             camera_ev: None,
+            camera_look: None,
             as_shot_wb: None,
+            engine: 2,
+            raw_settings: None,
+            engine_note: None,
             lens: None,
         };
         f(&mut s);
@@ -174,12 +233,41 @@ mod tests {
             decoder: "0.22.0-Devel".into(),
             token: None,
             camera_ev: None,
+            camera_look: None,
             as_shot_wb: None,
+            engine: 2,
+            raw_settings: None,
+            engine_note: None,
             lens: None,
         });
         assert_eq!(b.label, "RAW · 16-bit · 66.5 MP");
         assert!(b.title.contains("Sony ILCE-7RM6"));
         assert_eq!(b.tone, BadgeTone::Raw);
+    }
+
+    #[test]
+    fn says_which_engine_developed_the_raw_and_why_not_the_one_asked_for() {
+        use chairphoto_core::develop_source::RawSettings;
+        assert!(!badge_for(&raw()).label.contains("engine"), "the default needs no mention");
+        let three = raw_with(|s| {
+            if let DevelopSource::Raw { engine, raw_settings, .. } = s {
+                (*engine, *raw_settings) = (3, Some(RawSettings { rev: 1, denoise: 1.0, burst: Vec::new() }));
+            }
+        });
+        assert_eq!(badge_for(&three).label, "RAW · 16-bit · 66.5 MP · engine 3");
+        let state = reduce_source(SourceState::default(), &three, Some(5), 5);
+        assert_eq!((state.engine, &state.raw), (3, &Field::Set(serde_json::json!({"rev": 1}))));
+        assert_eq!(state.stamp().unwrap().engine, 3.0);
+        let fell_back = raw_with(|s| {
+            if let DevelopSource::Raw { engine_note, .. } = s {
+                *engine_note = Some("not a mosaic".into());
+            }
+        });
+        let b = badge_for(&fell_back);
+        assert!(b.label.ends_with("engine 2 (fallback)") && b.title.contains("not a mosaic"), "{b:?}");
+        let state = reduce_source(SourceState::default(), &fell_back, Some(5), 5);
+        assert_eq!(state.stamp(), Some(RawStamp::engine2(0.0)));
+        assert_eq!(SourceState::default().stamp(), None);
     }
 
     #[test]
@@ -189,6 +277,25 @@ mod tests {
         assert!(b.title.contains("Unsupported file format"));
         assert_eq!(b.tone, BadgeTone::Warn);
         assert_eq!(badge_for(&unsupported(None, "x")).label, "camera preview · RAW not supported yet");
+    }
+
+    #[test]
+    fn a_raw_that_could_not_be_developed_says_why_not_that_it_is_unsupported() {
+        let failed = |reason: &str| badge_for(&DevelopSource::Failed { reason: reason.into() });
+        let b = failed("working image exceeds the memory budget");
+        assert_eq!((b.label.as_str(), b.tone), ("camera preview · working image exceeds the memory budget", BadgeTone::Warn));
+        // What is wrong comes first in core's sentences, so the cut leaves it on the bar.
+        let gone = "3251.ARW cannot be found, and this version was merged from it, so the version cannot be shown as it was made";
+        let b = failed(gone);
+        assert_eq!(b.label, "camera preview · 3251.ARW cannot be found, and this…");
+        assert!(b.title.contains(gone));
+        assert_eq!(failed("version made by RAW engine revision 5; this build has revision 6").label, "camera preview · version made by RAW engine revision 5…");
+        let b = badge_for_undrawn("version made by RAW engine revision 5; this build has revision 6");
+        assert_eq!((b.label.as_str(), b.tone), ("not drawn · version made by RAW engine revision 5…", BadgeTone::Warn));
+        // One long word, and none on a character boundary.
+        assert_eq!(failed(&"é".repeat(80)).label, format!("camera preview · {}…", "é".repeat(40)));
+        let state = reduce_source(SourceState::default(), &DevelopSource::Failed { reason: "x".into() }, Some(5), 5);
+        assert_eq!((state.token, state.engine), (None, 1));
     }
 
     #[test]

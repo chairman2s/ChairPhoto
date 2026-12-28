@@ -20,6 +20,7 @@ mod identity;
 mod iptc_owed;
 mod lifecycle;
 mod merge;
+mod merged;
 mod reconcile;
 mod safety;
 pub mod locations;
@@ -74,6 +75,7 @@ pub use query::{CullingFilter, PhotoPage, PhotoQuery, PhotoSort, PhotoWindow, St
 pub use smart_albums::rule_to_sql;
 pub use stats::{CatalogStatsRaw, CullCross};
 pub use reconcile::DrainSummary;
+pub use merged::{merged_versions_needing, MergedVersion};
 pub use trash::TrashSummary;
 pub use safety::{SafetyStatus, SafetySummary};
 

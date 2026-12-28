@@ -83,7 +83,7 @@
 //! written one at a time per key, in the order made (`Darkroom::write_in_order`), so a stale
 //! write can never land after a newer one in the catalog or on screen.
 
-use super::stage::{DarkroomStage, FrameMasses, FrameTier, SETTLE};
+use super::stage::{DarkroomStage, FrameMasses, FrameTier, StageFailure, SETTLE};
 use crate::image_store::{ClaimId, ImageStore, Submit};
 use crate::model::{AppModel, AppModelEvent};
 use crate::shell::state::{RowsLanded, ShellState, Surface};
@@ -91,16 +91,16 @@ use crate::storage::Runner;
 use chairphoto_core::app::editing::{self, DevelopTicket};
 use chairphoto_core::app::{with_catalog_as, AppState, CatalogIdentity, CoreEvent};
 use chairphoto_core::catalog::{CoverPin, NewVersion, Photo, PhotoVersion, VersionHistory};
-use chairphoto_core::develop_source::DevelopSource;
+use chairphoto_core::develop_source::{new_edit_engine, opens_alike, DevelopSource, DEFAULT_NEW_EDIT_ENGINE, NEW_EDIT_ENGINE_KEY};
 use chairphoto_core::plugins::edit::SourceToken;
-use chairphoto_model::darkroom::develop_source::{is_preparing, reduce_source, SourceState};
+use chairphoto_model::darkroom::develop_source::{badge_for, badge_for_undrawn, is_preparing, reduce_source, BadgeTone, SourceBadge, SourceState};
 use chairphoto_model::darkroom::filmstrip::{cover_look, nearest_first, window_around, CoverLook, STRIP_RADIUS};
 use chairphoto_model::darkroom::history::{describe_change, should_amend, LastStep};
 use chairphoto_model::darkroom::kelvin::{KelvinContext, WbPrefer, WB_SLIDER_KEY};
 use chairphoto_model::darkroom::render_timing::{RENDER_TIMING_KEY, RENDER_TIMING_SUMMARY_KEY};
 use chairphoto_model::darkroom::stage_json::stage_json_for;
 use chairphoto_model::darkroom::geometry::OVERLAY_KEY;
-use chairphoto_model::editing::{as_linear_record, is_engine1_version, parse_edit, CropOverlay, VersionEdit};
+use chairphoto_model::editing::{as_linear_record, is_burst, is_linear, is_engine1_version, parse_edit, CropOverlay, Field, RawStamp, VersionEdit};
 use chairphoto_model::presets::{parse_user_presets, DevelopPreset, USER_PRESETS_KEY};
 use gpui_kit::{AppContext as _, Context, Entity, Subscription, Task};
 use std::collections::{HashMap, VecDeque};
@@ -127,8 +127,8 @@ struct SettingChain {
 
 /// A call on the develop session (`Darkroom::session_call`).
 enum SessionCall {
-    /// Claim it for open `seq`'s photo, with the neighbours to preload.
-    Open { seq: u64, from: CatalogIdentity, photo_id: i64, neighbours: Vec<i64> },
+    /// Claim it for open `seq`'s photo, showing `record`, with the neighbours to preload.
+    Open { seq: u64, from: CatalogIdentity, photo_id: i64, record: Option<String>, neighbours: Vec<i64> },
     Close,
 }
 
@@ -141,20 +141,20 @@ pub const AUTOSAVE_QUIET: Duration = Duration::from_millis(600);
 /// Where the `.cube` LUTs live: `app::luts_dir` in the app; a test's own folder in tests.
 pub type LutsDir = Arc<dyn Fn() -> Result<PathBuf, String> + Send + Sync>;
 
-/// The develop session's calls into core, run on a worker: claim it for a photo (with its
-/// neighbours to preload) and release it, each with the ticket minted when the call was
+/// The develop session's calls into core, run on a worker: claim it for a photo (the edit it
+/// shows, which decides the engine, and its neighbours to preload) and release it, each with the ticket minted when the call was
 /// made. `editing::develop_open` / `develop_close` in the app; tests record what took effect.
 #[derive(Clone)]
 pub struct DevelopCalls {
-    pub open: Arc<dyn Fn(&AppState, DevelopTicket, CatalogIdentity, i64, &[i64]) -> Result<DevelopSource, String> + Send + Sync>,
+    pub open: Arc<dyn Fn(&AppState, DevelopTicket, CatalogIdentity, i64, Option<&str>, &[i64]) -> Result<DevelopSource, String> + Send + Sync>,
     pub close: Arc<dyn Fn(&AppState, DevelopTicket) -> Result<(), String> + Send + Sync>,
 }
 
 impl Default for DevelopCalls {
     fn default() -> Self {
         DevelopCalls {
-            open: Arc::new(|state, ticket, from, photo_id, neighbours| {
-                editing::develop_open(state, Some(from), photo_id, neighbours, ticket)
+            open: Arc::new(|state, ticket, from, photo_id, record, neighbours| {
+                editing::develop_open(state, Some(from), photo_id, record, neighbours, ticket)
             }),
             close: Arc::new(editing::develop_close),
         }
@@ -211,6 +211,10 @@ pub struct OpenPhoto {
     awaiting_left: Option<Option<i64>>,
     pub history: Option<VersionHistory>,
     pub source: SourceState,
+    /// The engine the develop session was last asked to prepare for (`raw_engine`).
+    asked_for: Option<(Field<f64>, Field<serde_json::Value>)>,
+    /// The record that open named (`None`: the Original).
+    asked_record: Option<String>,
     /// The version was made on engine 1 (the camera preview): it keeps rendering there.
     pub engine1_version: bool,
     pub stage: Entity<DarkroomStage>,
@@ -244,22 +248,57 @@ pub struct OpenPhoto {
 
 impl OpenPhoto {
     /// The working record as saved: stamped with the engine that renders it (engine 1 =
-    /// as is; engine 2 = `as_linear_record` with this frame's camera match).
+    /// as is; on the RAW = `as_linear_record` with the engine that made the resident image and
+    /// this frame's camera match).
     pub fn stamped(&self, record: &VersionEdit) -> VersionEdit {
-        if self.engine() == 2 {
-            as_linear_record(record, self.source.camera_ev)
-        } else {
-            record.clone()
+        match self.stamp() {
+            Some(stamp) => as_linear_record(record, &stamp),
+            None => record.clone(),
         }
     }
 
-    /// The engine renders and saves use: 1 for an engine-1 version, else the source's.
+    /// The RAW engine and settings the working record names; absent for one with none.
+    fn raw_engine(&self) -> (Field<f64>, Field<serde_json::Value>) {
+        match is_linear(&self.working) {
+            true => (self.working.engine.clone(), self.working.raw.clone()),
+            false => (Field::Absent, Field::Absent),
+        }
+    }
+
+    /// The version shown, as the session is asked to prepare it; none for the Original.
+    fn shown_record(&self) -> Option<String> {
+        self.version_id.is_some().then(|| self.working.to_json())
+    }
+
+    /// What a record starting now is stamped with: nothing on the preview.
+    pub fn stamp(&self) -> Option<RawStamp> {
+        self.source.stamp().filter(|_| !self.engine1_version)
+    }
+
+    /// The engine a record starting now is made for: 1 for an engine-1 version, else the
+    /// source's.
     pub fn engine(&self) -> u32 {
         if self.engine1_version {
             1
         } else {
             self.source.engine
         }
+    }
+
+    /// The source badge: what the stage renders from, or why it cannot draw what is shown
+    /// (`failure`, the stage's). None before the source is known.
+    pub fn badge(&self, failure: Option<&StageFailure>) -> Option<SourceBadge> {
+        let source = self.source.source.as_ref()?;
+        Some(match failure {
+            _ if self.source.token.is_none() => badge_for(source),
+            _ if self.engine1_version => SourceBadge {
+                label: "camera preview · this version's engine".into(),
+                title: "This version was developed on the camera preview. It keeps rendering exactly as it was saved; the RAW is ready for a new version.".into(),
+                tone: BadgeTone::Warn,
+            },
+            Some(f) => badge_for_undrawn(&f.message),
+            None => badge_for(source),
+        })
     }
 
     /// The token renders name: none for an engine-1 version (it renders from the preview).
@@ -287,7 +326,17 @@ impl OpenPhoto {
         self.working.to_json() != self.committed_json
     }
 
+    /// The version renders from the RAW, which is still being prepared.
+    fn awaits_raw(&self) -> bool {
+        is_linear(&self.working) && self.source_token().is_none() && (self.preparing() || self.source.source.is_none())
+    }
+
+    /// What the stage renders: until the version's own pixels are there, the camera's picture.
+    /// (Asking for the version itself would develop the RAW a second time.)
     fn stage_json(&self) -> String {
+        if self.awaits_raw() {
+            return VersionEdit::default().to_json();
+        }
         stage_json_for(&self.stamped(&self.working), self.perspective_mode)
     }
 
@@ -367,6 +416,10 @@ pub struct Darkroom {
     pub error: Option<String>,
     /// `develop.wbSlider`: which white balance a fresh RAW edit shows.
     pub wb_prefer: WbPrefer,
+    /// The engine new edits on a RAW are made with (`develop.newEditEngine`), read at each
+    /// open (`None`: not yet). Core reads it itself; here it only says whether the resident
+    /// image is that one.
+    new_edit_engine: Option<u32>,
     /// `editor.renderTiming`: log every frame and keep the summary.
     pub timing_log: bool,
     /// A develop session is held (opened and not closed yet).
@@ -429,6 +482,7 @@ impl Darkroom {
             luts: Vec::new(),
             error: None,
             wb_prefer: WbPrefer::Kelvin,
+            new_edit_engine: None,
             timing_log: false,
             session_held: false,
             overlay: CropOverlay::Thirds,
@@ -542,6 +596,8 @@ impl Darkroom {
             awaiting_left: waits.then_some(active),
             history: None,
             source: SourceState::default(),
+            asked_for: None,
+            asked_record: None,
             engine1_version,
             stage,
             clip_stage: None,
@@ -689,6 +745,7 @@ impl Darkroom {
                         open.history = history;
                         open.loaded = true;
                         let waiting = !open.ops.is_empty();
+                        this.follow_engine(cx);
                         this.restage(before, cx);
                         if waiting {
                             // Operations asked for while the version resolved: what is pending
@@ -719,15 +776,56 @@ impl Darkroom {
     /// Claim the develop session for the photo (its RAW starts preparing) with its
     /// neighbours to preload, N+1 first.
     fn open_session(&mut self, seq: u64, cx: &mut Context<Self>) {
-        let Some(open) = self.open.as_ref() else { return };
-        let (from, photo_id) = (open.from, open.photo.id);
         let ids = self.shell.read(cx).library.photo_ids();
+        let Some(open) = self.open.as_mut() else { return };
+        let (from, photo_id) = (open.from, open.photo.id);
         let neighbours: Vec<i64> = match ids.iter().position(|&id| id == photo_id) {
             Some(i) => [i.checked_add(1), i.checked_sub(1)].into_iter().flatten().filter_map(|j| ids.get(j).copied()).collect(),
             None => Vec::new(),
         };
         self.session_held = true;
-        self.session_call(SessionCall::Open { seq, from, photo_id, neighbours }, cx);
+        open.asked_for = Some(open.raw_engine());
+        // The Original starts new versions: no record, so what new edits are made with.
+        let record = open.shown_record();
+        open.asked_record = record.clone();
+        self.session_call(SessionCall::Open { seq, from, photo_id, record, neighbours }, cx);
+    }
+
+    /// The working record was replaced (a version switch, a history step, the versions read):
+    /// if the resident image is not the one it renders from — it belongs to the other RAW
+    /// engine — prepare its own. Until that is there the stage has no RAW, as when the photo
+    /// opened; never one engine's picture under the other's record. Asked once per record's
+    /// engine: a record this build cannot draw is not asked for again and again.
+    fn follow_engine(&mut self, cx: &mut Context<Self>) {
+        let Some(open) = self.open.as_mut() else { return };
+        if open.asked_for.as_ref() == Some(&open.raw_engine()) {
+            return;
+        }
+        let fits = match (open.source.stamp(), &open.source.source) {
+            (Some(stamp), _) if is_linear(&open.working) => stamp.fits(&open.working),
+            // A record that will start on the RAW starts on the engine chosen for new edits —
+            // engine 2, where that one was tried and could not take the file — and on this photo
+            // alone, not on the burst the version left was merged from.
+            (Some(stamp), _) if stamp.is_burst() => false,
+            (Some(_), Some(DevelopSource::Raw { engine_note: Some(_), .. })) => true,
+            (Some(stamp), _) => self.new_edit_engine.is_none_or(|n| stamp.engine == f64::from(n)),
+            // The other record's image could not be made; this one's may.
+            (None, Some(DevelopSource::Unsupported { .. } | DevelopSource::Failed { .. })) => false,
+            // Another picture is being prepared, which on engine 3 can take minutes: it is not
+            // waited for. (A photo opens before its versions are read, so this is common.)
+            (None, source) if source.is_none() || is_preparing(source.as_ref()) => {
+                let engine = self.new_edit_engine.unwrap_or(DEFAULT_NEW_EDIT_ENGINE);
+                opens_alike(open.asked_record.as_deref(), open.shown_record().as_deref(), engine)
+            }
+            // Not a RAW: the answer comes back here (`on_source`).
+            (None, _) => true,
+        };
+        if fits {
+            return;
+        }
+        open.source = SourceState { source: Some(DevelopSource::Preview { preparing: true }), ..SourceState::default() };
+        let seq = open.seq;
+        self.open_session(seq, cx);
     }
 
     /// Send `call` to the worker now, with a ticket minted now. The Runner's pool may run a
@@ -741,8 +839,8 @@ impl Darkroom {
         let state = self.app.clone();
         let develop = self.develop.clone();
         match call {
-            SessionCall::Open { seq, from, photo_id, neighbours } => {
-                let rx = Runner::get(cx).run(move || (develop.open)(&state, ticket, from, photo_id, &neighbours));
+            SessionCall::Open { seq, from, photo_id, record, neighbours } => {
+                let rx = Runner::get(cx).run(move || (develop.open)(&state, ticket, from, photo_id, record.as_deref(), &neighbours));
                 cx.spawn(async move |this, cx| {
                     let result = rx.await.unwrap_or_else(|_| Err("the worker stopped".into()));
                     this.update(cx, |this, cx| {
@@ -769,7 +867,7 @@ impl Darkroom {
         }
     }
 
-    /// `develop.wbSlider`, `editor.renderTiming`, the crop overlay, the user presets, the
+    /// `develop.wbSlider`, `develop.newEditEngine`, `editor.renderTiming`, the crop overlay, the user presets, the
     /// loupe print, and the LUT folder.
     fn read_settings(&mut self, seq: u64, cx: &mut Context<Self>) {
         let Some(from) = self.open.as_ref().map(|o| o.from) else { return };
@@ -778,20 +876,25 @@ impl Darkroom {
         self.run(
             seq,
             move |state| {
-                let (wb, timing, overlay, presets, print) = with_catalog_as(state, from, |c| {
+                let (wb, timing, overlay, presets, print, engine) = with_catalog_as(state, from, |c| {
                     Ok((
                         c.get_setting(WB_SLIDER_KEY)?,
                         c.get_setting(RENDER_TIMING_KEY)?,
                         c.get_setting(OVERLAY_KEY)?,
                         c.get_setting(USER_PRESETS_KEY)?,
                         c.get_setting(PRINT_ON_LOUPE_KEY)?,
+                        c.get_setting(NEW_EDIT_ENGINE_KEY)?,
                     ))
                 })?;
                 let luts = luts_dir().and_then(|d| editing::list_luts_in(&d)).unwrap_or_default();
-                Ok((wb, timing, overlay, presets, print, luts))
+                Ok((wb, timing, overlay, presets, print, engine, luts))
             },
             move |this, result, cx| {
-                if let Ok((wb, timing, overlay, presets, print, luts)) = result {
+                if let Ok((wb, timing, overlay, presets, print, engine, luts)) = result {
+                    let engine = Some(new_edit_engine(engine.as_deref()));
+                    if std::mem::replace(&mut this.new_edit_engine, engine) != engine {
+                        this.follow_engine(cx);
+                    }
                     let writing = this.setting_writes.get(PRINT_ON_LOUPE_KEY).is_some_and(|w| w.running);
                     if this.print_clicks == print_clicks && !writing {
                         // Default on (React: `v !== "0"`).
@@ -851,6 +954,8 @@ impl Darkroom {
         let before = (open.source_token().map(str::to_string), open.stage_json());
         let was_preparing = open.preparing();
         open.source = reduce_source(std::mem::take(&mut open.source), source, event_photo, open.photo.id);
+        // The version may have changed while this was prepared.
+        self.follow_engine(cx);
         self.restage(before, cx);
         if was_preparing && !self.open.as_ref().is_some_and(|o| o.preparing()) {
             // The RAW is decided: a change made while it prepared can be saved now.
@@ -922,8 +1027,20 @@ impl Darkroom {
     }
 
     /// "Reset": back to as shot — every adjustment cleared, framing included.
+    /// A merged burst stays merged: the frames are what the version is, not an adjustment.
     pub fn reset(&mut self, cx: &mut Context<Self>) {
-        self.apply(VersionEdit::default(), Some("Reset"), cx);
+        let blank = match self.open.as_ref().map(|o| &o.working) {
+            Some(w) if is_burst(w) => VersionEdit {
+                engine: w.engine.clone(),
+                raw: w.raw.clone(),
+                display: w.display.clone(),
+                camera_look: w.camera_look.clone(),
+                camera_ev: w.camera_ev.clone(),
+                ..VersionEdit::default()
+            },
+            _ => VersionEdit::default(),
+        };
+        self.apply(blank, Some("Reset"), cx);
     }
 
     /// The record the stage shows changed: a fast frame now (throttled), the full one after

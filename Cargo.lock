@@ -986,6 +986,7 @@ dependencies = [
  "base64",
  "bindgen 0.70.1",
  "cc",
+ "chairphoto-rawdev",
  "chromiumoxide",
  "chrono",
  "futures-util",
@@ -1027,6 +1028,13 @@ dependencies = [
  "chairphoto-core",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "chairphoto-rawdev"
+version = "2026.10.0"
+dependencies = [
+ "rayon",
 ]
 
 [[package]]

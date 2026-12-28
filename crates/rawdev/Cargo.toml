@@ -1,0 +1,19 @@
+[package]
+name = "chairphoto-rawdev"
+# Internal crate, never published on its own; its version is the workspace's single source.
+version.workspace = true
+publish = false
+description = "ChairPhoto's RAW engine: sensor data in, scene-linear picture out"
+authors = ["Andreas Henden <chairman2s.ah+github@gmail.com>"]
+license = "GPL-3.0-only"
+readme = "../../README.md"
+edition = "2021"
+
+# Pure image code: no file formats, no LibRaw, no catalog, no UI. The core unpacks the RAW
+# (LibRaw, under its crash marker) and hands this crate the sensor values, so the engine can
+# be built, tested and scored in seconds on its own.
+[lib]
+name = "chairphoto_rawdev"
+
+[dependencies]
+rayon = "1"

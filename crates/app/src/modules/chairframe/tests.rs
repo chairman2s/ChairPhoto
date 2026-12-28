@@ -9,6 +9,7 @@ use super::settings::ChairframeSettings;
 use super::{Backend, ChairframeModule, Sender, CHAIRFRAME_ID};
 use crate::modules::dialog::{self, DialogHost};
 use crate::modules::panel::open_publish_dialog;
+use crate::modules::tests::settle_dialog;
 use crate::modules::{Module, ModuleHost, ModuleRegistry, RestoredCatalog};
 use crate::storage::Runner;
 use crate::tests::{colliding_catalog, core_switch, deliver_switch, start, App, TempDir};
@@ -173,8 +174,15 @@ impl Rig {
                 form
             })
             .unwrap();
-        cx.run_until_parked();
+        self.dialog_at_rest(cx);
         form
+    }
+
+    /// Draw a dialog just opened, which starts its entrance, and wait until it stands still: a
+    /// click while it slides can land beside its target.
+    fn dialog_at_rest(&self, cx: &mut TestAppContext) {
+        cx.update_window(self.app.window(), |_, window, cx| window.render_frame(cx)).unwrap();
+        settle_dialog(cx);
     }
 
     fn click(&self, id: &str, cx: &mut TestAppContext) {
@@ -669,6 +677,7 @@ fn preferences(rig: &Rig, cx: &mut TestAppContext) -> Entity<ChairframeSettings>
             view
         })
         .unwrap();
+    rig.dialog_at_rest(cx);
     view
 }
 
@@ -755,6 +764,7 @@ fn publish_tab(rig: &Rig, cx: &mut TestAppContext) -> Entity<PublishedPanel> {
             panel
         })
         .unwrap();
+    rig.dialog_at_rest(cx);
     work(cx);
     panel
 }

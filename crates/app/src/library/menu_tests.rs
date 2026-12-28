@@ -7,11 +7,13 @@
 use crate::image_tests::FakePool;
 use crate::library::grid::LibraryView;
 use crate::library::grid_menu::GridMenu;
-use crate::library::photo_actions::{remove_confirm_body, SystemRevealer};
+use crate::library::photo_actions::{remove_confirm_body, remove_question, SystemRevealer};
 use crate::shell::state::StageView;
 use crate::storage::Runner;
 use super::storage_tests::{has_dialog, settle, work};
 use crate::tests::{click, core_switch, deliver_switch, press, start_with_pool, status, App, TempDir};
+#[cfg(all(feature = "raw", feature = "edit"))]
+use chairphoto_core::app::with_catalog_identified;
 use chairphoto_core::app::{AppState, CoreEvent, EventSink as _, CATALOG_CHANGED};
 use chairphoto_core::catalog::{Catalog, PickState, StorageStatus, VolumeKind};
 use chairphoto_core::image_pool::{ImageKind, JobKey};
@@ -352,7 +354,43 @@ fn remove_from_catalog_asks_first_and_never_deletes_the_file(cx: &mut TestAppCon
     assert_eq!(status(app, cx), "Removed from catalog (files left untouched).");
     render(app, cx);
     assert_eq!(rows(app, cx), vec![r.ids[1]]);
-    assert_eq!(remove_confirm_body("a0.jpg"), "Remove \"a0.jpg\" from the catalog? This deletes its catalog entry (tags, rating, versions) but never deletes the file on disk or the NAS.");
+    assert_eq!(remove_confirm_body("a0.jpg", 0), "Remove \"a0.jpg\" from the catalog? This deletes its catalog entry (tags, rating, versions) but never deletes the file on disk or the NAS.");
+}
+
+/// A version of `of` merged from `frames`.
+fn merged_version(app: &App, of: i64, frames: &[i64]) {
+    with_catalog(app, |c| {
+        let frame = |id: &i64| serde_json::json!({"uuid": c.get_photo(*id).unwrap().uuid, "sha256": "0", "name": "x"});
+        let burst: Vec<_> = frames.iter().map(frame).collect();
+        let json = serde_json::json!({"engine": 3, "raw": {"rev": 1, "burst": burst}}).to_string();
+        c.create_version_with(of, "Merged", &json, chairphoto_core::catalog::NewVersion::Change).unwrap();
+    })
+}
+
+/// A frame of a merged version: the Remove confirm and the trash's status line say how many
+/// versions of other photos need it.
+#[gpui_kit::test]
+fn deleting_a_frame_says_how_many_merged_versions_need_it(cx: &mut TestAppContext) {
+    let r = rig("menu-merged", 5, cx);
+    let app = &r.app;
+    let ids = &r.ids;
+    merged_version(app, ids[0], &[ids[0], ids[1], ids[2]]);
+    merged_version(app, ids[3], &[ids[3], ids[1]]);
+    let ask = |id: i64| with_catalog(app, |c| remove_question(c, id, "a.jpg").unwrap());
+    let plain = remove_confirm_body("a.jpg", 0);
+    assert_eq!(ask(ids[4]), plain);
+    assert_eq!(ask(ids[0]), plain, "its own version is among those the text names already");
+    assert_eq!(ask(ids[2]), format!("{plain} 1 merged version of another photo needs this photo and cannot be developed again without it."));
+    assert_eq!(ask(ids[1]), format!("{plain} 2 merged versions of other photos need this photo and cannot be developed again without it."));
+
+    right_click(app, ids[1], cx);
+    click(app, "grid-menu-trash", cx);
+    assert_eq!(trashed(app), vec![ids[1]], "no question is asked: nothing is lost yet");
+    assert_eq!(status(app, cx), "Moved 1 to the trash. 2 merged versions still need what you moved: keep it in the trash.");
+    render(app, cx);
+    right_click(app, ids[4], cx);
+    click(app, "grid-menu-trash", cx);
+    assert_eq!(status(app, cx), "Moved 1 to the trash.");
 }
 
 // --- catalog switches -------------------------------------------------------------------
@@ -377,7 +415,7 @@ fn a_menu_left_open_across_a_switch_never_touches_the_new_catalog(cx: &mut TestA
     right_click(app, r.ids[0], cx); // the rows on screen are still A's
     click(app, "grid-menu-remove", cx);
     settle(app, cx);
-    click(app, "ok", cx);
+    assert!(!has_dialog(app, cx), "it already fails to read what the confirm says");
     assert!(exists(app, b_ids[0]), "B's photo was not removed");
     assert!(status(app, cx).ends_with(CATALOG_CHANGED));
 
@@ -406,8 +444,25 @@ fn a_menu_left_open_across_a_switch_never_touches_the_new_catalog(cx: &mut TestA
     assert!(menu(app, cx).is_none(), "catalog:switched closes the menu");
 }
 
+/// The Remove confirm open over A when the core switches to B, without the event: its OK fails
+/// closed and B's photo with the same id stays.
+#[gpui_kit::test]
+fn a_remove_confirm_answered_after_an_undelivered_switch_removes_nothing(cx: &mut TestAppContext) {
+    let r = rig("menu-confirm-late", 1, cx);
+    let app = &r.app;
+    let (b, b_ids, _) = catalog_with_files(&r.dir, "b", 1);
+    right_click(app, r.ids[0], cx);
+    click(app, "grid-menu-remove", cx);
+    settle(app, cx);
+    assert!(has_dialog(app, cx));
+    switch_to(app, b, false, cx);
+    click(app, "ok", cx);
+    assert!(exists(app, b_ids[0]), "B's photo was not removed");
+    assert!(status(app, cx).ends_with(CATALOG_CHANGED));
+}
+
 /// The Remove confirm opened over A: with the switch delivered it closes, and B's photo with
-/// the same id stays; without the event an OK fails closed (the other test above).
+/// the same id stays; without the event an OK fails closed (the test above).
 #[gpui_kit::test]
 fn a_remove_confirm_closes_when_the_catalog_switches(cx: &mut TestAppContext) {
     let r = rig("menu-confirm-switch", 1, cx);
@@ -422,6 +477,35 @@ fn a_remove_confirm_closes_when_the_catalog_switches(cx: &mut TestAppContext) {
     assert!(!has_dialog(app, cx), "the switch closed the confirm");
     assert!(exists(app, b_ids[0]));
     assert!(exists(app, r.ids[0]), "same id: B's photo");
+}
+
+/// **Forced interleaving.** The catalog switches between the click on Remove and the confirm,
+/// while the merged versions are counted. Delivered, no confirm opens; withheld, the count
+/// fails closed. Either way B's photo with the same id stays.
+#[gpui_kit::test]
+fn a_switch_before_the_remove_confirm_opens_asks_nothing(cx: &mut TestAppContext) {
+    for delivered in [true, false] {
+        let r = rig(if delivered { "menu-before-ev" } else { "menu-before" }, 1, cx);
+        let app = &r.app;
+        let (b, b_ids, _) = catalog_with_files(&r.dir, "b", 1);
+        let from = app.wired.shell.read_with(cx, |s, _| s.rows_from()).unwrap();
+        let root = app.wired.root.clone().unwrap();
+        // Not parked in between: the count has not run when the catalog switches.
+        cx.update_window(app.window(), |_, window, cx| {
+            root.update(cx, |r, cx| r.confirm_remove_photo(b_ids[0], "a0.jpg".into(), from, window, cx))
+        })
+        .unwrap();
+        core_switch(app, b);
+        if delivered {
+            root.update(cx, |r, _| r.remove_confirm = None); // what the switch's observer does
+        }
+        settle(app, cx);
+        assert!(!has_dialog(app, cx), "delivered: {delivered}");
+        assert!(exists(app, b_ids[0]));
+        if !delivered {
+            assert_eq!(status(app, cx), format!("Couldn't remove: {CATALOG_CHANGED}"));
+        }
+    }
 }
 
 /// The switch closes the Remove confirm by its own handle: with another dialog over it, that
@@ -671,4 +755,155 @@ fn bulk_keys_and_tag_targets_act_on_the_visible_selection_only(cx: &mut TestAppC
     assert_eq!(m[1], (3, PickState::Pick, "Green".into()));
     assert_eq!((m[2].0, m[2].1), (0, PickState::None), "hidden photo 3 was not marked");
     assert_eq!((m[3].0, m[3].1), (0, PickState::None), "hidden photo 4 was not marked");
+}
+
+// --- Merge burst ------------------------------------------------------------------------
+
+/// The app on a catalog of `names`, one moment, new edits on engine 3.
+#[cfg(all(feature = "raw", feature = "edit"))]
+fn burst_rig(tag: &str, names: &[&str], cx: &mut TestAppContext) -> Rig {
+    let r = rig(tag, 0, cx);
+    let ids = with_catalog(&r.app, |c| add_burst(c, &r.root, names));
+    r.app.wired.model.update(cx, |m, cx| m.raw_engine_changed(cx));
+    cx.run_until_parked();
+    render(&r.app, cx);
+    work(cx);
+    Rig { ids, ..r }
+}
+
+#[cfg(all(feature = "raw", feature = "edit"))]
+fn add_burst(c: &Catalog, root: &Path, names: &[&str]) -> Vec<i64> {
+    c.set_setting(chairphoto_core::develop_source::NEW_EDIT_ENGINE_KEY, "3").unwrap();
+    let add = |(i, name): (usize, &&str)| {
+        let f = root.join("2026").join(name);
+        std::fs::write(&f, format!("no raw {i}")).unwrap();
+        let id = c.upsert_photo(&f, None, 10, 12).unwrap().id;
+        c.conn().execute("UPDATE photos SET capture_time = ?1, phash = 7 WHERE id = ?2", (format!("2026-01-01T10:00:0{i}"), id)).unwrap();
+        id
+    };
+    names.iter().enumerate().map(add).collect()
+}
+
+#[cfg(all(feature = "raw", feature = "edit"))]
+fn on_screen(app: &App, id: &'static str, cx: &mut TestAppContext) -> bool {
+    render(app, cx);
+    cx.update_window(app.window(), |_, window, _| window.try_find(id).is_some()).unwrap()
+}
+
+/// "Merge burst" is there for two selected RAWs while new edits use engine 3, in the menu and on
+/// the bench, and not for one RAW and a JPEG, nor with engine 2. What the core refuses is said on
+/// the status line, and the bench is free again.
+#[cfg(all(feature = "raw", feature = "edit"))]
+#[gpui_kit::test]
+fn merge_burst_is_offered_for_raws_on_engine_3(cx: &mut TestAppContext) {
+    let r = burst_rig("merge-offer", &["a0.ARW", "a1.ARW", "a2.jpg"], cx);
+    let app = &r.app;
+    mouse(app, r.ids[0], MouseButton::Left, Modifiers::default(), cx);
+    ctrl_click(app, r.ids[2], cx);
+    right_click(app, r.ids[2], cx);
+    assert!(!menu(app, cx).unwrap().merge, "a JPEG is no frame");
+    press(app, "escape", cx);
+    mouse(app, r.ids[0], MouseButton::Left, Modifiers::default(), cx);
+    ctrl_click(app, r.ids[1], cx);
+    assert!(on_screen(app, "bench-merge", cx));
+    // In reach at the smallest window too (`window_min_size`), beside the count.
+    for (w, h) in [(960., 600.), (1400., 900.)] {
+        cx.simulate_window_resize(app.window(), gpui_kit::size(gpui_kit::px(w), gpui_kit::px(h)));
+        render(app, cx);
+        cx.update_window(app.window(), |_, window, _| {
+            let merge = window.find("bench-merge").bounds();
+            let count = window.find("bench-count").bounds();
+            assert!(merge.left() >= count.right() && merge.right() < gpui_kit::px(w) && merge.bottom() < gpui_kit::px(h), "{w}: {merge:?}");
+        })
+        .unwrap();
+    }
+    right_click(app, r.ids[1], cx);
+    click(app, "grid-menu-merge", cx);
+    assert!(app.wired.shell.read_with(cx, |s, _| s.jobs.burst_merge.is_some()));
+    // A second one does not throw the first away.
+    app.wired.storage.update(cx, |s, cx| {
+        let (job, from) = (s.burst_merge, with_catalog_identified(&app.state, |_| Ok(())).unwrap().0);
+        s.merge_burst(r.ids[..2].to_vec(), from, cx);
+        assert_eq!(s.burst_merge, job);
+    });
+    work(cx);
+    assert!(status(app, cx).starts_with("a0.ARW cannot be merged:"), "{}", status(app, cx));
+    assert!(app.wired.shell.read_with(cx, |s, _| s.jobs.burst_merge.is_none()));
+
+    with_catalog(app, |c| c.set_setting(chairphoto_core::develop_source::NEW_EDIT_ENGINE_KEY, "2").unwrap());
+    app.wired.model.update(cx, |m, cx| m.raw_engine_changed(cx));
+    cx.run_until_parked();
+    assert!(!on_screen(app, "bench-merge", cx));
+    right_click(app, r.ids[1], cx);
+    assert!(!menu(app, cx).unwrap().merge);
+}
+
+/// The bench follows this merge's progress only, and its Cancel trips the core's job.
+#[cfg(all(feature = "raw", feature = "edit"))]
+#[gpui_kit::test]
+fn the_bench_follows_a_merge_and_cancels_it(cx: &mut TestAppContext) {
+    use chairphoto_core::app::{burst_merge::MERGE_CANCELLED, BurstMergeProgress};
+    let r = burst_rig("merge-bench", &["a0.ARW", "a1.ARW"], cx);
+    let app = &r.app;
+    mouse(app, r.ids[0], MouseButton::Left, Modifiers::default(), cx);
+    ctrl_click(app, r.ids[1], cx);
+    render(app, cx);
+    click(app, "bench-merge", cx);
+    let job = app.wired.storage.read_with(cx, |s, _| s.burst_merge.unwrap().0);
+    let label = |cx: &mut TestAppContext| app.wired.shell.read_with(cx, |s, _| s.jobs.bench_progress().map(|p| p.label));
+    for (read, of, says) in [(1, job, "Reading frame 2 of 2…"), (0, job + 1, "Reading frame 2 of 2…"), (2, job, "Merging 2 frames…")] {
+        app.state.send(CoreEvent::BurstMergeProgress(BurstMergeProgress { read, frames: 2, job: of }));
+        cx.run_until_parked();
+        assert_eq!(label(cx).as_deref(), Some(says));
+    }
+    render(app, cx);
+    click(app, "bench-cancel-merge", cx);
+    assert_eq!(label(cx).as_deref(), Some("Cancelling the merge…"));
+    work(cx);
+    assert_eq!((status(app, cx), label(cx)), (MERGE_CANCELLED.to_string(), None));
+}
+
+/// **Forced interleaving.** The core opens a catalog with the same ids while the menu, or the
+/// "Stack bursts" dialog, is open: the merge is bound to the catalog its rows came from and
+/// reaches nothing in the other; delivered, the event drops the merge and frees the bench.
+#[cfg(all(feature = "raw", feature = "edit"))]
+#[gpui_kit::test]
+fn a_merge_never_reaches_another_catalog(cx: &mut TestAppContext) {
+    for from_dialog in [false, true] {
+        for delivered in [false, true] {
+            let names = ["a0.ARW", "a1.ARW"];
+            let r = burst_rig(&format!("merge-switch-{from_dialog}-{delivered}"), &names, cx);
+            let app = &r.app;
+            mouse(app, r.ids[0], MouseButton::Left, Modifiers::default(), cx);
+            ctrl_click(app, r.ids[1], cx);
+            let button: gpui_kit::SharedString = if from_dialog {
+                cx.update_window(app.window(), |_, window, cx| {
+                    window.dispatch_action(Box::new(crate::shell::actions::ProposeStacks), cx)
+                })
+                .unwrap();
+                cx.run_until_parked();
+                render(app, cx);
+                let d = app.wired.root.as_ref().unwrap().read_with(cx, |root, _| root.stacks.as_ref().map(|(d, _)| d.clone())).unwrap();
+                let group = d.read_with(cx, |d, _| d.result.as_ref().unwrap().proposals[0].keeper_id);
+                format!("merge-{group}").into()
+            } else {
+                right_click(app, r.ids[1], cx);
+                "grid-menu-merge".into()
+            };
+            let (other, _, root) = catalog_with_files(&r.dir, "b", 0);
+            assert_eq!(add_burst(&other, &root, &names), r.ids);
+            core_switch(app, other);
+            cx.update_window(app.window(), |_, window, cx| window.click(button, cx)).unwrap();
+            cx.run_until_parked();
+            if delivered {
+                deliver_switch(app, cx);
+            }
+            work(cx);
+            if !delivered {
+                assert_eq!(status(app, cx), CATALOG_CHANGED);
+            }
+            assert!(app.wired.shell.read_with(cx, |s, _| s.jobs.burst_merge.is_none()));
+            assert!(app.wired.storage.read_with(cx, |s, _| s.burst_merge.is_none()));
+        }
+    }
 }

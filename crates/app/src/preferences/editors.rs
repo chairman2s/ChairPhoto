@@ -1,10 +1,10 @@
 //! Preferences → Editors: the external editors (`EditorsSection`: darktable / RawTherapee /
 //! ART with GUI and CLI path overrides, RapidRAW with its binary and output format) and the
 //! Darkroom (`DarkroomSection`: the `.rawf` decode cache's size, use and Clear, neighbour
-//! preload, white balance for new edits, the export-parity line, and the dev render-timing
+//! preload, white balance and RAW engine for new edits, the export-parity line, and the dev render-timing
 //! switch with the last drag summary). The GlSpike probe is dropped (parity.md).
 //!
-//! Every key is React's: `editor.<key>.gui` / `.cli`, `editor.rapidraw.bin` / `.format`,
+//! Every key but `develop.newEditEngine` is React's: `editor.<key>.gui` / `.cli`, `editor.rapidraw.bin` / `.format`,
 //! `develop.decodeCacheGb`, `develop.preloadNeighbours`, `develop.wbSlider`,
 //! `metrics.exportParity`, `editor.renderTiming`, `editor.renderTiming.lastSummary`.
 //!
@@ -19,6 +19,7 @@ use crate::shell::style::TEXT_BODY;
 use super::{section, status, Ctx, Scope};
 use crate::shell::style::Colors;
 use crate::storage::ui;
+use chairphoto_core::develop_source::{new_edit_engine, NEW_EDIT_ENGINE_KEY};
 use chairphoto_core::external_edit::{available_editors, AvailableEditor};
 use chairphoto_core::rapidraw::rapidraw_available;
 use chairphoto_model::darkroom::kelvin::{WbPrefer, WB_SLIDER_KEY};
@@ -296,6 +297,19 @@ impl Render for EditorsSection {
     }
 }
 
+/// The cameras learned so far; `None` before the first.
+#[cfg(all(feature = "raw", feature = "edit"))]
+fn learned_looks(scope: &Scope) -> Option<String> {
+    let learned = scope.catalog(|c| Ok(chairphoto_core::app::camera_looks::learned(c))).ok()?;
+    let each: Vec<String> = learned.iter().map(|l| format!("{} ({} photos)", l.camera, l.photos)).collect();
+    (!each.is_empty()).then(|| format!("Cameras learned: {}", each.join(", ")))
+}
+
+#[cfg(not(all(feature = "raw", feature = "edit")))]
+fn learned_looks(_: &Scope) -> Option<String> {
+    None
+}
+
 // --- the Darkroom ------------------------------------------------------------------------
 
 /// What the Darkroom section reads when it opens.
@@ -303,6 +317,8 @@ struct DarkroomRead {
     gb: f64,
     preload: bool,
     wb: WbPrefer,
+    engine: u32,
+    looks: Option<String>,
     parity: Option<String>,
     timing: bool,
     last_summary: String,
@@ -314,6 +330,10 @@ pub struct DarkroomSection {
     /// `None` until read (the control is disabled meanwhile).
     pub preload: Option<bool>,
     pub wb: Option<WbPrefer>,
+    /// The engine new RAW edits are made with.
+    pub engine: Option<u32>,
+    /// The cameras whose look is learned, as one line.
+    pub looks: Option<String>,
     /// Bytes the decode cache holds; `None` until known.
     pub usage: Option<u64>,
     pub parity: Option<String>,
@@ -344,6 +364,8 @@ impl DarkroomSection {
                     gb: parse_cache_gb(get(DECODE_CACHE_GB_KEY).as_deref()),
                     preload: get(PRELOAD_KEY).as_deref() != Some("0"),
                     wb: WbPrefer::from_setting(get(WB_SLIDER_KEY).as_deref()),
+                    engine: new_edit_engine(get(NEW_EDIT_ENGINE_KEY).as_deref()),
+                    looks: learned_looks(scope),
                     parity: format_export_parity(get(EXPORT_PARITY_KEY).as_deref()),
                     timing: get(RENDER_TIMING_KEY).as_deref() == Some("1"),
                     last_summary: get(RENDER_TIMING_SUMMARY_KEY).unwrap_or_default(),
@@ -354,6 +376,8 @@ impl DarkroomSection {
                 s.gb_loaded = true;
                 s.preload = Some(r.preload);
                 s.wb = Some(r.wb);
+                s.engine = Some(r.engine);
+                s.looks = r.looks;
                 s.parity = r.parity;
                 s.timing = Some(r.timing);
                 s.last_summary = r.last_summary;
@@ -364,6 +388,8 @@ impl DarkroomSection {
             gb,
             preload: None,
             wb: None,
+            engine: None,
+            looks: None,
             usage: None,
             parity: None,
             timing: None,
@@ -437,6 +463,27 @@ impl DarkroomSection {
         self.store_flag(RENDER_TIMING_KEY, on, |s| &mut s.timing, |v| v == Some("1"), cx);
     }
 
+    /// The engine new RAW edits are made with; saved versions keep theirs.
+    pub fn set_engine(&mut self, next: u32, cx: &mut Context<Self>) {
+        let before = self.engine;
+        self.engine = Some(next);
+        cx.notify();
+        let ctx = self.ctx.clone();
+        let model = ctx.model.clone();
+        // Whether or not this section is still shown: engine 3 wants the cameras' looks.
+        let landed = move |result: &Result<_, String>, cx: &mut gpui_kit::App| {
+            if result.is_ok() {
+                model.update(cx, |m, cx| m.raw_engine_changed(cx));
+            }
+        };
+        ctx.write_setting_landed(cx, NEW_EDIT_ENGINE_KEY, next.to_string(), |_| Ok(()), landed, move |s: &mut Self, result, _| {
+            s.engine = match result {
+                Ok((stored, ())) => Some(new_edit_engine(stored.as_deref())),
+                Err(_) => before,
+            };
+        });
+    }
+
     pub fn set_wb(&mut self, next: WbPrefer, cx: &mut Context<Self>) {
         let before = self.wb;
         self.wb = Some(next);
@@ -470,6 +517,16 @@ impl Render for DarkroomSection {
             let chip = ui::chip(id, label, enabled, colors).when(on, |c| c.border_color(colors.accent).text_color(colors.accent));
             wb = wb.child(ui::clickable(chip, enabled, cx.listener(move |s, _, _, cx| s.set_wb(value, cx))));
         }
+        let mut engine = ui::row().child(ui::sub("RAW engine for new edits", colors));
+        for (value, id, label) in [
+            (2, "darkroom-engine-2", "Engine 2 — LibRaw"),
+            (3, "darkroom-engine-3", "Engine 3 — ChairPhoto's own (test version)"),
+        ] {
+            let enabled = self.engine.is_some();
+            let on = self.engine == Some(value);
+            let chip = ui::chip(id, label, enabled, colors).when(on, |c| c.border_color(colors.accent).text_color(colors.accent));
+            engine = engine.child(ui::clickable(chip, enabled, cx.listener(move |s, _, _, cx| s.set_engine(value, cx))));
+        }
         let mut body = section("prefs-darkroom", "Darkroom", colors)
             .child(ui::sub(
                 "The Darkroom develops the RAW itself — all the bits the sensor recorded, in linear light — and every \
@@ -497,7 +554,19 @@ impl Render for DarkroomSection {
                     .disabled(self.preload.is_none())
                     .on_change(cx.listener(|s, on: &bool, _, cx| s.set_preload(*on, cx))),
             )
-            .child(wb);
+            .child(wb)
+            .child(engine)
+            .child(ui::sub(
+                "Engine 3 is a test version: an edit saved with it may stop opening when the engine changes. It works from the \
+                 sensor's own data. Preparing a photo with it the first time takes longer. A file it \
+                 cannot take is developed with engine 2, and the Darkroom says so. Versions you have already saved keep the \
+                 engine they were made with and look as they did. With engine 3, ChairPhoto also learns in the background, \
+                 on this computer, how each of your cameras renders its own JPEGs; new edits start from that.",
+                colors,
+            ));
+        if let Some(looks) = &self.looks {
+            body = body.child(status("darkroom-looks", looks.clone(), colors));
+        }
         if let Some(p) = &self.parity {
             body = body.child(status("darkroom-parity", p.clone(), colors));
         }

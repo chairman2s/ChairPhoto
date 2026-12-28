@@ -75,6 +75,7 @@ fn working() -> Arc<WorkingImage> {
     Arc::new(working_image_from(LinearDecode {
         width,
         height,
+        frames: chairphoto_core::framing::Frames::whole(width, height),
         rgb16,
         orientation: image::metadata::Orientation::Rotate90,
         cam_mul: [2.1, 1.0, 1.6, 1.0],
@@ -169,6 +170,9 @@ fn engine_1_and_2_records_render_as_they_always_did() {
 }
 
 /// Real files: LibRaw's decode, the working image, its renders, and engine 1's export source.
+/// Against a manifest written before engine 1's export was cut to the camera's own rectangle
+/// (`chairphoto_core::framing`), `e1.export` alone differs, on cameras with a masked border.
+/// LibRaw's threaded X-Trans decode varies from run to run: compare those under `OMP_NUM_THREADS=1`.
 #[test]
 fn real_raw_files_render_as_they_always_did() {
     let (Ok(dir), Ok(manifest)) = (std::env::var("CHAIRPHOTO_RAW_CORPUS"), std::env::var("CHAIRPHOTO_GOLDEN_MANIFEST")) else {
@@ -188,9 +192,11 @@ fn real_raw_files_render_as_they_always_did() {
                 continue;
             }
         };
-        let bytes: Vec<u8> = decoded.rgb16.iter().flat_map(|v| v.to_le_bytes()).collect();
+        // The frame these records are drawn on; the decode keeps more where the camera's lies elsewhere.
+        let v1 = decoded.frames.v1.copy_rgb(&decoded.rgb16, decoded.width);
+        let bytes: Vec<u8> = v1.iter().flat_map(|v| v.to_le_bytes()).collect();
         got.push((format!("{name}/decode"), hash(&[&bytes])));
-        drop(bytes);
+        drop((v1, bytes));
         let image = Arc::new(working_image_from(decoded));
         got.extend(engine2_hashes(&image, 100 + i as u64, 900, false).into_iter().map(|(n, h)| (format!("{name}/{n}"), h)));
         drop(image);

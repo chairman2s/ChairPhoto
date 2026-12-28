@@ -230,7 +230,7 @@ pub fn serialize_user_presets(list: &[DevelopPreset]) -> String {
 }
 
 /// A record's look, as a preset stores it: everything but the framing (crop, straighten,
-/// perspective), the engine stamp, and the engine's display transform, camera match,
+/// perspective), the engine stamp and frame, and the engine's display transform, camera match,
 /// camera look and lens corrections — all of which belong to the photo, not the look. Unknown keys stay.
 pub fn look_only(record: &VersionEdit) -> VersionEdit {
     VersionEdit {
@@ -239,6 +239,7 @@ pub fn look_only(record: &VersionEdit) -> VersionEdit {
         perspective: Field::Absent,
         engine: Field::Absent,
         raw: Field::Absent,
+        frame: Field::Absent,
         display: Field::Absent,
         camera_ev: Field::Absent,
         camera_look: Field::Absent,
@@ -306,6 +307,7 @@ mod tests {
         let record = parse_edit(Some(
             &json!({
                 "engine": 2,
+                "frame": 2,
                 "display": "camera",
                 "cameraEv": -1.6,
                 "cameraLook": "1.abc",
@@ -322,7 +324,7 @@ mod tests {
         ));
         let look = look_only(&record);
         assert!([look.crop.is_absent(), look.straighten.is_absent(), look.perspective.is_absent()].iter().all(|a| *a));
-        assert!([look.engine.is_absent(), look.raw.is_absent(), look.display.is_absent(), look.camera_ev.is_absent(), look.camera_look.is_absent(), look.lens.is_absent()].iter().all(|a| *a));
+        assert!([look.engine.is_absent(), look.raw.is_absent(), look.frame.is_absent(), look.display.is_absent(), look.camera_ev.is_absent(), look.camera_look.is_absent(), look.lens.is_absent()].iter().all(|a| *a));
         assert_eq!(look.tone.value().and_then(|t| t.ev.get()), Some(0.5));
         assert_eq!(look.zones, Field::Set(vec![0.0, 0.1, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]));
         assert_eq!(look.fade, Field::Set(0.2));

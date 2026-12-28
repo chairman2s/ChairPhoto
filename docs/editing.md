@@ -392,7 +392,7 @@ engine**, which forks "<name> (RAW)" with the framing copied and tone and look r
 - **Working image.** Opening a photo in the Darkroom claims the `develop` job family and
   decodes the RAW on its own thread (`raw::decode_linear`: 16-bit, gamma 1.0, sRGB/Rec.709
   primaries, as-shot white balance, no auto-brightening, highlights clipped at sensor white,
-  the camera's visible rectangle) into an f32 image held by `develop::ResidentSet`. A photo
+  the camera's rectangle; see *Frame*) into an f32 image held by `develop::ResidentSet`. A photo
   switch, leaving Develop, or a catalog switch trips the claim and releases it (the switch releases in its detach phase, with the slot); a
   decode that finishes after a newer claim removes only its own image. Each transition trips
   the old claim before it releases, and a worker checks its claim under the resident set's
@@ -405,6 +405,22 @@ engine**, which forks "<name> (RAW)" with the framing copied and tone and look r
   `develop:source` carries the state — `preview` (preparing), `raw` with the **token**
   `w:<photo>:<generation>`, `unsupported` with the camera, `failed` with the reason, `jpeg`,
   `nodecoder`.
+- **Frame.** An engine-2 record says which rectangle of the decode is its picture, in
+  `frame`, and never changes it. `2` is the camera's own rectangle, the one its JPEG shows:
+  LibRaw's `raw_inset_crops[0]` minus `left_margin`/`top_margin`, because the inset is in
+  raw-readout coordinates and the decoded picture already starts at the margins. Absent or
+  `1` is the frame every engine-2 version had before that subtraction: the inset read
+  straight in the decoded picture, so shifted right and down by the margins and cut short at
+  the picture's edge (5656×3774 instead of 5760×3840 on a 5D Mark III). It is wrong and it is
+  kept on purpose: crops, masks and spots are fractions of the frame, so a saved version moved
+  to the other frame would be a different picture. A new version, and a *Reset*, take frame 2;
+  a copy (**+ New version**), a proof-sheet candidate and a further edit of an old version
+  keep its frame. An unknown value refuses to render. Cameras without margins (Sony, Nikon,
+  Olympus and others) have one rectangle for both. One decode serves both: the working image
+  and the `.rawf` cache keep the area covering the two rectangles, and each record is cut
+  from it (`framing.rs`, `WorkingImage::picture`). The lens profile's centre is the centre of
+  the record's frame. The camera's exposure and colour matches always measure frame 2, the
+  one its JPEG shows. Engine 3 has frame 2 and nothing else, so its records carry no `frame`.
 - **Decoder.** LibRaw, vendored as a pinned submodule and compiled in (`raw` feature; LGPL-2.1,
   see `MODULE_LICENSING.md`). Every call runs under the crash marker: a file that took the
   process down twice is skipped and Develop stays on its preview, saying so. A camera
@@ -456,6 +472,10 @@ engine**, which forks "<name> (RAW)" with the framing copied and tone and look r
   (`develop.wbSlider`, Kelvin by default). The proof sheet's warm/cool cells and the
   duel's warmth round step stated light in mireds on the RAW. A camera with neither table
   nor daylight white refuses Kelvin with a clear error, never a silent relative.
+- **Export of an engine-1 version** develops the RAW at full size and matches its tone to
+  the camera's preview (`raw::decode_to_image`). It is cut to the camera's rectangle, the one
+  the preview it was edited on shows. Exports made before frame 2 existed were cut like
+  frame 1, so on a camera with margins they differ from the screen; exporting again corrects it.
 - **Export of an engine-2 version** renders the same working image the view does — the
   Develop session's, or one bounded load from the `.rawf` cache or the decoder
   (`develop::offline`) — through the same pipeline at full size; the tone-matching step
@@ -483,13 +503,12 @@ same pixels give the same picture
   rectangle, subtracts the black level (per filter, plus the repeating pattern some bodies
   have), scales so the clipping point is 1.0, and states the filter pattern after the crop, the
   as-shot white balance and LibRaw's camera matrix. Orientation is applied to the finished
-  picture. The picture rectangle counts from the readout's corner. Engines 1 (full-size export)
-  and 2 apply it to a picture LibRaw has already cropped to the margins, so on bodies with
-  margins (Canon and some Fujifilm files) their frame is smaller and shifted; saved versions
-  depend on that, so it stays there. **So the two engines' frames differ on such a body**: a
-  crop, mask or spot placed on one engine's frame must not be carried to a version of the other
-  without mapping it, and a comparison of the two must allow for the shift. Nothing carries them
-  today: a copy of a version keeps its engine, and presets hold no framing.
+  picture. The rectangle is engine 2's frame 2, by the same rule (`raw::camera_rect`; see
+  *Frame* above), so engine 1's exports, new engine-2 versions and engine 3 all show one frame.
+  **An engine-2 version on frame 1 does not**, on bodies with margins (Canon and some Fujifilm
+  files): its crop, masks and spots must not be carried to an engine-3 version without mapping
+  them. Nothing carries them today: a copy of a version keeps its engine and its frame, and
+  presets hold no framing.
 - **What it refuses**, each with its reason: files that hold no filter mosaic (sRAW, linear
   DNG, lossless-compressed "M"/"S" sizes), sensors that are neither Bayer nor X-Trans in red,
   green and blue, floating-point data, Phase One's own calibration, white balance already

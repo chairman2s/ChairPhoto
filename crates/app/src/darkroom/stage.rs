@@ -474,6 +474,11 @@ impl DarkroomStage {
         self.held
     }
 
+    /// Nothing is being drawn and nothing is about to be.
+    pub fn idle(&self) -> bool {
+        self.outstanding.is_empty() && self.fast_timer.is_none() && self.settle_timer.is_none()
+    }
+
     /// Hand the shown frame to the stage that takes this one's place.
     pub fn take_frame(&mut self) -> Option<StageFrame> {
         self.frame.take()

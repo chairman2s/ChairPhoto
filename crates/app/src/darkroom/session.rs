@@ -51,6 +51,12 @@
 //! Leaving meanwhile saves the record as it is stamped, for the picture: nothing in it is the
 //! draft's.
 //!
+//! Once a draft is on the stage the camera's preview does not come back for that record. A
+//! picture that lands before the draft's frame was drawn leaves the draft's stage drawing
+//! ([`OpenPhoto::standin`]) and takes its frame; a record whose RAW is asked for again
+//! meanwhile holds the stage on the draft's frame (`parked`). Only a develop that fails, and
+//! a version that is not drawn from this RAW develop, go back to the preview.
+//!
 //! # Sharpening (engine 3)
 //!
 //! Capture sharpening is part of the RAW's working image, not of the frame render, so another
@@ -321,6 +327,14 @@ pub struct OpenPhoto {
     /// shows the face its row names.
     saved: bool,
     _stage_watch: Vec<Subscription>,
+    /// The draft's stage, kept while its frame is still being drawn and the picture's stage
+    /// has none: that frame goes to the picture's stage when it arrives, so the stage is not
+    /// empty between the two. Gone once either has drawn.
+    pub(super) standin: Option<(Entity<DarkroomStage>, Subscription)>,
+    /// The record's RAW was asked for again while its draft was on the stage (another amount
+    /// of sharpening): the stage is held on the draft's frame until core answers with the
+    /// draft again or with the picture. Never back to the camera's preview in between.
+    parked: bool,
 }
 
 impl OpenPhoto {
@@ -754,6 +768,8 @@ impl Darkroom {
             saving: false,
             saved: false,
             _stage_watch,
+            standin: None,
+            parked: false,
         };
         self.open = Some(open);
         self.error = None;
@@ -794,9 +810,29 @@ impl Darkroom {
     /// masses move the tone strip's bars (#271).
     fn watch_stage(stage: &Entity<DarkroomStage>, cx: &mut Context<Self>) -> Vec<Subscription> {
         vec![
-            cx.observe(stage, |_, _, cx| cx.notify()),
+            cx.observe(stage, |this, _, cx| {
+                this.standin_drew(cx);
+                cx.notify()
+            }),
             cx.subscribe(stage, |this, _, m: &FrameMasses, cx| this.adopt_frame_masses(m.generation, m.masses, cx)),
         ]
+    }
+
+    /// The stand-in ([`OpenPhoto::standin`]) or the stage drew: the stand-in's frame goes to a
+    /// stage that has none, and either way the stand-in has done its work.
+    fn standin_drew(&mut self, cx: &mut Context<Self>) {
+        let Some(open) = self.open.as_mut() else { return };
+        let Some((standin, _)) = &open.standin else { return };
+        let drawn = open.stage.read(cx).frame().is_some();
+        if !drawn && standin.read(cx).frame().is_none() && !standin.read(cx).idle() {
+            return; // still drawing
+        }
+        let (standin, _) = open.standin.take().expect("checked");
+        if let Some(frame) = (!drawn).then(|| standin.update(cx, |s, _| s.take_frame())).flatten() {
+            open.stage.update(cx, |s, _| s.start_from(frame));
+        }
+        standin.update(cx, |s, cx| s.close(cx));
+        cx.notify();
     }
 
     /// A taken fast frame's masses (#271): the bars follow a drag between settles. Applied only
@@ -1023,6 +1059,13 @@ impl Darkroom {
             return;
         }
         open.resharpen = None;
+        if open.on_draft() && !open.parked {
+            // The draft serves this record too, and comes back under the next open's token.
+            open.parked = true;
+            open.stage.update(cx, |s, cx| s.hold(cx));
+            open.masses_timer = None;
+            open.print_timer = None;
+        }
         open.source = SourceState { source: Some(DevelopSource::Preview { preparing: true }), ..SourceState::default() };
         let seq = open.seq;
         self.open_session(seq, cx);
@@ -1197,6 +1240,8 @@ impl Darkroom {
             return; // the picture held stays
         }
         open.source = reduce_source(std::mem::take(&mut open.source), source, event_photo, open.photo.id);
+        // Parked until core says what there is: the draft again, the picture, or neither.
+        open.parked &= matches!(open.source.source, Some(DevelopSource::Preview { preparing: true }));
         if let Some(r) = open.resharpen.as_mut() {
             r.asked = false;
             if open.source.token.is_none() {
@@ -1224,7 +1269,7 @@ impl Darkroom {
     ///
     /// A held stage stays as it is.
     fn restage(&mut self, before: (Option<String>, String), cx: &mut Context<Self>) {
-        let Some(open) = self.open.as_ref().filter(|o| !o.held()) else { return };
+        let Some(open) = self.open.as_ref().filter(|o| !o.held() && !o.parked) else { return };
         let after = open.stage_token().map(str::to_string);
         // Held, the stage may have missed a token.
         let held = open.stage.read(cx).held();
@@ -1235,18 +1280,36 @@ impl Darkroom {
             // The picture takes its draft's place, or the draft the camera's preview's: the
             // same photo under the same record.
             let lands = token.is_draft() || open.stage.read(cx).source().is_draft() && matches!(token, SourceToken::Working { .. });
+            // The picture's stage after a draft's that has not drawn yet: that one goes on
+            // drawing, and hands its frame over (`standin_drew`).
+            let wait = token != SourceToken::Preview && open.stage.read(cx).source().is_draft() && open.stage.read(cx).frame().is_none();
             let stage = self.new_stage(photo_id, from, token, None, cx);
             let open = self.open.as_mut().expect("open");
             if let Some(frame) = (held && from_raw || lands).then(|| open.stage.update(cx, |s, _| s.take_frame())).flatten() {
                 // The same picture, sharpened otherwise, or the same photo's next stand-in or
                 // its picture: no blank stage in between.
                 stage.update(cx, |s, _| s.start_from(frame));
+            } else if let Some((earlier, _)) = open.standin.as_ref().filter(|_| lands) {
+                // An earlier draft's frame, still on its way, will do as well.
+                let frame = earlier.update(cx, |s, _| s.take_frame());
+                if let Some(frame) = frame {
+                    stage.update(cx, |s, _| s.start_from(frame));
+                }
             }
             let old = std::mem::replace(&mut open.stage, stage.clone());
             open._stage_watch = Self::watch_stage(&stage, cx);
             // The new stage counts its generations from zero.
             open.masses_gen = 0;
-            old.update(cx, |s, cx| s.close(cx));
+            if let Some((earlier, _)) = open.standin.take() {
+                earlier.update(cx, |s, cx| s.close(cx));
+            }
+            if wait {
+                let watch = cx.observe(&old, |this, _, cx| this.standin_drew(cx));
+                self.open.as_mut().expect("open").standin = Some((old, watch));
+            } else {
+                old.update(cx, |s, cx| s.close(cx));
+            }
+            let open = self.open.as_mut().expect("open");
             if let Some(clip) = open.clip_stage.take() {
                 clip.update(cx, |s, cx| s.close(cx));
             }
@@ -1354,7 +1417,7 @@ impl Darkroom {
     /// The record the stage shows changed: a fast frame now (throttled), the full one after
     /// the settle, then the zone masses for the full record.
     fn rendered_changed(&mut self, cx: &mut Context<Self>) {
-        let Some(open) = self.open.as_mut().filter(|o| !o.held()) else { return };
+        let Some(open) = self.open.as_mut().filter(|o| !o.held() && !o.parked) else { return };
         let json = open.stage_json();
         open.stage.update(cx, |s, cx| s.edit_changed(json, cx));
         // The clipping layer follows the geometry (straighten, perspective) and the handles.
@@ -1703,6 +1766,9 @@ impl Darkroom {
             });
         }
         open.stage.update(cx, |s, cx| s.close(cx));
+        if let Some((standin, _)) = &open.standin {
+            standin.update(cx, |s, cx| s.close(cx));
+        }
         if let Some(clip) = &open.clip_stage {
             clip.update(cx, |s, cx| s.close(cx));
         }

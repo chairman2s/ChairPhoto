@@ -42,7 +42,7 @@ impl Session {
     }
 
     /// The amount open `n` asked for: a new edit's when it named no engine-3 record.
-    fn amount(&self, n: usize) -> u8 {
+    pub(super) fn amount(&self, n: usize) -> u8 {
         sharpening(&self.0.lock().unwrap()[n].1).unwrap_or(100)
     }
 
@@ -134,7 +134,7 @@ pub(super) fn saved(rig: &Rig) -> Value {
 }
 
 /// A saved engine-3 version, `sharpen` what its RAW settings say about sharpening.
-fn record(sharpen: &str) -> String {
+pub(super) fn record(sharpen: &str) -> String {
     format!(r#"{{"engine":3,"raw":{{"rev":{}{sharpen}}},"display":"camera.2","tone":{{"ev":0.5}}}}"#, new_settings().rev)
 }
 

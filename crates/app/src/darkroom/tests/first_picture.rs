@@ -103,6 +103,48 @@ fn the_draft_is_shown_first_and_the_picture_takes_its_place(cx: &mut TestAppCont
     assert_eq!(saved["raw"]["rev"], json!(new_settings().rev));
 }
 
+/// **Forced order.** The picture lands before the draft's first frame is drawn (a cache hit):
+/// the draft's stage goes on drawing and its frame is shown on the picture's stage until that
+/// has its own, so the stage is not empty for as long as the picture's first frame takes. A
+/// draft's frame that comes after the picture's is not shown.
+#[gpui_kit::test]
+fn the_drafts_frame_still_on_its_way_is_shown_until_the_pictures(cx: &mut TestAppContext) {
+    for draft_first in [true, false] {
+        let (rig, session) = open(if draft_first { "dk-first-standin" } else { "dk-first-standin-late" }, None, cx);
+        let (photo, n) = (rig.ids[0], session.len() - 1);
+        session.send(&rig, n, draft(&session, photo, n), cx);
+        let of_draft = rig.pool.last_batch()[0].clone();
+        session.send(&rig, n, picture(&session, photo, n), cx);
+        assert_eq!(stage_source(&rig, cx), SourceToken::Working { photo_id: photo, generation: n as u64 });
+        assert!(!stage(&rig, cx).1, "nothing drawn yet");
+        let of_picture = rig.pool.last_batch()[0].clone();
+        assert_ne!(of_draft, of_picture);
+        let shown = |cx: &mut TestAppContext| {
+            rig.darkroom(cx).read_with(cx, |d, cx| {
+                let open = d.open.as_ref().unwrap();
+                (open.stage.read(cx).frame().map(|f| f.generation), open.standin.is_some())
+            })
+        };
+        if draft_first {
+            rig.pool.finish(&of_draft, Ok(flat_frame(40)));
+            cx.run_until_parked();
+            assert_eq!(shown(cx), (Some(0), false), "the draft's frame, on the picture's stage");
+            rig.pool.finish(&of_picture, Ok(flat_frame(200)));
+            cx.run_until_parked();
+            assert!(shown(cx).0.is_some_and(|g| g > 0), "then the picture's own");
+        } else {
+            rig.pool.finish(&of_picture, Ok(flat_frame(200)));
+            cx.run_until_parked();
+            let own = shown(cx);
+            assert!(own.0.is_some_and(|g| g > 0) && !own.1, "the stand-in is let go");
+            rig.pool.finish(&of_draft, Ok(flat_frame(40)));
+            cx.run_until_parked();
+            assert_eq!(shown(cx), own, "a draft's frame after the picture's is dropped");
+        }
+        assert!(stage(&rig, cx).2.ends_with("engine 3"));
+    }
+}
+
 /// **Forced order.** A draft that arrives after its picture is dropped; so is one for an open
 /// that is no longer the last, and the open's own answer "preparing" when the draft overtook it.
 #[gpui_kit::test]
@@ -170,6 +212,45 @@ fn a_draft_belongs_to_its_photo_and_its_open(cx: &mut TestAppContext) {
     assert!(rig.catalog(|c| c.list_versions(a).unwrap()).is_empty(), "looking at a draft saved nothing");
 }
 
+/// Another version of the same develop but for its sharpening is opened while the draft is
+/// shown: its RAW is asked for again, and the stage stays on the draft's frame until core
+/// answers with the draft under the new open. The camera's preview does not come back.
+#[gpui_kit::test]
+fn the_preview_does_not_come_back_once_the_draft_was_shown(cx: &mut TestAppContext) {
+    let (rig, session) = open("dk-first-parked", Some(&at_40()), cx);
+    let (photo, n) = (rig.ids[0], session.len() - 1);
+    let other = rig.catalog(|c| {
+        let id = c.create_version(photo, "Other").unwrap();
+        c.set_version_edit(id, &super::sharpening::record(r#","sharpen":{"amount":70,"method":1}"#)).unwrap();
+        id
+    });
+    session.send(&rig, n, draft(&session, photo, n), cx);
+    show(&rig, cx);
+    let jobs = rig.edit_jobs().len();
+    rig.darkroom(cx).update(cx, |d, cx| d.switch_version(Some(other), cx));
+    work(cx);
+    let m = session.len() - 1;
+    assert!(m > n && session.amount(m) == 70, "the other version's RAW was asked for");
+    // The open's own answer was "preparing": nothing new to draw from yet.
+    assert_eq!(stage_source(&rig, cx), SourceToken::Draft { photo_id: photo, generation: n as u64 });
+    assert!(stage(&rig, cx).1, "the draft's frame stays");
+    rig.slide(Control::Tone(ToneKey::Ev), 1.0, cx);
+    advance(cx, SETTLE * 2);
+    assert!(rig.edit_jobs()[jobs..].iter().all(|j| j.source != SourceToken::Preview), "no frame of the camera's preview");
+    assert_eq!(rig.edit_jobs().len(), jobs, "and none from the draft that is gone");
+    // The draft again, under the new open.
+    session.send(&rig, m, draft(&session, photo, m), cx);
+    assert_eq!(stage_source(&rig, cx), SourceToken::Draft { photo_id: photo, generation: m as u64 });
+    assert!(stage(&rig, cx).1, "its frame until the new one");
+    show(&rig, cx);
+    let (source, edit) = drawn(&rig);
+    assert_eq!((source, &edit["tone"]["ev"]), (SourceToken::Draft { photo_id: photo, generation: m as u64 }, &json!(1)));
+    session.send(&rig, m, picture(&session, photo, m), cx);
+    show(&rig, cx);
+    assert!(stage(&rig, cx).2.ends_with("engine 3"));
+    assert!(rig.edit_jobs().iter().skip(jobs).all(|j| j.source != SourceToken::Preview));
+}
+
 /// A saved version on the RAW: its record is drawn on the draft as it is saved but for the
 /// sharpening the draft does not have, the slider shows the version's amount, and an edit made
 /// meanwhile is saved for the picture, never the draft: the record names the picture's develop.
@@ -190,4 +271,35 @@ fn a_saved_version_is_drawn_on_its_draft_and_saved_for_its_picture(cx: &mut Test
     let saved = saved(&rig);
     assert_eq!((&saved["tone"]["ev"], &saved["engine"]), (&json!(1), &json!(3)));
     assert_eq!(saved["raw"], json!({"rev": new_settings().rev, "sharpen": {"amount": 40, "method": 1}}), "what the picture is made with");
+}
+
+/// Leaving a new edit while only its draft is there: the changed record is saved, stamped for
+/// the picture that is being made (engine, settings, the look measured on the draft) exactly as
+/// it is when the picture is there first; nothing in it says draft. Unchanged, nothing is saved.
+#[gpui_kit::test]
+fn leaving_a_new_edit_during_the_draft_saves_it_for_the_picture(cx: &mut TestAppContext) {
+    let record_after = |tag: &str, land: bool, change: bool, cx: &mut TestAppContext| -> Option<Value> {
+        let (rig, session) = open(tag, None, cx);
+        let (photo, n) = (rig.ids[0], session.len() - 1);
+        session.send(&rig, n, draft(&session, photo, n), cx);
+        show(&rig, cx);
+        if land {
+            session.send(&rig, n, picture(&session, photo, n), cx);
+            show(&rig, cx);
+        }
+        if change {
+            rig.slide(Control::Tone(ToneKey::Ev), 1.0, cx);
+            rig.slide(Control::KelvinTemp, 1000.0, cx);
+        }
+        rig.app.wired.shell.update(cx, |s, cx| s.show_library(cx));
+        work(cx);
+        let versions = rig.catalog(|c| c.list_versions(photo).unwrap());
+        versions.first().map(|v| serde_json::from_str(&v.edit_json).unwrap())
+    };
+    let on_draft = record_after("dk-first-leave", false, true, cx).expect("the change is saved");
+    assert_eq!((&on_draft["engine"], &on_draft["raw"]["rev"], &on_draft["cameraLook"]), (&json!(3), &json!(new_settings().rev), &json!("1.look")));
+    assert_eq!((&on_draft["tone"]["ev"], &on_draft["tone"]["wb"]["kelvin"]), (&json!(1), &json!(12000)));
+    assert!(!on_draft.to_string().contains("draft"));
+    assert_eq!(Some(on_draft), record_after("dk-first-leave-landed", true, true, cx), "as when the picture was there");
+    assert_eq!(record_after("dk-first-leave-untouched", false, false, cx), None);
 }

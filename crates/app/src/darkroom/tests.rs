@@ -33,6 +33,9 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 use std::time::Duration;
 
+#[cfg(feature = "raw")]
+mod sharpening;
+
 struct Rig {
     app: App,
     dir: TempDir,

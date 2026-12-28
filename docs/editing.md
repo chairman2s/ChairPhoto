@@ -626,6 +626,19 @@ develops again. The f-number and the pitch come from the file alone (`raw/optics
 repeated later measures the same; the pitch counts only where two things
 the file says agree (of an Olympus or a Nikon file one is enough).
 
+**The slider** (Darkroom, *Detail* → *Sharpening*, 0 = off to 100 = automatic):
+
+- It is there for engine-3 versions, and for a new edit that will be one; not for engine 1 or 2.
+  Where the picture has `Capture::NONE` a sentence takes its place.
+- Moving it keeps the picture shown. 300 ms after the last movement the photo is asked for with
+  the new amount; until that image is there no frame is rendered and the badge reads
+  *updating sharpening*. (`Resharpen` in `darkroom/session.rs`: the stage is held, because its
+  image has another amount than the record. An answer to an earlier ask is dropped by its
+  `DevelopTicket`.) While a photo's first image is made, a change waits for it.
+- A double-click and *Reset* go back to 100, also on a version saved without sharpening. Undo,
+  history and *+ New version* carry the amount as they carry the other engine settings. A preset
+  leaves it as it is, as does a cell adopted from the Proof sheet.
+
 #### The camera's look
 
 Engine 3's new edits start from how the camera that took the photo renders its own JPEGs, in

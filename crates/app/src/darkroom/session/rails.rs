@@ -177,7 +177,7 @@ impl Darkroom {
                     if shown.is_some() {
                         this.show_version(shown, cx);
                     }
-                    this.follow_engine(cx);
+                    this.follow_engine(true, cx);
                     this.restage(before, cx);
                 }
                 Err(e) => this.error = Some(format!("Could not go to that step: {e}")),
@@ -233,7 +233,7 @@ impl Darkroom {
                     open.history = history;
                     open.adopted_label = None;
                     this.show_version(v, cx);
-                    this.follow_engine(cx);
+                    this.follow_engine(false, cx);
                     this.restage(before, cx);
                 }
                 Err(e) => this.error = Some(format!("Could not switch versions: {e}")),
@@ -532,9 +532,10 @@ impl Darkroom {
     // --- proofs and duels --------------------------------------------------------------------
 
     /// What a variant (proof, duel pane, preset card) renders from: the stage's photo,
-    /// catalog, source and engine stamp.
+    /// catalog, source and engine stamp. None while the RAW is made again with another amount
+    /// of sharpening: there is no image for it.
     pub fn variant_source(&self) -> Option<VariantSource> {
-        let open = self.open.as_ref()?;
+        let open = self.open.as_ref().filter(|o| !o.held())?;
         let token = open.source_token().and_then(SourceToken::parse).unwrap_or(SourceToken::Preview);
         let mut source = VariantSource::new(open.photo.id, open.from, token);
         let stamp = open.stamp();
@@ -589,7 +590,13 @@ impl Darkroom {
             open.adopted_label = Some(l.clone());
         }
         let step = label.map(|l| format!("Proof: {l}"));
-        self.apply(candidate.record, step.as_deref(), cx);
+        // The sheet was drawn from this version's own image, its sharpening included, and the
+        // cells name no engine: adopted, one stays on it.
+        let record = match self.open.as_ref().map(|o| (sharpening(&o.working), o.stamp())) {
+            Some((Some(percent), Some(stamp))) => as_linear_record(&candidate.record, &stamp.with_sharpening(percent)),
+            _ => candidate.record,
+        };
+        self.apply(record, step.as_deref(), cx);
     }
 
     // --- framing -----------------------------------------------------------------------------
@@ -700,7 +707,7 @@ impl Darkroom {
     /// The print follows the record on the settle, as React's broadcast rode its settle.
     pub(super) fn schedule_print(&mut self, cx: &mut Context<Self>) {
         let on = self.print_on_loupe;
-        let Some(open) = self.open.as_mut() else { return };
+        let Some(open) = self.open.as_mut().filter(|o| !o.held()) else { return };
         if !on {
             open.print_timer = None;
             return;
@@ -725,7 +732,7 @@ impl Darkroom {
         if !self.print_on_loupe {
             return;
         }
-        let Some(open) = self.open.as_ref() else { return };
+        let Some(open) = self.open.as_ref().filter(|o| !o.held()) else { return };
         let edit_json = if open.awaits_raw() { open.stage_json() } else { open.stamped(&open.working).to_json() };
         let source = open.source_token().and_then(SourceToken::parse).unwrap_or(SourceToken::Preview);
         let same = self

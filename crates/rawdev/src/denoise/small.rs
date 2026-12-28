@@ -37,21 +37,31 @@ struct Block(Conv, Conv);
 
 impl Block {
     /// In place. What the ReLU leaves is mostly zero, so it is kept as lists only.
+    ///
+    /// The second convolution follows one row behind the first, while that row's lists and
+    /// its own row of `x` are still in the cache; the first has read a row of `x` for the last
+    /// time when the second writes it.
     fn run(&self, level: Level, x: &mut Field, lists: &mut Lists, row: &mut [f32]) {
         let (w, h, pw) = (x.w, x.h, x.w + 2);
-        let row = &mut row[..w * self.0.stride()];
+        let row = &mut row[..w * self.0.stride().max(self.1.stride())];
+        let second = |y: usize, x: &mut Field, lists: &Lists, row: &mut [f32]| {
+            let row = &mut row[..w * self.1.stride()];
+            self.1.listed_row(level, lists, y * pw, row);
+            x.row(y).iter_mut().zip(row.iter()).for_each(|(x, v)| *x += *v);
+        };
         lists.begin(pw, h + 2, self.0.outputs(), self.1.scale());
         lists.empty(pw + 1);
         for y in 0..h {
-            self.0.same_row(level, x, y, row);
-            lists.push(level, row, self.0.stride());
+            self.0.same_row(level, x, y, &mut row[..w * self.0.stride()]);
+            lists.push(level, &row[..w * self.0.stride()], self.0.stride());
             lists.empty(2);
+            if y > 0 {
+                second(y - 1, x, lists, row);
+            }
         }
         lists.empty(pw - 1);
-        let row = &mut row[..w * self.1.stride()];
-        for y in 0..h {
-            self.1.listed_row(level, lists, y * pw, row);
-            x.row(y).iter_mut().zip(row.iter()).for_each(|(x, v)| *x += *v);
+        if h > 0 {
+            second(h - 1, x, lists, row);
         }
     }
 }

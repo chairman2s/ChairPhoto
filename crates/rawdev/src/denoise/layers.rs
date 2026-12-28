@@ -527,31 +527,36 @@ impl Job<'_> {
     /// With `L` 32 the next block of 16 outputs as well, whose weights are `next`.
     #[inline(always)]
     fn run<const HOW: u8, const N: usize, const L: usize>(&self, next: &[f32], base: usize, out: &mut [f32], mut x: usize, n: usize) -> usize {
+        assert!(n == 0 || (n - 1) * self.os + L <= out.len());
+        assert!(self.bias.is_none_or(|b| b.len() >= L));
         while x + N <= n {
-            let mut acc = [[0f32; L]; N];
-            for (i, a) in acc.iter_mut().enumerate() {
-                a.copy_from_slice(match self.bias {
-                    Some(b) => &b[..L],
-                    None => &out[(x + i) * self.os..][..L],
-                });
-            }
             let at = base + x * self.gap;
             #[cfg(target_arch = "x86_64")]
-            // SAFETY: only `Conv::row_wide` and `Conv::row_fma` ask for these, on a processor
-            // that has them.
-            unsafe {
-                let sums = acc.as_mut_ptr().cast::<f32>();
-                match (HOW, L) {
-                    (2, 32) => x86::kernel_pair::<N>(self.w, next, self.from, at, self.gap, self.taps, self.c_in, sums),
-                    (2, LANE) => x86::kernel_wide::<N>(self.w, self.from, at, self.gap, self.taps, self.c_in, sums),
-                    (1, LANE) => x86::kernel_fma::<N>(self.w, self.from, at, self.gap, self.taps, self.c_in, sums),
-                    _ => kernel(self.w, self.from, at, self.gap, self.taps, self.c_in, acc.as_flattened_mut()),
+            if HOW != 0 {
+                let (bias, sums) = (self.bias.map(|b| b.as_ptr()), out[x * self.os..].as_mut_ptr());
+                // SAFETY: only `Conv::row_wide` and `Conv::row_fma` ask for these, on a
+                // processor that has them; `N` times `L` sums `os` apart are in `out`, and `L`
+                // biases, by the lines above.
+                unsafe {
+                    match (HOW, L) {
+                        (2, 32) => x86::kernel_pair::<N>(self.w, next, self.from, at, self.gap, self.taps, self.c_in, bias, sums, self.os),
+                        (2, _) => x86::kernel_wide::<N>(self.w, self.from, at, self.gap, self.taps, self.c_in, bias, sums, self.os),
+                        _ => x86::kernel_fma::<N>(self.w, self.from, at, self.gap, self.taps, self.c_in, bias, sums, self.os),
+                    }
                 }
+                x += N;
+                continue;
             }
-            #[cfg(not(target_arch = "x86_64"))]
+            let mut acc = [[0f32; LANE]; N];
+            for (i, a) in acc.iter_mut().enumerate() {
+                a.copy_from_slice(match self.bias {
+                    Some(b) => &b[..LANE],
+                    None => &out[(x + i) * self.os..][..LANE],
+                });
+            }
             kernel(self.w, self.from, at, self.gap, self.taps, self.c_in, acc.as_flattened_mut());
             for (i, a) in acc.iter().enumerate() {
-                out[(x + i) * self.os..][..L].copy_from_slice(a);
+                out[(x + i) * self.os..][..LANE].copy_from_slice(a);
             }
             x += N;
         }
@@ -589,7 +594,8 @@ mod x86 {
     /// half as long again.
     ///
     /// # Safety
-    /// The processor has AVX2 and FMA, and `sums` are `N` times 16 floats.
+    /// The processor has AVX2 and FMA; `sums` are 16 floats for each of `N` pixels, `os` apart,
+    /// and `bias`, what they start from in place of what is there, 16 floats.
     #[target_feature(enable = "avx2,fma")]
     #[allow(clippy::too_many_arguments)]
     pub(super) unsafe fn kernel_fma<const N: usize>(
@@ -599,11 +605,14 @@ mod x86 {
         gap: usize,
         taps: &[usize],
         c_in: usize,
+        bias: Option<*const f32>,
         sums: *mut f32,
+        os: usize,
     ) {
         let mut acc = [[_mm256_setzero_ps(); 2]; N];
         for (n, a) in acc.iter_mut().enumerate() {
-            *a = [_mm256_loadu_ps(sums.add(n * LANE)), _mm256_loadu_ps(sums.add(n * LANE + 8))];
+            let from = bias.unwrap_or(sums.add(n * os));
+            *a = [_mm256_loadu_ps(from), _mm256_loadu_ps(from.add(8))];
         }
         for (t, tap) in taps.iter().enumerate() {
             // These two slices are checked here and cover every read below.
@@ -618,15 +627,15 @@ mod x86 {
             }
         }
         for (n, a) in acc.iter().enumerate() {
-            _mm256_storeu_ps(sums.add(n * LANE), a[0]);
-            _mm256_storeu_ps(sums.add(n * LANE + 8), a[1]);
+            _mm256_storeu_ps(sums.add(n * os), a[0]);
+            _mm256_storeu_ps(sums.add(n * os + 8), a[1]);
         }
     }
 
     /// [`kernel_fma`] with sixteen channels to a register.
     ///
     /// # Safety
-    /// The processor has AVX-512, and `sums` are `N` times 16 floats.
+    /// As [`kernel_fma`], with AVX-512.
     #[target_feature(enable = "avx512f")]
     #[allow(clippy::too_many_arguments)]
     pub(super) unsafe fn kernel_wide<const N: usize>(
@@ -636,11 +645,13 @@ mod x86 {
         gap: usize,
         taps: &[usize],
         c_in: usize,
+        bias: Option<*const f32>,
         sums: *mut f32,
+        os: usize,
     ) {
         let mut acc = [_mm512_setzero_ps(); N];
         for (n, a) in acc.iter_mut().enumerate() {
-            *a = _mm512_loadu_ps(sums.add(n * LANE));
+            *a = _mm512_loadu_ps(bias.unwrap_or(sums.add(n * os)));
         }
         for (t, tap) in taps.iter().enumerate() {
             let w = &w[t * c_in * LANE..(t + 1) * c_in * LANE];
@@ -653,14 +664,14 @@ mod x86 {
             }
         }
         for (n, a) in acc.iter().enumerate() {
-            _mm512_storeu_ps(sums.add(n * LANE), *a);
+            _mm512_storeu_ps(sums.add(n * os), *a);
         }
     }
 
     /// [`kernel_wide`] for two blocks of 16 outputs at once, the second with the weights `w1`.
     ///
     /// # Safety
-    /// The processor has AVX-512, and `sums` are `N` times 32 floats.
+    /// As [`kernel_fma`], with AVX-512 and 32 floats.
     #[target_feature(enable = "avx512f")]
     #[allow(clippy::too_many_arguments)]
     pub(super) unsafe fn kernel_pair<const N: usize>(
@@ -671,11 +682,14 @@ mod x86 {
         gap: usize,
         taps: &[usize],
         c_in: usize,
+        bias: Option<*const f32>,
         sums: *mut f32,
+        os: usize,
     ) {
         let mut acc = [[_mm512_setzero_ps(); 2]; N];
         for (n, a) in acc.iter_mut().enumerate() {
-            *a = [_mm512_loadu_ps(sums.add(2 * n * LANE)), _mm512_loadu_ps(sums.add((2 * n + 1) * LANE))];
+            let from = bias.unwrap_or(sums.add(n * os));
+            *a = [_mm512_loadu_ps(from), _mm512_loadu_ps(from.add(LANE))];
         }
         for (t, tap) in taps.iter().enumerate() {
             let (w0, w1) = (&w0[t * c_in * LANE..(t + 1) * c_in * LANE], &w1[t * c_in * LANE..(t + 1) * c_in * LANE]);
@@ -689,8 +703,8 @@ mod x86 {
             }
         }
         for (n, a) in acc.iter().enumerate() {
-            _mm512_storeu_ps(sums.add(2 * n * LANE), a[0]);
-            _mm512_storeu_ps(sums.add((2 * n + 1) * LANE), a[1]);
+            _mm512_storeu_ps(sums.add(n * os), a[0]);
+            _mm512_storeu_ps(sums.add(n * os + LANE), a[1]);
         }
     }
 

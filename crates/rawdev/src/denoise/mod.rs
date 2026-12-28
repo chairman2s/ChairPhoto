@@ -80,8 +80,9 @@ pub fn run_unless(m: &Mosaic, noise: &Noise, strength: f32, guess: Guess, stop: 
     if m.check().is_err() || !(strength > 0.0) || noise.map.is_some_and(|v| v.len() != m.data.len()) {
         return Some(m.clone());
     }
-    let curves = [0, 1, 2].map(|c| Curve::new(&noise.model, c));
-    let [Some(r), Some(g), Some(b)] = curves else { return Some(m.clone()) };
+    // One curve per colour, the three made side by side.
+    let mut curves: Vec<Option<Curve>> = (0..3).into_par_iter().map(|c| Curve::new(&noise.model, c)).collect();
+    let (Some(b), Some(g), Some(r)) = (curves.pop().flatten(), curves.pop().flatten(), curves.pop().flatten()) else { return Some(m.clone()) };
     let curves = [r, g, b];
     let w = m.width;
     let hard = strength.max(1.0);
@@ -145,7 +146,7 @@ pub fn run_unless(m: &Mosaic, noise: &Noise, strength: f32, guess: Guess, stop: 
             }
             clean.par_iter_mut().enumerate().for_each(|(i, c)| *c += (e[i] - *c) * clearness(clear[i], 0.7, 16.0));
             let mut out = scene.hold(&stable, &clean, &grid, true, None);
-            even::even(m, &mut out, &grid, &var);
+            even::even(m, &mut out, &grid, &|y, x, out| scene.variance(y, x, out));
             return Some(held(out));
         }
     }
@@ -160,7 +161,7 @@ pub fn run_unless(m: &Mosaic, noise: &Noise, strength: f32, guess: Guess, stop: 
     // What patches found, in linear light: kept where a network will be asked how clear it is.
     let mut seen = net.map(|_| vec![0f32; m.data.len()]);
     let mut out = scene.hold(&stable, &clean, &grid, true, seen.as_deref_mut());
-    even::even(m, &mut out, &grid, &var);
+    even::even(m, &mut out, &grid, &|y, x, out| scene.variance(y, x, out));
     // For patches only: a network knows colours that no test on the frame can prove.
     tint::quiet(m, &mut out, &var, scene.mix);
     if let (Some(net), Some(mut share)) = (net, seen) {
@@ -178,7 +179,7 @@ pub fn run_unless(m: &Mosaic, noise: &Noise, strength: f32, guess: Guess, stop: 
         };
         if let Some(e) = net.clean(&input) {
             let mut there = scene.hold(&stable, &e, &grid, false, None);
-            even::even(m, &mut there, &grid, &var);
+            even::even(m, &mut there, &grid, &|y, x, out| scene.variance(y, x, out));
             out.par_iter_mut().zip(&there).zip(&share).for_each(|((o, there), share)| {
                 if *share > 0.0 && there.is_finite() {
                     *o += (there - *o) * share;
@@ -394,6 +395,14 @@ impl<'a> Scene<'a> {
         let k = y % self.period;
         let unit = self.unit.map(|u| &u[y * self.m.width..][..x.len()]);
         deviation(&self.read[k], &self.gain[k], [self.model.prnu, self.model.spread()], x, unit, out);
+    }
+
+    /// The variance of the noise of the first photosites of row `y`, were their true values
+    /// `x`: [`NoiseModel::variance`] times the square of the frame's own unit there.
+    fn variance(&self, y: usize, x: &[f32], out: &mut [f32]) {
+        let k = y % self.period;
+        let unit = self.unit.map(|u| &u[y * self.m.width..][..x.len()]);
+        variance(&self.read[k], &self.gain[k], [self.model.prnu, self.model.spread()], x, unit, out);
     }
 
     /// Row `y` of an estimate on the stabilised scale, in linear light. Averages over patches
@@ -633,6 +642,21 @@ fn deviation_all(read: &[f32; LANES], gain: &[f32; LANES], [prnu, spread]: [f32;
     }
 }
 wide!(fn deviation(read: &[f32; LANES], gain: &[f32; LANES], k: [f32; 2], x: &[f32], unit: Option<&[f32]>, out: &mut [f32]) = deviation_all);
+
+/// [`NoiseModel::variance`] along a row whose photosites have `read` and `gain` in turn,
+/// times the square of `unit`; `[prnu, spread]` are the model's.
+#[inline(always)]
+fn variance_all(read: &[f32; LANES], gain: &[f32; LANES], [prnu, spread]: [f32; 2], x: &[f32], unit: Option<&[f32]>, out: &mut [f32]) {
+    for (g, (out, x)) in out.chunks_mut(LANES).zip(x.chunks(LANES)).enumerate() {
+        let unit = unit.map(|u| &u[g * LANES..][..out.len()]);
+        for (k, (((o, x), read), gain)) in out.iter_mut().zip(x).zip(read).zip(gain).enumerate() {
+            let x = if *x > 0.0 { *x } else { 0.0 };
+            let var = (read + gain * x + prnu * x * x) * spread;
+            *o = var * unit.map_or(1.0, |u| u[k] * u[k]);
+        }
+    }
+}
+wide!(fn variance(read: &[f32; LANES], gain: &[f32; LANES], k: [f32; 2], x: &[f32], unit: Option<&[f32]>, out: &mut [f32]) = variance_all);
 
 /// The squared miss of an estimate, capped at 16.
 #[inline(always)]

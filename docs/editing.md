@@ -660,7 +660,9 @@ leaves greys alone) and the fit.
   and the maths that paint from it; changing either needs a new prefix with the old code kept.
 - **Where it comes from**: the camera's learned look, or `CameraLook::general()` for a body not
   learned yet, refined by this photo's own JPEG (`look::of_photo`), which also settles the
-  exposure. Measured when the working image is prepared.
+  exposure. Measured once per photo, on its draft ("The first picture" below), and used
+  unchanged for the picture; a merged burst and a frame too small for a draft are measured on
+  the picture itself, as before.
 - **Learning** (`app::camera_looks`): a background job at catalog open and when engine 3 is
   chosen, only while new edits use engine 3. For each body with at least 4 RAWs it reads up to 36
   that match their JPEG, spread over the body's dates, compares them at a small size without a
@@ -681,6 +683,56 @@ leaves greys alone) and the fit.
   light beyond white fades to white by a smooth law (`colour_kept`), so it has no hard edge.
 - Not learned per picture style: photos in another style than most lose their weight in the
   fit, and the refinement by the photo's own JPEG takes in what differs.
+
+#### The first picture
+
+Developing a RAW takes seconds. So that the Darkroom shows the RAW itself at once, the develop
+session first makes its **draft** (`develop::draft`, `rawdev/draft.rs`): the same sensor data
+developed at screen size (at most 1400 px on the long side, an eighth to a half of the frame),
+with the white balance, the lens data and the look the picture will have.
+
+- **Where it comes from** (`session::first_picture`): the sensor data is unpacked once, outside
+  the develop's turn, and serves the draft and then the develop. The camera's JPEG the look is
+  measured against is decoded meanwhile. The draft and its look are kept beside the decode in
+  the RAW cache (`cache::write_draft_in`, about 9 MB a photo, `CPRAWFD1`, under the same
+  budget), so the next open, a cache hit and a photo prepared as a neighbour show it without
+  unpacking or measuring anything. A missing or damaged file is a miss and is written again.
+- **Nobody's image**: a draft is a `MadeBy::Draft` under a `SourceToken::Draft` (`d:…`), and a
+  token and an image of different kinds are refused by the resident set. `Want::fits` is never
+  true of it. Only the stage's own stand-in render draws it (`media::render_edit` →
+  `render_proxy`); the export, the full render, the clipping layer, thumbnails, covers and
+  library renders answer `DRAFT_REFUSED`. Nothing is stamped or saved as made from it.
+- **In the Darkroom** (`darkroom/session.rs`, "The first picture"): the stage draws the draft
+  under the record as it will be stamped, so tone, white balance and colour are live and mean
+  what they will mean on the picture. The badge reads "RAW · first look · preparing full
+  quality"; the autosave, the Sharpening slider of a new edit, the clipping display, the
+  settled masses, auto tone, proofs, duels and the loupe print wait for the picture. When it
+  lands the stage moves to it starting from the draft's frame, and the record, zoom, pan and
+  overlays stay. Zoomed beyond its size the draft is enlarged until then. Leaving meanwhile
+  saves a changed record stamped for the picture (its engine, settings and look are decided by
+  then); the record holds nothing of the draft.
+- **Ownership**: the draft is made and published under the open's claim like the image
+  (`preload_insert`: a tripped claim publishes nothing), is announced as a `DevelopSource::Raw`
+  with `draft: true` and the open's ticket, and is taken back when no image follows. The
+  Darkroom drops a draft that arrives after its picture, and an open's own "preparing" that
+  arrives after its draft. Drafts stay resident until the next claim, so a frame in flight
+  still finds its source.
+- **Neighbours**: their drafts are made beside the open photo's develop (`preload_drafts`),
+  before any neighbour's image, silently and under the same claim. One costs the develop about
+  a second on three threads.
+- **What it does not do**: no sharpening and nothing measured at full size. A merged burst has
+  no draft (its picture is no single frame's), nor has an engine-1 or engine-2 version, nor a
+  frame so small that it develops as quickly (`rawdev::draft::LEAST`): for those the camera's
+  preview stands in as before. When the develop fails after a draft was shown, the draft is
+  taken back and the open ends as it did before there were drafts.
+
+Measured on three busy threads with the unoptimized core (December 2026, `develop:` log lines):
+a 24 MP Sony first open has its draft resident 1.1 to 1.2 s after it is asked for (unpack
+0.4 s, draft 0.1 s, look 0.6 s, hand-over under 0.1 ms) against 8 to 13 s for the picture; an
+18 MP Canon takes 2.9 to 4.7 s, of which LibRaw's unpack is 2.2 to 3.4 s. With the draft
+cached it is resident in 6 to 50 ms. The look measured on the draft paints within 2 levels of
+255 (mean 0.12) of the one measured on the whole picture, and the picture from the cache is
+ready about 0.6 s sooner because it no longer measures one.
 
 `crates/core/tests/engine_golden.rs` holds hashes of engine-1 and engine-2 renders written by
 the code before engine 3 existed; it must keep passing without regenerating them.

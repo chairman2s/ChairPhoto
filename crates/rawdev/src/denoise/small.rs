@@ -186,7 +186,6 @@ impl Small {
         let (xs, ys) = (starts(w, ox), starts(h, oy));
         let tiles: Vec<(isize, isize)> = ys.iter().flat_map(|y| xs.iter().map(move |x| (*x, *y))).collect();
         let sum = vec![0f32; w * h];
-        let weight = vec![0f32; w * h];
         let ramp = |i: isize| {
             let edge = (i.min(TILE as isize - 1 - i) - TRIM).max(0) as f32 + 0.5;
             (edge / (SHARED as isize - 2 * TRIM) as f32).min(1.0)
@@ -196,7 +195,8 @@ impl Small {
             let cut = |a: isize, n: usize| (a.max(0) as usize).min(n)..((a + TILE as isize).max(0) as usize).min(n);
             cut(t.1, h).any(|y| f.share[y * w..][cut(t.0, w)].iter().any(|s| *s > 0.0))
         };
-        let tiles: Vec<(isize, isize)> = tiles.into_iter().filter(wanted).collect();
+        let wanted: Vec<bool> = tiles.iter().map(wanted).collect();
+        let tiles: Vec<(isize, isize)> = tiles.into_iter().zip(&wanted).filter(|(_, w)| **w).map(|(t, _)| t).collect();
         if tiles.is_empty() {
             return None;
         }
@@ -207,9 +207,8 @@ impl Small {
             next: usize,
             waiting: BTreeMap<usize, Vec<f32>>,
             sum: Vec<f32>,
-            weight: Vec<f32>,
         }
-        let sums = Mutex::new(Sums { next: 0, waiting: BTreeMap::new(), sum, weight });
+        let sums = Mutex::new(Sums { next: 0, waiting: BTreeMap::new(), sum });
         let benches: Mutex<Vec<Bench>> = Mutex::new(Vec::new());
         let stopped = AtomicBool::new(false);
         let level = Level::here();
@@ -226,25 +225,38 @@ impl Small {
             while let Some(noise) = { let next = sums.next; sums.waiting.remove(&next) } {
                 let (tx, ty) = tiles[sums.next];
                 sums.next += 1;
-                let Sums { sum, weight, .. } = &mut *sums;
-                let xs = (-tx).max(0) as usize..((w as isize - tx).min(TILE as isize)).max(0) as usize;
-                for y in (-ty).max(0) as usize..((h as isize - ty).min(TILE as isize)).max(0) as usize {
-                    let at = ((ty + y as isize) as usize * w) as isize + tx;
-                    let to = (at + xs.start as isize) as usize..(at + xs.end as isize) as usize;
+                let xs = inside(tx, w);
+                for y in inside(ty, h) {
+                    let to = &mut sums.sum[(ty + y as isize) as usize * w + tx.max(0) as usize..];
                     let from = noise[y * TILE..][xs.clone()].iter().zip(&ramps[xs.clone()]);
-                    for ((s, k), (v, r)) in sum[to.clone()].iter_mut().zip(&mut weight[to]).zip(from) {
-                        let part = r * ramps[y];
-                        *s += part * v;
-                        *k += part;
-                    }
+                    to.iter_mut().zip(from).for_each(|(s, (v, r))| *s += r * ramps[y] * v);
                 }
             }
         });
         if stopped.load(Ordering::Relaxed) {
             return None;
         }
-        let Sums { mut sum, weight, .. } = sums.into_inner().expect("no panic with the sums");
-        sum.par_iter_mut().zip(&weight).zip(f.stable).for_each(|((s, k), v)| *s = v - *s / k.max(1e-6));
+        let mut sum = sums.into_inner().expect("no panic with the sums").sum;
+        // What the tiles weigh together at each photosite, added as their answers were: tile
+        // after tile, rows of tiles from the top.
+        let rows = sum.par_chunks_mut(w).zip(f.stable.par_chunks(w)).enumerate();
+        rows.for_each_init(
+            || vec![0f32; w],
+            |weight, (y, (sum, stable))| {
+                weight.fill(0.0);
+                for (ty, wanted) in ys.iter().zip(wanted.chunks(xs.len())) {
+                    if !inside(*ty, h).contains(&y.wrapping_add_signed(-ty)) {
+                        continue;
+                    }
+                    let down = ramps[y.wrapping_add_signed(-ty)];
+                    for (tx, _) in xs.iter().zip(wanted).filter(|(_, w)| **w) {
+                        let (xs, to) = (inside(*tx, w), &mut weight[(*tx).max(0) as usize..]);
+                        to.iter_mut().zip(&ramps[xs]).for_each(|(k, r)| *k += r * down);
+                    }
+                }
+                sum.iter_mut().zip(weight.iter()).zip(stable).for_each(|((s, k), v)| *s = v - *s / k.max(1e-6));
+            },
+        );
         Some(sum)
     }
 
@@ -260,20 +272,40 @@ impl Small {
         let (s, n) = (self.cell, TILE / self.cell);
         let Bench { x, at: [a, b, c], lists, row } = bench;
         let xs: Vec<usize> = (0..TILE).map(|i| repeat(tx + i as isize, f.width, period)).collect();
+        // A row of photosites at a time: what the network reads of each, then each to its place.
+        let (mut noise, mut bright, mut scale) = ([0f32; TILE], [0f32; TILE], [0f32; TILE]);
         for y in 0..TILE {
             let from = repeat(ty + y as isize, f.height, period) * f.width;
-            let to = x.row(y / s);
-            for (i, px) in xs.iter().enumerate() {
-                let at = from + px;
-                let range = f.range / f.unit.map_or(1.0, |u| u[at]);
-                let k = (y % s) * s + i % s;
-                let to = &mut to[i / s * (2 * s * s + 1).next_multiple_of(16)..][..2 * s * s + 1];
-                let v = (f.stable[at] - mean[at]) / 4.0;
-                to[k] = if v.is_finite() { v.clamp(-4.0, 4.0) } else { 0.0 };
+            if tx >= 0 && tx as usize + TILE <= f.width {
+                let at = from + tx as usize..from + tx as usize + TILE;
+                noise.copy_from_slice(&f.stable[at.clone()]);
+                bright.copy_from_slice(&mean[at.clone()]);
+                match f.unit {
+                    Some(u) => scale.copy_from_slice(&u[at]),
+                    None => scale.fill(1.0),
+                }
+            } else {
+                for (i, px) in xs.iter().enumerate() {
+                    let at = from + px;
+                    (noise[i], bright[i], scale[i]) = (f.stable[at], mean[at], f.unit.map_or(1.0, |u| u[at]));
+                }
+            }
+            for ((v, m), k) in noise.iter_mut().zip(&mut bright).zip(&mut scale) {
+                let range = f.range / *k;
+                let d = (*v - *m) / 4.0;
+                *v = if d.is_finite() { d.clamp(-4.0, 4.0) } else { 0.0 };
                 // Rebuilt highlights go far above white, where it was never trained.
-                to[s * s + k] = (mean[at] / range).min(1.2);
+                *m = (*m / range).min(1.2);
+                *k = 4.0 / range;
+            }
+            let (stride, k) = (x.s, y % s * s);
+            let from = noise.chunks_exact(s).zip(bright.chunks_exact(s)).zip(scale.chunks_exact(s));
+            for (to, ((noise, bright), scale)) in x.row(y / s).chunks_exact_mut(stride).zip(from) {
+                let (to, rest) = to[k..].split_at_mut(s * s);
+                to.iter_mut().zip(noise).for_each(|(t, v)| *t = *v);
+                rest.iter_mut().zip(bright).for_each(|(t, v)| *t = *v);
                 if k == 0 {
-                    to[2 * s * s] = 4.0 / range;
+                    rest[s * s - k] = scale[0];
                 }
             }
         }
@@ -303,6 +335,12 @@ impl Small {
         }
         out
     }
+}
+
+/// The part of a tile that starts at `t` which lies in a frame of `n`, counted from `t`.
+fn inside(t: isize, n: usize) -> std::ops::Range<usize> {
+    let end = (n as isize - t).clamp(0, TILE as isize) as usize;
+    ((-t).clamp(0, TILE as isize) as usize).min(end)..end
 }
 
 /// `to` plus `from` at twice the size: a 1×1 convolution whose every four channels are the

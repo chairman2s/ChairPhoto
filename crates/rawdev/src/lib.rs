@@ -25,6 +25,7 @@ pub mod sharpen;
 #[cfg(test)]
 mod testing;
 pub mod types;
+mod wide;
 
 pub use types::{Cfa, Linear, Mosaic};
 

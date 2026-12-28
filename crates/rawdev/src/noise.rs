@@ -52,7 +52,7 @@ impl NoiseModel {
 
     /// Neighbours that share noise differ by less than each of them is off: what the second
     /// difference misses on a camera that has smoothed its RAW.
-    fn spread(&self) -> f32 {
+    pub(crate) fn spread(&self) -> f32 {
         // Cameras that leave their RAW alone read up to 0.03.
         1.0 + (self.smoothed - 0.02).clamp(0.0, 1.0)
     }

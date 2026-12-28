@@ -5,7 +5,7 @@
 //! It answers with the noise, not the picture: an untrained or unsure network changes nothing.
 
 use super::layers::{leak, Conv, Field, Level, Lists, Step};
-use super::{box_mean, utnet::half};
+use super::utnet::half;
 use crate::Cfa;
 use rayon::prelude::*;
 use std::collections::BTreeMap;
@@ -312,18 +312,113 @@ fn double(level: Level, k: &Conv, from: &Field, to: &mut Field, row: &mut [f32])
 }
 
 /// The mean of the photosites of the same filter colour in a 9×9 window.
+///
+/// To the bit what [`super::box_mean`] makes of each colour's photosites, over what it makes
+/// of their number: sums that run along each row, then the rows of the window added from the
+/// top. The colours of a row go along it together, a row without a colour adds nothing to it
+/// (its sums are zero, and no sum here is ever a negative zero that a zero would change), and
+/// how many of a colour a window holds is worked out once for each row of the pattern.
 fn local_mean(f: &Input) -> Vec<f32> {
+    const R: usize = MEAN;
+    /// Rows a thread does at a time: many more than the eight it reads beside them.
+    const BAND: usize = 64;
     let (w, h) = (f.width, f.height);
-    let mut out = vec![0f32; w * h];
-    for c in 0..3 {
-        let on = |i: usize| f.cfa.at(i % w, i / w) == c;
-        let part = |i: usize| if on(i) && f.stable[i].is_finite() { f.stable[i] } else { 0.0 };
-        let sum = box_mean(&(0..w * h).into_par_iter().map(part).collect::<Vec<_>>(), w, h, 4);
-        let one = |i: usize| if on(i) { 1.0 } else { 0.0 };
-        let n = box_mean(&(0..w * h).into_par_iter().map(one).collect::<Vec<_>>(), w, h, 4);
-        out.par_iter_mut().enumerate().filter(|(i, _)| on(*i)).for_each(|(i, o)| *o = sum[i] / n[i].max(1e-6));
+    if w == 0 || h == 0 {
+        return Vec::new();
     }
+    // Both patterns repeat within six.
+    let colour: [[usize; 6]; 6] = std::array::from_fn(|y| std::array::from_fn(|x| f.cfa.at(x, y)));
+    let has = |y: usize, c: usize| colour[y % 6].contains(&c);
+    // Then down, for the colours of row `y`: the rows of the window, from the top. `at` is
+    // where a row lies in `rows`, three colours each.
+    let window = |y: usize| y.saturating_sub(R)..(y + R + 1).min(h);
+    let down = |y: usize, rows: &[f32], at: &dyn Fn(usize) -> usize, sums: &mut [f32]| {
+        for (c, sums) in sums.chunks_exact_mut(w).enumerate().filter(|(c, _)| has(y, *c)) {
+            sums.fill(0.0);
+            for from in window(y).filter(|from| has(*from, c)) {
+                sums.iter_mut().zip(&rows[(at(from) * 3 + c) * w..][..w]).for_each(|(s, v)| *s += v);
+            }
+            let rows = window(y).len() as f32;
+            sums.iter_mut().for_each(|s| *s /= rows);
+        }
+    };
+    let mut number = vec![0f32; 6 * 3 * w];
+    for (y, n) in number.chunks_exact_mut(3 * w).enumerate() {
+        along(&colour[y], |_| 1.0, n, w);
+    }
+    let mut out = vec![0f32; w * h];
+    out.par_chunks_mut(BAND * w).enumerate().for_each(|(band, out)| {
+        let top = band * BAND;
+        // The rows of one window, each where its number puts it.
+        let mut sums = vec![0f32; (2 * R + 1) * 3 * w];
+        let mut done = window(top).start;
+        // The number of a photosite's own colour around it, by the window's shape and the row
+        // of the pattern.
+        let mut numbers: Vec<((usize, usize, usize), Vec<f32>)> = Vec::new();
+        let mut all = vec![0f32; 3 * w];
+        for (y, out) in out.chunks_exact_mut(w).enumerate() {
+            let y = top + y;
+            while done < window(y).end {
+                let values = &f.stable[done * w..(done + 1) * w];
+                let of = |x: usize| if values[x].is_finite() { values[x] } else { 0.0 };
+                along(&colour[done % 6], of, &mut sums[done % (2 * R + 1) * 3 * w..][..3 * w], w);
+                done += 1;
+            }
+            let key = (y - window(y).start, window(y).end - y, y % 6);
+            if !numbers.iter().any(|(k, _)| *k == key) {
+                down(y, &number, &|from| from % 6, &mut all);
+                numbers.push((key, (0..w).map(|x| all[colour[y % 6][x % 6] * w + x]).collect()));
+            }
+            let n = &numbers.iter().find(|(k, _)| *k == key).expect("just made").1;
+            down(y, &sums, &|from| from % (2 * R + 1), &mut all);
+            for (x, (o, n)) in out.iter_mut().zip(n).enumerate() {
+                *o = all[colour[y % 6][x % 6] * w + x] / n.max(1e-6);
+            }
+        }
+    });
     out
+}
+
+/// Photosites either side of one that count for [`local_mean`].
+const MEAN: usize = 4;
+
+/// [`super::box_mean`] along a row of `w`, for the colours of the row at once: `of` is the
+/// value at a place and `colour` whose it is, by the place in the pattern; the others see a
+/// zero there. `out` is three rows, one per colour; that of a colour the row has not is left.
+fn along(colour: &[usize; 6], of: impl Fn(usize) -> f32, out: &mut [f32], w: usize) {
+    const R: usize = MEAN;
+    let live: [bool; 3] = std::array::from_fn(|c| colour.contains(&c));
+    let part = |x: usize| -> [f64; 3] {
+        let (k, v) = (colour[x % 6], of(x) as f64);
+        [if k == 0 { v } else { 0.0 }, if k == 1 { v } else { 0.0 }, if k == 2 { v } else { 0.0 }]
+    };
+    let mut count = R.min(w);
+    let [mut a, mut b, mut c]: [f64; 3] = std::array::from_fn(|c| (0..count).map(|x| part(x)[c]).sum());
+    // The sums of a stretch, then their divisions together.
+    let mut sums = [[0f64; 3]; 64];
+    let mut counts = [0f64; 64];
+    for first in (0..w).step_by(64) {
+        let some = (w - first).min(64);
+        for (i, (s, n)) in sums.iter_mut().zip(&mut counts).enumerate().take(some) {
+            let x = first + i;
+            if x + R < w {
+                let p = part(x + R);
+                (a, b, c) = (a + p[0], b + p[1], c + p[2]);
+                count += 1;
+            }
+            if x > R {
+                let p = part(x - R - 1);
+                (a, b, c) = (a - p[0], b - p[1], c - p[2]);
+                count -= 1;
+            }
+            (*s, *n) = ([a, b, c], count as f64);
+        }
+        for (k, out) in out.chunks_exact_mut(w).enumerate().filter(|(k, _)| live[*k]) {
+            for ((o, s), n) in out[first..first + some].iter_mut().zip(&sums).zip(&counts) {
+                *o = (s[k] / n) as f32;
+            }
+        }
+    }
 }
 
 /// A coordinate past the edge, brought back in on the same place of the pattern.
@@ -405,5 +500,58 @@ mod tests {
         }
         assert!(Small::read(&random(3)[..300]).is_err());
         assert!(!Small::read(&random(3)).unwrap().suits(&Cfa::XTrans(x)));
+    }
+
+    // --- the mean around a photosite
+
+    /// `cargo test --release -p chairphoto-rawdev --lib mean_speed -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn mean_speed() {
+        let (w, h) = (3000, 2004);
+        let stable = normals(w * h, 9);
+        let all = vec![1.0; w * h];
+        for cfa in [Cfa::Bayer([0, 1, 1, 2]), crate::noise::tests::XTRANS] {
+            let f = Input { width: w, height: h, cfa, stable: &stable, range: 50.0, unit: None, share: &all, stop: &|| false };
+            let best = (0..5).map(|_| {
+                let t = std::time::Instant::now();
+                std::hint::black_box(local_mean(&f));
+                t.elapsed().as_secs_f64()
+            });
+            println!("the mean of {w}x{h}: {:.1} ms", 1e3 * best.fold(f64::MAX, f64::min));
+        }
+    }
+
+    /// As it was first written: one colour at a time, through `box_mean`.
+    fn mean_by_box(f: &Input) -> Vec<f32> {
+        use crate::denoise::box_mean;
+        let (w, h) = (f.width, f.height);
+        let mut out = vec![0f32; w * h];
+        for c in 0..3 {
+            let on = |i: usize| f.cfa.at(i % w, i / w) == c;
+            let part = |i: usize| if on(i) && f.stable[i].is_finite() { f.stable[i] } else { 0.0 };
+            let sum = box_mean(&(0..w * h).map(part).collect::<Vec<_>>(), w, h, 4);
+            let one = |i: usize| if on(i) { 1.0 } else { 0.0 };
+            let n = box_mean(&(0..w * h).map(one).collect::<Vec<_>>(), w, h, 4);
+            (0..w * h).filter(|i| on(*i)).for_each(|i| out[i] = sum[i] / n[i].max(1e-6));
+        }
+        out
+    }
+
+    #[test]
+    fn the_mean_around_a_photosite_is_what_box_mean_gives_to_the_bit() {
+        // Smaller than the window, odd, and more rows than a thread takes at a time.
+        for (w, h) in [(1, 1), (2, 3), (5, 4), (9, 9), (10, 7), (37, 70), (23, 131)] {
+            for cfa in [Cfa::Bayer([0, 1, 1, 2]), Cfa::Bayer([1, 2, 0, 1]), crate::noise::tests::XTRANS] {
+                let mut stable: Vec<f32> = normals(w * h, 9).iter().map(|v| 3.0 + 40.0 * v).collect();
+                stable[w * h / 2] = f32::NAN;
+                stable[w * h / 3] = f32::INFINITY;
+                stable[0] = -0.0;
+                let all = vec![1.0; w * h];
+                let f = Input { width: w, height: h, cfa, stable: &stable, range: 50.0, unit: None, share: &all, stop: &|| false };
+                let (new, old) = (local_mean(&f), mean_by_box(&f));
+                assert!(new.iter().zip(&old).all(|(a, b)| a.to_bits() == b.to_bits()), "{w}x{h} {cfa:?}");
+            }
+        }
     }
 }

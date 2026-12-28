@@ -390,6 +390,35 @@ mod tests {
         }
     }
 
+    /// Deep shadow in the lower part of a picture and in a corner, bright elsewhere: rows that
+    /// no deep cell touches, and bands of rows that meet in and out of the shadow.
+    #[test]
+    fn the_short_way_to_a_colour_s_mean_gives_the_bits_of_the_long_one() {
+        let s = 0.02;
+        for cfa in [Cfa::Bayer([0, 1, 1, 2]), XTRANS] {
+            for (w, h) in [(288, 288), (150, 200), (13, 12), (12, 70)] {
+                let mut m = scene(cfa, w, h, &NoiseModel::none(), 1).0;
+                let noise = normals(w * h, 7);
+                let dark = |x: usize, y: usize| y > h * 3 / 5 || (x < w / 4 && y < h / 6);
+                m.data = (0..w * h)
+                    .map(|i| {
+                        let level = if dark(i % w, i / w) { 0.01 } else { 0.5 };
+                        level * [0.9, 1.0, 0.6][cfa.at(i % w, i / w)] + s * noise[i]
+                    })
+                    .collect();
+                let (mut short, mut long) = (m.data.clone(), m.data.clone());
+                quiet_by(&m, &mut short, &|_, _| s * s, 1.0, false);
+                quiet_by(&m, &mut long, &|_, _| s * s, 1.0, true);
+                let differ = short.iter().zip(&long).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+                assert_eq!(differ, 0, "{cfa:?} {w}×{h}: {differ} values differ");
+                if w > 100 {
+                    let moved = short.iter().zip(&m.data).filter(|(a, b)| a != b).count();
+                    assert!(moved > w * h / 4 && moved < w * h * 3 / 4, "{cfa:?} {w}×{h}: {moved} changed");
+                }
+            }
+        }
+    }
+
     #[test]
     fn clouds_go_and_a_proven_colour_stays() {
         let s = 0.02;

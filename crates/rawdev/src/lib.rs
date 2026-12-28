@@ -2,8 +2,9 @@
 //! out. Pure code: the caller unpacks the file and owns threads, cancellation and caching.
 //!
 //! Stages, in order: bad pixels → noise model → burst merge → highlight rebuild → denoise →
-//! demosaic → colour. `develop` runs them for one frame, up to the demosaic. Each stage lives
-//! in its own module and works on the types in [`types`].
+//! demosaic → sharpen → colour. `develop` runs them for one frame, up to the demosaic; [`sharpen`]
+//! is a call of its own, for a picture that was kept unsharpened. Each stage lives in its own
+//! module and works on the types in [`types`].
 
 use rayon::prelude::*;
 
@@ -20,6 +21,7 @@ pub mod highlights;
 pub mod ingest;
 mod level;
 pub mod noise;
+pub mod sharpen;
 #[cfg(test)]
 mod testing;
 pub mod types;
@@ -67,10 +69,27 @@ pub fn develop(frame: &Mosaic, options: &Options) -> Result<Linear, String> {
 pub fn develop_unless(frame: &Mosaic, options: &Options, stop: Stop) -> Result<Linear, String> {
     frame.check()?;
     let mut frame = frame.clone();
-    badpix::repair(&mut frame);
-    black::settle(std::slice::from_mut(&mut frame));
-    let noise = (options.denoise > 0.0).then(|| denoise::Noise::frame(noise::NoiseModel::measure(&frame)));
-    Ok(finish(&mut frame, noise, options, stop)?.to_linear(&frame.cam_to_srgb))
+    prepare(&mut frame);
+    let model = (options.denoise > 0.0).then(|| noise::NoiseModel::measure(&frame));
+    Ok(finish(&mut frame, model.map(denoise::Noise::frame), options, stop)?.to_linear(&frame.cam_to_srgb))
+}
+
+/// [`develop_unless`], and what [`sharpen::run`] needs to sharpen that picture now or later.
+pub fn develop_measured(frame: &Mosaic, options: &Options, stop: Stop) -> Result<(Linear, sharpen::Capture), String> {
+    frame.check()?;
+    let mut frame = frame.clone();
+    prepare(&mut frame);
+    let model = noise::NoiseModel::measure(&frame);
+    let ceilings = highlights::ceilings(&frame);
+    let noise = (options.denoise > 0.0).then(|| denoise::Noise::frame(model));
+    let picture = finish(&mut frame, noise, options, stop)?.to_linear(&frame.cam_to_srgb);
+    let about = sharpen::Capture::with(&frame, &model, ceilings, sharpen::left(options.denoise), &picture);
+    Ok((picture, about))
+}
+
+fn prepare(frame: &mut Mosaic) {
+    badpix::repair(frame);
+    black::settle(std::slice::from_mut(frame));
 }
 
 /// Develop a burst to one scene-linear picture, framed as `reference` (the sharpest frame when
@@ -87,6 +106,8 @@ pub fn develop_burst(
 /// A burst's picture, and how to get it again.
 pub struct Developed {
     pub picture: Linear,
+    /// What [`sharpen::run`] needs to sharpen `picture`.
+    pub capture: sharpen::Capture,
     pub report: burst::Report,
     /// The frames that give these same bytes once more, given alone, in this order and with the
     /// first as reference. The ones left out are not among them, unless one of those helped to
@@ -111,12 +132,14 @@ pub fn develop_burst_unless(
     let b = burst::Burst::new_unless(&frames, reference, stop)?.if_it_gains(options, stop)?;
     go_on()?;
     let mut merged = b.merged.mosaic.clone();
-    let noise = (options.denoise > 0.0).then(|| denoise::Noise {
-        model: noise::NoiseModel::measure(&frames[b.merged.report.reference]),
-        map: Some(&b.merged.grain),
-    });
+    let model = noise::NoiseModel::measure(&frames[b.merged.report.reference]);
+    let ceilings = highlights::ceilings(&merged);
+    let noise = (options.denoise > 0.0).then_some(denoise::Noise { model, map: Some(&b.merged.grain) });
     let planes = b.full_colour(&finish(&mut merged, noise, options, stop)?)?.planes;
     go_on()?;
+    let picture = planes.to_linear(&merged.cam_to_srgb);
+    let left = sharpen::left(options.denoise) * sharpen::merged(&b.merged.mosaic, &model, &b.merged.grain);
+    let capture = sharpen::Capture::with(&merged, &model, ceilings, left, &picture);
     let report = b.merged.report.clone();
     let first = std::iter::once(report.reference);
     let needed = |used: &dyn Fn(usize) -> bool| first.clone().chain((0..frames.len()).filter(|i| *i != report.reference && used(*i))).collect::<Vec<_>>();
@@ -124,7 +147,7 @@ pub fn develop_burst_unless(
     let alone = black::offsets(&merged_ones.iter().map(|i| seen[*i]).collect::<Vec<_>>());
     let same = merged_ones.iter().zip(&alone).all(|(i, a)| taken[*i] == *a);
     let needed = if same { merged_ones } else { needed(&|_| true) };
-    Ok(Developed { picture: planes.to_linear(&merged.cam_to_srgb), report, needed })
+    Ok(Developed { picture, capture, report, needed })
 }
 
 /// The stages a single frame and a merged burst share: highlights, denoise, demosaic.

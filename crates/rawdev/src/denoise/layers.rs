@@ -18,6 +18,7 @@ const NEAR: usize = 4096;
 
 /// What the processor offers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 pub(crate) enum Level {
     Plain,
     /// AVX2 and FMA.
@@ -484,7 +485,7 @@ impl Conv {
         assert!(out.len() == n * os && n > 0 && group > 0 && self.by_input.len() == side * os.div_ceil(group) * side * per);
         // Every entry points at the weights of one input channel in a column that is there,
         // and every pixel read is there.
-        assert!(lists.scale == group && lists.c == self.c_in && at % pw == 0 && n + side - 1 <= pw);
+        assert!(lists.scale == group && lists.c == self.c_in && at.is_multiple_of(pw) && n + side - 1 <= pw);
         assert!(at + (side - 1) * pw + n + side - 1 <= lists.n && lists.start[lists.n] as usize <= lists.vals.len());
         match level {
             // SAFETY: the level says the processor has these; the lines above checked the rest.
@@ -526,6 +527,7 @@ impl Job<'_> {
     /// Pixels `x..n`, `N` at a time while that many are left; returns the first not done.
     /// With `L` 32 the next block of 16 outputs as well, whose weights are `next`.
     #[inline(always)]
+    #[cfg_attr(not(target_arch = "x86_64"), allow(unused_variables))]
     fn run<const HOW: u8, const N: usize, const L: usize>(&self, next: &[f32], base: usize, out: &mut [f32], mut x: usize, n: usize) -> usize {
         assert!(n == 0 || (n - 1) * self.os + L <= out.len());
         assert!(self.bias.is_none_or(|b| b.len() >= L));

@@ -353,7 +353,7 @@ fn double(level: Level, k: &Conv, from: &Field, to: &mut Field, row: &mut [f32])
         for (x, v) in row.chunks_exact(os).enumerate() {
             for sub in 0..4 {
                 let at = to.at(2 * x + sub % 2, 2 * y + sub / 2);
-                to.d[at..at + c].iter_mut().zip(v[sub..].iter().step_by(4)).for_each(|(t, v)| *t = *v + *t);
+                to.d[at..at + c].iter_mut().zip(v[sub..].iter().step_by(4)).for_each(|(t, v)| *t += *v);
             }
         }
     }

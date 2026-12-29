@@ -583,6 +583,16 @@ same pixels give the same picture
     the shift is under 0.1 px. **Single frames only**: a merged burst reads its colours from
     the frames again and is not corrected. The frame's centre is taken for the lens's, so a
     strongly decentred crop or a shifted lens is corrected less well or not at all.
+    **No place is moved further than its own tile reads** (`fringe::Caps`): the law is one
+    curve about the frame's centre and a lens is not that regular. In one corner of an
+    A7R VI frame (APS-C crop) the law said 0.73 px where the tiles read 0.2, and dense
+    ripples lying on each other came out teal and reddish that revision 10 drew grey. The
+    move round a tile with detail is held to its reading plus half the tiles' scatter round
+    the law, and is nothing where the tile reads the other way; between the tiles' middles
+    the limit runs evenly, and a tile without detail holds nothing back. The law, and so
+    whether a frame is corrected at all, is as before. The camera's table (below) is still
+    reduced by one share for the frame, so with the *Lens* switch on a place held back here
+    keeps what the engine left of its fringe.
     It costs some 5 % of a develop on one thread (24 MP: 0.4 s beside 9 s): photosites are
     worked out eight at a time where their sources lie side by side (`fringe::runs`, AVX2,
     bit for bit the one-by-one path's values, which `runs_of_photosites_come_out_as_one_by_one`

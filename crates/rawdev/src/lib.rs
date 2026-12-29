@@ -27,6 +27,7 @@ pub mod sharpen;
 #[cfg(test)]
 mod testing;
 pub mod types;
+mod wide;
 
 pub use types::{Cfa, Linear, Mosaic};
 
@@ -70,7 +71,7 @@ pub fn develop(frame: &Mosaic, options: &Options) -> Result<Linear, String> {
 /// [`develop`], given up with [`STOPPED`] soon after `stop` says so.
 pub fn develop_unless(frame: &Mosaic, options: &Options, stop: Stop) -> Result<Linear, String> {
     frame.check()?;
-    let mut frame = frame.clone();
+    let mut frame = copy(frame);
     prepare(&mut frame);
     let model = (options.denoise > 0.0).then(|| noise::NoiseModel::measure(&frame));
     Ok(finish(&mut frame, model.map(denoise::Noise::frame), options, stop)?.to_linear(&frame.cam_to_srgb))
@@ -85,7 +86,7 @@ pub fn develop_measured(
     stop: Stop,
 ) -> Result<(Linear, sharpen::Capture), String> {
     frame.check()?;
-    let mut frame = frame.clone();
+    let mut frame = copy(frame);
     prepare(&mut frame);
     let model = noise::NoiseModel::measure(&frame);
     let ceilings = highlights::ceilings(&frame);
@@ -93,6 +94,13 @@ pub fn develop_measured(
     let picture = finish(&mut frame, noise, options, stop)?.to_linear(&frame.cam_to_srgb);
     let about = sharpen::Capture::with(&frame, &model, ceilings, sharpen::left(options.denoise), &picture, optics);
     Ok((picture, about))
+}
+
+/// The frame to work on: a copy, made by all threads together.
+fn copy(frame: &Mosaic) -> Mosaic {
+    use rayon::prelude::*;
+    let data = frame.data.par_iter().with_min_len(1 << 14).copied().collect();
+    Mosaic { data, camera: frame.camera.clone(), ..*frame }
 }
 
 fn prepare(frame: &mut Mosaic) {

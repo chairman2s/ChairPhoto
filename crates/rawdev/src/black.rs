@@ -38,7 +38,11 @@ pub(crate) fn settle_seen(frames: &mut [Mosaic]) -> (Vec<Option<Found>>, Vec<f32
     let offsets = offsets(&seen);
     for (m, &offset) in frames.iter_mut().zip(&offsets).filter(|(_, o)| **o != 0.0) {
         // What clipped stays clipped.
-        m.data.par_iter_mut().filter(|v| **v < 0.99).for_each(|v| *v -= offset);
+        m.data.par_chunks_mut(1 << 14).for_each(|part| {
+            for v in part {
+                *v = if *v < 0.99 { *v - offset } else { *v };
+            }
+        });
     }
     (seen, offsets)
 }
@@ -88,16 +92,30 @@ fn look(m: &Mosaic) -> Option<Found> {
 /// is measured, so that noise can not choose itself. NaN where something clipped.
 fn tiles(m: &Mosaic, tw: usize, th: usize) -> [Tiles; 2] {
     let period = if matches!(m.cfa, crate::Cfa::Bayer(_)) { 2 } else { 6 };
+    // Where in a tile the photosites of each half and colour are, for every row of two
+    // periods (a tile is a whole number of those): each sum is added up on its own, in the
+    // order of its photosites.
+    let places: Vec<[[Vec<u8>; 3]; 2]> = (0..2 * period)
+        .map(|y| [0, 1].map(|half| [0, 1, 2].map(|c| (0..TILE).filter(|x| (x / period + y / period) % 2 == half && m.cfa.at(*x, y) == c).map(|x| x as u8).collect())))
+        .collect();
     let rows: Vec<Vec<[[f32; 3]; 2]>> = (0..th)
         .into_par_iter()
         .map(|ty| {
             let mut sum = vec![[[(0f64, 0f64); 3]; 2]; tw];
             let mut bad = vec![false; tw];
             for y in ty * TILE..(ty + 1) * TILE {
-                for (x, v) in m.data[y * m.width..][..tw * TILE].iter().enumerate() {
-                    let s = &mut sum[x / TILE][(x / period + y / period) % 2][m.cfa.at(x, y)];
-                    *s = (s.0 + *v as f64, s.1 + 1.0);
-                    bad[x / TILE] |= !(*v < 0.9);
+                let places = &places[y % (2 * period)];
+                let row = m.data[y * m.width..][..tw * TILE].chunks_exact(TILE);
+                for ((v, sum), bad) in row.zip(&mut sum).zip(&mut bad) {
+                    let v: &[f32; TILE] = v.try_into().unwrap();
+                    for (sum, places) in sum.iter_mut().flatten().zip(places.iter().flatten()) {
+                        let mut s = sum.0;
+                        for x in places {
+                            s += v[*x as usize % TILE] as f64;
+                        }
+                        *sum = (s, sum.1 + places.len() as f64);
+                    }
+                    *bad |= v.iter().fold(false, |bad, v| bad | !(*v < 0.9));
                 }
             }
             sum.iter().zip(bad).map(|(s, bad)| s.map(|s| s.map(|(s, n)| if bad { f32::NAN } else { (s / n) as f32 }))).collect()

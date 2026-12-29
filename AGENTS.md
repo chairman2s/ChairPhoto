@@ -29,6 +29,7 @@ Read only the documents the task triggers, and in a long doc only the sections i
 | Map/geotagging | `docs/map-and-geotagging.md` |
 | Collage, slideshow, LocalSend | `docs/collage.md`, `docs/slideshow.md`, `docs/localsend.md` |
 | ChairFrame (the house's photo frames) | `docs/chairframe.md` |
+| Find by pointing | `docs/find-by-pointing.md` |
 | Appearance, smart albums, statistics, tag graph, Obsidian, perf harness | `docs/<feature>.md` of that name |
 | A plan in `docs/plans/` | `docs/plans/README.md` first: whether the plan is done, active or only discussed |
 | A domain term (home, master, satellite, at risk) | `CONTEXT.md` |

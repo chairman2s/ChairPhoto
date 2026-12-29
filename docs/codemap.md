@@ -83,6 +83,7 @@ layer.
 | Faces | `modules/faces/` | — | `faces.rs`, `faces/` | `plugins/faces/` (`engine.rs`, `matcher.rs`, `indexer.rs`, `store.rs`, `regions.rs`), `xmp/regions/` | `face-tagging.md` |
 | AI tagging | `modules/ai_tagging/` | — | `ai.rs` | `plugins/ai/` | `ai-tagging.md` |
 | Smart Tagging (CLIP) | `modules/smart_tagging/` | — | `smarttags.rs` | `plugins/smarttags/` | `ai-tagging.md` |
+| Find by pointing | `modules/find/` (`Finder`, `view.rs` `FindView`), `/` in `view.rs` `find_by_pointing` | `find.rs` (`Session`, `Job`) | `find.rs` (`load`, `Library`) | `find/` (`rounds.rs` `Pool`, `search.rs` `Belief`, `Odds`, `facts.rs`, `vectors.rs`), `examples/find_rounds.rs` | `find-by-pointing.md` |
 | Map, geotagging | `modules/map/` | — | — | `plugins/map/` (`geocode.rs`, `cluster.rs`, `tiles/`), `xmp/gps.rs` | `map-and-geotagging.md` |
 | Statistics | `modules/statistics/` | `statistics.rs` | — | `catalog/stats.rs` | `statistics.md` |
 | Tag graph | `modules/tag_graph/` | `tag_graph/` | — | — | `tag-graph.md` |

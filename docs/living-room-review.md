@@ -32,7 +32,8 @@ the copies are held in memory).
    the review stays open (30 minutes to 8 hours, 2 hours unless changed); and the network,
    named by interface and address (`wlan0 · 192.168.178.24`), the one the computer reaches
    the internet through first. Under that, before Start, what is open to whom and what is
-   not protected. Below, the catalog's earlier reviews.
+   not protected. Beside Start, a chip opens the catalog's earlier reviews, saying how
+   many suggestions still wait for a decision.
 2. **The room.** The QR code and the two addresses: one for phones (it holds a long random
    token) and one for the TV (short enough to type: `http://192.168.1.20:41873/tv/K7QF-2MXD`).
    The TV is its own browser, or a laptop on HDMI. Which devices show the TV's page, with
@@ -251,7 +252,9 @@ starts a review on 127.0.0.1 and reads the owner's part from standard input (`st
 `begin`, `next`, `results`, `remove <n>`, `end`, `offer`). `crates/core/tests/review_pages/e2e.js`
 drives the two pages against it with Playwright at 390×844 and 1920×1080 and reads the QR
 code back from the TV's screen; it is run by hand (`node e2e.js <binary> <scratch> <shots>
-<photo>…`, with `playwright`, `jsqr` and `pngjs` on `NODE_PATH`).
+<photo>…`, with `playwright`, `jsqr` and `pngjs` on `NODE_PATH`). It keeps its catalog in a
+folder of its own inside `<scratch>` and removes only that; in `<shots>` it only writes its
+own `phone-*.png` and `tv-*.png`.
 
 A build with the core's `test-hooks` feature (never the shipped one) also offers the computer
 itself as a network when `CHAIRPHOTO_REVIEW_ON_LOOPBACK` is set, so the app can be tried on a

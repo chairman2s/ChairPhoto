@@ -593,6 +593,30 @@ fn changes_autosave_as_history_steps_after_the_quiet(cx: &mut TestAppContext) {
     assert_eq!(rig.catalog(|c| c.list_versions(photo).unwrap())[0].edit_json, "{}");
 }
 
+/// A new row in the history moves no slider: the next drag starts where the pointer already is.
+#[gpui_kit::test]
+fn an_edit_leaves_every_slider_where_it_was(cx: &mut TestAppContext) {
+    use chairphoto_model::darkroom::controls::EffectKey;
+    let rig = rig("dk-still", 1, cx);
+    let (first, second) = (Control::Tone(ToneKey::Ev), Control::Tone(ToneKey::Contrast));
+    let places = |cx: &mut TestAppContext| {
+        cx.update_window(rig.app.window(), |_, window, cx| {
+            window.render_frame(cx);
+            [first, second].map(|c| window.find(gpui_kit::SharedString::from(c.id())).bounds())
+        })
+        .unwrap()
+    };
+    let before = places(cx);
+    for (control, value) in [(first, 0.5), (second, 0.2), (Control::Effect(EffectKey::Fade), 0.2), (first, 0.7), (second, 0.4)] {
+        rig.slide(control, value, cx);
+        advance(cx, AUTOSAVE_QUIET);
+        work(cx);
+        assert_eq!(places(cx), before, "after {control:?}");
+    }
+    let versions = rig.catalog(|c| c.list_versions(rig.ids[0]).unwrap());
+    assert!(rig.catalog(|c| c.version_history(versions[0].id).unwrap()).steps.len() >= 5);
+}
+
 /// Leaving Develop saves what is pending at once, releases the session and re-reads the
 /// Library's rows.
 #[gpui_kit::test]

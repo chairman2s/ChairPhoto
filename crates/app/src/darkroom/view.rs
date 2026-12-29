@@ -1035,8 +1035,9 @@ impl DarkroomView {
     }
 
     fn render_rail(&self, d: &Darkroom, colors: Colors, cx: &Context<Self>) -> AnyElement {
-        let mut rail = div().id("dk-rail").flex().flex_col().flex_none().w(px(280.)).h_full().p(px(12.)).overflow_y_scroll().border_l_1().border_color(colors.line);
-        let Some(open) = d.open.as_ref() else { return rail.into_any_element() };
+        let frame = div().flex().flex_col().flex_none().w(px(280.)).h_full().border_l_1().border_color(colors.line);
+        let Some(open) = d.open.as_ref() else { return frame.into_any_element() };
+        let mut rail = div().id("dk-rail").flex().flex_col().flex_1().min_h_0().p(px(12.)).overflow_y_scroll();
         if !open.editable() {
             // A step, a switch or the new-engine fork is replacing the record: changes are
             // refused until it lands.
@@ -1046,8 +1047,6 @@ impl DarkroomView {
         let kelvin = d.kelvin();
         let k = kelvin.as_ref();
         let look = ctl::look_of(&working);
-
-        rail = rail.child(self.render_history(open, colors, cx));
 
         // White balance.
         let shown = ctl::wb_shown_for(&working, k);
@@ -1167,7 +1166,7 @@ impl DarkroomView {
         rail = rail.child(fx);
         rail = rail.children(self.render_lens(open, colors, cx));
         rail = rail.child(self.render_geometry(d, colors, cx));
-        rail.into_any_element()
+        frame.child(rail).child(self.render_history(open, colors)).into_any_element()
     }
 }
 

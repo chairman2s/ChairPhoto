@@ -101,7 +101,8 @@ moving within four seconds amends its step rather than adding one, so a keyboard
 second drag is one step. Step 0, "Before", holds what the version had when its history
 began, so the first change is always undoable.
 
-The History panel (top of the rail) lists the steps newest first; clicking one — or Ctrl+Z /
+The History panel (under the rail's controls, at a fixed height, so that a new step never moves
+the sliders) lists the steps newest first; clicking one — or Ctrl+Z /
 Ctrl+Shift+Z / Ctrl+Y — makes it current and saves its settings back into the version. The
 steps after it stay until the next change, which **replaces** them (a list, not a tree). At
 most 200 steps per version are kept. Pending changes are saved before a step, a version

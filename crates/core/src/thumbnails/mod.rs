@@ -1407,7 +1407,9 @@ fn fnv1a(s: &str) -> u64 {
 }
 
 mod downscale;
+#[cfg(feature = "raw")]
 mod teacher;
+#[cfg(feature = "raw")]
 pub use teacher::camera_picture;
 
 #[cfg(test)]

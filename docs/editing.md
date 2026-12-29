@@ -539,7 +539,10 @@ same pixels give the same picture
     burst each get their own.
   - *Colour fringes towards the corners* (`rawdev/fringe.rs`). A lens draws red and blue at
     slightly other sizes than green. How far is measured per tile and fitted as one law of the
-    radius; red and blue are then moved onto green before the demosaic. Nothing is done where
+    radius; red is then moved onto green before the demosaic. **Blue is measured and not
+    moved**: on photos the measure was not tuned on, the frame read blue about twice as far
+    out as the developed picture showed it (Sony a6300, Canon 80D), which left a fringe as
+    large on the other side; red read true on all of them. Nothing is done where
     the tiles scatter by more than a quarter of a pixel round the law (photos mostly out of
     focus, few edges), where the shift is under 0.15 px, at clipped photosites, or within the
     radius where the shift is under 0.1 px. **Single frames only**: a merged burst reads its

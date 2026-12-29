@@ -1,7 +1,8 @@
 //! Colour fringes at the edges of the frame. A lens draws red, green and blue at slightly
 //! different sizes, so away from the centre an edge falls on other photosites in red and in blue
 //! than in green: up to two or three pixels in the corners of a kit zoom, seen as a red or blue
-//! seam along every branch and roof. This moves red and blue onto green.
+//! seam along every branch and roof. This moves red onto green; blue is measured and, for now,
+//! left where it is (see [`align`]).
 //!
 //! Nothing but the frame is asked. **How far** is read from it: on small planes of the frame,
 //! each colour beside the green at its own photosites, every tile says by how much its detail
@@ -342,17 +343,18 @@ fn shift(m: &mut Mosaic, green: &[f32], (px, py): (usize, usize), law: Law) {
     });
 }
 
-/// Move red and blue onto green where [`measure`] finds them apart. Returns what it found.
-pub fn align(m: &mut Mosaic) -> [Option<Law>; 2] {
-    let found = measure(m);
-    let Some(at) = places(m).filter(|_| found.iter().any(Option::is_some)) else { return found };
+/// Move red onto green where the frame says clearly that it lies apart. Returns what was found.
+///
+/// Blue is measured ([`measure`]) and left where it is. On photos this was not tuned on, the
+/// blue the frame reads was about twice what an independent measure of the developed picture
+/// found (Sony a6300 and Canon 80D), so moving it by the frame's own reading left a fringe as
+/// large on the other side. Red read true on every one of them.
+pub fn align(m: &mut Mosaic) -> Option<Law> {
+    let [red, _] = places(m)?;
+    let law = law(&tiles(m, red))?;
     let green = green_everywhere(m);
-    for (place, law) in at.into_iter().zip(found) {
-        if let Some(law) = law {
-            shift(m, &green, place, law);
-        }
-    }
-    found
+    shift(m, &green, red, law);
+    Some(law)
 }
 
 #[cfg(test)]
@@ -385,7 +387,7 @@ mod tests {
     }
 
     /// Red drawn 0.15 % larger and blue 0.1 % smaller than green are found to a fifth of a pixel in
-    /// the corners, in every Bayer pattern, and moved onto green.
+    /// the corners, in every Bayer pattern; red is moved onto green and blue stays as it is.
     #[test]
     fn colours_a_lens_spread_are_found_and_moved_back() {
         let (w, h) = (1440, 1312);
@@ -396,16 +398,16 @@ mod tests {
             assert!((red.at(1.0) + 0.0015 * half).abs() < 0.2, "{pattern:?}: red {red:?}");
             assert!((blue.at(1.0) - 0.001 * half).abs() < 0.2, "{pattern:?}: blue {blue:?}");
             let green: Vec<f32> = (0..w * h).filter(|i| m.cfa.at(i % w, i / w) == 1).map(|i| m.data[i]).collect();
-            assert_eq!(align(&mut m), [Some(red), Some(blue)]);
+            let blues: Vec<f32> = (0..w * h).filter(|i| m.cfa.at(i % w, i / w) == 2).map(|i| m.data[i]).collect();
+            assert_eq!(align(&mut m), Some(red));
+            assert!(blues.iter().eq((0..w * h).filter(|i| m.cfa.at(i % w, i / w) == 2).map(|i| &m.data[i])), "blue is not moved");
             assert!(green.iter().eq((0..w * h).filter(|i| m.cfa.at(i % w, i / w) == 1).map(|i| &m.data[i])), "green is the measure and stays");
             // What is left, read without the thresholds.
-            let [(rx, ry), (bx, by)] = places(&m).unwrap();
-            for (name, place) in [("red", (rx, ry)), ("blue", (bx, by))] {
-                let t = tiles(&m, place);
-                let outer: Vec<f64> = t.iter().filter(|t| t.r > 0.6 && t.detail > TEXTURE).map(|t| t.shift).collect();
-                let mean = outer.iter().sum::<f64>() / outer.len() as f64;
-                assert!(outer.len() > 20 && mean.abs() < 0.2, "{pattern:?}: {name} still {mean} px out in {} tiles", outer.len());
-            }
+            let [red_at, _] = places(&m).unwrap();
+            let t = tiles(&m, red_at);
+            let outer: Vec<f64> = t.iter().filter(|t| t.r > 0.6 && t.detail > TEXTURE).map(|t| t.shift).collect();
+            let mean = outer.iter().sum::<f64>() / outer.len() as f64;
+            assert!(outer.len() > 20 && mean.abs() < 0.2, "{pattern:?}: red still {mean} px out in {} tiles", outer.len());
         }
     }
 
@@ -418,7 +420,7 @@ mod tests {
         flat.data.iter_mut().for_each(|v| *v = 0.2);
         for mut m in [scene(1440, 1312, BAYER, 1.0, 1.0), flat, scene(1440, 1312, xtrans, 1.002, 0.998), scene(480, 400, BAYER, 1.002, 0.998)] {
             let before = m.data.clone();
-            assert_eq!(align(&mut m), [None, None]);
+            assert_eq!(align(&mut m), None);
             assert!(before == m.data);
         }
     }
@@ -435,7 +437,7 @@ mod tests {
             }
         }
         let before = m.clone();
-        assert!(align(&mut m).iter().all(Option::is_some));
+        assert!(align(&mut m).is_some());
         let (low, high) = before.data.iter().fold((f32::MAX, f32::MIN), |(l, h), v| (l.min(*v), h.max(*v)));
         for (i, (a, b)) in before.data.iter().zip(&m.data).enumerate() {
             assert!(*a < BRIGHT || a == b, "clipped value at {}, {} moved", i % w, i / w);

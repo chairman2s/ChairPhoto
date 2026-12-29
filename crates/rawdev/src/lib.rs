@@ -42,8 +42,8 @@ pub use types::{Cfa, Linear, Mosaic};
 /// removal. 7: a burst counts every steady frame in full and leaves fewer dots. 8: texture in
 /// the lights no longer bends the noise read in the shadows. 9: a larger network in the dark.
 /// 10: a network for X-Trans sensors as well. 11, Bayer frames only: the two greens are made to
-/// read alike ([`green`]), and red and blue are moved onto green where the lens spread the
-/// colours towards the corners ([`fringe`]; single frames, not bursts).
+/// read alike ([`green`]), and red is moved onto green where the lens spread the colours
+/// towards the corners ([`fringe`]; single frames, not bursts; blue is not moved).
 ///
 /// This is the newest; [`Options::revision`] says which one a develop draws.
 pub const REVISION: u32 = 11;

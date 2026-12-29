@@ -19,7 +19,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let t = std::time::Instant::now();
     let laws = fringe::measure(&frame);
     let took = t.elapsed().as_secs_f64();
-    for (name, law) in ["red", "blue"].iter().zip(laws) {
+    for (name, law) in ["red", "blue (not moved)"].iter().zip(laws) {
         match law {
             Some(l) => print!("; {name} {:+.2} {:+.2} px", l.at(0.5), l.at(0.9)),
             None => print!("; {name} not clear"),

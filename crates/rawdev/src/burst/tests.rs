@@ -294,7 +294,7 @@ fn detail_the_merge_found_is_not_denoised_away() {
     let kept = |t: &Tuning| {
         let b = merge_with(&frames, Some(0), t, &mut Lab::default()).unwrap();
         let noise = crate::denoise::Noise { model: b.noise, map: Some(&b.merged.grain) };
-        let p = crate::finish(&mut b.merged.mosaic.clone(), Some(noise), &Options::default(), &|| false).unwrap();
+        let p = crate::finish(&mut b.merged.mosaic.clone(), Some(noise), &Options::default(), crate::MERGED, &|| false).unwrap();
         let (mut both, mut all) = (0.0, 0.0);
         for (x, y) in (16..H - 16).flat_map(|y| (16..W - 16).map(move |x| (x, y))) {
             let fine = cloth(x as f32, y as f32, 1) - scene(x as f32, y as f32, 1);
@@ -549,7 +549,7 @@ fn a_whole_burst_develops_closer_to_the_scene_than_its_reference() {
     for cfa in [BAYER, XTRANS] {
         let frames = burst(cfa);
         for denoise in [0.0, 1.0] {
-            let o = crate::Options { denoise };
+            let o = crate::Options { denoise, ..Default::default() };
             let one = picture_error(&crate::develop(&frames[0], &o).unwrap(), frames[0].wb);
             let (all, report) = crate::develop_burst(&frames, Some(0), &o).unwrap();
             let all = picture_error(&all, frames[0].wb);

@@ -1,19 +1,21 @@
-//! **Saved versions never change.** What revision 10, the first one new edits use without being
-//! asked, makes of a few small frames: pictures of `revision_10.txt`, written by its own code.
-//! A mismatch means a version somebody saved now looks different. Do not write the file again:
-//! give the new pixels a new `REVISION` and keep the old one drawable.
+//! **Saved versions never change.** What each revision that new edits ever used without being
+//! asked makes of a few small frames: revision 10 in `revision_10.txt`, 11 in `revision_11.txt`,
+//! each written by its own code. A mismatch means a version somebody saved now looks different.
+//! Do not write a file again: give the new pixels a new `REVISION`, with a file and a test of
+//! its own, and keep the old ones drawable through `Options::revision`.
 //!
 //! Numbers and not a hash, because the last digits depend on the processor: with fused
 //! multiply-add or without, and by how many values it adds at once. [`TOLERANCE`] is far above
 //! that and far below what an eye or an 8-bit file can tell apart.
 //!
-//! `CHAIRPHOTO_REVISION_WRITE=1` writes the file, for a new revision's own.
+//! `CHAIRPHOTO_REVISION_WRITE=11` writes that revision's file, for a new revision's own.
 
 use chairphoto_rawdev::ingest::Readout;
-use chairphoto_rawdev::{develop, develop_burst, Cfa, Linear, Mosaic, Options, REVISION};
+use chairphoto_rawdev::{develop, develop_burst, Cfa, Linear, Mosaic, Options, OLDEST, REVISION};
 use std::fmt::Write;
 
-const PINNED: u32 = 10;
+/// The newest revision with a file here.
+const PINNED: u32 = 11;
 /// Of the white level, or of the value itself where that is above white.
 const TOLERANCE: f32 = 2e-4;
 const SIDE: usize = 288;
@@ -79,12 +81,42 @@ fn read_out(mut frame: Mosaic) -> Mosaic {
     frame
 }
 
+/// A frame whose greens differ as a Canon 7D's do, and whose red and blue the lens drew larger
+/// and smaller than green: what revision 11 puts right. Large enough for the engine to tell.
+fn lens_shot() -> Mosaic {
+    let (w, h) = (1440usize, 1312usize);
+    let (cx, cy) = ((w as f32 - 1.0) / 2.0, (h as f32 - 1.0) / 2.0);
+    let wb = [2.0, 1.0, 1.5];
+    // Soft blobs on a grid that is not the sensor's, each of its own colour.
+    let scene = |x: f32, y: f32, c: usize| -> f32 {
+        let (u, v) = (0.019 * x + 0.007 * y, 0.0163 * y - 0.0057 * x);
+        let cell = (u.floor() as i32 * 31 + v.floor() as i32 * 17).rem_euclid(7) as f32 / 7.0;
+        let (fu, fv) = (u - u.floor() - 0.5, v - v.floor() - 0.5);
+        let blob = (1.0 - (fu * fu + fv * fv) * 5.0).clamp(0.0, 1.0);
+        let tint = [0.9, 1.0, 0.8][c] + 0.2 * (cell - 0.5) * [1.0, 0.0, -1.0][c];
+        (0.08 + 0.5 * blob * (0.4 + 0.6 * cell)) * tint
+    };
+    let data = (0..w * h)
+        .map(|i| {
+            let (x, y) = (i % w, i / w);
+            let c = BAYER.at(x, y);
+            // Red 0.15 % larger, blue 0.1 % smaller: 1.5 and 1 px in the corners.
+            let size = [1.0 / 1.0015, 1.0, 1.0 / 0.999][c];
+            let v = scene(cx + (x as f32 - cx) * size, cy + (y as f32 - cy) * size, c) / wb[c];
+            let v = if c == 1 && y % 2 == 0 { v * 1.023 } else { v };
+            (v * 16383.0).round() / 16383.0
+        })
+        .collect();
+    Mosaic { width: w, height: h, data, cfa: BAYER, wb, cam_to_srgb: [[1.6, -0.5, -0.1], [-0.2, 1.5, -0.3], [0.0, -0.4, 1.4]], iso: None, camera: "test".into() }
+}
+
 /// Every kind of picture the engine makes: a bright and a clipped one, two that are so dark that
-/// the networks judge them, less and no noise reduction, and a merged burst.
-fn pictures() -> Vec<(&'static str, Linear)> {
-    let one = |m: Mosaic, denoise| develop(&m, &Options { denoise }).unwrap();
+/// the networks judge them, less and no noise reduction, and a merged burst. From 11 on, one
+/// with the faults of a sensor and a lens as well.
+fn pictures(revision: u32) -> Vec<(&'static str, Linear)> {
+    let one = |m: Mosaic, denoise| develop(&m, &Options { denoise, revision }).unwrap();
     let burst: Vec<Mosaic> = (0..3).map(|i| shot(BAYER, 0.2, 2000.0, 50 + i)).collect();
-    vec![
+    let mut all = vec![
         ("bayer", one(shot(BAYER, 0.7, 20_000.0, 1), 1.0)),
         ("bayer.clipped", one(shot(BAYER, 1.9, 20_000.0, 2), 1.0)),
         ("bayer.readout", one(read_out(shot(BAYER, 1.9, 20_000.0, 9)), 1.0)),
@@ -94,38 +126,42 @@ fn pictures() -> Vec<(&'static str, Linear)> {
         ("xtrans", one(shot(XTRANS, 0.7, 20_000.0, 6), 1.0)),
         ("xtrans.clipped", one(shot(XTRANS, 1.9, 20_000.0, 7), 1.0)),
         ("xtrans.dark", one(shot(XTRANS, 0.02, 2000.0, 8), 1.0)),
-        ("bayer.burst", develop_burst(&burst, Some(0), &Options::default()).unwrap().0),
-    ]
+        ("bayer.burst", develop_burst(&burst, Some(0), &Options::of(revision)).unwrap().0),
+    ];
+    if revision >= 11 {
+        all.push(("bayer.lens", one(lens_shot(), 0.0)));
+    }
+    all
 }
 
 /// `picture`'s values at 144 places spread over it, corners and borders included. Dark pictures
 /// are written as bright as they will be looked at.
 fn samples(name: &str, picture: &Linear) -> Vec<f32> {
-    assert_eq!((picture.width, picture.height), (SIDE, SIDE), "{name}");
+    let (w, h) = (picture.width, picture.height);
+    assert_eq!(picture.rgb.len(), w * h * 3, "{name}");
     let gain = if name.ends_with("dark") { 30.0 } else { 1.0 };
     (0..144)
         .flat_map(|i| {
-            let (x, y) = ((i % 12) * (SIDE - 1) / 11, (i / 12) * (SIDE - 1) / 11);
-            (0..3).map(move |c| picture.rgb[(y * SIDE + x) * 3 + c] * gain)
+            let (x, y) = ((i % 12) * (w - 1) / 11, (i / 12) * (h - 1) / 11);
+            (0..3).map(move |c| picture.rgb[(y * w + x) * 3 + c] * gain)
         })
         .collect()
 }
 
-#[test]
-fn revision_10_draws_what_it_drew() {
-    assert_eq!(REVISION, PINNED, "a new revision: pin it in a file of its own, and keep testing this one through the code that still draws it");
-    let file = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/revision_10.txt");
-    let now: Vec<_> = pictures().into_iter().map(|(name, p)| (name, samples(name, &p))).collect();
-    if std::env::var("CHAIRPHOTO_REVISION_WRITE").is_ok_and(|v| v == "1") {
+/// `revision`'s pictures against its file.
+fn check(revision: u32) {
+    let file = format!("{}/tests/revision_{revision}.txt", env!("CARGO_MANIFEST_DIR"));
+    let now: Vec<_> = pictures(revision).into_iter().map(|(name, p)| (name, samples(name, &p))).collect();
+    if std::env::var("CHAIRPHOTO_REVISION_WRITE").is_ok_and(|v| v == revision.to_string()) {
         let mut out = String::new();
         for (name, values) in &now {
             write!(out, "{name}").unwrap();
             values.iter().for_each(|v| write!(out, " {v:.5}").unwrap());
             out.push('\n');
         }
-        std::fs::write(file, out).unwrap();
+        std::fs::write(&file, out).unwrap();
     }
-    let kept = std::fs::read_to_string(file).unwrap();
+    let kept = std::fs::read_to_string(&file).unwrap();
     assert_eq!(kept.lines().count(), now.len());
     let mut changed = Vec::new();
     for (line, (name, values)) in kept.lines().zip(&now) {
@@ -140,5 +176,40 @@ fn revision_10_draws_what_it_drew() {
             changed.push(format!("{name} by {off}"));
         }
     }
-    assert!(changed.is_empty(), "saved versions would look different: {changed:?}");
+    assert!(changed.is_empty(), "versions saved with revision {revision} would look different: {changed:?}");
+}
+
+#[test]
+fn revision_10_draws_what_it_drew() {
+    assert_eq!(OLDEST, 10, "revision 10 was the first that new edits used: it stays drawable");
+    check(10);
+}
+
+#[test]
+fn revision_11_draws_what_it_drew() {
+    assert_eq!(REVISION, PINNED, "a new revision: pin it in a file of its own, and keep testing the older ones through the code that still draws them");
+    check(11);
+}
+
+/// What 11 puts right is there to be seen in its own picture and not in revision 10's: the
+/// frame with a sensor's and a lens's faults differs between them, the others do not.
+#[test]
+fn revision_11_differs_only_where_it_has_something_to_do() {
+    let (old, new) = (pictures(10), pictures(11));
+    for ((name, a), (_, b)) in old.iter().zip(&new) {
+        assert!(a == b, "{name} has neither fault and should be drawn as before");
+    }
+    let lens = lens_shot();
+    let before = develop(&lens, &Options { denoise: 0.0, revision: 10 }).unwrap();
+    assert!(before != new.last().unwrap().1);
+}
+
+/// A revision this build does not draw is refused, not drawn by another.
+#[test]
+fn an_unknown_revision_is_refused() {
+    let m = shot(BAYER, 0.7, 20_000.0, 1);
+    for revision in [0, 9, REVISION + 1] {
+        assert!(develop(&m, &Options { denoise: 1.0, revision }).unwrap_err().contains("revision"));
+        assert!(develop_burst(&[m.clone(), m.clone()], Some(0), &Options { denoise: 1.0, revision }).is_err());
+    }
 }

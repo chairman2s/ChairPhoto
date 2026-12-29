@@ -35,17 +35,27 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use std::time::Duration;
 
+/// The engine revision a new edit is developed with: the newest. A saved version keeps the one
+/// it was made with, and [`check`] takes every revision the engine still draws.
+pub const NEW_REVISION: u32 = chairphoto_rawdev::REVISION;
+
 /// What a new edit is developed with.
 pub fn new_settings() -> RawSettings {
-    RawSettings { rev: chairphoto_rawdev::REVISION, denoise: 1.0, burst: Vec::new(), sharpen: Some(Sharpen::AUTOMATIC) }
+    RawSettings { rev: NEW_REVISION, denoise: 1.0, burst: Vec::new(), sharpen: Some(Sharpen::AUTOMATIC) }
+}
+
+/// What the engine is asked for `settings`: their noise reduction, drawn as their revision drew.
+pub(super) fn options(settings: &RawSettings) -> chairphoto_rawdev::Options {
+    chairphoto_rawdev::Options { denoise: settings.denoise, revision: settings.rev }
 }
 
 /// Refuse settings this build would not draw as they were saved.
 pub fn check(settings: &RawSettings) -> Result<(), String> {
-    if settings.rev != chairphoto_rawdev::REVISION {
+    if !chairphoto_rawdev::draws(settings.rev) {
         return Err(format!(
-            "version made by RAW engine revision {}; this build has revision {}",
+            "version made by RAW engine revision {}; this build draws revisions {} to {}",
             settings.rev,
+            chairphoto_rawdev::OLDEST,
             chairphoto_rawdev::REVISION
         ));
     }
@@ -179,7 +189,7 @@ fn develop(path: &Path, settings: &RawSettings, abort: &AtomicBool, read: &super
         return Err(MosaicError::Failed("decode aborted before develop".into()));
     }
     let clipped = ingest::pack_bits(&ingest::clipped(&mosaic.data, mosaic.width, mosaic.height));
-    let options = chairphoto_rawdev::Options { denoise: settings.denoise };
+    let options = options(settings);
     let stop = || abort.load(Ordering::Relaxed);
     let (picture, capture) = chairphoto_rawdev::develop_measured(&mosaic, &options, optics, &stop)
         .map_err(|e| if stop() { aborted() } else { MosaicError::Unsupported(e) })?;
@@ -289,6 +299,13 @@ pub(super) mod tests {
         assert!(check(&new_settings()).is_ok());
         let next = RawSettings { rev: chairphoto_rawdev::REVISION + 1, ..new_settings() };
         assert!(check(&next).unwrap_err().contains("revision"));
+        // Every revision new edits ever used stays drawable, as itself; the test versions
+        // before them do not.
+        let first = RawSettings { rev: 10, ..new_settings() };
+        assert!(check(&first).is_ok());
+        assert_eq!(options(&first).revision, 10, "drawn by its own revision, not by the newest");
+        assert_eq!(options(&new_settings()).revision, NEW_REVISION);
+        assert!(check(&RawSettings { rev: 9, ..new_settings() }).unwrap_err().contains("revision 9"));
         assert!(check(&RawSettings { denoise: f32::NAN, ..new_settings() }).is_err());
         let sharpened = |amount, method| RawSettings { sharpen: Some(Sharpen { amount, method }), ..new_settings() };
         assert!(check(&sharpened(1, Sharpen::METHOD)).is_ok());
@@ -361,7 +378,7 @@ pub(super) mod tests {
             seen.push(made.area);
         }
         let crate::raw::RawMosaic { mosaic, info, .. } = frame(&file, &idle).unwrap_or_else(|e| panic!("{e}"));
-        let before = chairphoto_rawdev::develop(&mosaic, &chairphoto_rawdev::Options { denoise: 0.0 }).unwrap();
+        let before = chairphoto_rawdev::develop(&mosaic, &chairphoto_rawdev::Options { denoise: 0.0, ..Default::default() }).unwrap();
         let before = FloatDecode { info, half: half::pack(&before.rgb), clipped: fresh.clipped.clone(), capture: None };
         assert!(image_from(before.clone(), &with(0)).area == seen[0], "off is not off");
 

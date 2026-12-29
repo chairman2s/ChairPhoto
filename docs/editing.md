@@ -520,13 +520,32 @@ same pixels give the same picture
   (`develop_source::RawSettings`): `rev`, the engine's revision, `denoise` when it is not
   1, `sharpen`, the capture sharpening when there is any (below), and `burst`, the frames a
   merged burst was made from. A working image renders only the record with its exact settings. A
-  key this build does not know, or another revision, is an error with a reason. **Every push that changes the pixels
+  key this build does not know, or a revision it does not draw, is an error with a reason. **Every push that changes the pixels
   engine 3 makes from an unchanged file bumps `chairphoto_rawdev::REVISION`** — the decode
   cache is keyed by it as well, so without a bump an old picture would pass for the new
-  engine's. **Revision 10 is the first that new edits use by default, so it must stay
-  drawable**: a later revision keeps its code beside the new one's, and `engine3::check` takes
-  both. `crates/rawdev/tests/revision.rs` holds what revision 10 draws. Revisions 1 to 9 were
-  test versions; a version saved with one is refused with the reason.
+  engine's. **Revision 10 was the first that new edits used by default, so it and every later
+  one stay drawable**: the engine keeps each one's code, chosen by `Options::revision`, which
+  the core fills from the record (`engine3::options`); `engine3::check` takes
+  `chairphoto_rawdev::OLDEST` to `REVISION`. New edits get `engine3::NEW_REVISION`, the newest.
+  `crates/rawdev/tests/revision.rs` holds what each draws (`revision_10.txt`,
+  `revision_11.txt`): a new revision adds a file and a test, and changes neither of the old.
+  Revisions 1 to 9 were test versions; a version saved with one is refused with the reason.
+- **Revision 11** puts right two faults of the camera, on Bayer frames only (X-Trans pictures
+  are revision 10's, byte for byte), each read off the frame itself:
+  - *The two greens* (`rawdev/green.rs`). On some bodies the green photosites beside red read
+    brighter than those beside blue (a Canon 7D: 2.3 % at ISO 100), which leaves a weave over
+    smooth areas. One number per frame, from blocks that are neither dark nor clipped, taken
+    out only when it is at least 0.3 % and most blocks agree on its direction. Frames of a
+    burst each get their own.
+  - *Colour fringes towards the corners* (`rawdev/fringe.rs`). A lens draws red and blue at
+    slightly other sizes than green. How far is measured per tile and fitted as one law of the
+    radius; red and blue are then moved onto green before the demosaic. Nothing is done where
+    the tiles scatter by more than a quarter of a pixel round the law (photos mostly out of
+    focus, few edges), where the shift is under 0.15 px, at clipped photosites, or within the
+    radius where the shift is under 0.1 px. **Single frames only**: a merged burst reads its
+    colours from the frames again and is not corrected. The frame's centre is taken for the
+    lens's, so a strongly decentred crop or a shifted lens is corrected less well or not at all.
+  No lens or camera table is used, and nothing is read from maker notes.
 - **Not clipped.** Colours outside sRGB have negative channels and rebuilt highlights are above
   1; exposure, white balance and geometry keep them, and the display transform brings them into
   range. So a value of 1 does not mean the sensor clipped: *◩ Clipping* reads a one-bit map

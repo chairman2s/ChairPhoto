@@ -41,19 +41,49 @@ pub use types::{Cfa, Linear, Mosaic};
 /// unequal sharpness and give up when nothing is gained; very dark photos get their full noise
 /// removal. 7: a burst counts every steady frame in full and leaves fewer dots. 8: texture in
 /// the lights no longer bends the noise read in the shadows. 9: a larger network in the dark.
-/// 10: a network for X-Trans sensors as well.
-pub const REVISION: u32 = 10;
+/// 10: a network for X-Trans sensors as well. 11, Bayer frames only: the two greens are made to
+/// read alike ([`green`]), and red and blue are moved onto green where the lens spread the
+/// colours towards the corners ([`fringe`]; single frames, not bursts).
+///
+/// This is the newest; [`Options::revision`] says which one a develop draws.
+pub const REVISION: u32 = 11;
+
+/// The oldest revision this build still draws, pixel for pixel.
+pub const OLDEST: u32 = 10;
+
+/// Whether this build draws `revision`'s pictures.
+pub fn draws(revision: u32) -> bool {
+    (OLDEST..=REVISION).contains(&revision)
+}
 
 /// What the caller may choose. `Default` is what a new photo gets.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Options {
     /// Denoise strength: 0 = off, 1 = the calibrated amount.
     pub denoise: f32,
+    /// Whose pictures to draw: [`REVISION`] for a new photo, the number a saved version
+    /// carries for that version. One this build does not [`draws`] is an error.
+    pub revision: u32,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { denoise: 1.0 }
+        Options { denoise: 1.0, revision: REVISION }
+    }
+}
+
+impl Options {
+    /// The calibrated develop as `revision` drew it.
+    pub fn of(revision: u32) -> Self {
+        Options { revision, ..Default::default() }
+    }
+
+    fn check(&self) -> Result<(), String> {
+        if draws(self.revision) {
+            Ok(())
+        } else {
+            Err(format!("RAW engine revision {} is not one this build draws ({OLDEST} to {REVISION})", self.revision))
+        }
     }
 }
 
@@ -71,10 +101,11 @@ pub fn develop(frame: &Mosaic, options: &Options) -> Result<Linear, String> {
 /// [`develop`], given up with [`STOPPED`] soon after `stop` says so.
 pub fn develop_unless(frame: &Mosaic, options: &Options, stop: Stop) -> Result<Linear, String> {
     frame.check()?;
+    options.check()?;
     let mut frame = copy(frame);
-    prepare(&mut frame);
+    prepare(&mut frame, options);
     let model = (options.denoise > 0.0).then(|| noise::NoiseModel::measure(&frame));
-    Ok(finish(&mut frame, model.map(denoise::Noise::frame), options, stop)?.to_linear(&frame.cam_to_srgb))
+    Ok(finish(&mut frame, model.map(denoise::Noise::frame), options, ALONE, stop)?.to_linear(&frame.cam_to_srgb))
 }
 
 /// [`develop_unless`], and what [`sharpen::run`] needs to sharpen that picture now or later.
@@ -86,12 +117,13 @@ pub fn develop_measured(
     stop: Stop,
 ) -> Result<(Linear, sharpen::Capture), String> {
     frame.check()?;
+    options.check()?;
     let mut frame = copy(frame);
-    prepare(&mut frame);
+    prepare(&mut frame, options);
     let model = noise::NoiseModel::measure(&frame);
     let ceilings = highlights::ceilings(&frame);
     let noise = (options.denoise > 0.0).then(|| denoise::Noise::frame(model));
-    let picture = finish(&mut frame, noise, options, stop)?.to_linear(&frame.cam_to_srgb);
+    let picture = finish(&mut frame, noise, options, ALONE, stop)?.to_linear(&frame.cam_to_srgb);
     let about = sharpen::Capture::with(&frame, &model, ceilings, sharpen::left(options.denoise), &picture, optics);
     Ok((picture, about))
 }
@@ -103,8 +135,11 @@ fn copy(frame: &Mosaic) -> Mosaic {
     Mosaic { data, camera: frame.camera.clone(), ..*frame }
 }
 
-fn prepare(frame: &mut Mosaic) {
+fn prepare(frame: &mut Mosaic, options: &Options) {
     badpix::repair(frame);
+    if options.revision >= 11 {
+        green::even(frame);
+    }
     black::settle(std::slice::from_mut(frame));
 }
 
@@ -153,8 +188,12 @@ pub fn develop_burst_measured(
 ) -> Result<Developed, String> {
     let go_on = || if stop() { Err(STOPPED.to_string()) } else { Ok(()) };
     frames.iter().try_for_each(Mosaic::check)?;
+    options.check()?;
     frames.par_iter_mut().for_each(|f| {
         badpix::repair(f);
+        if options.revision >= 11 {
+            green::even(f);
+        }
     });
     let (seen, taken) = black::settle_seen(&mut frames);
     go_on()?;
@@ -164,7 +203,7 @@ pub fn develop_burst_measured(
     let model = noise::NoiseModel::measure(&frames[b.merged.report.reference]);
     let ceilings = highlights::ceilings(&merged);
     let noise = (options.denoise > 0.0).then_some(denoise::Noise { model, map: Some(&b.merged.grain) });
-    let planes = b.full_colour(&finish(&mut merged, noise, options, stop)?)?.planes;
+    let planes = b.full_colour(&finish(&mut merged, noise, options, MERGED, stop)?)?.planes;
     go_on()?;
     let picture = planes.to_linear(&merged.cam_to_srgb);
     let left = sharpen::left(options.denoise) * sharpen::merged(&b.merged.mosaic, &model, &b.merged.grain);
@@ -179,8 +218,14 @@ pub fn develop_burst_measured(
     Ok(Developed { picture, capture, report, needed })
 }
 
+/// For [`finish`]: the frame is one exposure, whose colours the lens may have spread.
+const ALONE: bool = true;
+/// For [`finish`]: the frame is a merged burst. The frames it was made of are read again for
+/// its colours, as they are, so the merged one is not moved either.
+pub(crate) const MERGED: bool = false;
+
 /// The stages a single frame and a merged burst share: highlights, denoise, demosaic.
-fn finish(frame: &mut Mosaic, noise: Option<denoise::Noise>, options: &Options, stop: Stop) -> Result<demosaic::Planes, String> {
+pub(crate) fn finish(frame: &mut Mosaic, noise: Option<denoise::Noise>, options: &Options, alone: bool, stop: Stop) -> Result<demosaic::Planes, String> {
     // Before the denoiser: it finds each filter's ceiling by the pile of values at it, which
     // smoothing would spread.
     highlights::rebuild(frame);
@@ -189,6 +234,11 @@ fn finish(frame: &mut Mosaic, noise: Option<denoise::Noise>, options: &Options, 
     }
     if stop() {
         return Err(STOPPED.into());
+    }
+    if alone && options.revision >= 11 {
+        // After the denoiser, which takes each photosite's noise as the sensor made it, and
+        // before the demosaic, which expects the three colours to show an edge in one place.
+        fringe::align(frame);
     }
     Ok(demosaic::interpolate(frame))
 }

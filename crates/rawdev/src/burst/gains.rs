@@ -53,7 +53,7 @@ pub(crate) fn gains(b: &Burst, options: &Options, stop: Stop) -> Result<bool, St
         // A place is too small to measure the noise by.
         let mut lab = Lab { noise: Some(b.noise), ..Lab::default() };
         let merged = merge_unless(&frames, Some(0), &b.tuning, &mut lab, stop)?;
-        let develop = |m: &Mosaic, map| finish(&mut m.clone(), Some(denoise::Noise { model: b.noise, map }), options, stop);
+        let develop = |m: &Mosaic, map| finish(&mut m.clone(), Some(denoise::Noise { model: b.noise, map }), options, crate::MERGED, stop);
         let one = develop(&frames[0], None)?;
         let all = merged.full_colour(&develop(&merged.merged.mosaic, Some(&merged.merged.grain))?)?.planes;
         compare(b, &b.lined[hidden], &back, (x, y), &one, &all, &mut worse);

@@ -157,7 +157,7 @@ fn merge_with(state: &AppState, claim: &MergeClaim, from: CatalogIdentity, photo
     let paths: Vec<PathBuf> = frames.iter().map(|f| f.path.clone()).collect();
     let step = |read: usize| state.send(CoreEvent::BurstMergeProgress(BurstMergeProgress { read, frames: paths.len(), job: claim.job }));
     let mut settings = engine3::new_settings();
-    let made = burst::develop(&paths, None, settings.denoise, &claim.abort, tools.read, &step);
+    let made = burst::develop(&paths, None, &settings, &claim.abort, tools.read, &step);
     claim.go_on()?; // before its "aborted" passes for a failure
     let burst::Made { decode, report, needed } = made.map_err(|e| format!("The burst could not be merged: {e}"))?;
     let used = Counted::new(&frames, &report.frames);

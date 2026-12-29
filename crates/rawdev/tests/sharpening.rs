@@ -11,6 +11,9 @@ use chairphoto_rawdev::sharpen::{run, Capture, Optics};
 use chairphoto_rawdev::{develop_burst_measured, develop_measured, Cfa, Linear, Mosaic, Options};
 use std::fmt::Write;
 
+/// The engine revision whose pictures the file was written from. Sharpening is told apart by its
+/// method, not by this: frames as small as these have nothing a later revision changes.
+const PICTURES: u32 = 10;
 /// Of the white level, or of the value itself where that is above white.
 const TOLERANCE: f32 = 2e-4;
 /// Two of the squares that sharpening works in, and a bit.
@@ -65,11 +68,11 @@ fn shot(soft: f32, electrons: f32, seed: u64) -> Mosaic {
 fn pictures() -> Vec<(&'static str, Linear, Capture)> {
     let optics = |f_number| Some(Optics { f_number, pitch_um: 4.0 });
     let one = |name, m: Mosaic, denoise, optics| {
-        let (picture, about) = develop_measured(&m, &Options { denoise }, optics, &|| false).unwrap();
+        let (picture, about) = develop_measured(&m, &Options { denoise, revision: PICTURES }, optics, &|| false).unwrap();
         (name, picture, about)
     };
     let frames: Vec<Mosaic> = (0..3).map(|i| shot(0.8, 2000.0, 50 + i)).collect();
-    let burst = develop_burst_measured(frames, Some(0), &Options::default(), &[optics(5.6), None, optics(16.0)], &|| false).unwrap();
+    let burst = develop_burst_measured(frames, Some(0), &Options::of(PICTURES), &[optics(5.6), None, optics(16.0)], &|| false).unwrap();
     vec![
         one("clean", shot(0.8, 40_000.0, 1), 1.0, None),
         one("clean.soft", shot(1.3, 40_000.0, 2), 1.0, None),

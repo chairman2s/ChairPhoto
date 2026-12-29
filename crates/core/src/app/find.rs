@@ -95,9 +95,13 @@ impl Library {
         with_catalog_as(state, self.catalog, |c| {
             let now: Option<(String, bool, bool)> = c
                 .conn()
-                .query_row("SELECT uuid, trashed_at IS NOT NULL, missing <> 0 FROM photos WHERE id = ?1", [id], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-                })
+                .query_row(
+                    "SELECT uuid, trashed_at IS NOT NULL, missing <> 0
+                       FROM photos -- includes-hidden: says whether it is the trash or a missing file
+                      WHERE id = ?1",
+                    [id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
                 .optional()?;
             Ok(match now {
                 Some((uuid, false, false)) if *uuid == *self.uuids[row] => Ok(c.get_photo(id)?),

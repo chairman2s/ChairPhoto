@@ -931,7 +931,9 @@ mod tests {
             s.select_tag(Some(7));
             s.set_filter(CullingFilter::Pick);
             s.set_sort(PhotoSort::SharpnessDesc);
+            let before = s.query_revision();
             s.select_only(Some([4, 9].into()));
+            assert!(s.query_revision() > before, "other rows are on their way, as after any filter");
             let query = PhotoQuery { only: Some([4, 9].into()), sort: PhotoSort::SharpnessDesc, ..default_scope().query() };
             assert_eq!(s.query(), query);
             s.select_only(None);

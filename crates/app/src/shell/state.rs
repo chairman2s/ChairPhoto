@@ -1195,7 +1195,8 @@ impl ShellState {
                 if landed {
                     if self.rows_from.is_some_and(|shown| shown != from) {
                         self.library.clear_selection();
-                        self.pending_link = None;
+                        // One that asked for these rows stays: it was read from their catalog.
+                        self.pending_link = self.pending_link.take().filter(|l| l.from == from);
                         self.active_version = None;
                         // Compare's pool held the other catalog's ids.
                         self.compare = None;

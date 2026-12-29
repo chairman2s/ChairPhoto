@@ -44,7 +44,7 @@ pub struct PhotoQuery {
     pub smart_album_id: Option<i64>,
     /// Restrict to exactly these photos (what "Find by pointing" hands to the grid). An empty
     /// list matches nothing. Ids of the catalog the query runs on.
-    pub only: Option<Vec<i64>>,
+    pub only: Option<std::sync::Arc<[i64]>>,
     /// Derived boolean facets, ANDed in (e.g. `has-gps`, `mobile`, `published:flickr`).
     pub facets: Vec<String>,
     /// The culling filter (rating / pick / edited state).
@@ -469,7 +469,7 @@ mod tests {
             })
             .collect();
         let listed = |only: Vec<i64>| -> Vec<i64> {
-            let query = PhotoQuery { only: Some(only), ..Default::default() };
+            let query = PhotoQuery { only: Some(only.into()), ..Default::default() };
             catalog.list_photos(&query).unwrap().iter().map(|p| p.id).collect()
         };
         assert_eq!(listed(vec![ids[2], ids[0], 9999]).len(), 2);

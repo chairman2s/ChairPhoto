@@ -1,28 +1,32 @@
 //! Find by pointing: loads what a search needs from the open catalog
 //! (docs/find-by-pointing.md). The search itself is [`crate::find`].
 //!
-//! **Read only.** The catalog is opened a second time for reading alone, so a long first load
-//! never holds the catalog lock and nothing here can write.
+//! **Read only.** The catalog is opened a second time for the load, so a long one never holds
+//! the catalog lock. That connection can write no data (`query_only`) and is closed when the
+//! load ends: a connection that outlives the catalog's own keeps SQLite from folding the
+//! `-wal` file into the catalog on a switch, and a copy of the file would lack the latest
+//! changes. It is opened read-write all the same, so that it folds the file in itself when the
+//! catalog is closed during the load.
 //!
 //! **One catalog.** Everything a search holds is keyed by photo ids of the catalog it was read
 //! from; [`Library::catalog`] says which. A caller opens a found photo through
-//! `with_catalog_as` with it, and drops the library on a catalog switch.
+//! `with_catalog_as` with it, and drops the library on a catalog switch. SQLite gives the id of
+//! a removed photo out again, so whatever leaves the search is checked against the photo's uuid.
 //!
 //! **Blocking.** [`load`] and [`Library::is_current`] read the disk, a round is some tens of
 //! milliseconds of arithmetic on every core: call all of it on a worker.
 
-use super::{with_catalog_identified, AppState, CatalogIdentity};
-use crate::catalog::Photo;
+use super::{with_catalog_as, with_catalog_identified, AppState, CatalogIdentity};
+use crate::catalog::{Catalog, Photo};
 use crate::find::facts::{Day, Detail, Details, TagName};
 use crate::find::rounds::Pool;
 use crate::find::search::Tuning;
 use crate::find::vectors::Vectors;
 use crate::plugins::smarttags::store::blob_to_embedding;
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{Connection, OpenFlags, OptionalExtension as _};
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
 
 #[cfg(test)]
 mod tests;
@@ -41,36 +45,41 @@ pub struct Library {
     pub pool: Pool,
     /// The photos the Library shows that have no picture vector, and so cannot be found here.
     pub without: usize,
-    /// The connection it was read through, and what `data_version` said then.
-    read: Mutex<(Connection, i64)>,
+    /// By row; ids alone do not say that a photo is still the same one.
+    uuids: Vec<Box<str>>,
+    written: Written,
+}
+
+/// How much had been written to the catalog: by other connections (`data_version`, as the
+/// catalog's own connection sees it) and by its own. Comparable within one opening only.
+type Written = (i64, i64);
+
+fn written(catalog: &Catalog) -> crate::catalog::Result<Written> {
+    let other = catalog.conn().query_row("PRAGMA data_version", [], |r| r.get(0))?;
+    Ok((other, catalog.conn().query_row("SELECT total_changes()", [], |r| r.get(0))?))
 }
 
 /// Load every photo the Library's grid shows (not in the trash, not missing, not stacked under
 /// another) that has a picture vector. `progress` hears `(done, of)`; setting `stop` ends it
 /// with [`STOPPED`]. A catalog where Smart Tagging never ran gives an empty pool, not an error.
 pub fn load(state: &AppState, stop: &AtomicBool, progress: &dyn Fn(usize, usize)) -> Result<Library, String> {
-    let (catalog, path) = with_catalog_identified(state, |c| Ok(c.db_path().to_path_buf()))?;
+    // Counted before the read: what is written in between makes this out of date, never missed.
+    let (catalog, (path, written)) = with_catalog_identified(state, |c| Ok((c.db_path().to_path_buf(), written(c)?)))?;
     let conn = open_to_read(&path).map_err(|e| e.to_string())?;
-    let version = data_version(&conn).map_err(|e| e.to_string())?;
-    let (pool, without) = read(&conn, stop, progress)?;
-    Ok(Library { catalog, pool, without, read: Mutex::new((conn, version)) })
+    let (pool, uuids, without) = read(&conn, stop, progress)?;
+    Ok(Library { catalog, pool, without, uuids, written })
 }
 
 fn open_to_read(path: &Path) -> rusqlite::Result<Connection> {
-    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
-    conn.execute_batch("PRAGMA busy_timeout = 5000;")?;
+    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
+    conn.execute_batch("PRAGMA query_only = ON; PRAGMA busy_timeout = 5000;")?;
     Ok(conn)
 }
 
-fn data_version(conn: &Connection) -> rusqlite::Result<i64> {
-    conn.query_row("PRAGMA data_version", [], |r| r.get(0))
-}
-
 impl Library {
-    /// Whether nothing was written to the catalog file since this was read.
-    pub fn is_current(&self) -> bool {
-        let read = self.read.lock().unwrap_or_else(|e| e.into_inner());
-        data_version(&read.0).is_ok_and(|v| v == read.1)
+    /// Whether the open catalog is the one this was read from, with nothing written since.
+    pub fn is_current(&self, state: &AppState) -> bool {
+        with_catalog_as(state, self.catalog, written).is_ok_and(|w| w == self.written)
     }
 
     /// The row of photo `id`, when it can be found by pointing.
@@ -78,14 +87,62 @@ impl Library {
         self.pool.ids.binary_search(&id).ok()
     }
 
-    /// The catalog's row for the photo at `row`, for opening it; an error when the open
-    /// catalog is another one or the photo has left the Library since.
+    /// The catalog's row for the photo at `row`, for opening it. An error when the open catalog
+    /// is another one (`CATALOG_CHANGED`), or, to follow "cannot be opened: ", what became of
+    /// the photo when the Library no longer shows it.
     pub fn photo(&self, state: &AppState, row: usize) -> Result<Photo, String> {
-        super::with_catalog_as(state, self.catalog, |c| c.get_photo(self.pool.ids[row]))
+        let id = self.pool.ids[row];
+        with_catalog_as(state, self.catalog, |c| {
+            let now: Option<(String, bool, bool)> = c
+                .conn()
+                .query_row("SELECT uuid, trashed_at IS NOT NULL, missing <> 0 FROM photos WHERE id = ?1", [id], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })
+                .optional()?;
+            Ok(match now {
+                Some((uuid, false, false)) if *uuid == *self.uuids[row] => Ok(c.get_photo(id)?),
+                Some((uuid, trashed, _)) if *uuid == *self.uuids[row] => {
+                    Err(if trashed { "it is in the trash now" } else { "its file is missing now" })
+                }
+                _ => Err("it is no longer in the catalog"),
+            })
+        })?
+        .map_err(str::to_string)
+    }
+
+    /// The photos the Library shows of the day the photo at `row` was taken, with and without a
+    /// picture vector, by time; only itself when its day is not known.
+    pub fn same_day(&self, state: &AppState, row: usize) -> Result<Vec<i64>, String> {
+        let photo = self.photo(state, row)?;
+        let Some(time) = photo.capture_time.filter(|t| Day::parse(t).is_some()) else { return Ok(vec![photo.id]) };
+        with_catalog_as(state, self.catalog, |c| {
+            let mut stmt = c.conn().prepare(
+                "SELECT id FROM photos_visible WHERE stack_parent_id IS NULL AND substr(capture_time, 1, 10) = substr(?1, 1, 10)
+                  ORDER BY capture_time, id",
+            )?;
+            let ids = stmt.query_map([time], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+            Ok(ids)
+        })
+    }
+
+    /// The ids of the photos at `rows` that are still in the Library, and still the same photos.
+    pub fn still_here(&self, state: &AppState, rows: &[u32]) -> Result<Vec<i64>, String> {
+        let ids: Vec<i64> = rows.iter().map(|&r| self.pool.ids[r as usize]).collect();
+        with_catalog_as(state, self.catalog, |c| {
+            let mut stmt = c.conn().prepare("SELECT id, uuid FROM photos_visible WHERE id IN (SELECT value FROM json_each(?1))")?;
+            let mut found = stmt.query([format!("{ids:?}")])?;
+            let mut here = Vec::with_capacity(ids.len());
+            while let Some(photo) = found.next()? {
+                let id = photo.get(0)?;
+                let same = self.row_of(id).is_some_and(|row| photo.get_ref(1).is_ok_and(|u| u.as_str() == Ok(&*self.uuids[row])));
+                here.extend(same.then_some(id));
+            }
+            Ok(here)
+        })
     }
 }
 
-fn read(conn: &Connection, stop: &AtomicBool, progress: &dyn Fn(usize, usize)) -> Result<(Pool, usize), String> {
+fn read(conn: &Connection, stop: &AtomicBool, progress: &dyn Fn(usize, usize)) -> Result<(Pool, Vec<Box<str>>, usize), String> {
     let sql = |e: rusqlite::Error| e.to_string();
     // One snapshot for all of it: an import running meanwhile is in all of it or in none.
     let conn = conn.unchecked_transaction().map_err(sql)?;
@@ -95,16 +152,17 @@ fn read(conn: &Connection, stop: &AtomicBool, progress: &dyn Fn(usize, usize)) -
     let mut pool = Pool { ids: vec![], vectors: Vectors::new(vec![0.0], 0), details: Details::default(), tuning: Tuning::default() };
     progress(0, total);
     if !has_table(&conn, "smarttags__embeddings").map_err(sql)? {
-        return Ok((pool, total));
+        return Ok((pool, vec![], total));
     }
-    let Some(mean) = middle(&conn).map_err(sql)? else { return Ok((pool, total)) };
+    let Some(mean) = middle(&conn).map_err(sql)? else { return Ok((pool, vec![], total)) };
     pool.vectors = Vectors::new(mean, total);
 
     let mut names = Names::default();
+    let mut uuids: Vec<Box<str>> = Vec::with_capacity(total);
     let mut done = 0;
     let mut stmt = conn
         .prepare(
-            "SELECT p.id, e.vector, p.capture_time, p.gps_latitude, p.gps_longitude, p.iptc_city, p.camera_model
+            "SELECT p.id, e.vector, p.capture_time, p.gps_latitude, p.gps_longitude, p.iptc_city, p.camera_model, p.uuid
                FROM photos_visible p LEFT JOIN smarttags__embeddings e ON e.photo_id = p.id
               WHERE p.stack_parent_id IS NULL ORDER BY p.id",
         )
@@ -125,6 +183,7 @@ fn read(conn: &Connection, stop: &AtomicBool, progress: &dyn Fn(usize, usize)) -
             continue;
         }
         pool.ids.push(row.get(0).map_err(sql)?);
+        uuids.push(row.get(7).map_err(sql)?);
         let text = |i: usize| row.get::<_, Option<String>>(i).map(|t| t.unwrap_or_default().trim().to_string());
         let spot: (Option<f64>, Option<f64>) = (row.get(3).map_err(sql)?, row.get(4).map_err(sql)?);
         pool.details.photos.push(Detail {
@@ -145,7 +204,7 @@ fn read(conn: &Connection, stop: &AtomicBool, progress: &dyn Fn(usize, usize)) -
     read_tags(&conn, &mut pool).map_err(sql)?;
     progress(total, total);
     let without = total - pool.ids.len();
-    Ok((pool, without))
+    Ok((pool, uuids, without))
 }
 
 /// Distinct texts, by the order they were met.

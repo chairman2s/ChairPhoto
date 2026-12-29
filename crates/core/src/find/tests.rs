@@ -51,7 +51,7 @@ fn rounds_to(pool: &Pool, target: usize) -> usize {
         if round.shown.contains(&target) {
             return n;
         }
-        let answer = Answer { closer: closest(pool, target, &round.shown), wrong: vec![] };
+        let answer = Answer { closer: closest(pool, target, &round.shown), ..Default::default() };
         round = pool.next(&round, &answer, &terms(&[], n as u64)).expect("the target is still possible");
     }
     panic!("{target} was not found");
@@ -99,10 +99,11 @@ fn what_is_no_vector_is_not_added() {
     let mut vectors = Vectors::new(vec![0.5; 3], 4);
     assert!(!vectors.push(&[1.0, 2.0]), "another model's length");
     assert!(!vectors.push(&[1.0, f32::NAN, 0.0]));
-    assert!(!vectors.push(&[0.5; 3]), "exactly the middle: like nothing");
+    assert!(!vectors.push(&[0.0; 3]), "nothing was seen in it");
     assert!(vectors.is_empty());
     assert!(vectors.push(&[1.0, 0.0, 0.0]));
-    assert_eq!(vectors.len(), 1);
+    assert!(vectors.push(&[0.5; 3]), "exactly the middle, as a library's only photo is");
+    assert_eq!((vectors.len(), vectors.alike(0, 1)), (2, 0.0));
 }
 
 #[test]
@@ -129,7 +130,7 @@ fn a_round_shows_different_photos_never_one_seen_before() {
     let mut round = pool.first(Start::Anywhere, &terms(&[], 1)).unwrap();
     loop {
         assert!(round.shown.iter().all(|&r| seen.insert(r)), "shown twice");
-        let answer = Answer { closer: vec![round.shown[0]], wrong: vec![] };
+        let answer = Answer { closer: vec![round.shown[0]], ..Default::default() };
         let Some(next) = pool.next(&round, &answer, &terms(&[], 1)) else { break };
         assert!(round.shown.len() == SHOWN, "a short round only at the very end");
         round = next;
@@ -152,7 +153,7 @@ fn one_wrong_tap_does_not_lose_the_photo() {
             // The first tap is on whatever is farthest.
             let far = *round.shown.iter().min_by(|&&a, &&b| pool.vectors.alike(target, a).total_cmp(&pool.vectors.alike(target, b))).unwrap();
             let closer = if n == 0 { vec![far] } else { near };
-            round = pool.next(&round, &Answer { closer, wrong: vec![] }, &terms(&[], n)).unwrap();
+            round = pool.next(&round, &Answer { closer, ..Default::default() }, &terms(&[], n)).unwrap();
         }
         assert!(found, "{target}");
     }
@@ -164,7 +165,8 @@ fn each_answer_moves_the_odds_the_right_way() {
     let shown: Vec<usize> = (0..12).map(|g| g * 50).collect();
     let odds = |closer: &[usize], wrong: &[usize]| {
         let mut belief = Belief::even(pool.vectors.len());
-        belief.answer(&pool.vectors, &shown, closer, wrong, &pool.tuning);
+        let answer = Answer { closer: closer.to_vec(), wrong: wrong.to_vec(), none: false };
+        belief.answer(&pool.vectors, &shown, &answer, &pool.tuning);
         let possible = belief.odds(|_| true).holding(1.0);
         move |row: usize| possible.iter().position(|&r| r as usize == row)
     };
@@ -184,7 +186,7 @@ fn the_same_answers_show_the_same_photos() {
     let pool = pool(50, 10);
     let run = || {
         let first = pool.first(Start::Anywhere, &terms(&[], 9)).unwrap();
-        let answer = Answer { closer: first.shown[..2].to_vec(), wrong: vec![first.shown[5]] };
+        let answer = Answer { closer: first.shown[..2].to_vec(), wrong: vec![first.shown[5]], none: false };
         pool.next(&first, &answer, &terms(&[], 10)).unwrap().shown
     };
     assert_eq!(run(), run());
@@ -215,7 +217,7 @@ fn before_the_first_tap_every_photo_is_possible() {
     assert_eq!(first.outlook.years.len(), 20);
     assert!(first.outlook.years.iter().all(|y| y.1 == 20 && y.2 == 20));
     assert_eq!(first.outlook.months.iter().map(|m| m.1).sum::<usize>(), 400);
-    let next = pool.next(&first, &Answer { closer: vec![first.shown[0]], wrong: vec![] }, &terms(&[], 2)).unwrap();
+    let next = pool.next(&first, &Answer { closer: vec![first.shown[0]], ..Default::default() }, &terms(&[], 2)).unwrap();
     assert!(next.outlook.possible.len() < 300, "{}", next.outlook.possible.len());
 }
 
@@ -227,7 +229,7 @@ fn a_condition_holds_from_the_next_look_on_and_can_be_taken_back() {
     let narrowed = pool.outlook(&first, &[when]);
     assert_eq!(narrowed.possible.len(), 40);
     let year_of = |r: usize| pool.details.photos[r].taken.unwrap().year;
-    let answer = Answer { closer: vec![first.shown[0]], wrong: vec![] };
+    let answer = Answer { closer: vec![first.shown[0]], ..Default::default() };
     let held = pool.next(&first, &answer, &terms(&[when], 2)).unwrap();
     assert!(held.shown.iter().all(|&r| (2003..=2004).contains(&year_of(r))));
     let not = pool.next(&first, &answer, &terms(&[Condition { so: false, ..when }], 2)).unwrap();
@@ -251,7 +253,7 @@ fn a_round_dealt_again_keeps_to_the_new_conditions() {
 fn stepping_back_is_asking_from_that_round_again() {
     let pool = pool(40, 10);
     let first = pool.first(Start::Anywhere, &terms(&[], 1)).unwrap();
-    let go = |round: &Round, tap: usize| pool.next(round, &Answer { closer: vec![round.shown[tap]], wrong: vec![] }, &terms(&[], 3)).unwrap();
+    let go = |round: &Round, tap: usize| pool.next(round, &Answer { closer: vec![round.shown[tap]], ..Default::default() }, &terms(&[], 3)).unwrap();
     let one_way = go(&first, 0);
     let _on = go(&one_way, 1);
     let other_way = go(&first, 7);
@@ -259,11 +261,16 @@ fn stepping_back_is_asking_from_that_round_again() {
     assert_eq!(go(&first, 0).shown, one_way.shown, "the first round is as it was");
 }
 
+/// A camera that lost its clock writes 1904, or 2098.
 #[test]
-fn a_day_is_all_of_its_photos() {
-    let pool = pool(40, 10);
-    // Groups 3 and 63 would share a year; with forty groups 3 and 23 do, in other months.
-    assert_eq!(pool.same_day(31), (1031..1041).collect::<Vec<i64>>());
+fn a_wrong_date_adds_one_year_not_a_century() {
+    let mut pool = pool(40, 10);
+    for (row, year) in [(0, 1904), (1, 9999)] {
+        pool.details.photos[row].taken = Some(Day { year, month: 1, day: 1 });
+    }
+    let years = pool.first(Start::Anywhere, &terms(&[], 1)).unwrap().outlook.years;
+    assert_eq!(years.len(), 22);
+    assert_eq!((years[0], years[1].0, years[21]), ((1904, 1, 1), 2000, (9999, 1, 1)));
 }
 
 // --- facts -----------------------------------------------------------------------------------

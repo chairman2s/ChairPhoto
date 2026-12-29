@@ -156,7 +156,7 @@ impl RootView {
             ));
         }
         if let Some(ids) = &scope.only {
-            let text = if ids.len() == 1 { "Found: 1 photo".into() } else { format!("Found: {} photos", ids.len()) };
+            let text = if ids.len() == 1 { "Found: 1 photo".into() } else { format!("Found: {}", chairphoto_model::find::photos(ids.len())) };
             bar = bar.child(self.chip("chip-only", text, colors, cx, |l| l.select_only(None)));
         }
         for key in &scope.facets {

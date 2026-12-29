@@ -50,6 +50,7 @@ impl Step {
     }
 }
 
+#[derive(Clone)]
 enum Task {
     First(Start),
     Next(Round, Answer),
@@ -69,34 +70,55 @@ pub struct Job {
 pub struct Done {
     token: u64,
     news: News,
+    left: Left,
     shared: Vec<Shared>,
     /// Facts worth asking about, with how many possible photos carry each.
     ask: Vec<(Fact, usize)>,
 }
 
 enum News {
-    /// `None`: no photo is left.
-    First(Option<Round>),
-    Next(Option<Round>),
-    Again(Option<Round>),
-    Look(Outlook),
+    /// Another round; `again`: in the place of the one on screen.
+    Dealt { round: Round, again: bool },
+    /// The round on screen stays and this is what is still possible. `None`: there is none.
+    Same(Option<Outlook>),
+}
+
+/// Whether there is something left to show.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Left {
+    Some,
+    /// Every photo that agrees with what was said has been on screen.
+    Seen,
+    /// No photo agrees with everything that was said.
+    NoneFits,
 }
 
 impl Job {
     /// Some tens of milliseconds on every core: never on the UI thread.
     pub fn run(self, pool: &Pool) -> Done {
-        let news = match &self.task {
-            Task::First(start) => News::First(pool.first(*start, &self.terms)),
-            Task::Next(round, answer) => News::Next(pool.next(round, answer, &self.terms)),
-            Task::Again(round) => News::Again(pool.again(round, &self.terms)),
-            Task::Look(round) => News::Look(pool.outlook(round, &self.terms.conditions)),
+        let conditions = &self.terms.conditions;
+        let (round, again, now) = match &self.task {
+            Task::First(start) => (pool.first(*start, &self.terms), false, None),
+            Task::Next(now, answer) => (pool.next(now, answer, &self.terms), false, Some(now)),
+            Task::Again(now) => (pool.again(now, &self.terms), true, Some(now)),
+            Task::Look(now) => (None, false, Some(now)),
+        };
+        let news = match round {
+            Some(round) => News::Dealt { round, again },
+            None => News::Same(now.map(|now| pool.outlook(now, conditions))),
         };
         let possible = match &news {
-            News::First(r) | News::Next(r) | News::Again(r) => r.as_ref().map(|r| &r.outlook.possible),
-            News::Look(outlook) => Some(&outlook.possible),
+            News::Dealt { round, .. } => &round.outlook.possible[..],
+            News::Same(outlook) => outlook.as_ref().map_or(&[][..], |o| &o.possible[..]),
         };
-        let ask = possible.map_or(vec![], |p| pool.details.telling_facts(p, ASKED));
-        Done { token: self.token, news, shared: pool.shared(&self.taps), ask }
+        let more = !possible.is_empty() && (matches!(self.task, Task::Look(_)) || matches!(news, News::Dealt { .. }));
+        let left = match more {
+            true => Left::Some,
+            false if pool.any_fits(conditions) => Left::Seen,
+            false => Left::NoneFits,
+        };
+        let ask = pool.details.telling_facts(possible, ASKED);
+        Done { token: self.token, news, left, shared: pool.shared(&self.taps), ask }
     }
 }
 
@@ -110,10 +132,9 @@ pub struct Session {
     tiles: usize,
     seed: u64,
     token: u64,
-    /// A new round is being worked out.
-    dealing: bool,
-    /// Nothing agrees with everything said.
-    empty: bool,
+    /// The new round that is being worked out.
+    dealing: Option<Task>,
+    left: Left,
     found: Option<usize>,
 }
 
@@ -129,8 +150,8 @@ impl Session {
             tiles,
             seed,
             token: 0,
-            dealing: false,
-            empty: false,
+            dealing: None,
+            left: Left::Some,
             found: None,
         };
         let job = session.job(Task::First(start));
@@ -139,9 +160,11 @@ impl Session {
 
     fn job(&mut self, task: Task) -> Job {
         self.token += 1;
-        self.dealing = !matches!(task, Task::Look(_));
-        // Each round its own seed, the same one when it is worked out again.
-        let seed = self.seed.wrapping_add(self.trail.len() as u64);
+        // Each round its own seed, the same one when it is worked out again: what is said and
+        // taken back leaves the photos that were there.
+        let place = self.trail.len() - matches!(task, Task::Again(_)) as usize;
+        let seed = self.seed.wrapping_add(place as u64);
+        self.dealing = (!matches!(task, Task::Look(_))).then(|| task.clone());
         let terms = Terms { conditions: self.conditions.clone(), tiles: self.tiles, seed };
         Job { token: self.token, task, terms, taps: self.recent_taps() }
     }
@@ -157,28 +180,25 @@ impl Session {
         if done.token != self.token {
             return false;
         }
-        self.dealing = false;
+        self.dealing = None;
+        self.left = done.left;
         self.shared = done.shared;
         self.ask = done.ask;
-        let step = |round| Step { round, marks: BTreeMap::new(), none: false };
-        let round = match done.news {
-            News::Look(outlook) => {
-                self.empty = outlook.possible.is_empty();
-                if let Some(now) = self.trail.last_mut() {
-                    now.round.outlook = outlook;
-                }
-                return true;
-            }
-            News::First(round) | News::Next(round) => round,
-            News::Again(round) => {
-                if round.is_some() {
+        match done.news {
+            News::Dealt { round, again } => {
+                if again {
                     self.trail.pop();
                 }
-                round
+                self.trail.push(Step { round, marks: BTreeMap::new(), none: false });
             }
-        };
-        self.empty = round.is_none();
-        self.trail.extend(round.map(step));
+            News::Same(outlook) => {
+                if let (Some(now), Some(outlook)) = (self.trail.last_mut(), outlook) {
+                    now.round.outlook = outlook;
+                    // Nothing came after it, so it is not answered yet.
+                    now.none = false;
+                }
+            }
+        }
         true
     }
 
@@ -194,12 +214,11 @@ impl Session {
     }
 
     pub fn dealing(&self) -> bool {
-        self.dealing
+        self.dealing.is_some()
     }
 
-    /// Nothing is left that agrees with everything said.
-    pub fn is_empty(&self) -> bool {
-        self.empty
+    pub fn left(&self) -> Left {
+        self.left
     }
 
     pub fn tiles(&self) -> usize {
@@ -231,9 +250,14 @@ impl Session {
         self.now().is_some_and(|s| s.marks.values().filter(|m| **m == mark).count() >= MOST_MARKS)
     }
 
+    /// Whether there are photos to show after the round on screen.
+    pub fn can_say_none(&self) -> bool {
+        self.dealing.is_none() && self.left == Left::Some && self.now().is_some()
+    }
+
     /// Whether the round on screen can be answered with what is marked on it.
     pub fn can_go_on(&self) -> bool {
-        !self.dealing && self.now().is_some_and(|s| !s.marks.is_empty())
+        self.can_say_none() && self.now().is_some_and(|s| !s.marks.is_empty())
     }
 
     pub fn taps(&self) -> usize {
@@ -245,7 +269,7 @@ impl Session {
     /// Mark the photo in place `tile`, or take the same mark off again. Nothing happens when
     /// [`MOST_MARKS`] others carry that mark.
     pub fn mark(&mut self, tile: usize, mark: Mark) -> Option<Job> {
-        if self.dealing || self.empty {
+        if self.dealing.is_some() || self.left == Left::NoneFits {
             return None;
         }
         let full = self.is_full(mark);
@@ -277,7 +301,7 @@ impl Session {
 
     /// The next round after "none of these is close"; marks of the wrong kind still count.
     pub fn none_close(&mut self) -> Option<Job> {
-        if self.dealing {
+        if !self.can_say_none() {
             return None;
         }
         let step = self.trail.last_mut()?;
@@ -288,7 +312,7 @@ impl Session {
 
     fn answer(&mut self) -> Option<Job> {
         let step = self.trail.last()?;
-        let answer = Answer { closer: step.rows(Mark::Closer), wrong: step.rows(Mark::Wrong) };
+        let answer = Answer { closer: step.rows(Mark::Closer), wrong: step.rows(Mark::Wrong), none: step.none };
         let round = step.round.clone();
         self.found = None;
         Some(self.job(Task::Next(round, answer)))
@@ -331,9 +355,13 @@ impl Session {
         self.said()
     }
 
-    /// With nothing marked yet the round is dealt again to fit; with marks it stays, and the
-    /// next one fits.
+    /// A round on its way is worked out anew, from the same answer. Else, with nothing marked
+    /// yet, the round on screen is dealt again to fit; with marks it stays, and the next one
+    /// fits.
     fn said(&mut self) -> Option<Job> {
+        if let Some(task) = self.dealing.clone() {
+            return Some(self.job(task));
+        }
         let step = self.trail.last()?;
         let round = step.round.clone();
         let task = if step.marks.is_empty() { Task::Again(round) } else { Task::Look(round) };
@@ -377,9 +405,14 @@ impl Session {
 
     /// That is the one.
     pub fn found_at(&mut self, tile: usize) -> bool {
-        let row = self.now().filter(|_| !self.dealing).and_then(|s| s.round.shown.get(tile).copied());
+        let row = self.now().filter(|_| self.dealing.is_none()).and_then(|s| s.round.shown.get(tile).copied());
         self.found = row.or(self.found);
         row.is_some()
+    }
+
+    /// It cannot be opened after all.
+    pub fn not_found(&mut self) {
+        self.found = None;
     }
 }
 
@@ -451,6 +484,20 @@ pub fn found_line(session: &Session) -> String {
         0 => "Found.".into(),
         1 => "Found after 1 tap.".into(),
         n => format!("Found after {n} taps."),
+    }
+}
+
+/// Why there are no photos to point at: `session` found none, or there is none for want of
+/// photos with a vector.
+pub fn nothing_line(session: Option<&Session>, details: &Details, without: usize) -> String {
+    match session {
+        None if without == 0 => "The Library has no photos to show yet.".into(),
+        None => format!("Smart Tagging has not looked at the {} here yet.", photos(without)),
+        Some(s) if s.conditions.is_empty() => "The photo you start from is the only one Smart Tagging has looked at.".into(),
+        Some(s) => {
+            let said: Vec<String> = s.conditions.iter().map(|c| format!("“{}”", details.words(&c.fact))).collect();
+            format!("Smart Tagging has not looked at any photo with {} yet.", said.join(" and "))
+        }
     }
 }
 
@@ -634,11 +681,11 @@ mod tests {
             let job = s.say(fact, true);
             run(&mut s, &pool, job);
         }
-        assert!(s.is_empty());
+        assert_eq!(s.left(), Left::NoneFits);
         assert_eq!(s.trail().len(), 1, "the round on screen stays");
         let job = s.forget(&Fact::Years(2001, 2001));
         run(&mut s, &pool, job);
-        assert!(!s.is_empty());
+        assert_eq!(s.left(), Left::Some);
     }
 
     #[test]
@@ -659,6 +706,107 @@ mod tests {
         assert_eq!(stretch_months(Some((11, 2)), 9), Some((9, 2)));
         assert_eq!(stretch_months(Some((11, 2)), 1), Some((1, 1)));
         assert_eq!(stretch_months(Some((1, 1)), 1), None);
+    }
+
+    #[test]
+    fn what_is_said_while_photos_are_on_their_way_keeps_the_answer() {
+        let pool = pool();
+        let (mut s, first) = Session::begin(Start::Anywhere, FEW, vec![], 1);
+        let job = s.pick_year(2003);
+        assert!(!s.land(first.run(&pool)), "dealt again");
+        run(&mut s, &pool, job);
+        assert!(s.now().unwrap().round.shown.iter().all(|r| (60..90).contains(r)), "the first photos fit");
+        let job = s.pick_year(2003);
+        run(&mut s, &pool, job);
+
+        let job = s.mark(0, Mark::Closer);
+        run(&mut s, &pool, job);
+        s.go_on().unwrap();
+        s.set_tiles(MANY).unwrap();
+        s.pick_year(2005).unwrap();
+        let job = s.pick_month(3);
+        assert!(s.dealing());
+        run(&mut s, &pool, job);
+        assert_eq!(s.trail().len(), 2, "the answer went through");
+        let allowed = |r: &usize| (120..150).contains(r) && r % 12 == 2;
+        assert!(s.now().unwrap().round.shown.iter().all(allowed), "{:?}", s.now().unwrap().round.shown);
+    }
+
+    #[test]
+    fn nothing_is_in_play_when_nothing_fits() {
+        let pool = pool();
+        let mut s = begin(&pool);
+        let left = |s: &Session| s.now().unwrap().round.outlook.possible.len();
+        let job = s.pick_year(2001);
+        run(&mut s, &pool, job);
+        assert_eq!(left(&s), 30);
+        let job = s.say(Fact::Day(Day { year: 2010, month: 1, day: 1 }), true);
+        run(&mut s, &pool, job);
+        assert_eq!(s.left(), Left::NoneFits);
+        assert_eq!(left(&s), 0);
+        let outlook = &s.now().unwrap().round.outlook;
+        assert!(outlook.years.iter().all(|y| y.2 == 0) && outlook.months.iter().all(|m| m.1 == 0));
+        let job = s.pick_year(2001);
+        run(&mut s, &pool, job);
+        assert!(s.left() == Left::Some && left(&s) > 0);
+    }
+
+    #[test]
+    fn when_all_have_been_seen_one_can_still_mark_and_open() {
+        let mut pool = pool();
+        let mut vectors = Vectors::new(vec![0.0; 16], 20);
+        let mut chance = Chance::new(9);
+        (0..20).for_each(|_| assert!(vectors.push(&(0..16).map(|_| chance.unit() as f32 - 0.5).collect::<Vec<_>>())));
+        pool.vectors = vectors;
+        pool.details.photos.truncate(20);
+        pool.ids.truncate(20);
+        let (mut s, job) = Session::begin(Start::Anywhere, MANY, vec![], 1);
+        s.land(job.run(&pool));
+        assert_eq!(s.now().unwrap().round.shown.len(), 20);
+        let job = s.mark(3, Mark::Closer);
+        run(&mut s, &pool, job);
+        let job = s.go_on();
+        run(&mut s, &pool, job);
+        assert_eq!(s.trail().len(), 1);
+        assert_eq!(s.left(), Left::Seen, "everything said fits; there are no more photos");
+        assert!(!s.can_go_on() && s.none_close().is_none());
+        assert_eq!(s.now().unwrap().round.outlook.possible.len(), 20, "one of these it is");
+        let job = s.mark(4, Mark::Closer);
+        run(&mut s, &pool, job);
+        assert!(s.can_go_on(), "with something new to say");
+        assert!(s.found_at(4));
+    }
+
+    #[test]
+    fn taking_it_back_brings_the_same_photos_back() {
+        let pool = pool();
+        let mut s = begin(&pool);
+        for round in 0..2 {
+            let before = s.now().unwrap().round.shown.clone();
+            for _ in 0..2 {
+                let job = s.pick_year(2004);
+                run(&mut s, &pool, job);
+            }
+            assert_eq!(s.now().unwrap().round.shown, before, "round {round}");
+            let job = s.mark(0, Mark::Closer);
+            run(&mut s, &pool, job);
+            let job = s.go_on();
+            run(&mut s, &pool, job);
+        }
+    }
+
+    #[test]
+    fn none_is_close_counts_beside_a_cross() {
+        let pool = pool();
+        let after = |none: bool| {
+            let mut s = begin(&pool);
+            let job = s.mark(0, Mark::Wrong);
+            run(&mut s, &pool, job);
+            let job = if none { s.none_close() } else { s.go_on() };
+            run(&mut s, &pool, job);
+            s.now().unwrap().round.outlook.possible.clone()
+        };
+        assert_ne!(after(true), after(false));
     }
 
     #[test]
@@ -686,6 +834,24 @@ mod tests {
         let job = s.step_back();
         run(&mut s, &pool, job);
         assert_eq!(s.found(), None);
+    }
+
+    #[test]
+    fn why_there_is_nothing_to_point_at() {
+        let pool = pool();
+        let details = &pool.details;
+        let never = Condition { fact: Fact::Tag(0), so: true };
+        let (mut s, job) = Session::begin(Start::Anywhere, MANY, vec![never, Condition { so: false, ..never }], 1);
+        s.land(job.run(&pool));
+        assert!(s.now().is_none() && s.left() == Left::NoneFits);
+        assert_eq!(nothing_line(Some(&s), details, 5), "Smart Tagging has not looked at any photo with “Mila” and “Mila” yet.");
+        let one = Pool { ids: vec![1], vectors: { let mut v = Vectors::new(vec![1.0], 1); assert!(v.push(&[1.0])); v }, details: Details { photos: vec![Detail::default()], ..Default::default() }, tuning: Tuning::default() };
+        let (mut s, job) = Session::begin(Start::Like(0), MANY, vec![], 1);
+        s.land(job.run(&one));
+        assert_eq!((s.now().is_none(), s.left()), (true, Left::Seen));
+        assert!(nothing_line(Some(&s), details, 0).contains("the only one"));
+        assert!(nothing_line(None, details, 2).contains("the 2 photos"));
+        assert!(nothing_line(None, details, 0).contains("no photos"));
     }
 
     #[test]

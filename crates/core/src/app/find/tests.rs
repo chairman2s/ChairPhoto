@@ -153,10 +153,8 @@ fn nothing_it_opens_can_write() {
     let dir = TestTmpDir::new("find-readonly");
     let state = open(&dir, "a");
     add_photos(&state, 2);
-    give_vector(&state, 1, &vector(1));
-    let library = load_all(&state);
-    let read = library.read.lock().unwrap();
-    assert!(read.0.execute("UPDATE photos SET rating = 5", []).is_err());
+    let read = open_to_read(&dir.join("a.chairphoto")).unwrap();
+    assert!(read.execute("UPDATE photos SET rating = 5", []).is_err());
 }
 
 #[test]
@@ -166,10 +164,15 @@ fn it_knows_when_the_catalog_has_moved_on() {
     add_photos(&state, 2);
     give_vector(&state, 1, &vector(1));
     let library = load_all(&state);
-    assert!(library.is_current());
+    assert!(library.is_current(&state));
     give_vector(&state, 2, &vector(2));
-    assert!(!library.is_current());
-    assert!(load_all(&state).is_current());
+    assert!(!library.is_current(&state), "written through the catalog's own connection");
+    let library = load_all(&state);
+    assert!(library.is_current(&state));
+    Connection::open(dir.join("a.chairphoto")).unwrap().execute("UPDATE photos SET rating = 1", []).unwrap();
+    assert!(!library.is_current(&state), "written by another one");
+    let other = open(&dir, "b");
+    assert!(!load_all(&state).is_current(&other), "another catalog");
 }
 
 /// Both catalogs have photos 1 to 3: a switch in the middle of a search must not open the
@@ -188,6 +191,72 @@ fn a_photo_of_another_catalog_is_never_opened() {
     assert_eq!(library.photo(&state, 1).err().as_deref(), Some(CATALOG_CHANGED));
     // The search itself goes on until its owner drops it; it only holds numbers.
     assert!(library.pool.first(Start::Anywhere, &terms(&[], 1)).is_some());
+}
+
+/// The connection the photos are read through must not be the last one on the file: SQLite
+/// folds the `-wal` file into the catalog when the last connection closes, and a catalog
+/// copied while its `-wal` stays behind lacks the latest changes.
+#[test]
+fn closing_the_catalog_during_a_search_leaves_no_wal_behind() {
+    let dir = TestTmpDir::new("find-wal");
+    let state = open(&dir, "a");
+    add_photos(&state, 3);
+    give_vector(&state, 1, &vector(1));
+    let wal = dir.join("a.chairphoto-wal");
+    let library = load_all(&state);
+    assert!(wal.exists(), "the test needs the catalog in WAL mode");
+    *state.catalog.lock().unwrap() = None;
+    assert!(!wal.exists(), "the search keeps the catalog's -wal file alive");
+    drop(library);
+
+    // Closed while the photos are being read: whoever closes last folds it in.
+    let state = open(&dir, "a");
+    sql(&state, "UPDATE photos SET rating = 3");
+    load(&state, &AtomicBool::new(false), &|_, _| drop(state.catalog.lock().unwrap().take())).unwrap();
+    assert!(!wal.exists(), "a load that outlives the catalog leaves the -wal file");
+}
+
+#[test]
+fn a_photo_that_left_the_library_is_refused() {
+    let dir = TestTmpDir::new("find-left");
+    let state = open(&dir, "a");
+    add_photos(&state, 4);
+    (1..=4).for_each(|id| give_vector(&state, id, &vector(id)));
+    let library = load_all(&state);
+    sql(&state, "UPDATE photos SET trashed_at = 1 WHERE id = 1; UPDATE photos SET missing = 1 WHERE id = 2; DELETE FROM photos WHERE id = 4;");
+    assert!(library.photo(&state, 0).unwrap_err().contains("trash"));
+    assert!(library.photo(&state, 1).unwrap_err().contains("missing"));
+    assert_eq!(library.photo(&state, 2).unwrap().id, 3);
+    assert!(library.photo(&state, 3).is_err());
+    // SQLite gives the last id out again.
+    sql(&state, "INSERT INTO photos (id, uuid, path, mtime_ns, size, extension, created_at, updated_at) VALUES (4, '00000000-0000-4000-8000-0000000000ff', 'new.jpg', 0, 0, 'jpg', 0, 0)");
+    assert!(library.photo(&state, 3).is_err(), "another photo with the id of the one found");
+    assert_eq!(library.still_here(&state, &[0, 1, 2, 3]).unwrap(), [3], "nor in the grid");
+}
+
+#[test]
+fn a_day_is_all_of_its_photos_that_the_library_shows() {
+    let dir = TestTmpDir::new("find-day");
+    let state = open(&dir, "a");
+    add_photos(&state, 7);
+    [1, 2, 7].iter().for_each(|&id| give_vector(&state, id, &vector(id)));
+    sql(&state, "UPDATE photos SET capture_time = '2019-08-17T10:00:0' || (9 - id) WHERE id <= 5;
+                 UPDATE photos SET capture_time = '2019-08-18T10:00:00' WHERE id = 6;
+                 UPDATE photos SET trashed_at = 1 WHERE id = 4; UPDATE photos SET stack_parent_id = 1 WHERE id = 5;");
+    let library = load_all(&state);
+    assert_eq!(library.same_day(&state, 0).unwrap(), [3, 2, 1], "3 has no vector; by time");
+    assert_eq!(library.same_day(&state, 2).unwrap(), [7], "no date");
+}
+
+#[test]
+fn one_photo_with_a_vector_is_one_that_can_be_found() {
+    let dir = TestTmpDir::new("find-one");
+    let state = open(&dir, "a");
+    add_photos(&state, 1);
+    give_vector(&state, 1, &vector(1));
+    let library = load_all(&state);
+    assert_eq!((library.pool.ids.len(), library.without), (1, 0));
+    assert_eq!(library.pool.first(Start::Anywhere, &terms(&[], 1)).unwrap().shown, [0]);
 }
 
 /// The first load and a round at the size of a large library, printed. The vectors are
@@ -239,7 +308,7 @@ fn large_library() {
     println!("the first twelve in {:?}", started.elapsed());
     let mut times: Vec<std::time::Duration> = (0..40)
         .map(|i| {
-            let answer = Answer { closer: round.shown[..2].to_vec(), wrong: round.shown[11..].to_vec() };
+            let answer = Answer { closer: round.shown[..2].to_vec(), wrong: round.shown[11..].to_vec(), none: false };
             let started = std::time::Instant::now();
             round = pool.next(&round, &answer, &terms(&[], i)).unwrap();
             started.elapsed()

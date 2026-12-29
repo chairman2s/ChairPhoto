@@ -15,6 +15,7 @@
 //!
 //! No I/O and no photo ids here: rows of [`Vectors`].
 
+use super::rounds::Answer;
 use super::vectors::Vectors;
 use rayon::prelude::*;
 
@@ -124,15 +125,16 @@ impl Belief {
         }
     }
 
-    /// Learn from one round: of `shown`, `closer` were tapped as closer and `wrong` marked as
-    /// the wrong kind. Neither tapped nor marked anything: "none of these is close". The shown
-    /// photos themselves are ruled out: the person looked at them and went on.
-    pub fn answer(&mut self, vectors: &Vectors, shown: &[usize], closer: &[usize], wrong: &[usize], tuning: &Tuning) {
+    /// Learn from what was said about one round, `shown`. Nothing tapped and nothing crossed
+    /// out is "none of these is close" too. The shown photos themselves are ruled out: the
+    /// person looked at them and went on.
+    pub fn answer(&mut self, vectors: &Vectors, shown: &[usize], answer: &Answer, tuning: &Tuning) {
         let places = |rows: &[usize]| -> Vec<usize> { rows.iter().filter_map(|r| shown.iter().position(|s| s == r)).collect() };
-        let (closer, wrong) = (places(closer), places(wrong));
+        let (closer, wrong) = (places(&answer.closer), places(&answer.wrong));
+        let none = closer.is_empty() && (answer.none || wrong.is_empty());
         let weight = ((closer.len() + wrong.len()).max(1) as f32).powf(-tuning.echo);
         vectors.for_each(shown, &mut self.log, |_, alike, log| {
-            if closer.is_empty() && wrong.is_empty() {
+            if none {
                 let near: f32 = alike.iter().map(|a| quick_exp(tuning.sharp * (a - tuning.close))).sum();
                 *log += (tuning.slip + (1.0 - tuning.slip) / (1.0 + near)).ln();
             }

@@ -80,6 +80,7 @@ use chairphoto_core::catalog::{
     CullingFilter, ImportBatch, Photo, PhotoPage, PhotoQuery, PhotoSort, StorageStatus, StorageTier,
 };
 use std::collections::{BTreeMap, HashSet};
+use std::sync::Arc;
 
 /// Everything that decides which photos the Library is showing.
 ///
@@ -99,7 +100,7 @@ pub struct LibraryScope {
     /// Evaluate a saved smart-album rule live.
     pub smart_album_id: Option<i64>,
     /// Exactly these photos: what "Find by pointing" hands over.
-    pub only: Option<Vec<i64>>,
+    pub only: Option<Arc<[i64]>>,
     /// The culling chip: all / unrated / pick / reject / edited.
     pub filter: CullingFilter,
     pub storage_tier: StorageTier,
@@ -495,7 +496,7 @@ impl LibrarySession {
 
     /// Show exactly these photos (or stop). Picking clears every other filter, so that all of
     /// them are there, and keeps the order.
-    pub fn select_only(&mut self, ids: Option<Vec<i64>>) {
+    pub fn select_only(&mut self, ids: Option<Arc<[i64]>>) {
         self.update_scope(false, |s| match ids {
             Some(ids) => *s = LibraryScope { only: Some(ids), sort: s.sort, ..default_scope() },
             None => s.only = None,
@@ -899,12 +900,12 @@ mod tests {
             s.select_tag(Some(7));
             s.set_filter(CullingFilter::Pick);
             s.set_sort(PhotoSort::SharpnessDesc);
-            s.select_only(Some(vec![4, 9]));
-            let query = PhotoQuery { only: Some(vec![4, 9]), sort: PhotoSort::SharpnessDesc, ..default_scope().query() };
+            s.select_only(Some([4, 9].into()));
+            let query = PhotoQuery { only: Some([4, 9].into()), sort: PhotoSort::SharpnessDesc, ..default_scope().query() };
             assert_eq!(s.query(), query);
             s.select_only(None);
             assert_eq!(s.scope().only, None);
-            s.select_only(Some(vec![4]));
+            s.select_only(Some([4].into()));
             s.select_album(Some(3));
             assert_eq!((s.scope().only.clone(), s.scope().album_id), (None, Some(3)));
         }

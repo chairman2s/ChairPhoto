@@ -24,6 +24,7 @@
 //!   the photo's tags that at least twenty photos carry
 //! - `tiles=`, `sharp=`, `slip=`, `echo=`, `close=`, `found=`, `sample=`, `candidates=`: [`Tuning`]
 
+use chairphoto_core::find::rounds::Answer;
 use chairphoto_core::find::facts::{Condition, Day, Detail, Details, Fact, TagName};
 use chairphoto_core::find::search::{Belief, Chance, Tuning};
 use chairphoto_core::find::vectors::Vectors;
@@ -164,9 +165,10 @@ impl Run<'_> {
             }
             let (closer, wrong) = person.looks(target, &shown, chance);
             let started = Instant::now();
-            belief.answer(self.vectors, &shown, &closer, &wrong, &self.tuning);
+            let answer = Answer { closer, wrong, none: false };
+            belief.answer(self.vectors, &shown, &answer, &self.tuning);
             if !self.details.photos.is_empty() {
-                taps.extend(&closer);
+                taps.extend(&answer.closer);
                 let recent = &taps[taps.len().saturating_sub(6)..];
                 if recent.len() > 1 {
                     let true_ones = self.details.shared(recent).into_iter().map(|s| s.fact);

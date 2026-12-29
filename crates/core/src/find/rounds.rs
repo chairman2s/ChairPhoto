@@ -2,7 +2,7 @@
 //! what the taps share. Everything is computed from values handed in; nothing is remembered
 //! here, so stepping back to a round is asking from that round again.
 
-use super::facts::{Condition, Details, Fact, Shared};
+use super::facts::{Condition, Details, Shared};
 use super::search::{Belief, Chance, Odds, Tuning, POSSIBLE};
 use super::vectors::Vectors;
 use std::sync::Arc;
@@ -40,6 +40,8 @@ pub enum Start {
 pub struct Answer {
     pub closer: Vec<usize>,
     pub wrong: Vec<usize>,
+    /// "None of these is close", said with or without crosses.
+    pub none: bool,
 }
 
 /// One round: what it shows and what was believed when it was dealt.
@@ -55,8 +57,9 @@ pub struct Round {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Outlook {
     /// Rows, the likeliest first.
-    pub possible: Vec<u32>,
-    /// `(year, photos, still possible)`, every year from the first to the last.
+    pub possible: Arc<[u32]>,
+    /// `(year, photos, still possible)`, by year, for every year that has photos: one wrong
+    /// camera date is one more, not a century.
     pub years: Vec<(i16, usize, usize)>,
     /// `(photos, still possible)` for January to December.
     pub months: [(usize, usize); 12],
@@ -79,7 +82,7 @@ impl Pool {
     /// The round after `round`, answered with `answer`. `None` when nothing is left.
     pub fn next(&self, round: &Round, answer: &Answer, terms: &Terms) -> Option<Round> {
         let mut belief = (*round.belief).clone();
-        belief.answer(&self.vectors, &round.shown, &answer.closer, &answer.wrong, &self.tuning);
+        belief.answer(&self.vectors, &round.shown, answer, &self.tuning);
         self.deal(Arc::new(belief), terms)
     }
 
@@ -104,6 +107,11 @@ impl Pool {
         self.outlook_of(&self.odds(&round.belief, conditions))
     }
 
+    /// Whether any photo at all, seen or not, agrees with `conditions`.
+    pub fn any_fits(&self, conditions: &[Condition]) -> bool {
+        (0..self.ids.len()).any(|row| self.details.allows(conditions, row))
+    }
+
     fn outlook_of(&self, odds: &Odds) -> Outlook {
         // Before anything is said every photo is as likely as the next: all are possible,
         // not nineteen in twenty.
@@ -121,22 +129,12 @@ impl Pool {
             years[(day.year - first) as usize].2 += 1;
             months[day.month as usize - 1].1 += 1;
         }
-        Outlook { possible, years, months }
+        years.retain(|y| y.1 > 0);
+        Outlook { possible: possible.into(), years, months }
     }
 
     /// What most of `taps` have in common.
     pub fn shared(&self, taps: &[usize]) -> Vec<Shared> {
         self.details.shared(taps)
-    }
-
-    /// The other photos of the day the photo at `row` was taken, itself included; only itself
-    /// when its day is not known.
-    pub fn same_day(&self, row: usize) -> Vec<i64> {
-        match self.details.photos[row].taken {
-            None => vec![self.ids[row]],
-            Some(day) => {
-                (0..self.ids.len()).filter(|&r| self.details.holds(&Fact::Day(day), r) == Some(true)).map(|r| self.ids[r]).collect()
-            }
-        }
     }
 }

@@ -8,7 +8,10 @@
 //!
 //! **One catalog.** The library, and with it every row of a search, belongs to one opening of
 //! one catalog. A switch drops both; until the event arrives, opening a photo goes through
-//! `with_catalog_as` and is refused, and images are asked for under that identity.
+//! `with_catalog_as` and is refused, and images are asked for under that identity. A changed
+//! library folder opens the same catalog anew without that event: [`Finder::check`] finds out
+//! when the view comes on stage or the app's identity changes, [`Finder::refused`] when an
+//! action was refused, and a new search starts.
 //!
 //! **Never writes.** Showing photos in the grid sets the Library's scope; nothing is stored.
 
@@ -25,7 +28,7 @@ use crate::shell::state::Surface;
 use crate::shell::ShellState;
 use crate::storage::Runner;
 use chairphoto_core::app::find::{self as core_find, Library, STOPPED};
-use chairphoto_core::app::{with_catalog_as, AppState, CatalogIdentity, CoreEvent};
+use chairphoto_core::app::{catalog_identity, AppState, CatalogIdentity, CoreEvent, CATALOG_CHANGED};
 use chairphoto_core::catalog::Photo;
 use chairphoto_core::find::facts::{Condition, Fact};
 use chairphoto_core::find::rounds::Start;
@@ -185,7 +188,10 @@ pub struct Finder {
     searches: u64,
     /// The view should take the keyboard.
     wants_keys: bool,
+    /// The catalog the app last said is open.
+    open: Option<CatalogIdentity>,
     _shell: Subscription,
+    _model: Subscription,
 }
 
 impl Finder {
@@ -197,6 +203,13 @@ impl Finder {
         cx: &mut Context<Self>,
     ) -> Self {
         let _shell = cx.observe(&shell, |this, _, cx| this.sync(cx));
+        let _model = cx.observe(&model, |this, model, cx| {
+            let open = model.read(cx).catalog_identity();
+            if std::mem::replace(&mut this.open, open) != open {
+                this.check(cx);
+            }
+        });
+        let open = model.read(cx).catalog_identity();
         let claim = images.as_ref().map(|i| i.update(cx, |s, _| s.new_claim()));
         Finder {
             app,
@@ -216,7 +229,9 @@ impl Finder {
             tiles: MANY,
             searches: 0,
             wants_keys: false,
+            open,
             _shell,
+            _model,
         }
     }
 
@@ -232,8 +247,48 @@ impl Finder {
         self.wants_keys = visible;
         if visible && self.session.is_none() && !matches!(self.loading, Loading::Reading(..)) {
             self.search(From::Nothing, cx);
+        } else if visible {
+            self.check(cx);
         }
         self.sync_images(cx);
+        cx.notify();
+    }
+
+    /// Whether the search is still of the open catalog; when not, start another, or, with
+    /// nobody looking, drop it. Asked on a worker, since the catalog lock may be taken.
+    fn check(&mut self, cx: &mut Context<Self>) {
+        let Some(of) = self.catalog() else { return };
+        let (app, generation) = (self.app.clone(), self.generation);
+        let rx = Runner::get(cx).run(move || catalog_identity(&app));
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(now)) = rx.await else { return };
+            this.update(cx, |f, cx| {
+                if f.generation != generation || now == of {
+                    return;
+                }
+                if f.visible {
+                    f.search(From::Nothing, cx);
+                } else {
+                    f.reset(cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// An action was refused: say why, and when the search is of a catalog that is not open
+    /// any more, start another.
+    fn refused(&mut self, why: String, what: &str, cx: &mut Context<Self>) {
+        if why == CATALOG_CHANGED {
+            self.say("The catalog was opened again since: this is a new search.".into(), cx);
+            return self.search(From::Nothing, cx);
+        }
+        self.say(format!("{what}: {why}"), cx);
+        self.found = None;
+        if let Some(session) = &mut self.session {
+            session.not_found();
+        }
         cx.notify();
     }
 
@@ -297,12 +352,19 @@ impl Finder {
             }
         })
         .detach();
-        let rx = Runner::get(cx).run(move || match before.filter(|l| l.is_current()) {
-            Some(library) => Ok(library),
-            None => core_find::load(&app, &stop, &|done, of| {
-                let _ = tell.unbounded_send((done, of));
-            })
-            .map(Arc::new),
+        let rx = Runner::get(cx).run(move || {
+            if let Some(library) = before.filter(|l| l.is_current(&app)) {
+                return Ok(library);
+            }
+            loop {
+                let library = core_find::load(&app, &stop, &|done, of| {
+                    let _ = tell.unbounded_send((done, of));
+                })?;
+                // Opened anew during the load: what was read could open nothing.
+                if catalog_identity(&app).map_or(true, |now| now == library.catalog) {
+                    return Ok(Arc::new(library));
+                }
+            }
         });
         cx.spawn(async move |this, cx| {
             let Ok(result) = rx.await else { return };
@@ -416,7 +478,7 @@ impl Finder {
                 }
                 match read {
                     Ok(photo) => f.found = Some(FoundPhoto { row, photo }),
-                    Err(e) => f.say(format!("That photo cannot be opened: {e}"), cx),
+                    Err(e) => f.refused(e, "That photo cannot be opened", cx),
                 }
                 cx.notify();
             })
@@ -426,54 +488,67 @@ impl Finder {
         cx.notify();
     }
 
-    /// The photo that was found, in the Library's loupe.
+    /// The photo that was found, in the Library's loupe. Read again first: it may have gone to
+    /// the trash since, and the Library would wait for a row that does not come.
     pub fn open_found(&mut self, cx: &mut Context<Self>) {
-        let (Some(found), Some(from)) = (&self.found, self.catalog()) else { return };
-        let photo = found.photo.clone();
-        let target = DeepLinkTarget::Photo {
-            id: photo.id,
-            uuid: photo.uuid.clone(),
-            path: photo.path.clone(),
-            view: DeepLinkView::Loupe,
-            photo: Box::new(photo),
-            from,
-        };
-        self.shell.update(cx, |s, cx| s.apply_deep_link(target, cx));
+        let (Some(row), Some(library)) = (self.found.as_ref().map(|f| f.row), self.library.clone()) else { return };
+        let (app, from) = (self.app.clone(), library.catalog);
+        self.act(cx, "That photo cannot be opened", move || library.photo(&app, row), move |f, photo, cx| {
+            let target = DeepLinkTarget::Photo {
+                id: photo.id,
+                uuid: photo.uuid.clone(),
+                path: photo.path.clone(),
+                view: DeepLinkView::Loupe,
+                photo: Box::new(photo),
+                from,
+            };
+            f.shell.update(cx, |s, cx| s.apply_deep_link(target, cx));
+        });
     }
 
     /// Every photo of that day, in the grid.
     pub fn show_day(&mut self, cx: &mut Context<Self>) {
-        if let (Some(found), Some(library)) = (&self.found, &self.library) {
-            let ids = library.pool.same_day(found.row);
-            self.show_in_grid(ids, cx);
-        }
+        let (Some(row), Some(library)) = (self.found.as_ref().map(|f| f.row), self.library.clone()) else { return };
+        let app = self.app.clone();
+        self.act(cx, "That day cannot be shown", move || library.same_day(&app, row), Self::show_in_grid);
     }
 
     /// Everything still possible, in the grid.
     pub fn show_possible(&mut self, cx: &mut Context<Self>) {
-        let (Some(step), Some(library)) = (self.session.as_ref().and_then(|s| s.now()), &self.library) else { return };
-        let ids = step.round.outlook.possible.iter().map(|&row| library.pool.ids[row as usize]).collect();
-        self.show_in_grid(ids, cx);
+        let (Some(step), Some(library)) = (self.session.as_ref().and_then(|s| s.now()), self.library.clone()) else { return };
+        let (app, rows) = (self.app.clone(), step.round.outlook.possible.clone());
+        self.act(cx, "They cannot be shown", move || library.still_here(&app, &rows), Self::show_in_grid);
     }
 
-    /// The ids go to the grid only while the catalog they came from is the open one; a switch
-    /// after that clears the grid's scope itself.
+    /// The ids were read from the open catalog; a switch after that clears the grid's scope
+    /// itself.
     fn show_in_grid(&mut self, ids: Vec<i64>, cx: &mut Context<Self>) {
-        let Some(from) = self.catalog() else { return };
-        let (app, generation) = (self.app.clone(), self.generation);
-        let rx = Runner::get(cx).run(move || with_catalog_as(&app, from, |_| Ok(())));
+        self.shell.update(cx, |s, cx| {
+            s.update_scope(cx, |l| l.select_only(Some(ids.into())));
+            s.show_library(cx);
+        });
+    }
+
+    /// Read `what` on a worker and go on with it here, unless another search began meanwhile or
+    /// the view was left.
+    fn act<T: Send + 'static>(
+        &mut self,
+        cx: &mut Context<Self>,
+        failed: &'static str,
+        what: impl FnOnce() -> Result<T, String> + Send + 'static,
+        then: impl FnOnce(&mut Self, T, &mut Context<Self>) + 'static,
+    ) {
+        let generation = self.generation;
+        let rx = Runner::get(cx).run(what);
         cx.spawn(async move |this, cx| {
-            let Ok(open) = rx.await else { return };
+            let Ok(read) = rx.await else { return };
             this.update(cx, |f, cx| {
-                if f.generation != generation {
+                if f.generation != generation || !f.visible {
                     return;
                 }
-                match open {
-                    Ok(()) => f.shell.update(cx, |s, cx| {
-                        s.update_scope(cx, |l| l.select_only(Some(ids)));
-                        s.show_library(cx);
-                    }),
-                    Err(e) => f.say(e, cx),
+                match read {
+                    Ok(read) => then(f, read, cx),
+                    Err(e) => f.refused(e, failed, cx),
                 }
             })
             .ok();

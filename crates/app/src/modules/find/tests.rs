@@ -262,6 +262,84 @@ fn turning_the_module_off_ends_a_load(cx: &mut TestAppContext) {
     assert!(finder.read_with(cx, |f, _| f.session().is_none() && f.library().is_none() && f.loading == Loading::No));
 }
 
+// --- the catalog moves on during a search ------------------------------------------------------------
+
+fn sql(app: &App, text: &str) {
+    app.state.catalog.lock().unwrap().as_ref().unwrap().conn().execute_batch(text).unwrap();
+}
+
+/// The day is the catalog's, not the search's: photos Smart Tagging has not looked at are on it.
+#[gpui_kit::test]
+fn the_whole_day_has_the_photos_without_a_vector_too(cx: &mut TestAppContext) {
+    let dir = TempDir::new("find-day");
+    let (app, ids) = app(&dir, 330, 300, cx);
+    for group in 0..30 {
+        let (alike, without) = (ids[group * 10], ids[300 + group]);
+        sql(&app, &format!("UPDATE photos SET capture_time = (SELECT substr(capture_time, 1, 11) || '23:59:59' FROM photos WHERE id = {alike}) WHERE id = {without}"));
+    }
+    let finder = open(&app, cx);
+    key(&app, "f", cx);
+    let group = finder.read_with(cx, |f, _| f.session().unwrap().found().unwrap()) / 10;
+    click(&app, "find-day", cx);
+    settle(cx);
+    let rows: Vec<i64> = app.wired.shell.read_with(cx, |s, _| s.library.photos().iter().map(|p| p.id).collect());
+    let day: Vec<i64> = ids[group * 10..group * 10 + 10].iter().copied().chain([ids[300 + group]]).collect();
+    assert_eq!(rows, day);
+}
+
+#[gpui_kit::test]
+fn a_photo_trashed_since_it_was_found_is_refused_aloud(cx: &mut TestAppContext) {
+    let dir = TempDir::new("find-trashed");
+    let (app, ids) = app(&dir, 100, 100, cx);
+    let finder = open(&app, cx);
+    key(&app, "f", cx);
+    let id = ids[finder.read_with(cx, |f, _| f.session().unwrap().found().unwrap())];
+    sql(&app, &format!("UPDATE photos SET trashed_at = 1 WHERE id = {id}"));
+    key(&app, "enter", cx);
+    assert_eq!(surface(&app, cx), Surface::Module(FIND_VIEW_ID.into()), "the search stays");
+    assert!(status(&app, cx).contains("trash"), "{}", status(&app, cx));
+    // Taken out of the trash later: no loupe springs open.
+    sql(&app, &format!("UPDATE photos SET trashed_at = NULL WHERE id = {id}"));
+    key(&app, "escape", cx);
+    app.wired.shell.update(cx, |s, cx| s.refresh_rows(cx));
+    settle(cx);
+    assert!(!app.wired.shell.read_with(cx, |s, _| s.loupe_open));
+}
+
+/// Changing the library folder opens the same catalog anew: another identity, and no
+/// `catalog:switched`.
+#[gpui_kit::test]
+fn a_changed_library_folder_starts_a_search_that_works(cx: &mut TestAppContext) {
+    let dir = TempDir::new("find-reroot");
+    let (app, _) = app(&dir, 100, 100, cx);
+    let now = |app: &App| chairphoto_core::app::catalog_identity(&app.state).unwrap();
+    let reroot = |to: &str| chairphoto_core::app::catalogs::reroot_open_catalog_as(&app.state, now(&app), dir.0.join(to)).unwrap();
+    let finder = open(&app, cx);
+
+    // While the Library is up.
+    key(&app, "escape", cx);
+    reroot("one");
+    key(&app, "/", cx);
+    assert_eq!(finder.read_with(cx, |f, _| f.catalog()), Some(now(&app)), "coming back");
+    assert_eq!(shown(&finder, cx).len(), MANY);
+
+    // Under the view, with nobody telling: the refused action finds out.
+    reroot("two");
+    key(&app, "f", cx);
+    assert!(status(&app, cx).contains("opened again"), "{}", status(&app, cx));
+    assert_eq!(finder.read_with(cx, |f, _| f.catalog()), Some(now(&app)), "a refused action");
+    key(&app, "f", cx);
+    key(&app, "enter", cx);
+    assert!(app.wired.shell.read_with(cx, |s, _| s.loupe_open), "and the photo opens");
+
+    // Under the view, and Preferences tells the app.
+    key(&app, "/", cx);
+    reroot("three");
+    app.wired.model.update(cx, |m, cx| m.refresh(cx));
+    settle(cx);
+    assert_eq!(finder.read_with(cx, |f, _| f.catalog()), Some(now(&app)), "told of a change");
+}
+
 // --- a catalog switch ------------------------------------------------------------------------------
 
 /// Another catalog with the same ids is open, and nobody has told the view: what it shows
@@ -272,6 +350,7 @@ fn a_switch_not_yet_announced_opens_nothing(cx: &mut TestAppContext) {
     let (app, _) = app(&dir, 100, 100, cx);
     let finder = open(&app, cx);
     key(&app, "f", cx);
+    let was = finder.read_with(cx, |f, _| f.catalog());
     let (other, ids) = colliding_catalog(&dir, "other", 100);
     give_vectors(&other, &ids);
     core_switch(&app, other);
@@ -280,10 +359,9 @@ fn a_switch_not_yet_announced_opens_nothing(cx: &mut TestAppContext) {
     settle(cx);
     assert_eq!(surface(&app, cx), Surface::Module(FIND_VIEW_ID.into()), "no grid of the other catalog's photos");
     assert_eq!(app.wired.shell.read_with(cx, |s, _| s.library.scope().only.clone()), None);
-    key(&app, "right", cx);
-    key(&app, "f", cx);
     assert!(finder.read_with(cx, |f, _| f.found().is_none()));
-    assert!(status(&app, cx).contains("cannot be opened"), "{}", status(&app, cx));
+    assert!(status(&app, cx).contains("a new search"), "{}", status(&app, cx));
+    assert_ne!(finder.read_with(cx, |f, _| f.catalog()), was, "of the catalog that is open");
 
     deliver_switch(&app, cx);
     settle(cx);

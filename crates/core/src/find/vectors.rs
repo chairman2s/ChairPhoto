@@ -38,17 +38,20 @@ impl Vectors {
         sum.into_iter().map(|s| (s / f64::max(count, 1.0)) as f32).collect()
     }
 
-    /// Add the next row. `false`, adding nothing, when `vector` has another length or holds
-    /// something that is no number: such a photo is one without a vector.
+    /// Add the next row. `false`, adding nothing, when `vector` has another length, holds
+    /// something that is no number or is all zero: such a photo is one without a vector.
     pub fn push(&mut self, vector: &[f32]) -> bool {
-        if vector.len() != self.mean.len() || !vector.iter().all(|x| x.is_finite()) {
+        if vector.len() != self.mean.len() || !vector.iter().all(|x| x.is_finite()) || vector.iter().all(|&x| x == 0.0) {
             return false;
         }
         let centred: Vec<f32> = vector.iter().zip(&self.mean).map(|(x, m)| x - m).collect();
         let length = centred.iter().map(|x| x * x).sum::<f32>().sqrt();
         let peak = centred.iter().fold(0f32, |a, x| a.max(x.abs()));
         if !(length > 1e-6 && peak > 0.0) {
-            return false;
+            // Exactly the middle of the library, as its only photo is: like no other, but there.
+            self.data.resize(self.data.len() + vector.len(), 0);
+            self.scale.push(0.0);
+            return true;
         }
         self.data.extend(centred.iter().map(|x| (x / peak * 127.0).round() as i8));
         self.scale.push(peak / 127.0 / length);

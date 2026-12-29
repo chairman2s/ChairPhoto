@@ -13,7 +13,7 @@ use crate::shell::title_bar::tooltip;
 use chairphoto_core::app::find::Library;
 use chairphoto_core::find::facts::{month_name, Fact};
 use chairphoto_core::image_pool::ImageKind;
-use chairphoto_model::find::{found_line, grouped, photos, source, without_line, Mark, Session, FEW, MANY};
+use chairphoto_model::find::{found_line, grouped, nothing_line, photos, Left, source, without_line, Mark, Session, FEW, MANY};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     div, img, px, relative, AnyElement, App, ClickEvent, Context, Div, Entity, FocusHandle, FontWeight, Hsla, ObjectFit,
@@ -325,8 +325,11 @@ impl FindView {
     fn render_buttons(&self, session: &Session, colors: Colors, cx: &mut Context<Self>) -> impl IntoElement {
         let possible = session.now().map_or(0, |s| s.round.outlook.possible.len());
         let can = session.can_go_on();
-        let hint = if session.is_empty() {
+        let more = session.can_say_none();
+        let hint = if session.left() == Left::NoneFits {
             "Nothing agrees with everything you said. Take something back, or step back."
+        } else if session.left() == Left::Seen {
+            "You have seen every photo that fits. Double-click the one you mean, or step back to the others."
         } else if session.is_full(Mark::Closer) {
             "Three are enough. Tap one again to take it off."
         } else if can {
@@ -346,6 +349,7 @@ impl FindView {
             .child(
                 pill("find-none", "None of these is close", colors)
                     .tooltip(tooltip("N"))
+                    .when(!more, |d| d.opacity(0.4))
                     .on_click(cx.listener(|this, _, _, cx| this.finder.update(cx, |f, cx| f.change(cx, |s| s.none_close()))))
                     .test_support(),
             )
@@ -403,15 +407,16 @@ impl FindView {
         let month_said = |m: u8| {
             said.iter().any(|c| c.so && matches!(c.fact, Fact::Months(a, b) if if a <= b { (a..=b).contains(&m) } else { m >= a || m <= b }))
         };
-        let many = outlook.years.len() > 16;
+        // Where all of them would touch, only every so many is named.
+        let named = outlook.years.len().div_ceil(16);
         let years: Vec<Bar> = outlook
             .years
             .iter()
-            .map(|&(y, all, left)| Bar {
+            .enumerate()
+            .map(|(i, &(y, all, left))| Bar {
                 id: format!("find-year-{y}").into(),
-                // Every other year is named where all of them would touch.
-                label: if many && y % 2 != 0 { "".into() } else { y.to_string().into() },
-                tip: format!("{y}: {} of {} still in play", grouped(left), photos(all)).into(),
+                label: if i % named == 0 { y.to_string().into() } else { "".into() },
+                tip: in_play(&y.to_string(), left, all),
                 all,
                 left,
                 said: year_said(y),
@@ -422,15 +427,15 @@ impl FindView {
             .map(|(m, &(all, left))| Bar {
                 id: format!("find-month-{m}").into(),
                 label: month_name(m)[..1].into(),
-                tip: format!("{}: {} of {} still in play", month_name(m), grouped(left), photos(all)).into(),
+                tip: in_play(month_name(m), left, all),
                 all,
                 left,
                 said: month_said(m),
             })
             .collect();
         let finder = self.finder.clone();
-        let first = outlook.years.first().map_or(0, |y| y.0);
-        let years = bars(years, colors, move |i, cx| finder.update(cx, |f, cx| f.change(cx, |s| s.pick_year(first + i as i16))));
+        let shown: Arc<[i16]> = outlook.years.iter().map(|y| y.0).collect();
+        let years = bars(years, colors, move |i, cx| finder.update(cx, |f, cx| f.change(cx, |s| s.pick_year(shown[i]))));
         let finder = self.finder.clone();
         let months = bars(months, colors, move |i, cx| finder.update(cx, |f, cx| f.change(cx, |s| s.pick_month(i as u8 + 1))));
 
@@ -569,11 +574,7 @@ impl FindView {
                 ),
             Loading::No => {
                 let without = finder.library().map_or(0, |l| l.without);
-                let line = if without == 0 {
-                    "There are no photos in this catalog yet.".to_string()
-                } else {
-                    format!("Smart Tagging has not looked at the {} here yet.", photos(without))
-                };
+                let line = finder.library().map_or(String::new(), |l| nothing_line(finder.session(), &l.pool.details, without));
                 page.child(div().id("find-none-ready").text_size(TEXT_HEADING).font_weight(FontWeight::SEMIBOLD).child(line.clone()).aria_label(SharedString::from(line)).test_support())
                     .when(without > 0, |d| {
                         d.child(div().max_w(px(460.)).text_center().text_color(colors.dim).child(
@@ -583,7 +584,7 @@ impl FindView {
                         ))
                     })
                     .child(
-                        pill("find-retry", "Look again", colors)
+                        pill("find-retry", if finder.session().is_some() { "New search" } else { "Look again" }, colors)
                             .on_click(cx.listener(|this, _, _, cx| this.finder.update(cx, |f, cx| f.search(From::Nothing, cx))))
                             .test_support(),
                     )
@@ -628,7 +629,7 @@ impl Render for FindView {
         // The search can change only through `self.finder`, which nothing below does while it
         // draws; a copy per frame is some tens of photos.
         let session = session.clone();
-        if session.now().is_none() && session.is_empty() {
+        if session.now().is_none() && session.left() != Left::Some {
             return root.child(self.render_waiting(colors, cx));
         }
         let wide = f32::from(window.viewport_size().width) >= TRAIL_MIN_WINDOW_W;
@@ -734,7 +735,12 @@ fn small(id: SharedString, text: &'static str, colors: Colors) -> Stateful<Div> 
         .child(text)
 }
 
-/// One year or month: how many photos there are, and how many are still possible.
+/// "November: 123 of 614 photos": of those with a vector and a date.
+fn in_play(when: &str, left: usize, all: usize) -> SharedString {
+    format!("{when}: {} of the {} that can come up still in play", grouped(left), photos(all)).into()
+}
+
+/// One year or month: how many photos can come up here, and how many are still possible.
 struct Bar {
     id: SharedString,
     label: SharedString,
@@ -744,7 +750,7 @@ struct Bar {
     said: bool,
 }
 
-/// Grey behind: every photo, against the fullest bar. Accent before it: the ones still
+/// Grey behind: every photo that can come up here, against the fullest bar. Accent before it: the ones still
 /// possible, against the fullest of those, so that forty photos show as well as forty thousand.
 fn bars(bars: Vec<Bar>, colors: Colors, click: impl Fn(usize, &mut App) + Clone + 'static) -> impl IntoElement {
     let most = |f: fn(&Bar) -> usize| bars.iter().map(f).max().unwrap_or(0).max(1) as f32;

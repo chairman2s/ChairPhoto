@@ -19,17 +19,20 @@ It reads the catalog and never writes to it, and nothing leaves the computer.
 
 ## What the user sees
 
-Press `/` anywhere, or the magnifier on the rail.
+Press `/` in the Library, the loupe or the Darkroom, or the magnifier on the rail. In a text
+field it types a slash, and in a menu, a dialog or a cull session it does nothing.
 
 - **The photos**, whole and not cropped. Tap up to three that are closer (**Space**), cross out
   up to three that are the wrong kind (**X**, or the ✕ on the tile), then **Show closer ones**
-  (**Enter**). **None of these is close** (**N**) is an answer too. The arrow keys move between
+  (**Enter**). **None of these is close** (**N**) is an answer too, with
+  or without crosses. The arrow keys move between
   tiles. A switch at the top shows 12 larger ones instead.
 - **Do you know something about it?**, above the photos: the years and months of the library as
   bars, and the people, tags and towns that would tell the most apart. Click what you are sure
-  of; click it again to take it back. Two years, or two months, make a span. This is the
-  quickest way to fewer photos (below, "Measured"). Grey bars are every photo, coloured ones
-  those still in play.
+  of; click it again to take it back, and the photos that were there return. Two years, or two months, make a span. This is the
+  quickest way to fewer photos (below, "Measured"). Grey bars are the
+  photos that can come up here and have a date, coloured ones those still in play. Years without
+  photos are left out, so one wrong camera date does not squeeze the rest.
 - **What your taps have in common**, on the right: people, dates, places, tags and camera that
   most taps share, read from the catalog and never guessed from the picture. Each can be
   answered **Yes** or **No**. It changes nothing until you do.
@@ -38,8 +41,13 @@ Press `/` anywhere, or the magnifier on the rail.
 - **The trail**, on the left: every step with what was tapped. Click one, or press
   **Backspace**, to go back and tap differently.
 - **Found it**: double-click it, or **F**. **Open in the loupe** (**Enter**) shows it in the
-  Library, **Show that whole day** shows its day in the grid. **Show all … in the grid** hands
-  over everything still in play; a chip in the filter bar takes that away again.
+  Library, **Show that whole day** shows its day in the grid, photos without a vector included.
+  A photo that has gone to the trash since, or whose file is missing, is refused with the reason. **Show all … in the grid** hands
+  over everything still in play; a chip in the filter bar takes that away again. The list is of
+  that moment, by photo id: should a photo on it be removed from the catalog while it is up, a
+  later import can get its id and take its place.
+- **When there is nothing more to show**, the view says which it is: nothing agrees with all you
+  said, or you have seen every photo that fits. The last ones stay, to mark or open.
 - A search can start from the photo selected in the Library, or with only the tag the Library
   is filtered by.
 
@@ -69,17 +77,20 @@ When there are none it can use, it says what to turn on.
   photos, 12 shown, 2 taps).
 - **What the person says** (`facts.rs`, `Condition`) is a filter, not odds. A photo without a
   date is not from 2019 as far as the search knows; "not 2019" leaves it in.
-- Photos already shown never come back, except by stepping back. The same taps show the same
-  photos.
+- Photos already shown never come back, except by stepping back. Within a search the same
+  answers show the same photos.
 
-`crates/core/src/app/find.rs` loads the library through a connection of its own that can only
-read, in one snapshot. `crates/model/src/find.rs` is the search as the person sees it; the app
+`crates/core/src/app/find.rs` loads the library through a connection of its own that can write
+no data (`query_only`), in one snapshot, and closes it: one left open would keep the `-wal` file
+from being folded into the catalog when that is closed. `crates/model/src/find.rs` is the search as the person sees it; the app
 module (`crates/app/src/modules/find/`) runs its jobs on the storage `Runner` and draws. The
 search is of one opening of one catalog: `Library::catalog` names it, opening a photo goes
-through `with_catalog_as`, and a switch drops everything.
+through `with_catalog_as`, and a switch drops everything. A changed library folder opens the same
+catalog anew without announcing a switch; the module compares identities and starts another search.
+Photos leave the search checked by uuid, since SQLite gives the id of a removed photo out again.
 
 A new search reads the library again when the catalog file has been written to since
-(`PRAGMA data_version`).
+(`PRAGMA data_version` and `total_changes()` of the catalog's own connection).
 
 ## Measured
 

@@ -164,8 +164,11 @@ pub(crate) fn photo_columns(alias: &str) -> String {
          -- because a disk is unplugged is a worse lie than counting it — but trashed ones
          -- do not, because that is a decision the user made about this photo rather than
          -- a fact about a disk.
+         -- BETWEEN, not =: in a library without a single stack the statistics say that a
+         -- value of idx_photos_stack matches every row (they are all NULL), and for = SQLite
+         -- then reads all photos once per photo listed. For a range it seeks.
          (SELECT COUNT(*) FROM photos c
-          WHERE c.stack_parent_id = {alias}.id AND c.trashed_at IS NULL),
+          WHERE c.stack_parent_id BETWEEN {alias}.id AND {alias}.id AND c.trashed_at IS NULL),
          {alias}.stack_parent_id, {alias}.metadata_ready, {alias}.sharpness,
          {alias}.sharpness_method, {alias}.burst_flag,
          (SELECT COUNT(*) FROM photo_versions pv WHERE pv.photo_id = {alias}.id),
@@ -550,6 +553,9 @@ mod tests {
             plan.contains("idx_photos_sort_date"),
             "expected the ordering to be served by idx_photos_sort_date. Plan was:\n{plan}"
         );
+        // These 5,000 photos hold no stack: without a hint the badge's count scanned them all
+        // for each row; listing 168,000 photos had not finished after nine minutes.
+        assert!(!plan.contains("SCAN c"), "the stack badge's count scans the table. Plan was:\n{plan}");
     }
 
     /// The index has to exist on catalogs that predate it, not only on freshly created

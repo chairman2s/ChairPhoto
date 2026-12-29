@@ -29,22 +29,25 @@ the copies are held in memory).
 1. **The form.** A title for the TV; what guests may do, each with its own switch (pick
    favourites, stars 1–5, suggest tags, name people); whether they may read file names;
    whether the TV shows the photo the owner chooses or the one most guests look at; how long
-   the review stays open (30 minutes to 8 hours, 2 hours unless changed); which home network,
-   if the computer is on several. Under that, before Start, what is open to whom and what is
+   the review stays open (30 minutes to 8 hours, 2 hours unless changed); and the network,
+   named by interface and address (`wlan0 · 192.168.178.24`), the one the computer reaches
+   the internet through first. Under that, before Start, what is open to whom and what is
    not protected. Below, the catalog's earlier reviews.
 2. **The room.** The QR code and the two addresses: one for phones (it holds a long random
    token) and one for the TV (short enough to type: `http://192.168.1.20:41873/tv/K7QF-2MXD`).
-   The TV is its own browser, or a laptop on HDMI. Who joined, what each is looking at and
-   how many they picked, with **Remove** per guest; the TV's remote (show the photos,
-   previous, next, show the results); how the picks stand; **End review**.
+   The TV is its own browser, or a laptop on HDMI. Which devices show the TV's page, with
+   **New TV address** to turn them all off; who joined, what each is looking at and how many
+   they picked, with **Remove** per guest and what Remove does; the TV's remote (show the
+   photos, previous, next, show the results); how the picks stand; **End review**.
 3. **The suggestions.** Every tag, name and rating guests gave, with who gave it, each to
    **Accept** or **Drop**; the picks as an album, of everything picked or of what at least
    so many guests picked. What is left alone stays offered. **Apply** carries the verdicts
    out. The record of a review can be deleted; what was accepted from it stays.
 
 Closing the dialog leaves the review open. It ends when the owner ends it, when its time is
-up, when another review is started, when the catalog is switched or closed, when the module
-is turned off, or when the app quits.
+up (also when the computer slept through it), when the computer leaves the network it was
+opened on, when another review is started, when the catalog is switched or closed, when the
+module is turned off, or when the app quits.
 
 ## What a guest sees
 
@@ -60,8 +63,9 @@ rates after the others. At the end the results, most chosen first, and each plac
 
 Guests see the tags that are on the reviewed photos and what guests added in this review.
 They never see the owner's vocabulary, a private tag (or one under a private tag), an
-automatic tag, or a person tag (people are told through faces, and only when naming is
-allowed). A new tag is free text.
+automatic tag, or a person tag. People are told through faces, only when naming is allowed,
+and only when the person's tag is not private or under a private tag: such a face keeps its
+box to tap and has no name. A new tag is free text.
 
 ## Rules that must hold
 
@@ -78,8 +82,14 @@ allowed). A new tag is free text.
 - The server binds to **one address**: that of the chosen interface. An interface counts as a
   home network when it is up, not a loopback or point-to-point link, and has a private IPv4
   address (10/8, 172.16/12, 192.168/16) or a link-local one (169.254/16: two devices with no
-  router) (`review::net`). No IPv6, no public address, never
-  `0.0.0.0`.
+  router) (`review::net`). No IPv6, no public address, never `0.0.0.0`.
+- That rule cannot tell a home from a café's Wi-Fi, or from a bridge for containers or
+  virtual machines on this computer. So the form names each network, offers the one the
+  default route goes through first (`/proc/net/route`; where there is no such table, the
+  system's order) and virtual ones last, and the owner chooses. `start` checks again that the
+  network is still one of the computer's.
+- Every 3 seconds the listener looks whether the computer still has the address; when it
+  does not, the review ends ("The computer left the network it was open on").
 - A peer is answered only if its address is in that interface's network, narrowed to at most
   a /24. Anyone else gets a closed connection and not a byte.
 - The `Host` header must be exactly the address and port; another name pointed at it gets an
@@ -109,17 +119,29 @@ allowed). A new tag is free text.
 - A name is at most 24 characters and a tag or person at most 40, one line, with control,
   bidi-override, zero-width and private-use characters removed and `/ \ |` replaced
   (`review::rules`), so a tag can never name a branch of the tag tree. At most 12 tags a
-  photo per guest, 600 in all, 600 requests a minute per guest, 24 guests at once, 6 joins
-  a device.
+  photo per guest, 600 requests a minute per guest, 24 guests in the room (a removed guest
+  frees a place), 6 joins a device.
 - Nothing a guest sends is used in a path. Every SQL statement takes it as a parameter.
   The phone and TV pages put every string on screen with `textContent`; the app draws it as
   text. The pages are single files served by the app, with no script or font from anywhere.
-- A device that asks for 20 wrong addresses is no longer answered in that review.
+- 128 connections are served at once, 8 of them for one address. A connection that says
+  nothing for 5 seconds is dropped.
+- A wrong token or TV code, a request that is not one, and a connection that said nothing
+  are wrong tries: a device with 20 of them is not answered at all for a minute. What cannot
+  be a guess is not a try (an address under neither `/r/` nor `/tv/`, another name for the
+  computer in `Host`), because any web page can make a browser on the home network ask for
+  those, and that must not lock the TV or a phone out.
+- The TV's address takes 600 requests a minute from one device, and 4 devices at once.
+- All guests together can suggest 300 different new tags in a review, and one guest 60 tags:
+  with 24 guests that is at most 1440 suggestions to read afterwards (a test settles that
+  many in about 1.5 s on a debug build).
 
 ### Nothing reaches the catalog until the owner accepts it
 
 - What guests enter is recorded in the `review__*` tables with who entered it, and nowhere
-  else. Core tables are not altered.
+  else. Core tables are not altered. The record has the changes in the order they were made
+  (each is queued while the review's mutex is held), and what a removed guest entered is
+  neither kept nor read.
 - `app::review::settle` carries out the owner's decisions under one catalog lock, each
   through the catalog's own path, the one the app's own editors call: `assign_tag`,
   `app::faces::assign` / `assign_new_person` (which confirm the face, tag the photo and
@@ -139,7 +161,8 @@ allowed). A new tag is free text.
 - A review belongs to the catalog it was started in. `start` claims `JobRegistry::review`
   under the catalog lock (catalog → the review abort). A catalog switch or a newer review
   trips it; the server checks the flag before every answer, so nothing is answered from that
-  moment, and closes within 100 ms.
+  moment, and closes within 100 ms. An answer that is still being sent (a copy to a slow
+  phone) is cut off there.
 - Every write names its catalog (`with_catalog_as`): the record of an entry, the end, the
   offer, the decisions. After a switch they fail closed; an entry that cannot be recorded
   ends the review.
@@ -154,14 +177,27 @@ allowed). A new tag is free text.
 - **Removing a guest** deletes what they entered, tells their phone, and keeps that device's
   network address from joining again. It does not stop them joining from another device.
   To shut someone out for good, end the review and start another: it has a new address.
+  The room says so next to the guests.
+- **The TV's address is a pass to look.** Whoever has it sees what the TV shows (the photos
+  being reviewed, the picks, tags and names) and the QR code, which is the guests' address.
+  Such a device is not a guest, has no name and no Remove. The room lists the addresses of
+  the devices showing the page (at most four); **New TV address** ends them all and makes
+  the old address a wrong one. It does not take back a guest address someone read off the
+  QR code: for that, end the review.
 - **Plain HTTP.** Inside the home network the copies and what guests enter travel
   unencrypted; someone on the same Wi-Fi who can listen to it can read them. (A certificate a
   phone would accept needs a name on the internet.)
-- **The TV's address is shorter** (40 bits, so it can be typed) and shows the photos being
-  reviewed, the picks and the names; it cannot enter anything. Guessing is limited to 20
-  tries a device.
+- **The TV's address is shorter** (40 bits, so it can be typed); it cannot enter anything.
+  Guessing is limited to 20 tries a minute for one device.
+- **Someone on the home network can get in the way.** A device with many addresses can take
+  all 128 connections, a page from elsewhere can make a guest's browser use up its 20 wrong
+  tries (a minute's lockout for that device), and four devices with the TV's address fill
+  its places. None of this shows photos to anyone; it stops the review from working, and
+  ending it is the answer.
 - **A guest can lie about their name**, and can photograph the TV.
 - A router that lets guests of a "guest Wi-Fi" reach the home network puts them on it.
+- **A network that is not home.** On a café's or a hotel's Wi-Fi everyone there is "on the
+  home network". The form names the network; the app cannot know whose it is.
 - Not tested on real phones and TV browsers: see "Trying it".
 
 ## Jobs and locks
@@ -170,7 +206,8 @@ allowed). A new tag is free text.
 |---|---|
 | `review::start` | catalog → the review abort (`AbortGeneration::install_fresh_numbered`) |
 | The server (`review::server`) | its own mutexes are leaves: none is held across an `await`, a socket write, the recorder, or the catalog lock |
-| The record | changes go through a queue to one blocking thread, in the order they were accepted; the end is recorded last (`Room::is_recorded`), and only then is an offer read |
+| The record | each change is put on a queue under the review's mutex, so in the order it was made, and written by one blocking thread; the end is recorded last (`Room::is_recorded`), and only then is an offer read |
+| `review::settle` | one catalog lock for all decisions; the offer is read once and each decision takes its suggestion out of it |
 
 ## Tables
 
@@ -215,6 +252,11 @@ starts a review on 127.0.0.1 and reads the owner's part from standard input (`st
 drives the two pages against it with Playwright at 390×844 and 1920×1080 and reads the QR
 code back from the TV's screen; it is run by hand (`node e2e.js <binary> <scratch> <shots>
 <photo>…`, with `playwright`, `jsqr` and `pngjs` on `NODE_PATH`).
+
+A build with the core's `test-hooks` feature (never the shipped one) also offers the computer
+itself as a network when `CHAIRPHOTO_REVIEW_ON_LOOPBACK` is set, so the app can be tried on a
+machine that is on no home network:
+`cargo run -p chairphoto-app --features chairphoto-core/test-hooks`.
 
 The pages are written for old TV browsers (ES5, `XMLHttpRequest`, absolute boxes), but have
 only been run in Chromium.

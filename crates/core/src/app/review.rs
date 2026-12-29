@@ -415,19 +415,28 @@ pub fn settle(state: &AppState, expected: CatalogIdentity, session: i64, decisio
         // been named, then finds nothing offered. (Reading it afresh for every decision
         // made a long list take as long as the list is long, squared, under this lock.)
         let mut offered = offer_in(c, session)?;
+        // One transaction for the lot, so a long list is one write to the disk and not
+        // one per suggestion (a flood settled in 14 s on a busy disk without it). A
+        // decision that is refused has written nothing (each checks before it writes), so
+        // the ones around it stand; if the commit fails, none of them does and all stay
+        // offered.
+        let tx = c.conn().unchecked_transaction().map_err(CatalogError::Sqlite)?;
+        // The tag each label became, so that the tag list is read once per label.
+        let mut tags = std::collections::HashMap::new();
         for decision in decisions {
-            match apply(c, &mut offered, decision) {
+            match apply(c, &mut offered, decision, &mut tags) {
                 Ok(true) => out.accepted += 1,
                 Ok(false) => out.dropped += 1,
                 Err(why) => out.problems.push(why),
             }
         }
+        tx.commit().map_err(CatalogError::Sqlite)?;
         Ok(out)
     })
 }
 
 /// `Ok(true)`: accepted and in the catalog. `Ok(false)`: dropped. `Err`: why not.
-fn apply(c: &Catalog, offered: &mut Offer, decision: &Decision) -> Result<bool, String> {
+fn apply(c: &Catalog, offered: &mut Offer, decision: &Decision, tags: &mut std::collections::HashMap<String, i64>) -> Result<bool, String> {
     let conn = c.conn();
     let session = offered.session;
     let words = |e: CatalogError| e.to_string();
@@ -442,7 +451,14 @@ fn apply(c: &Catalog, offered: &mut Offer, decision: &Decision) -> Result<bool, 
             let at = at.ok_or_else(|| format!("Nobody suggested the tag \u{201C}{text}\u{201D} for {}.", name_of(*photo)))?;
             let offer = offered.proposals.tags[at].clone();
             if *accept {
-                let tag = tag_for(c, &offer.text).map_err(words)?;
+                let tag = match tags.get(&offer.text.to_lowercase()) {
+                    Some(&tag) => tag,
+                    None => {
+                        let tag = tag_for(c, &offer.text).map_err(words)?;
+                        tags.insert(offer.text.to_lowercase(), tag);
+                        tag
+                    }
+                };
                 c.assign_tag(photo_id(*photo)?, tag).map_err(|e| format!("\u{201C}{}\u{201D} on {}: {e}", offer.text, name_of(*photo)))?;
             }
             store::decide(conn, session, Kind::Tag, *photo, &store::tag_key(&offer.text), *accept, now()).map_err(sql)?;

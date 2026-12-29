@@ -134,7 +134,7 @@ box to tap and has no name. A new tag is free text.
 - The TV's address takes 600 requests a minute from one device, and 4 devices at once.
 - All guests together can suggest 300 different new tags in a review, and one guest 60 tags:
   with 24 guests that is at most 1440 suggestions to read afterwards (a test settles that
-  many in about 1.5 s on a debug build).
+  many in one transaction, in 1 to 3 s on a debug build).
 
 ### Nothing reaches the catalog until the owner accepts it
 
@@ -207,7 +207,7 @@ box to tap and has no name. A new tag is free text.
 | `review::start` | catalog → the review abort (`AbortGeneration::install_fresh_numbered`) |
 | The server (`review::server`) | its own mutexes are leaves: none is held across an `await`, a socket write, the recorder, or the catalog lock |
 | The record | each change is put on a queue under the review's mutex, so in the order it was made, and written by one blocking thread; the end is recorded last (`Room::is_recorded`), and only then is an offer read |
-| `review::settle` | one catalog lock for all decisions; the offer is read once and each decision takes its suggestion out of it |
+| `review::settle` | one catalog lock and one transaction for all decisions; the offer is read once and each decision takes its suggestion out of it |
 
 ## Tables
 

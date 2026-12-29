@@ -561,9 +561,11 @@ fn a_flood_of_suggestions_is_read_and_settled_quickly() {
     assert_eq!((done.accepted + done.dropped, done.problems), (decisions.len(), vec![]));
     assert!(offer(&rig.state, rig.id(), session).unwrap().proposals.tags.is_empty());
     eprintln!("flood: {} suggestions read in {read:?}, {} decisions settled in {settled:?}", offered.tags.len(), decisions.len());
-    // Generous for a debug build on a busy machine; the work is a few hundred statements.
-    assert!(read < Duration::from_secs(3), "reading took {read:?}");
-    assert!(settled < Duration::from_secs(10), "settling took {settled:?}");
+    // Very generous: a debug build, on a machine that runs every other test beside it (the
+    // settling took 14 s once in the full suite, before it was one transaction). What
+    // this catches is work that grows with the square of the list, which takes minutes.
+    assert!(read < Duration::from_secs(5), "reading took {read:?}");
+    assert!(settled < Duration::from_secs(30), "settling took {settled:?}");
 }
 
 #[test]

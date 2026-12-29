@@ -37,17 +37,21 @@ const OUTER: usize = 20;
 /// The tiles' scatter round the law (px) up to which it is believed in full, and from which
 /// not at all; between the two the colour is moved by a falling share of the law, so that two
 /// frames of one series do not come out one moved and one not.
-const SPREAD: f64 = 0.25;
-const DOUBT: f64 = 0.40;
+const SPREAD: f64 = 0.21;
+const DOUBT: f64 = 0.33;
+/// Tiles that read a large shift scatter more, in proportion: for each pixel that the law's
+/// typical shift is beyond one, this much more scatter is allowed. (A lens that drew red 2 to
+/// 4 px outside green was read by 1300 tiles to 0.47 px, and left alone for it.)
+const GROWS: f64 = 0.2;
 /// How alike (correlation) the colour's and green's detail, and their slopes, must be in a
 /// tile for it to count.
 const ALIKE: f64 = 0.5;
 /// A law that moves nothing this far (px) is left out: below it there is little to see, and
-/// what the frame reads can be twice what is there where the colour's outline is softer than
-/// green's (a phone's lens read 0.5 px for 0.25, and moving by that left thin cyan edges). One
-/// that moves anything further than [`MOST`] is no lens's.
-const LEAST: f64 = 0.6;
-const MOST: f64 = 4.0;
+/// where the colour's outline is softer than green's what is read is no plain shift (a
+/// phone's lens, moved by its reading, got thin cyan edges). One that moves anything further
+/// than [`FAR`] of the way from the centre to a corner is no lens's.
+const LEAST: f64 = 0.5;
+const FAR: f64 = 0.003;
 
 /// How far apart a colour and green are drawn: at `r` of the way from the centre to a corner the
 /// colour shows what green shows `a * r + b * r³` pixels further out. So a negative value is a
@@ -100,6 +104,45 @@ fn add_all(out: &mut [f32], from: &[f32], k: f32) {
     out.iter_mut().zip(from).for_each(|(o, v)| *o += k * v);
 }
 wide!(add, add_all, (out: &mut [f32], from: &[f32], k: f32));
+
+/// Along one row of a plane of detail, `rows` being the row above, the row itself and the row
+/// below, each from one place before the row's first: the slope along the radius and the
+/// value, as the tiles read them. A difference of neighbours is the mean slope over the two
+/// pixels between them, so it is less than the slope of fine detail, and a shift read from
+/// values at one place over such slopes came out a fifth too large. So the difference is
+/// smoothed across, 1 4 1, and the value both ways: then both are the mean over the same two
+/// pixels each way. `of` is the first place's offset from the centre, in full-size pixels.
+/// Neither is divided by what its weights add up to.
+#[inline(always)]
+fn seen_row_all(slope: &mut [f32], value: &mut [f32], rows: [&[f32]; 3], of: [f32; 2]) {
+    let n = slope.len();
+    let (up, here, down, value) = (&rows[0][..n + 2], &rows[1][..n + 2], &rows[2][..n + 2], &mut value[..n]);
+    for x in 0..n {
+        let across = (up[x + 2] - up[x]) + 4.0 * (here[x + 2] - here[x]) + (down[x + 2] - down[x]);
+        let downwards = (down[x] - up[x]) + 4.0 * (down[x + 1] - up[x + 1]) + (down[x + 2] - up[x + 2]);
+        let (rx, ry) = (of[0] + 4.0 * x as f32, of[1]);
+        slope[x] = (across * rx + downwards * ry) / (rx * rx + ry * ry).sqrt().max(1e-6);
+        value[x] = (up[x] + up[x + 2] + down[x] + down[x + 2]) + 4.0 * (up[x + 1] + here[x] + here[x + 2] + down[x + 1]) + 16.0 * here[x + 1];
+    }
+}
+/// Add one row of a tile to its sums: the slopes squared and multiplied, each slope times each
+/// value, the values squared and multiplied. `row` is the colour's slopes and values and
+/// green's; every eighth place goes to the same one of eight sums, whatever the CPU.
+#[inline(always)]
+fn sums_row_all(sums: &mut [[f32; 8]; 10], [slope_c, value_c, slope_g, value_g]: [&[f32; TILE]; 4]) {
+    for from in (0..TILE).step_by(8) {
+        let eight = |row: &[f32; TILE]| -> [f32; 8] { row[from..from + 8].try_into().unwrap() };
+        let (sc, c, sg, g) = (eight(slope_c), eight(value_c), eight(slope_g), eight(value_g));
+        for (sum, (a, b)) in sums.iter_mut().zip([(sc, sc), (sc, sg), (sg, sg), (sc, c), (sc, g), (sg, c), (sg, g), (c, c), (g, g), (c, g)]) {
+            for lane in 0..8 {
+                sum[lane] += a[lane] * b[lane];
+            }
+        }
+    }
+}
+const _: () = assert!(TILE % 8 == 0);
+wide!(sums_row, sums_row_all, (sums: &mut [[f32; 8]; 10], row: [&[f32; TILE]; 4]));
+wide!(seen_row, seen_row_all, (slope: &mut [f32], value: &mut [f32], rows: [&[f32]; 3], of: [f32; 2]));
 
 /// `i`, mirrored into `0..n` without repeating the border.
 #[inline]
@@ -215,8 +258,13 @@ fn tiles(m: &Mosaic, (px, py): (usize, usize), room: &mut Room) -> Vec<Tile> {
     // A place counts when all of its 5×5 does: five along the row, then five rows of that.
     let mut along_row = vec![false; n];
     along_row.par_chunks_mut(qw).zip(usable.par_chunks(qw)).for_each(|(out, row)| {
-        for (x, o) in out.iter_mut().enumerate() {
-            *o = row[x.saturating_sub(2)..(x + 3).min(qw)].iter().all(|v| *v);
+        for x in (0..qw.min(2)).chain(qw.saturating_sub(2).max(2)..qw) {
+            out[x] = row[x.saturating_sub(2)..(x + 3).min(qw)].iter().all(|v| *v);
+        }
+        if qw > 4 {
+            for (o, five) in out[2..qw - 2].iter_mut().zip(row.windows(5)) {
+                *o = five[0] & five[1] & five[2] & five[3] & five[4];
+            }
         }
     });
     let mut good = vec![false; n];
@@ -234,33 +282,37 @@ fn tiles(m: &Mosaic, (px, py): (usize, usize), room: &mut Room) -> Vec<Tile> {
             let (x0, y0) = (t % tw * TILE, t / tw * TILE);
             // Sums over the tile: the slopes squared and multiplied, each slope times each
             // detail, and the details squared and multiplied.
-            let (mut cc, mut cg, mut gg, mut count) = (0f64, 0f64, 0f64, 0usize);
-            let (mut sc_c, mut sc_g, mut sg_c, mut sg_g) = (0f64, 0f64, 0f64, 0f64);
-            let (mut vc, mut vg, mut vcg) = (0f64, 0f64, 0f64);
+            let (mut sums, mut count) = ([[0f32; 8]; 10], 0usize);
+            let (xa, xb) = (x0.max(1), (x0 + TILE).min(qw - 1));
+            // A row of the tile at a time; where the frame's border cuts the row short, the
+            // rest stays nought and adds nothing.
+            let mut row = [[0f32; TILE]; 4];
+            let [slope_c, value_c, slope_g, value_g] = &mut row;
             for y in y0.max(1)..(y0 + TILE).min(qh - 1) {
-                let ry = (4 * y + py + 1) as f64 - cy;
-                for x in x0.max(1)..(x0 + TILE).min(qw - 1) {
-                    let i = y * qw + x;
-                    if !good[i] {
-                        continue;
-                    }
-                    let rx = (4 * x + px + 1) as f64 - cx;
-                    // Each plane's slope along the radius, per photosite.
-                    let far = 8.0 * (rx * rx + ry * ry).sqrt().max(1e-6);
-                    let along = |d: &[f32]| ((d[i + 1] - d[i - 1]) as f64 * rx + (d[i + qw] - d[i - qw]) as f64 * ry) / far;
-                    let (sc, sg, c, g) = (along(dc), along(dg), dc[i] as f64, dg[i] as f64);
-                    cc += sc * sc;
-                    cg += sc * sg;
-                    gg += sg * sg;
-                    sc_c += sc * c;
-                    sc_g += sc * g;
-                    sg_c += sg * c;
-                    sg_g += sg * g;
-                    vc += c * c;
-                    vg += g * g;
-                    vcg += c * g;
-                    count += 1;
+                let (i, n) = (y * qw + xa, xb - xa);
+                let of = [((4 * xa + px + 1) as f64 - cx) as f32, ((4 * y + py + 1) as f64 - cy) as f32];
+                seen_row(&mut slope_c[..n], &mut value_c[..n], [&dc[i - qw - 1..], &dc[i - 1..], &dc[i + qw - 1..]], of);
+                seen_row(&mut slope_g[..n], &mut value_g[..n], [&dg[i - qw - 1..], &dg[i - 1..], &dg[i + qw - 1..]], of);
+                // A place that does not count adds nothing: all four are nought there.
+                for (x, _) in good[i..i + n].iter().enumerate().filter(|(_, good)| !**good) {
+                    (slope_c[x], value_c[x], slope_g[x], value_g[x]) = (0.0, 0.0, 0.0, 0.0);
                 }
+                count += good[i..i + n].iter().filter(|good| **good).count();
+                sums_row(&mut sums, [&*slope_c, &*value_c, &*slope_g, &*value_g]);
+            }
+            // Eight sums side by side for each, as the rows were added; together here.
+            let [mut cc, mut cg, mut gg, mut sc_c, mut sc_g, mut sg_c, mut sg_g, mut vc, mut vg, mut vcg] = sums.map(|lanes| lanes.iter().map(|v| *v as f64).sum::<f64>());
+            // The rows' slopes are sums of 6 differences over 2 quarter-size pixels, 48 times
+            // the slope per pixel; their values are sums of 36.
+            let (per_slope, per_value) = (1.0 / 48.0, 1.0 / 36.0);
+            for (sum, k) in [(&mut cc, per_slope * per_slope), (&mut cg, per_slope * per_slope), (&mut gg, per_slope * per_slope)] {
+                *sum *= k;
+            }
+            for sum in [&mut sc_c, &mut sc_g, &mut sg_c, &mut sg_g] {
+                *sum *= per_slope * per_value;
+            }
+            for sum in [&mut vc, &mut vg, &mut vcg] {
+                *sum *= per_value * per_value;
             }
             let r = ((4 * (y0 + TILE / 2) + py + 1) as f64 - cy).hypot((4 * (x0 + TILE / 2) + px + 1) as f64 - cx) / half;
             // The colour shows `k · green(x - s)`: its contrast is its own (a red roof has much
@@ -284,13 +336,23 @@ fn tiles(m: &Mosaic, (px, py): (usize, usize), room: &mut Room) -> Vec<Tile> {
 
 /// The law most tiles agree on, `None` where they are too few or too scattered, or it is too
 /// small to matter.
-fn law(tiles: &[Tile], calm: f64) -> Option<Part> {
+fn law(tiles: &[Tile], calm: f64, half: f64) -> Option<Part> {
     let (law, spread, n) = fit(tiles)?;
     let most = (3..=10).map(|i| law.at(i as f64 / 10.0).abs()).fold(0.0, f64::max);
+    // The shift of the tile in the middle, when they are put in order of their shifts.
+    let mut sizes: Vec<f64> = tiles.iter().filter(|t| t.detail > TEXTURE).map(|t| law.at(t.r).abs()).collect();
+    let middle = sizes.len() / 2;
+    let typical = *sizes.select_nth_unstable_by(middle, f64::total_cmp).1; // `fit` had tiles enough
+    let spread = spread - GROWS * (typical - 1.0).max(0.0);
     let outer = tiles.iter().filter(|t| t.detail > TEXTURE && t.r > 0.7).count();
     let enough = |have: usize, least: usize| ((have as f64 - least as f64) / least as f64).clamp(0.0, 1.0);
     let share = calm * enough(n, TILES) * enough(outer, OUTER) * ((DOUBT - spread) / (DOUBT - SPREAD)).min(1.0);
-    (share > 0.0 && (LEAST..=MOST).contains(&(share * most))).then_some(Part { law: Law { a: share * law.a, b: share * law.b }, share })
+    (share > 0.0 && (LEAST..=FAR * half).contains(&(share * most))).then_some(Part { law: Law { a: share * law.a, b: share * law.b }, share })
+}
+
+/// Half the frame's diagonal, in pixels.
+fn half(m: &Mosaic) -> f64 {
+    0.5 * (m.width as f64).hypot(m.height as f64)
 }
 
 /// The law the tiles with detail give, their scatter round it (px) and their number; `None`
@@ -342,7 +404,7 @@ pub fn study(m: &Mosaic) -> [Option<(Law, f64, usize)>; 2] {
 /// say so clearly.
 pub fn measure(m: &Mosaic) -> [Option<Law>; 2] {
     let Some([red, blue]) = places(m) else { return [None, None] };
-    let (r, b) = rayon::join(|| law(&tiles(m, red, &mut Room::default()), 1.0), || law(&tiles(m, blue, &mut Room::default()), 1.0));
+    let (r, b) = rayon::join(|| law(&tiles(m, red, &mut Room::default()), 1.0, half(m)), || law(&tiles(m, blue, &mut Room::default()), 1.0, half(m)));
     [r.map(|p| p.law), b.map(|p| p.law)]
 }
 
@@ -777,8 +839,8 @@ pub fn calm(noise: &crate::noise::NoiseModel) -> f64 {
 pub fn align(m: &mut Mosaic, calm: f64) -> Moved {
     let Some([red_at, blue_at]) = places(m) else { return Moved::default() };
     let mut kept = Room::default();
-    let Some(red) = law(&tiles(m, red_at, &mut kept), calm) else { return Moved::default() };
-    let blue = law(&tiles(m, blue_at, &mut kept), calm).map(|p| Part { law: Law { a: BLUE * p.law.a, b: BLUE * p.law.b }, ..p });
+    let Some(red) = law(&tiles(m, red_at, &mut kept), calm, half(m)) else { return Moved::default() };
+    let blue = law(&tiles(m, blue_at, &mut kept), calm, half(m)).map(|p| Part { law: Law { a: BLUE * p.law.a, b: BLUE * p.law.b }, ..p });
     let green = green_everywhere(m);
     let mut room = [Vec::new(), Vec::new()];
     shift(m, &green, red_at, red.law, &mut room, has_runs());
@@ -846,6 +908,33 @@ mod tests {
                 assert!(outer.len() > 20 && off.abs() < 0.2, "{pattern:?}: {name} {off} px from where it should be now, in {} tiles", outer.len());
             }
         }
+    }
+
+    /// Fine detail (blobs some 8 pixels across, which a difference of neighbours takes for
+    /// flatter than it is) is read as far out as it is: red drawn 0.1 % larger, 1.56 px in
+    /// the corners, to a tenth of that.
+    #[test]
+    fn fine_detail_reads_the_shift_it_has() {
+        let (w, h) = (2400, 2000);
+        let (cx, cy, half) = ((w as f32 - 1.0) / 2.0, (h as f32 - 1.0) / 2.0, 0.5 * (w as f64).hypot(h as f64));
+        let light = |x: f32, y: f32| -> f32 {
+            let (u, v) = (0.071 * x + 0.026 * y, 0.061 * y - 0.021 * x);
+            let cell = (u.floor() as i32 * 31 + v.floor() as i32 * 17).rem_euclid(7) as f32 / 7.0;
+            let (fu, fv) = (u - u.floor() - 0.5, v - v.floor() - 0.5);
+            0.08 + 0.5 * (1.0 - (fu * fu + fv * fv) * 5.0).clamp(0.0, 1.0) * (0.4 + 0.6 * cell)
+        };
+        let mut m = scene(w, h, BAYER, 1.0, 1.0);
+        for i in 0..w * h {
+            let (x, y) = ((i % w) as f32, (i / w) as f32);
+            let c = m.cfa.at(i % w, i / w);
+            let size = [1.0 / 1.001, 1.0, 1.0][c];
+            // Each photosite takes in the light of its whole square.
+            let seen = (0..16).map(|k| light(cx + (x + (k % 4) as f32 / 4.0 - 0.375 - cx) * size, cy + (y + (k / 4) as f32 / 4.0 - 0.375 - cy) * size)).sum::<f32>() / 16.0;
+            m.data[i] = seen / m.wb[c];
+        }
+        let (red, ..) = study(&m)[0].expect("tiles enough");
+        let due = -0.001 * half;
+        assert!((red.at(1.0) / due - 1.0).abs() < 0.1, "red read {:.2} px in the corners for {due:.2}", red.at(1.0));
     }
 
     /// A subject with more contrast in red than in green (green lifted by a level share of

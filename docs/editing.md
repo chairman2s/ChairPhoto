@@ -556,21 +556,32 @@ same pixels give the same picture
     brought to green's contrast, and its shift is what it then shows more than green over
     the mean of the two slopes, so a subject with more contrast in red than in green reads
     the same; a tile where the two show different things (correlation under 0.5) does not
-    count. **Blue is moved by half of its reading,
+    count. Slopes and values are read through the same small smoothing (1 4 1 across the
+    difference, and both ways for the values): a plain difference over two pixels beside
+    point values read every shift a fifth too far (1.14 to 1.23 times shifts given to five
+    photos' own green; 0.95 to 1.06 times now), and a Canon 7D frame moved by that reading
+    ended on green's other side. **Blue is moved by half of its reading,
     and only where red is moved**: the frame reads blue one to four times as far out as the
     developed picture shows it (its outline is softer than green's, which is not a mere
     displacement), and red moved alone turns a soft purple seam into a harder blue one.
-    How much is done falls off instead of switching: in full where the tiles scatter by a
-    quarter of a pixel round the law, nothing from 0.4 px (photos mostly out of focus, few
-    edges); in full with 200 tiles of detail and 40 of them in the outer part, nothing with
+    How much is done falls off instead of switching: in full where the tiles scatter by
+    0.21 px round the law, nothing from 0.33 px (photos mostly out of focus, few
+    edges), both 0.2 px wider for each pixel that the law's typical shift is beyond one (a
+    28-200 mm zoom at 200 mm drew red 2 to 4 px outside green; 1300 tiles read it to
+    0.47 px); in full with 200 tiles of detail and 40 of them in the outer part, nothing with
     100 and 20; in full up to a noise of 0.004 (green's standard deviation at a tenth of white),
     nothing from 0.008, because the denoiser draws a noisy frame's colours together where it
     finds detail (the same scene read 0.94 px at ISO 100 and 0.42 px at ISO 25600). Nothing
-    is done where the law moves nothing by 0.6 px (a phone's lens read twice what was
-    there), at clipped photosites or values that are no numbers, or within the radius where
+    is done where the law moves nothing by 0.5 px (a phone's lens, moved by its reading,
+    got thin cyan edges) or anything further than 0.3 % of the way from the centre to a
+    corner, at clipped photosites or values that are no numbers, or within the radius where
     the shift is under 0.1 px. **Single frames only**: a merged burst reads its colours from
     the frames again and is not corrected. The frame's centre is taken for the lens's, so a
     strongly decentred crop or a shifted lens is corrected less well or not at all.
+    It costs some 5 % of a develop on one thread (24 MP: 0.4 s beside 9 s): photosites are
+    worked out eight at a time where their sources lie side by side (`fringe::runs`, AVX2,
+    bit for bit the one-by-one path's values, which `runs_of_photosites_come_out_as_one_by_one`
+    holds).
   - *The camera's own table.* The develop says what it moved (`rawdev::develop_told`,
     `fringe::Moved`: each colour's law and the share of its way it is taken to have gone),
     and `engine3::told` takes that share out of the camera's red and blue scales in the lens

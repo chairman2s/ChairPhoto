@@ -17,6 +17,8 @@ mod ffi {
 
 mod mosaic;
 mod optics;
+mod known;
+pub use known::look_fits;
 pub use mosaic::{decode_mosaic, MosaicError, PictureInfo, RawMosaic};
 
 use crate::framing::{Frames, Rect};

@@ -27,8 +27,9 @@ pub(crate) fn frames_as(state: &AppState, catalog: CatalogIdentity, edit_json: &
     frames
 }
 
-/// How a frame's sensor data is read: [`crate::raw::decode_mosaic`], but for tests.
-pub(crate) type Read<'a> = dyn Fn(&Path, &AtomicBool) -> Result<RawMosaic, MosaicError> + 'a;
+/// How a frame's sensor data is read for an engine revision: [`crate::raw::decode_mosaic`], but
+/// for tests.
+pub(crate) type Read<'a> = dyn Fn(&Path, &AtomicBool, u32) -> Result<RawMosaic, MosaicError> + 'a;
 
 /// A burst merged just now.
 pub(crate) struct Made {
@@ -56,7 +57,7 @@ pub(crate) fn develop(
             return Err(stopped());
         }
         step(i);
-        let RawMosaic { mosaic, info, optics } = read(path, abort)?;
+        let RawMosaic { mosaic, info, optics } = read(path, abort, settings.rev)?;
         let clipped = ingest::pack_bits(&ingest::clipped(&mosaic.data, mosaic.width, mosaic.height));
         if i == 0 {
             // Now the size is known, and only one frame is in memory.

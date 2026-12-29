@@ -186,7 +186,7 @@ pub(crate) fn remember(root: &Path, key: &CacheKey, settings: &RawSettings, d: &
 }
 
 fn develop(path: &Path, settings: &RawSettings, abort: &AtomicBool, read: &super::burst::Read) -> Result<FloatDecode, MosaicError> {
-    let crate::raw::RawMosaic { mosaic, mut info, optics } = read(path, abort)?;
+    let crate::raw::RawMosaic { mosaic, mut info, optics } = read(path, abort, settings.rev)?;
     if abort.load(Ordering::Relaxed) {
         return Err(MosaicError::Failed("decode aborted before develop".into()));
     }
@@ -363,7 +363,7 @@ pub(super) mod tests {
     }
 
     /// A Bayer frame with edges, noise and a corner beyond the sensor's ceiling, on its side.
-    fn frame(_: &Path, _: &AtomicBool) -> Result<crate::raw::RawMosaic, MosaicError> {
+    fn frame(_: &Path, _: &AtomicBool, _: u32) -> Result<crate::raw::RawMosaic, MosaicError> {
         const W: usize = 160;
         const H: usize = 128;
         let cfa = chairphoto_rawdev::Cfa::Bayer([0, 1, 1, 2]);
@@ -404,7 +404,7 @@ pub(super) mod tests {
         // Made again when the cache has lost it, at whatever amount; and the aperture counts.
         let again = develop(&file, &with(40), &idle, &frame).unwrap_or_else(|e| panic!("{e}"));
         assert!(again.half == fresh.half && again.capture == fresh.capture);
-        let no_lens = |p: &Path, a: &AtomicBool| frame(p, a).map(|f| crate::raw::RawMosaic { optics: None, ..f });
+        let no_lens = |p: &Path, a: &AtomicBool, rev: u32| frame(p, a, rev).map(|f| crate::raw::RawMosaic { optics: None, ..f });
         let blind = develop(&file, &with(100), &idle, &no_lens).unwrap_or_else(|e| panic!("{e}"));
         assert!(blind.half == fresh.half && blind.capture.unwrap().radius < fresh.capture.unwrap().radius);
         let mut seen = Vec::new();
@@ -422,7 +422,7 @@ pub(super) mod tests {
             assert!(!seen.contains(&made.area), "{percent} looks like another amount");
             seen.push(made.area);
         }
-        let crate::raw::RawMosaic { mosaic, info, .. } = frame(&file, &idle).unwrap_or_else(|e| panic!("{e}"));
+        let crate::raw::RawMosaic { mosaic, info, .. } = frame(&file, &idle, NEW_REVISION).unwrap_or_else(|e| panic!("{e}"));
         let before = chairphoto_rawdev::develop(&mosaic, &chairphoto_rawdev::Options { denoise: 0.0, ..Default::default() }).unwrap();
         let before = FloatDecode { info, half: half::pack(&before.rgb), clipped: fresh.clipped.clone(), capture: None };
         assert!(image_from(before.clone(), &with(0)).area == seen[0], "off is not off");

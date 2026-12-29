@@ -316,7 +316,7 @@ pub(crate) mod tests {
         let _ = crate::thumbnails::preview_bytes(path);
         for round in 0..2 {
             let t = Instant::now();
-            let raw = crate::raw::decode_mosaic(path, &idle).unwrap();
+            let raw = crate::raw::decode_mosaic(path, &idle, settings.rev).unwrap();
             let unpack = t.elapsed();
             let t = Instant::now();
             let made = make(&raw, &settings).unwrap();

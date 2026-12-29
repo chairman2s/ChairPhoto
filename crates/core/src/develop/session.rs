@@ -414,9 +414,9 @@ fn prepare(
         let unpacked = std::sync::Mutex::new(unpacked);
         // The develop takes the file this worker unpacked for the draft, once; any other (a
         // burst's frames) is read from the disk.
-        let read = |file: &std::path::Path, abort: &std::sync::atomic::AtomicBool| match unpacked.lock().ok().and_then(|mut u| u.take()) {
+        let read = |file: &std::path::Path, abort: &std::sync::atomic::AtomicBool, revision: u32| match unpacked.lock().ok().and_then(|mut u| u.take()) {
             Some(raw) if file == path => Ok(raw),
-            _ => crate::raw::decode_mosaic(file, abort),
+            _ => crate::raw::decode_mosaic(file, abort, revision),
         };
         // Nothing else runs beside the develop: one neighbour's draft made meanwhile cost it 8 %
         // (three threads, a 24 MP frame), and the photo that is open comes first.
@@ -641,7 +641,7 @@ fn drafted(
         // The camera's own JPEG, which the look is measured against, is decoded meanwhile.
         let (raw, teacher) = std::thread::scope(|s| {
             let teacher = s.spawn(|| (camera_jpeg(path), t.elapsed()));
-            let raw = crate::raw::decode_mosaic(path, abort);
+            let raw = crate::raw::decode_mosaic(path, abort, settings.rev);
             t_unpack = t.elapsed();
             let (teacher, took) = teacher.join().unwrap_or_default();
             t_jpeg = took;

@@ -278,7 +278,7 @@ mod tests {
         }
     }
 
-    fn read(path: &Path, _: &AtomicBool) -> Result<RawMosaic, MosaicError> {
+    fn read(path: &Path, _: &AtomicBool, _: u32) -> Result<RawMosaic, MosaicError> {
         let info = PictureInfo {
             width: W as u32,
             height: H as u32,
@@ -420,21 +420,21 @@ mod tests {
     fn a_stopped_merge_saves_nothing_here_or_in_another_catalog() {
         let names = ["b0.ARW", "b1.ARW"];
         let t = setup("stop", &names);
-        let cancelled = t.run_with(&t.ids, &|p, a| { cancel(&t.state).unwrap(); read(p, a) }, None);
+        let cancelled = t.run_with(&t.ids, &|p, a, rev| { cancel(&t.state).unwrap(); read(p, a, rev) }, None);
         assert_eq!((cancelled, t.versions()), (Err(MERGE_CANCELLED.into()), 0));
 
         for trips in [false, true] {
             let (other, ids) = catalog(&t.dir.join(format!("other-{trips}")), &names);
             assert_eq!(ids, t.ids);
             let other = std::cell::RefCell::new(Some(other));
-            let swapped = t.run_with(&ids, &|p, a| {
+            let swapped = t.run_with(&ids, &|p, a, rev| {
                 if let Some(o) = other.borrow_mut().take() {
                     *t.state.catalog.lock().unwrap() = Some(o);
                     if trips {
                         t.state.jobs.lock_for_publish().unwrap().trip_and_replace_all();
                     }
                 }
-                read(p, a)
+                read(p, a, rev)
             }, None);
             let why = if trips { MERGE_CANCELLED } else { crate::app::CATALOG_CHANGED };
             assert_eq!((swapped, t.versions()), (Err(why.into()), 0));
@@ -444,7 +444,7 @@ mod tests {
     #[test]
     fn what_cannot_be_merged_is_refused_before_a_frame_is_read() {
         let t = setup("refuse", &["b0.ARW", "b1.ARW", "crop2.ARW", "b3.jpg"]);
-        let never: &burst::Read = &|_, _| panic!("read a frame");
+        let never: &burst::Read = &|_, _, _| panic!("read a frame");
         let refused = |ids: &[i64], free| t.run_with(ids, never, free).unwrap_err();
         let two = &t.ids[..2];
         assert!(refused(&[t.ids[0], t.ids[3]], None).contains("two or more RAW"), "a JPEG is no frame");

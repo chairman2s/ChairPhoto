@@ -6,7 +6,7 @@
 //! photo passes through almost untouched and nothing is painted in that the sensor did not see.
 
 mod even;
-mod layers;
+pub(crate) mod layers;
 pub mod network;
 mod patches;
 pub mod small;
@@ -14,6 +14,7 @@ mod tint;
 pub mod utnet;
 mod vst;
 
+use crate::gpu::Gpu;
 use crate::noise::{lattice, NoiseModel};
 use crate::{Cfa, Mosaic, Stop};
 use rayon::prelude::*;
@@ -73,6 +74,11 @@ pub fn run_with(m: &Mosaic, noise: &Noise, strength: f32, guess: Guess) -> Mosai
 
 /// [`run_with`], or `None` soon after `stop` says so.
 pub fn run_unless(m: &Mosaic, noise: &Noise, strength: f32, guess: Guess, stop: Stop) -> Option<Mosaic> {
+    run_on(m, noise, strength, guess, None, stop)
+}
+
+/// [`run_unless`] with the slowest steps on a graphics card; `None` as well once that fails.
+pub(crate) fn run_on(m: &Mosaic, noise: &Noise, strength: f32, guess: Guess, gpu: Option<&Gpu>, stop: Stop) -> Option<Mosaic> {
     let guess = match guess {
         Guess::BuiltIn => small::built_in(&m.cfa).map_or(Guess::Patches, Guess::Small),
         g => g,
@@ -177,7 +183,14 @@ pub fn run_unless(m: &Mosaic, noise: &Noise, strength: f32, guess: Guess, stop: 
             share: &share,
             stop,
         };
-        if let Some(e) = net.clean(&input) {
+        let clean = match gpu {
+            Some(gpu) => gpu.clean(net, &input),
+            None => net.clean(&input),
+        };
+        if gpu.is_some_and(|g| g.fault().is_some()) {
+            return None;
+        }
+        if let Some(e) = clean {
             let mut there = scene.hold(&stable, &e, &grid, false, None);
             even::even(m, &mut there, &grid, &|y, x, out| scene.variance(y, x, out));
             out.par_iter_mut().zip(&there).zip(&share).for_each(|((o, there), share)| {

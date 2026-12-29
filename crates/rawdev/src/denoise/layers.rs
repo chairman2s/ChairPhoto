@@ -336,6 +336,29 @@ impl Conv {
         self.c_out
     }
 
+    /// Channels it reads.
+    #[cfg(feature = "gpu")]
+    pub(crate) fn inputs(&self) -> usize {
+        self.c_in
+    }
+
+    /// Pixels of its window.
+    #[cfg(feature = "gpu")]
+    pub(crate) fn taps(&self) -> usize {
+        self.side * self.side
+    }
+
+    /// What input `i` of the window's pixel `t` counts for in output `o`; not for [`Step::Double`].
+    #[cfg(feature = "gpu")]
+    pub(crate) fn weight(&self, o: usize, t: usize, i: usize) -> f32 {
+        self.w[((o / LANE * self.side * self.side + t) * self.c_in + i) * LANE + o % LANE]
+    }
+
+    #[cfg(feature = "gpu")]
+    pub(crate) fn bias(&self, o: usize) -> f32 {
+        self.b[o]
+    }
+
     pub(crate) fn run(&self, x: &Map) -> Map {
         self.run_at(Level::here(), x)
     }

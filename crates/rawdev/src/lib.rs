@@ -17,6 +17,7 @@ pub mod demosaic;
 pub mod denoise;
 pub mod draft;
 pub mod dump;
+pub mod gpu;
 pub mod half;
 pub mod highlights;
 pub mod ingest;
@@ -84,13 +85,43 @@ pub fn develop_measured(
     optics: Option<sharpen::Optics>,
     stop: Stop,
 ) -> Result<(Linear, sharpen::Capture), String> {
+    measured(frame, options, optics, None, stop)
+}
+
+/// [`develop_measured`] with the slow stages on a graphics card, and whether they ran there. Once
+/// anything goes wrong with the card the whole picture is made on the processor instead, so none
+/// is ever half the one and half the other. Close to the processor's, not the same bits: see
+/// [`gpu`].
+pub fn develop_measured_on(
+    gpu: &gpu::Gpu,
+    frame: &Mosaic,
+    options: &Options,
+    optics: Option<sharpen::Optics>,
+    stop: Stop,
+) -> Result<(Linear, sharpen::Capture, bool), String> {
+    if gpu.fault().is_none() {
+        let made = gpu.guarded(|| measured(frame, options, optics, Some(gpu), stop));
+        if let (Some(made), None) = (made, gpu.fault()) {
+            return made.map(|(picture, about)| (picture, about, true));
+        }
+    }
+    develop_measured(frame, options, optics, stop).map(|(picture, about)| (picture, about, false))
+}
+
+fn measured(
+    frame: &Mosaic,
+    options: &Options,
+    optics: Option<sharpen::Optics>,
+    gpu: Option<&gpu::Gpu>,
+    stop: Stop,
+) -> Result<(Linear, sharpen::Capture), String> {
     frame.check()?;
     let mut frame = copy(frame);
     prepare(&mut frame);
     let model = noise::NoiseModel::measure(&frame);
     let ceilings = highlights::ceilings(&frame);
     let noise = (options.denoise > 0.0).then(|| denoise::Noise::frame(model));
-    let picture = finish(&mut frame, noise, options, stop)?.to_linear(&frame.cam_to_srgb);
+    let picture = finish_on(&mut frame, noise, options, gpu, stop)?.to_linear(&frame.cam_to_srgb);
     let about = sharpen::Capture::with(&frame, &model, ceilings, sharpen::left(options.denoise), &picture, optics);
     Ok((picture, about))
 }
@@ -180,11 +211,22 @@ pub fn develop_burst_measured(
 
 /// The stages a single frame and a merged burst share: highlights, denoise, demosaic.
 fn finish(frame: &mut Mosaic, noise: Option<denoise::Noise>, options: &Options, stop: Stop) -> Result<demosaic::Planes, String> {
+    finish_on(frame, noise, options, None, stop)
+}
+
+/// [`finish`] with the slow stages on a graphics card, where there is one.
+fn finish_on(
+    frame: &mut Mosaic,
+    noise: Option<denoise::Noise>,
+    options: &Options,
+    gpu: Option<&gpu::Gpu>,
+    stop: Stop,
+) -> Result<demosaic::Planes, String> {
     // Before the denoiser: it finds each filter's ceiling by the pile of values at it, which
     // smoothing would spread.
     highlights::rebuild(frame);
     if let Some(n) = noise {
-        *frame = denoise::run_unless(frame, &n, options.denoise, Default::default(), stop).ok_or(STOPPED)?;
+        *frame = denoise::run_on(frame, &n, options.denoise, Default::default(), gpu, stop).ok_or(STOPPED)?;
     }
     if stop() {
         return Err(STOPPED.into());

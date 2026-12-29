@@ -1,0 +1,60 @@
+//! The slow stages on a graphics card (Cargo feature `gpu`): the same arithmetic as on the
+//! processor, in programs a card can run through Vulkan.
+//!
+//! The processor stays the measure of what a picture is. A card sums in another order and rounds
+//! some steps its own way, so its pictures are not the same to the last bit; [`Gpu::prove`]
+//! refuses a card whose picture could be told apart, and any fault on the way makes the caller
+//! start again on the processor ([`crate::develop_measured_on`]).
+//!
+//! Without the feature there is no [`Gpu`] to be had, and every stage runs as it always did.
+
+#[cfg(feature = "gpu")]
+mod compare;
+#[cfg(feature = "gpu")]
+mod device;
+#[cfg(feature = "gpu")]
+mod network;
+
+#[cfg(feature = "gpu")]
+pub use compare::{apart, Apart};
+#[cfg(feature = "gpu")]
+pub use device::{name_of, Gpu, Pick};
+
+/// A graphics card, of which this build knows none.
+#[cfg(not(feature = "gpu"))]
+pub enum Gpu {}
+
+#[cfg(not(feature = "gpu"))]
+impl Gpu {
+    /// What went wrong first, if anything did. From then on this device draws nothing.
+    pub fn fault(&self) -> Option<String> {
+        match *self {}
+    }
+
+    pub(crate) fn guarded<T>(&self, _: impl FnOnce() -> T) -> Option<T> {
+        match *self {}
+    }
+
+    pub(crate) fn clean(&self, _: &crate::denoise::small::Small, _: &crate::denoise::small::Input) -> Option<Vec<f32>> {
+        match *self {}
+    }
+}
+
+#[cfg(all(test, feature = "gpu"))]
+pub(crate) mod tests {
+    use super::*;
+    use std::sync::OnceLock;
+
+    /// The device all tests share, a program that plays a card where there is none; without
+    /// either the test says that it was skipped.
+    pub(crate) fn card(test: &str) -> Option<&'static Gpu> {
+        static CARD: OnceLock<Result<Gpu, String>> = OnceLock::new();
+        match CARD.get_or_init(|| Gpu::open(Pick::Any)) {
+            Ok(gpu) => Some(gpu),
+            Err(why) => {
+                eprintln!("SKIPPED: {test} — {why}");
+                None
+            }
+        }
+    }
+}

@@ -1,0 +1,216 @@
+//! The denoising network ([`crate::denoise::small`]) on the card: the same tiles, weights and
+//! seams, several tiles side by side.
+
+use super::device::{Gpu, Program, Work};
+use crate::denoise::layers::Conv;
+use crate::denoise::small::{Input, Small, Tiles, SHARED, TILE, TRIM};
+use crate::Cfa;
+use wgpu::Buffer;
+
+/// Tiles worked on together, so that the smallest maps still fill a large card.
+const TOGETHER: usize = 4;
+/// Rows of the frame one run of a program covers.
+const ROWS: usize = 256;
+
+/// A convolution's weights as `network.wgsl` reads them.
+struct Weights {
+    /// Fours of channels read and written.
+    fours: [usize; 2],
+    inputs: usize,
+    weights: Buffer,
+    bias: Buffer,
+    key: String,
+}
+
+impl Weights {
+    /// `parts`: 4 for a layer that doubles, whose every fourth output belongs to the same one of
+    /// four pixels; else 1.
+    fn new(gpu: &Gpu, conv: &Conv, parts: usize) -> Option<Weights> {
+        let taps = conv.taps();
+        let (inputs, outputs) = (conv.inputs(), conv.outputs() / parts);
+        let (ci, co) = (inputs.div_ceil(4), outputs.div_ceil(4));
+        let mut w = vec![0f32; parts * co * ci * taps * 16];
+        let mut b = vec![0f32; parts * co * 4];
+        for part in 0..parts {
+            for o in 0..outputs {
+                let own = part * co + o / 4;
+                b[own * 4 + o % 4] = conv.bias(o * parts + part);
+                for i in 0..inputs {
+                    for t in 0..taps {
+                        w[(((own * ci + i / 4) * taps + t) * 4 + i % 4) * 4 + o % 4] = conv.weight(o * parts + part, t, i);
+                    }
+                }
+            }
+        }
+        Some(Weights { fours: [ci, co], inputs, weights: gpu.give(&w)?, bias: gpu.give(&b)?, key: format!("network {ci} {co}") })
+    }
+
+    /// Run it over `tiles` maps of `side`² pixels.
+    fn run(&self, work: &mut Work, entry: &str, side: usize, tiles: usize, from: &Buffer, to: &Buffer) -> Option<()> {
+        let [ci, co] = self.fours;
+        let source = || format!("const CI = {ci}u;\nconst CO = {co}u;\n{}", include_str!("network.wgsl"));
+        // Pixels written, and the window each is made from.
+        let (across, down, taps, wide) = match entry {
+            "halve" => (side / 2, side / 2, 4, 1),
+            "double" => (2 * side, 2 * side, 1, 1),
+            _ => (side, side, 9, 4),
+        };
+        let groups = [(across / wide).div_ceil(4) as u32, down.div_ceil(4) as u32, (tiles * co).div_ceil(4) as u32];
+        let cost = 2.0 * (across * down * tiles * taps * self.inputs * 4 * co) as f64;
+        let program = Program { key: &self.key, entry, source: &source };
+        work.run(program, &[side as u32, side as u32, tiles as u32], &[(1, from), (2, to), (3, &self.weights), (4, &self.bias)], groups, cost)
+    }
+}
+
+impl Gpu {
+    /// [`Small::clean`]. `None` also where the card failed or `stop` spoke: `fault` and `stop`
+    /// tell which.
+    pub(crate) fn clean(&self, net: &Small, f: &Input) -> Option<Vec<f32>> {
+        let tiles = net.tiles(f)?;
+        let t = std::time::Instant::now();
+        let mut work = self.work(f.stop);
+        let out = self.clean_by(net, f, &tiles, &mut work);
+        self.lap("network", t);
+        out
+    }
+
+    fn clean_by(&self, net: &Small, f: &Input, tiles: &Tiles, work: &mut Work) -> Option<Vec<f32>> {
+        let (w, h, cell) = (f.width, f.height, net.cell());
+        let (n, inputs) = (TILE / cell, (2 * cell * cell + 1).div_ceil(4));
+        let layers = net.layers();
+        let head = Weights::new(self, layers.head, 1)?;
+        let tail = Weights::new(self, layers.tail, 1)?;
+        let halve = [Weights::new(self, &layers.halve[0], 1)?, Weights::new(self, &layers.halve[1], 1)?];
+        let double = [Weights::new(self, &layers.double[0], 4)?, Weights::new(self, &layers.double[1], 4)?];
+        let mut blocks: Vec<Vec<[Weights; 2]>> = Vec::new();
+        for pairs in layers.blocks {
+            let two = |(a, b): (&Conv, &Conv)| Some([Weights::new(self, a, 1)?, Weights::new(self, b, 1)?]);
+            blocks.push(pairs.into_iter().map(two).collect::<Option<_>>()?);
+        }
+
+        let stable = self.give(f.stable)?;
+        let unit = self.give(f.unit.unwrap_or(&[1.0]))?;
+        let mean = self.room(w * h)?;
+        let near = self.give(&near(&f.cfa))?;
+        let source = || {
+            let numbers = [("INPUTS", inputs), ("CELL", cell)].map(|(k, v)| format!("const {k} = {v}u;\n")).concat();
+            let more = [("TILE", TILE as isize), ("SHARED", SHARED as isize), ("TRIM", TRIM)].map(|(k, v)| format!("const {k} = {v};\n")).concat();
+            format!("{numbers}{more}{}", include_str!("tiles.wgsl"))
+        };
+        let key = format!("tiles {cell}");
+        let program = |entry| Program { key: &key, entry, source: &source };
+        let numbers = |x: isize, y: isize, tile: usize| {
+            let unit = u32::from(f.unit.is_some());
+            [w as u32, h as u32, x as i32 as u32, y as i32 as u32, tile as u32, n as u32, tiles.period as u32, f.range.to_bits(), unit]
+        };
+        let rows = |work: &mut Work, entry, buffers: &[(u32, &Buffer)], each: f64| -> Option<()> {
+            for y in (0..h).step_by(ROWS) {
+                let rows = ROWS.min(h - y);
+                work.run(program(entry), &numbers(0, y as isize, 0), buffers, [w.div_ceil(8) as u32, rows.div_ceil(8) as u32, 1], each * (w * rows) as f64)?;
+            }
+            Some(())
+        };
+        rows(work, "local_mean", &[(1, &stable), (2, &mean), (3, &near)], 200.0)?;
+
+        let together = TOGETHER.min(tiles.at.len());
+        let map = |side: usize, fours: usize| self.room(together * (side + 2) * (side + 2) * fours * 4);
+        let input = map(n, inputs)?;
+        let answer = map(n, cell * cell / 4)?;
+        let at = [map(n, head.fours[1])?, map(n / 2, halve[0].fours[1])?, map(n / 4, halve[1].fours[1])?];
+        // Between the two halves of a block.
+        let between = [map(n, head.fours[1])?, map(n / 2, halve[0].fours[1])?, map(n / 4, halve[1].fours[1])?];
+        let (sum, weight) = (self.room(w * h)?, self.room(w * h)?);
+        let whole = TILE.div_ceil(8) as u32;
+        for some in tiles.at.chunks(together) {
+            for (i, t) in some.iter().enumerate() {
+                let buffers = [(1, &stable), (4, &mean), (5, &unit), (6, &input)];
+                work.run(program("fetch"), &numbers(t.0, t.1, i), &buffers, [n.div_ceil(8) as u32, n.div_ceil(8) as u32, 1], 20.0 * (TILE * TILE) as f64)?;
+            }
+            let k = some.len();
+            let all = |work: &mut Work, blocks: &[[Weights; 2]], l: usize| -> Option<()> {
+                for [a, b] in blocks {
+                    a.run(work, "cut", n >> l, k, &at[l], &between[l])?;
+                    b.run(work, "add", n >> l, k, &between[l], &at[l])?;
+                }
+                Some(())
+            };
+            head.run(work, "cut", n, k, &input, &at[0])?;
+            all(work, &blocks[0], 0)?;
+            halve[0].run(work, "halve", n, k, &at[0], &at[1])?;
+            all(work, &blocks[1], 1)?;
+            halve[1].run(work, "halve", n / 2, k, &at[1], &at[2])?;
+            all(work, &blocks[2], 2)?;
+            double[0].run(work, "double", n / 4, k, &at[2], &at[1])?;
+            all(work, &blocks[3], 1)?;
+            double[1].run(work, "double", n / 2, k, &at[1], &at[0])?;
+            all(work, &blocks[4], 0)?;
+            tail.run(work, "same", n, k, &at[0], &answer)?;
+            // One after the other: neighbours write to the same photosites.
+            for (i, t) in some.iter().enumerate() {
+                work.run(program("join"), &numbers(t.0, t.1, i), &[(7, &answer), (8, &sum), (9, &weight)], [whole, whole, 1], 20.0 * (TILE * TILE) as f64)?;
+            }
+        }
+        rows(work, "end", &[(1, &stable), (10, &sum), (11, &weight), (12, &mean)], 4.0)?;
+        work.take(&mean, w * h)
+    }
+}
+
+/// For each place of the 6×6 pattern: how many photosites of its colour the 9×9 around it hold,
+/// then the steps to them.
+fn near(cfa: &Cfa) -> Vec<i32> {
+    let mut out = vec![0i32; 36 * 82 * 2];
+    for (place, list) in out.chunks_exact_mut(82 * 2).enumerate() {
+        let (x, y) = (place % 6 + 6, place / 6 + 6);
+        let mut n = 0;
+        for i in 0..81 {
+            let (dx, dy) = (i % 9, i / 9);
+            if cfa.at(x + dx - 4, y + dy - 4) == cfa.at(x, y) {
+                n += 1;
+                (list[2 * n], list[2 * n + 1]) = (dx as i32 - 4, dy as i32 - 4);
+            }
+        }
+        list[0] = n as i32;
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::denoise::small::built_in;
+    use crate::gpu::tests::card;
+    use crate::noise::tests::{normals, XTRANS};
+
+    /// Texture, a slope and noise of deviation 1, over two tiles and past every edge.
+    #[test]
+    fn a_card_answers_as_the_processor_does() {
+        let Some(gpu) = card("a_card_answers_as_the_processor_does") else { return };
+        let (w, h) = (900, 130);
+        let noise = normals(w * h, 5);
+        let stable: Vec<f32> = (0..w * h)
+            .map(|i| {
+                let (x, y) = ((i % w) as f32, (i / w) as f32);
+                30.0 + 0.05 * x + 9.0 * (x * 0.21).sin() * (y * 0.13).sin() + noise[i]
+            })
+            .collect();
+        let unit: Vec<f32> = (0..w * h).map(|i| 0.6 + 0.3 * ((i % w) as f32 * 0.01).sin()).collect();
+        let all = vec![1.0; w * h];
+        for cfa in [Cfa::Bayer([0, 1, 1, 2]), Cfa::Bayer([1, 2, 0, 1]), XTRANS] {
+            let net = built_in(&cfa).unwrap();
+            for unit in [None, Some(&unit[..])] {
+                let f = Input { width: w, height: h, cfa, stable: &stable, range: 180.0, unit, share: &all, stop: &|| false };
+                let (here, there) = (net.clean(&f).unwrap(), gpu.clean(net, &f));
+                assert_eq!(gpu.fault(), None);
+                let worst = here.iter().zip(&there.unwrap()).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+                println!("{cfa:?}: {worst:e} of the noise");
+                assert!(worst < 2e-3, "{cfa:?}: {worst}");
+                let moved = here.iter().zip(&stable).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+                assert!(moved > 1.0, "nothing was cleaned");
+            }
+        }
+        // Told to stop, it has no answer, and nothing is wrong with the card.
+        let net = built_in(&Cfa::Bayer([0, 1, 1, 2])).unwrap();
+        let f = Input { width: w, height: h, cfa: Cfa::Bayer([0, 1, 1, 2]), stable: &stable, range: 180.0, unit: None, share: &all, stop: &|| true };
+        assert!(gpu.clean(net, &f).is_none() && gpu.fault().is_none());
+    }
+}

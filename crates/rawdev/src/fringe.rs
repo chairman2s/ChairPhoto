@@ -72,6 +72,35 @@ fn places(m: &Mosaic) -> Option<[(usize, usize); 2]> {
     (p.iter().filter(|v| **v == 1).count() == 2 && r.0 != b.0 && r.1 != b.1 && m.width >= 8 * TILE && m.height >= 8 * TILE).then_some([r, b])
 }
 
+/// Compile a loop twice and take the wide one where the CPU has it. Nothing is fused inside,
+/// so both give the same bits.
+macro_rules! wide {
+    ($name:ident, $body:ident, ($($arg:ident: $of:ty),*)) => {
+        #[inline]
+        fn $name($($arg: $of),*) {
+            #[cfg(target_arch = "x86_64")]
+            {
+                #[target_feature(enable = "avx2")]
+                fn wide($($arg: $of),*) {
+                    $body($($arg),*)
+                }
+                if is_x86_feature_detected!("avx2") {
+                    // SAFETY: the feature is present.
+                    return unsafe { wide($($arg),*) };
+                }
+            }
+            $body($($arg),*)
+        }
+    };
+}
+
+/// `out += k * from`.
+#[inline(always)]
+fn add_all(out: &mut [f32], from: &[f32], k: f32) {
+    out.iter_mut().zip(from).for_each(|(o, v)| *o += k * v);
+}
+wide!(add, add_all, (out: &mut [f32], from: &[f32], k: f32));
+
 /// `i`, mirrored into `0..n` without repeating the border.
 #[inline]
 fn mirror(i: isize, n: usize) -> usize {
@@ -85,30 +114,43 @@ fn kernel(sigma: f32, radius: usize) -> Vec<f32> {
     k.into_iter().map(|v| v / sum).collect()
 }
 
-/// A Gaussian blur of a `w`-wide plane, mirrored at the borders.
-fn blur(src: &[f32], w: usize, k: &[f32]) -> Vec<f32> {
+/// A Gaussian blur of a `w`-wide plane into `out`, mirrored at the borders; `across` is memory
+/// to work in.
+fn blur(src: &[f32], w: usize, k: &[f32], across: &mut Vec<f32>, out: &mut Vec<f32>) {
     let (h, r) = (src.len() / w, k.len() / 2);
-    let mut across = vec![0f32; src.len()];
+    for v in [&mut *across, &mut *out] {
+        v.clear();
+        v.resize(src.len(), 0.0);
+    }
     across.par_chunks_mut(w).zip(src.par_chunks(w)).for_each(|(out, row)| {
         // The middle a tap at a time, which the compiler turns into wide sums; the ends by
         // mirroring.
         if w > 2 * r {
             for (i, k) in k.iter().enumerate() {
-                out[r..w - r].iter_mut().zip(&row[i..]).for_each(|(o, v)| *o += k * v);
+                add(&mut out[r..w - r], &row[i..], *k);
             }
         }
         for x in (0..r.min(w)).chain(w.saturating_sub(r).max(r)..w) {
             out[x] = k.iter().enumerate().map(|(i, k)| k * row[mirror(x as isize + i as isize - r as isize, w)]).sum();
         }
     });
-    let mut out = vec![0f32; src.len()];
+    let across = &*across;
     out.par_chunks_mut(w).enumerate().for_each(|(y, out)| {
         for (i, k) in k.iter().enumerate() {
             let from = &across[mirror(y as isize + i as isize - r as isize, h) * w..][..w];
-            out.iter_mut().zip(from).for_each(|(o, v)| *o += k * v);
+            add(out, from, *k);
         }
     });
-    out
+}
+
+/// Memory [`tiles`] works in, kept from one colour to the next: fresh memory costs more than
+/// the sums made in it.
+#[derive(Default)]
+struct Room {
+    /// The quarter-size planes: the colour, the green beside it, and how bright the place is.
+    planes: [Vec<f32>; 3],
+    /// For the colour and for green: a blur's first pass, the plane's detail, and its surroundings.
+    sides: [[Vec<f32>; 3]; 2],
 }
 
 /// One tile's answer: its place (share of the way to the corner), the shift it shows, and how
@@ -120,23 +162,40 @@ struct Tile {
 }
 
 /// What each tile of the frame says about the colour at `(px, py)`.
-fn tiles(m: &Mosaic, (px, py): (usize, usize)) -> Vec<Tile> {
+fn tiles(m: &Mosaic, (px, py): (usize, usize), room: &mut Room) -> Vec<Tile> {
     let (w, h) = (m.width, m.height);
     let (qw, qh) = (w / 4, h / 4);
     let at = |x: isize, y: isize| m.data[mirror(y, h) * w + mirror(x, w)];
     // Quarter-size planes: the colour, the green at its photosites, and how bright the place is.
     let n = qw * qh;
-    let (mut colour, mut green, mut top) = (vec![0f32; n], vec![0f32; n], vec![0f32; n]);
+    let [colour, green, top] = &mut room.planes;
+    for v in [&mut *colour, &mut *green, &mut *top] {
+        v.resize(n, 0.0);
+    }
     (colour.par_chunks_mut(qw), green.par_chunks_mut(qw), top.par_chunks_mut(qw)).into_par_iter().enumerate().for_each(|(qy, (c, g, t))| {
+        let y0 = py + 4 * qy;
         for qx in 0..qw {
+            let x0 = px + 4 * qx;
             let (mut sc, mut sg, mut st) = (0f32, 0f32, 0f32);
-            for (dx, dy) in [(0, 0), (2, 0), (0, 2), (2, 2)] {
-                let (x, y) = ((px + 4 * qx + dx).min(w - 1) as isize, (py + 4 * qy + dy).min(h - 1) as isize);
-                let own = at(x, y);
-                let beside = 0.25 * (at(x - 1, y) + at(x + 1, y) + at(x, y - 1) + at(x, y + 1));
-                sc += own;
-                sg += beside;
-                st += own.max(beside);
+            if x0 >= 1 && x0 + 3 < w && y0 >= 1 && y0 + 3 < h {
+                // Away from the borders nothing is mirrored.
+                for i in [y0 * w + x0, y0 * w + x0 + 2, (y0 + 2) * w + x0, (y0 + 2) * w + x0 + 2] {
+                    let d = &m.data[i - w..i + w + 1];
+                    let own = d[w];
+                    let beside = 0.25 * (d[w - 1] + d[w + 1] + d[0] + d[2 * w]);
+                    sc += own;
+                    sg += beside;
+                    st += own.max(beside);
+                }
+            } else {
+                for (dx, dy) in [(0, 0), (2, 0), (0, 2), (2, 2)] {
+                    let (x, y) = ((x0 + dx).min(w - 1) as isize, (y0 + dy).min(h - 1) as isize);
+                    let own = at(x, y);
+                    let beside = 0.25 * (at(x - 1, y) + at(x + 1, y) + at(x, y - 1) + at(x, y + 1));
+                    sc += own;
+                    sg += beside;
+                    st += own.max(beside);
+                }
             }
             (c[qx], g[qx], t[qx]) = (0.25 * sc, 0.25 * sg, 0.25 * st);
         }
@@ -144,14 +203,29 @@ fn tiles(m: &Mosaic, (px, py): (usize, usize)) -> Vec<Tile> {
     let (fine, wide) = (kernel(0.75, 3), kernel(2.5, 8));
     // Detail relative to the surroundings, so that a colour cast or the white balance is no
     // difference between the planes.
-    let detail = |plane: &[f32]| -> (Vec<f32>, Vec<f32>) {
-        let (f, low) = (blur(plane, qw, &fine), blur(plane, qw, &wide));
-        (f.iter().zip(&low).map(|(f, low)| (f - low) / low.max(1e-3)).collect(), low)
+    let detail = |plane: &[f32], [across, detail, low]: &mut [Vec<f32>; 3]| {
+        blur(plane, qw, &fine, across, detail);
+        blur(plane, qw, &wide, across, low);
+        detail.iter_mut().zip(&*low).for_each(|(f, low)| *f = (*f - low) / low.max(1e-3));
     };
-    let ((dc, low_c), (dg, low_g)) = rayon::join(|| detail(&colour), || detail(&green));
+    let [side_c, side_g] = &mut room.sides;
+    rayon::join(|| detail(colour, side_c), || detail(green, side_g));
+    let ([_, dc, low_c], [_, dg, low_g]) = (&*side_c, &*side_g);
     let usable: Vec<bool> = (0..n).map(|i| top[i] < BRIGHT && low_c[i].min(low_g[i]) > DARK).collect();
-    // A place counts when all of its 5×5 does.
-    let good = |x: usize, y: usize| (y.saturating_sub(2)..(y + 3).min(qh)).all(|v| (x.saturating_sub(2)..(x + 3).min(qw)).all(|u| usable[v * qw + u]));
+    // A place counts when all of its 5×5 does: five along the row, then five rows of that.
+    let mut along_row = vec![false; n];
+    along_row.par_chunks_mut(qw).zip(usable.par_chunks(qw)).for_each(|(out, row)| {
+        for (x, o) in out.iter_mut().enumerate() {
+            *o = row[x.saturating_sub(2)..(x + 3).min(qw)].iter().all(|v| *v);
+        }
+    });
+    let mut good = vec![false; n];
+    good.par_chunks_mut(qw).enumerate().for_each(|(y, out)| {
+        out.copy_from_slice(&along_row[y * qw..][..qw]);
+        for v in (y.saturating_sub(2)..(y + 3).min(qh)).filter(|v| *v != y) {
+            out.iter_mut().zip(&along_row[v * qw..][..qw]).for_each(|(o, a)| *o &= *a);
+        }
+    });
     let (cx, cy, half) = ((w as f64 - 1.0) / 2.0, (h as f64 - 1.0) / 2.0, 0.5 * (w as f64).hypot(h as f64));
     let (tw, th) = (qw / TILE, qh / TILE);
     (0..tw * th)
@@ -166,14 +240,15 @@ fn tiles(m: &Mosaic, (px, py): (usize, usize)) -> Vec<Tile> {
             for y in y0.max(1)..(y0 + TILE).min(qh - 1) {
                 let ry = (4 * y + py + 1) as f64 - cy;
                 for x in x0.max(1)..(x0 + TILE).min(qw - 1) {
-                    if !good(x, y) {
+                    let i = y * qw + x;
+                    if !good[i] {
                         continue;
                     }
-                    let i = y * qw + x;
                     let rx = (4 * x + px + 1) as f64 - cx;
                     // Each plane's slope along the radius, per photosite.
-                    let along = |d: &[f32]| ((d[i + 1] - d[i - 1]) as f64 * rx + (d[i + qw] - d[i - qw]) as f64 * ry) / (8.0 * rx.hypot(ry).max(1e-6));
-                    let (sc, sg, c, g) = (along(&dc), along(&dg), dc[i] as f64, dg[i] as f64);
+                    let far = 8.0 * (rx * rx + ry * ry).sqrt().max(1e-6);
+                    let along = |d: &[f32]| ((d[i + 1] - d[i - 1]) as f64 * rx + (d[i + qw] - d[i - qw]) as f64 * ry) / far;
+                    let (sc, sg, c, g) = (along(dc), along(dg), dc[i] as f64, dg[i] as f64);
                     cc += sc * sc;
                     cg += sc * sg;
                     gg += sg * sg;
@@ -260,27 +335,56 @@ fn fit(tiles: &[Tile]) -> Option<(Law, f64, usize)> {
 /// round it (px) and their number.
 pub fn study(m: &Mosaic) -> [Option<(Law, f64, usize)>; 2] {
     let Some(at) = places(m) else { return [None, None] };
-    at.map(|place| fit(&tiles(m, place)))
+    at.map(|place| fit(&tiles(m, place, &mut Room::default())))
 }
 
 /// How far red and blue lie outside green in this frame, each `None` where the frame does not
 /// say so clearly.
 pub fn measure(m: &Mosaic) -> [Option<Law>; 2] {
     let Some([red, blue]) = places(m) else { return [None, None] };
-    let (r, b) = rayon::join(|| law(&tiles(m, red), 1.0), || law(&tiles(m, blue), 1.0));
+    let (r, b) = rayon::join(|| law(&tiles(m, red, &mut Room::default()), 1.0), || law(&tiles(m, blue, &mut Room::default()), 1.0));
     [r.map(|p| p.law), b.map(|p| p.law)]
 }
+
+/// The green of every place of a row but its two first and last, as if each were red or blue:
+/// `rows` are the rows two above, above, below and two below, from the third place on.
+#[inline(always)]
+fn green_row_all(all: &mut [f32], here: &[f32], rows: [&[f32]; 4]) {
+    let n = all.len();
+    let (l2, l, c, r, r2) = (&here[..n], &here[1..n + 1], &here[2..n + 2], &here[3..n + 3], &here[4..n + 4]);
+    let [fu, u, d, fd] = rows.map(|v| &v[..n]);
+    for i in 0..n {
+        let c = c[i];
+        let (bend_h, bend_v) = (2.0 * c - l2[i] - r2[i], 2.0 * c - fu[i] - fd[i]);
+        let (gh, gv) = (0.5 * (l[i] + r[i]) + 0.25 * bend_h, 0.5 * (u[i] + d[i]) + 0.25 * bend_v);
+        let (dh, dv) = ((l[i] - r[i]).abs() + bend_h.abs(), (u[i] - d[i]).abs() + bend_v.abs());
+        let both = 0.5 * (gh + gv);
+        let flat = if dv < dh { gv } else { both };
+        all[i] = if dh < dv { gh } else { flat };
+    }
+}
+wide!(green_row, green_row_all, (all: &mut [f32], here: &[f32], rows: [&[f32]; 4]));
 
 /// Green at every photosite: where the filter is red or blue, from the two neighbours along
 /// the flatter direction, bent by the photosite's own colour (Hamilton and Adams).
 fn green_everywhere(m: &Mosaic) -> Vec<f32> {
     let (w, h) = (m.width, m.height);
     let mut out = vec![0f32; w * h];
-    out.par_chunks_mut(w).enumerate().for_each(|(y, out)| {
+    out.par_chunks_mut(w).enumerate().for_each_init(Vec::new, |all: &mut Vec<f32>, (y, out)| {
         let row = |dy: isize| &m.data[mirror(y as isize + dy, h) * w..][..w];
         let (far_up, up, here, down, far_down) = (row(-2), row(-1), row(0), row(1), row(2));
-        out.copy_from_slice(here);
         let first = (0..2).find(|x| m.cfa.at(*x, y) != 1).unwrap_or(0);
+        if w >= 8 {
+            // Away from the borders: the green of every place as if it were red or blue,
+            // which the compiler works out many at a time, and of those every second kept.
+            let n = w - 4;
+            all.resize(n, 0.0);
+            green_row(all, here, [&far_up[2..n + 2], &up[2..n + 2], &down[2..n + 2], &far_down[2..n + 2]]);
+            out.copy_from_slice(here);
+            out[2..n + 2].iter_mut().zip(&*all).skip(first).step_by(2).for_each(|(o, v)| *o = *v);
+        } else {
+            out.copy_from_slice(here);
+        }
         let one = |x: usize, l2: f32, l: f32, r: f32, r2: f32| -> f32 {
             let c = here[x];
             let (bend_h, bend_v) = (2.0 * c - l2 - r2, 2.0 * c - far_up[x] - far_down[x]);
@@ -295,12 +399,10 @@ fn green_everywhere(m: &Mosaic) -> Vec<f32> {
             }
         };
         for x in (first..w).step_by(2) {
-            out[x] = if x >= 2 && x + 2 < w {
-                one(x, here[x - 2], here[x - 1], here[x + 1], here[x + 2])
-            } else {
+            if !(w >= 8 && x >= 2 && x + 2 < w) {
                 let col = |dx: isize| here[mirror(x as isize + dx, w)];
-                one(x, col(-2), col(-1), col(1), col(2))
-            };
+                out[x] = one(x, col(-2), col(-1), col(1), col(2));
+            }
         }
     });
     out
@@ -318,81 +420,311 @@ fn cubic(t: f32) -> [f32; 4] {
     [-0.5 * t3 + t2 - 0.5 * t, 1.5 * t3 - 2.5 * t2 + 1.0, -1.5 * t3 + 2.0 * t2 + 0.5 * t, 0.5 * t3 - 0.5 * t2]
 }
 
-/// Move the colour at `(px, py)` by `law`, so that it lies on `green`.
-fn shift(m: &mut Mosaic, green: &[f32], (px, py): (usize, usize), law: Law) {
+/// The shifts of a row of a colour's photosites along x and y, in pixels; both nothing where
+/// the shift is too small to make. `of` is the first photosite's x, the centre's x, the row's
+/// distance from the centre, and the law per pixel (`a + b r²` of the distance).
+#[inline(always)]
+fn moved_row_all(sx: &mut [f32], sy: &mut [f32], [px, cx, ry, a, b]: [f32; 5]) {
+    for (i, (sx, sy)) in sx.iter_mut().zip(sy.iter_mut()).enumerate() {
+        let rx = (px + (2 * i) as i32 as f32) - cx;
+        let r2 = rx * rx + ry * ry;
+        let s = a + b * r2;
+        let size = s.abs() * r2.sqrt();
+        let part = ((size - NOTHING) / (WHOLE - NOTHING)).min(1.0);
+        let made = size > NOTHING;
+        (*sx, *sy) = (if made { part * s * rx } else { 0.0 }, if made { part * s * ry } else { 0.0 });
+    }
+}
+wide!(moved_row, moved_row_all, (sx: &mut [f32], sy: &mut [f32], of: [f32; 5]));
+
+/// Where in the green plane the light of each photosite of a row came from: the place of the
+/// first of the four greens round it (`at`) and how far along x and y it lies between them.
+/// `of` is the first photosite's x, the row's y, and the last column and row.
+#[inline(always)]
+fn from_row_all(at: &mut [u32], fx: &mut [f32], fy: &mut [f32], sx: &[f32], sy: &[f32], [px, y, right, bottom]: [f32; 4]) {
+    let (w, h) = (right as i32 + 1, bottom as i32 + 1);
+    for (i, ((at, (fx, fy)), (sx, sy))) in at.iter_mut().zip(fx.iter_mut().zip(fy.iter_mut())).zip(sx.iter().zip(sy)).enumerate() {
+        let x = px + (2 * i) as i32 as f32;
+        let (u, v) = ((x + sx).max(0.0).min(right), (y + sy).max(0.0).min(bottom));
+        let (x0, y0) = ((u as i32).min(w - 2), (v as i32).min(h - 2));
+        (*fx, *fy) = (u - x0 as f32, v - y0 as f32);
+        *at = (y0 * w + x0) as u32;
+    }
+}
+wide!(from_row, from_row_all, (at: &mut [u32], fx: &mut [f32], fy: &mut [f32], sx: &[f32], sy: &[f32], of: [f32; 4]));
+
+/// Where among the colour's own photosites each value of a row is read: the second of the four
+/// columns and rows (`at`), and the four weights along x and along y (`k`). `of` is the row's
+/// number and the last column and row of the colour's photosites.
+#[inline(always)]
+fn to_row_all(at: [&mut [u32]; 2], k: [&mut [f32]; 8], sx: &[f32], sy: &[f32], [j, right, bottom]: [f32; 3]) {
+    let (pw, ph) = (right as i32 + 1, bottom as i32 + 1);
+    let n = sx.len();
+    let [i0, j0] = at.map(|v| &mut v[..n]);
+    let [x0, x1, x2, x3, y0, y1, y2, y3] = k.map(|v| &mut v[..n]);
+    let sy = &sy[..n];
+    for i in 0..n {
+        let (u, v) = ((i as i32 as f32 - 0.5 * sx[i]).max(0.0).min(right), (j - 0.5 * sy[i]).max(0.0).min(bottom));
+        let (a, b) = ((u as i32).min(pw - 2), (v as i32).min(ph - 2));
+        let (kx, ky) = (cubic(u - a as f32), cubic(v - b as f32));
+        (i0[i], j0[i]) = (a as u32, b as u32);
+        (x0[i], x1[i], x2[i], x3[i]) = (kx[0], kx[1], kx[2], kx[3]);
+        (y0[i], y1[i], y2[i], y3[i]) = (ky[0], ky[1], ky[2], ky[3]);
+    }
+}
+wide!(to_row, to_row_all, (at: [&mut [u32]; 2], k: [&mut [f32]; 8], sx: &[f32], sy: &[f32], of: [f32; 3]));
+
+/// Photosites taken together where their light came from places side by side.
+const RUN: usize = 8;
+
+/// What [`runs::new`] reads: all start at the run's first photosite.
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+struct Read<'a> {
+    /// The row itself and its green, every second place.
+    here: &'a [f32],
+    green: &'a [f32],
+    /// The two rows of the colour's own photosites round where the values come from, every
+    /// second place.
+    own: [&'a [f32]; 2],
+    /// The four rows of what the colour holds more than green, from one place before.
+    over: [&'a [f32]; 4],
+    /// The weights along x and along y, and the shifts.
+    kx: [&'a [f32]; 4],
+    ky: [&'a [f32]; 4],
+    shift: [&'a [f32]; 2],
+}
+
+/// Whether this CPU works out runs of photosites together ([`runs`]).
+fn has_runs() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        is_x86_feature_detected!("avx2")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+/// [`RUN`] photosites at once, each worked out as the single one in [`shift`] is: the same
+/// sums in the same order and nothing fused, so the same values.
+#[cfg(target_arch = "x86_64")]
+mod runs {
+    use super::{Read, BRIGHT, RUN};
+    use std::arch::x86_64::*;
+
+    /// Every second of sixteen values, from the first (`ODD` = false) or the second.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn alternate<const ODD: bool>(v: &[f32]) -> __m256 {
+        let v = &v[..2 * RUN];
+        // SAFETY: sixteen values are there.
+        let (a, b) = unsafe { (_mm256_loadu_ps(v.as_ptr()), _mm256_loadu_ps(v.as_ptr().add(RUN))) };
+        let mixed = if ODD { _mm256_shuffle_ps::<0b11_01_11_01>(a, b) } else { _mm256_shuffle_ps::<0b10_00_10_00>(a, b) };
+        _mm256_castpd_ps(_mm256_permute4x64_pd::<0b11_01_10_00>(_mm256_castps_pd(mixed)))
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn eight(v: &[f32]) -> __m256 {
+        let v = &v[..RUN];
+        // SAFETY: eight values are there.
+        unsafe { _mm256_loadu_ps(v.as_ptr()) }
+    }
+
+    /// What each photosite of a run holds more than the green of the place its light came
+    /// from. `here` starts at the first photosite, `greens` at the first green of the upper
+    /// and of the lower row; sixteen values of each are read.
+    #[target_feature(enable = "avx2")]
+    pub fn over(over: &mut [f32], here: &[f32], greens: [&[f32]; 2], fx: &[f32], fy: &[f32]) {
+        let (fx, fy, one) = (eight(fx), eight(fy), _mm256_set1_ps(1.0));
+        let (left, top) = (_mm256_sub_ps(one, fx), _mm256_sub_ps(one, fy));
+        let row = |g: &[f32]| _mm256_add_ps(_mm256_mul_ps(alternate::<false>(g), left), _mm256_mul_ps(alternate::<true>(g), fx));
+        let there = _mm256_add_ps(_mm256_mul_ps(row(greens[0]), top), _mm256_mul_ps(row(greens[1]), fy));
+        let over = &mut over[..RUN];
+        // SAFETY: eight values are there.
+        unsafe { _mm256_storeu_ps(over.as_mut_ptr(), _mm256_sub_ps(alternate::<false>(here), there)) };
+    }
+
+    /// The new values of a run of photosites.
+    #[target_feature(enable = "avx2")]
+    pub fn new(new: &mut [f32], of: &Read) {
+        let old = alternate::<false>(of.here);
+        let four = [alternate::<false>(of.own[0]), alternate::<false>(&of.own[0][2..]), alternate::<false>(of.own[1]), alternate::<false>(&of.own[1][2..])];
+        // As `f32::min` and `max` give wherever the four are numbers, which is where they count.
+        let low = four.iter().fold(old, |l, v| _mm256_min_ps(l, *v));
+        let high = four.iter().fold(old, |h, v| _mm256_max_ps(h, *v));
+        let kx = of.kx.map(|v| eight(v));
+        let line = |row: &[f32]| {
+            let tap = |i: usize| _mm256_mul_ps(kx[i], eight(&row[i..]));
+            _mm256_add_ps(_mm256_add_ps(_mm256_add_ps(tap(0), tap(1)), tap(2)), tap(3))
+        };
+        let mut more = _mm256_setzero_ps();
+        for (ky, row) in of.ky.iter().zip(of.over) {
+            more = _mm256_add_ps(more, _mm256_mul_ps(eight(ky), line(row)));
+        }
+        let moved = _mm256_add_ps(alternate::<false>(of.green), more);
+        let held = _mm256_blendv_ps(moved, low, _mm256_cmp_ps::<_CMP_LT_OQ>(moved, low));
+        let held = _mm256_blendv_ps(held, high, _mm256_cmp_ps::<_CMP_GT_OQ>(held, high));
+        let (zero, endless) = (_mm256_setzero_ps(), _mm256_set1_ps(f32::INFINITY));
+        let size = |v: __m256| _mm256_andnot_ps(_mm256_set1_ps(-0.0), v);
+        // Not below infinity: endless, or no number.
+        let wild = |v: __m256| _mm256_cmp_ps::<_CMP_NLT_UQ>(size(v), endless);
+        let still = _mm256_and_ps(_mm256_cmp_ps::<_CMP_EQ_OQ>(eight(of.shift[0]), zero), _mm256_cmp_ps::<_CMP_EQ_OQ>(eight(of.shift[1]), zero));
+        let mut keep = _mm256_or_ps(still, _mm256_cmp_ps::<_CMP_GT_OQ>(high, _mm256_set1_ps(BRIGHT)));
+        keep = _mm256_or_ps(keep, _mm256_cmp_ps::<_CMP_NLE_UQ>(low, high));
+        for v in four {
+            keep = _mm256_or_ps(keep, wild(v));
+        }
+        keep = _mm256_or_ps(keep, wild(moved));
+        let new = &mut new[..RUN];
+        // SAFETY: eight values are there.
+        unsafe { _mm256_storeu_ps(new.as_mut_ptr(), _mm256_blendv_ps(held, old, keep)) };
+    }
+}
+
+/// Move the colour at `(px, py)` by `law`, so that it lies on `green`. `room` is memory to
+/// work in, kept from one colour to the next.
+fn shift(m: &mut Mosaic, green: &[f32], (px, py): (usize, usize), law: Law, room: &mut [Vec<f32>; 2], runs: bool) {
     let (w, h) = (m.width, m.height);
     let (pw, ph) = ((w - px).div_ceil(2), (h - py).div_ceil(2));
-    if pw < 2 || ph < 2 {
+    // Places are counted in 32 bits below; no sensor has two thousand million photosites.
+    if pw < 2 || ph < 2 || !(law.a.is_finite() && law.b.is_finite()) || m.data.len() > i32::MAX as usize {
         return;
     }
     let (cx, cy, half) = ((w as f32 - 1.0) / 2.0, (h as f32 - 1.0) / 2.0, 0.5 * (w as f32).hypot(h as f32));
     let (a, b) = (law.a as f32 / half, law.b as f32 / (half * half * half));
-    // The shift at a photosite, in pixels along x and y; `None` where it is too small to make.
-    let moved = |x: usize, y: usize| -> Option<(f32, f32)> {
-        let (rx, ry) = (x as f32 - cx, y as f32 - cy);
-        let r2 = rx * rx + ry * ry;
-        let s = a + b * r2;
-        let size = s.abs() * r2.sqrt();
-        if size <= NOTHING {
-            return None;
-        }
-        let part = ((size - NOTHING) / (WHOLE - NOTHING)).min(1.0);
-        Some((part * s * rx, part * s * ry))
-    };
+    // The shifts of one row of the colour's photosites, in pixels along x and y; both nothing
+    // where the shift is too small to make. A row at a time, here and below, so that what
+    // can be is worked out many photosites at once.
+    let moved = |j: usize, sx: &mut [f32], sy: &mut [f32]| moved_row(sx, sy, [px as f32, cx, (py + 2 * j) as f32 - cy, a, b]);
+    let [over, new] = room;
+    over.resize(pw * ph, 0.0);
+    new.resize(pw * ph, 0.0);
     // What each photosite of the colour holds more than the green of the place its light came
     // from.
-    let mut over = vec![0f32; pw * ph];
-    over.par_chunks_mut(pw).enumerate().for_each(|(j, over)| {
-        let y = py + 2 * j;
-        for (i, o) in over.iter_mut().enumerate() {
-            let x = px + 2 * i;
-            let (sx, sy) = moved(x, y).unwrap_or((0.0, 0.0));
-            let (u, v) = ((x as f32 + sx).clamp(0.0, w as f32 - 1.0), (y as f32 + sy).clamp(0.0, h as f32 - 1.0));
-            let (x0, y0) = ((u as usize).min(w - 2), (v as usize).min(h - 2));
-            let (fx, fy) = (u - x0 as f32, v - y0 as f32);
-            let g = &green[y0 * w + x0..];
-            let there = (g[0] * (1.0 - fx) + g[1] * fx) * (1.0 - fy) + (g[w] * (1.0 - fx) + g[w + 1] * fx) * fy;
-            *o = m.data[y * w + x] - there;
-        }
-    });
-    let data = &m.data;
-    let new: Vec<f32> = (0..pw * ph)
-        .into_par_iter()
-        .with_min_len(4 * pw)
-        .map(|n| {
-            let (i, j) = (n % pw, n / pw);
-            let (x, y) = (px + 2 * i, py + 2 * j);
-            let old = data[y * w + x];
-            let Some((sx, sy)) = moved(x, y) else { return old };
-            let (u, v) = ((i as f32 - 0.5 * sx).clamp(0.0, pw as f32 - 1.0), (j as f32 - 0.5 * sy).clamp(0.0, ph as f32 - 1.0));
-            let (i0, j0) = ((u as usize).min(pw - 2), (v as usize).min(ph - 2));
-            let (fx, fy) = (u - i0 as f32, v - j0 as f32);
-            // The colour's own photosites round the place its value comes from.
-            let c = &data[(py + 2 * j0) * w + px + 2 * i0..];
-            let four = [c[0], c[2], c[2 * w], c[2 * w + 2]];
-            let (low, high) = four.iter().fold((old, old), |(l, h), v| (l.min(*v), h.max(*v)));
-            // Beside anything clipped the colour says nothing of the green there; nor does a
-            // value that is no number.
-            if high > BRIGHT || !(low <= high) || four.iter().any(|v| !v.is_finite()) {
-                return old;
+    over.par_chunks_mut(pw).enumerate().for_each_init(
+        || (vec![0u32; pw], [(); 4].map(|_| vec![0f32; pw])),
+        |(at, [sx, sy, fx, fy]), (j, over)| {
+            let y = py + 2 * j;
+            moved(j, sx, sy);
+            from_row(at, fx, fy, sx, sy, [px as f32, y as f32, w as f32 - 1.0, h as f32 - 1.0]);
+            let here = &m.data[y * w..][..w];
+            let one = |i: usize| {
+                let (fx, fy) = (fx[i], fy[i]);
+                let g = &green[at[i] as usize..][..w + 2];
+                let there = (g[0] * (1.0 - fx) + g[1] * fx) * (1.0 - fy) + (g[w] * (1.0 - fx) + g[w + 1] * fx) * fy;
+                here[px + 2 * i] - there
+            };
+            let mut i = 0;
+            while i < pw {
+                // Mostly the light of neighbours came from neighbours, and a run of them is
+                // worked out together; where the shift steps over a photosite, one by one.
+                let first = at[i] as usize;
+                let side_by_side = runs
+                    && px + 2 * (i + RUN) <= w
+                    && first + w + 2 * RUN <= green.len()
+                    && at[i..i + RUN].iter().enumerate().all(|(k, v)| *v as usize == first + 2 * k);
+                #[cfg(target_arch = "x86_64")]
+                if side_by_side {
+                    // SAFETY: `runs` is set only where the CPU has what this needs.
+                    unsafe { runs::over(&mut over[i..], &here[px + 2 * i..], [&green[first..], &green[first + w..]], &fx[i..], &fy[i..]) };
+                    i += RUN;
+                    continue;
+                }
+                let _ = side_by_side;
+                over[i] = one(i);
+                i += 1;
             }
-            let (kx, ky) = (cubic(fx), cubic(fy));
-            let mut more = 0f32;
-            for (dj, ky) in ky.iter().enumerate() {
-                let row = &over[mirror(j0 as isize + dj as isize - 1, ph) * pw..][..pw];
-                let line: f32 = if i0 >= 1 && i0 + 2 < pw {
-                    kx.iter().zip(&row[i0 - 1..]).map(|(k, v)| k * v).sum()
+        },
+    );
+    let (data, over) = (&m.data, &*over);
+    new.par_chunks_mut(pw).enumerate().for_each_init(
+        || ([(); 2].map(|_| vec![0u32; pw]), [(); 10].map(|_| vec![0f32; pw])),
+        |([i0, j0], [sx, sy, k @ ..]), (j, new)| {
+            let y = py + 2 * j;
+            moved(j, sx, sy);
+            to_row([&mut i0[..], &mut j0[..]], k.each_mut().map(|v| &mut v[..]), sx, sy, [j as f32, pw as f32 - 1.0, ph as f32 - 1.0]);
+            let (here, green) = (&data[y * w..][..w], &green[y * w..][..w]);
+            let [x0, x1, x2, x3, y0, y1, y2, y3] = &*k;
+            let one = |i: usize| -> f32 {
+                let x = px + 2 * i;
+                let old = here[x];
+                if sx[i] == 0.0 && sy[i] == 0.0 {
+                    return old;
+                }
+                let (i0, j0) = (i0[i] as usize, j0[i] as usize);
+                // The colour's own photosites round the place its value comes from.
+                let c = &data[(py + 2 * j0) * w + px + 2 * i0..][..2 * w + 3];
+                let four = [c[0], c[2], c[2 * w], c[2 * w + 2]];
+                let (low, high) = four.iter().fold((old, old), |(l, h), v| (l.min(*v), h.max(*v)));
+                // Beside anything clipped the colour says nothing of the green there; nor does
+                // a value that is no number.
+                if high > BRIGHT || !(low <= high) || four.iter().any(|v| !v.is_finite()) {
+                    return old;
+                }
+                let (kx, ky) = ([x0[i], x1[i], x2[i], x3[i]], [y0[i], y1[i], y2[i], y3[i]]);
+                let mut more = 0f32;
+                if i0 >= 1 && i0 + 2 < pw && j0 >= 1 && j0 + 2 < ph {
+                    let mut line = [0f32; 4];
+                    for (dj, line) in line.iter_mut().enumerate() {
+                        let row: &[f32; 4] = over[(j0 + dj - 1) * pw + i0 - 1..][..4].try_into().unwrap();
+                        *line = kx[0] * row[0] + kx[1] * row[1] + kx[2] * row[2] + kx[3] * row[3];
+                    }
+                    more = more + ky[0] * line[0] + ky[1] * line[1] + ky[2] * line[2] + ky[3] * line[3];
                 } else {
-                    kx.iter().enumerate().map(|(di, k)| k * row[mirror(i0 as isize + di as isize - 1, pw)]).sum()
-                };
-                more += ky * line;
+                    for (dj, ky) in ky.iter().enumerate() {
+                        let row = &over[mirror(j0 as isize + dj as isize - 1, ph) * pw..][..pw];
+                        let line: f32 = if i0 >= 1 && i0 + 2 < pw {
+                            kx.iter().zip(&row[i0 - 1..]).map(|(k, v)| k * v).sum()
+                        } else {
+                            kx.iter().enumerate().map(|(di, k)| k * row[mirror(i0 as isize + di as isize - 1, pw)]).sum()
+                        };
+                        more += ky * line;
+                    }
+                }
+                // Never beyond what the colour itself read there: green's detail may shape the
+                // value between them, not invent a new one.
+                let new = green[x] + more;
+                if new.is_finite() { new.clamp(low, high) } else { old }
+            };
+            let mut i = 0;
+            while i < pw {
+                // As above: a run of photosites whose values come from places side by side,
+                // none of them at the border, together.
+                let (a, b) = (i0[i] as usize, j0[i] as usize);
+                let side_by_side = runs
+                    && px + 2 * (i + RUN) <= w
+                    && b >= 1
+                    && b + 2 < ph
+                    && a >= 1
+                    && a + RUN + 1 < pw
+                    && i0[i..i + RUN].iter().zip(&j0[i..i + RUN]).enumerate().all(|(k, (c, r))| *c as usize == a + k && *r as usize == b);
+                #[cfg(target_arch = "x86_64")]
+                if side_by_side {
+                    let own = (py + 2 * b) * w + px + 2 * a;
+                    let rows = [b - 1, b, b + 1, b + 2].map(|r| &over[r * pw + a - 1..]);
+                    let read = Read {
+                        here: &here[px + 2 * i..],
+                        green: &green[px + 2 * i..],
+                        own: [&data[own..], &data[own + 2 * w..]],
+                        over: rows,
+                        kx: [&x0[i..], &x1[i..], &x2[i..], &x3[i..]],
+                        ky: [&y0[i..], &y1[i..], &y2[i..], &y3[i..]],
+                        shift: [&sx[i..], &sy[i..]],
+                    };
+                    // SAFETY: `runs` is set only where the CPU has what this needs.
+                    unsafe { runs::new(&mut new[i..], &read) };
+                    i += RUN;
+                    continue;
+                }
+                let _ = side_by_side;
+                new[i] = one(i);
+                i += 1;
             }
-            // Never beyond what the colour itself read there: green's detail may shape the
-            // value between them, not invent a new one.
-            let new = green[y * w + x] + more;
-            if new.is_finite() { new.clamp(low, high) } else { old }
-        })
-        .collect();
+        },
+    );
+    let new = &*new;
     m.data.par_chunks_mut(w).enumerate().filter(|(y, _)| y % 2 == py && y / 2 < ph).for_each(|(y, row)| {
         let from = &new[(y - py) / 2 * pw..][..pw];
         row.iter_mut().skip(px).step_by(2).zip(from).for_each(|(o, v)| *o = *v);
@@ -444,12 +776,14 @@ pub fn calm(noise: &crate::noise::NoiseModel) -> f64 {
 /// and both lay outside green, a soft purple seam turns into a harder blue one.
 pub fn align(m: &mut Mosaic, calm: f64) -> Moved {
     let Some([red_at, blue_at]) = places(m) else { return Moved::default() };
-    let Some(red) = law(&tiles(m, red_at), calm) else { return Moved::default() };
-    let blue = law(&tiles(m, blue_at), calm).map(|p| Part { law: Law { a: BLUE * p.law.a, b: BLUE * p.law.b }, ..p });
+    let mut kept = Room::default();
+    let Some(red) = law(&tiles(m, red_at, &mut kept), calm) else { return Moved::default() };
+    let blue = law(&tiles(m, blue_at, &mut kept), calm).map(|p| Part { law: Law { a: BLUE * p.law.a, b: BLUE * p.law.b }, ..p });
     let green = green_everywhere(m);
-    shift(m, &green, red_at, red.law);
+    let mut room = [Vec::new(), Vec::new()];
+    shift(m, &green, red_at, red.law, &mut room, has_runs());
     if let Some(blue) = blue {
-        shift(m, &green, blue_at, blue.law);
+        shift(m, &green, blue_at, blue.law, &mut room, has_runs());
     }
     Moved { red: Some(red), blue }
 }
@@ -506,7 +840,7 @@ mod tests {
             // What is left, read without the thresholds.
             let [red_at, blue_at] = places(&m).unwrap();
             for (name, place, left) in [("red", red_at, 0.0), ("blue", blue_at, 1.0 - BLUE)] {
-                let t = tiles(&m, place);
+                let t = tiles(&m, place, &mut Room::default());
                 let outer: Vec<(f64, f64)> = t.iter().filter(|t| t.r > 0.6 && t.detail > TEXTURE).map(|t| (t.shift, left * 0.001 * half * t.r)).collect();
                 let off = outer.iter().map(|(shift, due)| shift - due).sum::<f64>() / outer.len() as f64;
                 assert!(outer.len() > 20 && off.abs() < 0.2, "{pattern:?}: {name} {off} px from where it should be now, in {} tiles", outer.len());
@@ -603,6 +937,28 @@ mod tests {
             assert!((low..=high).contains(b));
         }
         assert!(before.data != m.data);
+    }
+
+    /// Photosites worked out eight at a time come out bit for bit as one by one, clipped
+    /// places, values that are no numbers and odd frame sizes included.
+    #[test]
+    fn runs_of_photosites_come_out_as_one_by_one() {
+        for (w, h, law) in [(2400, 2000, Law { a: -1.3, b: -0.9 }), (1203, 997, Law { a: 0.4, b: 3.1 }), (611, 420, Law { a: 3.9, b: 0.0 })] {
+            let mut m = scene(w, h, BAYER, 1.0015, 0.999);
+            for (n, v) in [(5 * w + 7, f32::NAN), (300 * w + 100, f32::NAN), (301 * w + 101, f32::INFINITY), (200 * w + 301, 0.97), (202 * w + 304, -0.0)] {
+                m.data[n] = v;
+            }
+            let green = green_everywhere(&m);
+            let moved = |runs: bool| {
+                let (mut m, mut room) = (m.clone(), [Vec::new(), Vec::new()]);
+                for at in places(&m).unwrap() {
+                    shift(&mut m, &green, at, law, &mut room, runs);
+                }
+                m.data.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+            };
+            assert!(moved(false) != m.data.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
+            assert!(moved(has_runs()) == moved(false), "{w}x{h}");
+        }
     }
 
     /// The same bytes whatever the number of threads.

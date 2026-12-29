@@ -34,26 +34,29 @@ pub fn difference(m: &Mosaic) -> f32 {
     if bw * bh < 16 {
         return 0.0;
     }
-    // Per block: the sum of each green; one block is one unit of work, so the order of the
-    // sums does not depend on the threads.
-    let mut seen: Vec<f32> = (0..bw * bh)
+    // Per block: the sum of each green, added up in the block's own order whatever the threads
+    // do. A row of blocks at a time, row by row, so that the frame is read as it lies.
+    let mut seen: Vec<f32> = (0..bh)
         .into_par_iter()
-        .filter_map(|b| {
-            let (x0, y0) = (b % bw * BLOCK, b / bw * BLOCK);
-            let (mut a, mut c, mut top) = (0f32, 0f32, 0f32);
-            for y in (y0..y0 + BLOCK).step_by(2) {
+        .flat_map_iter(|by| {
+            let mut sums = vec![(0f32, 0f32, 0f32); bw];
+            for y in (by * BLOCK..(by + 1) * BLOCK).step_by(2) {
                 // The green of this row pair's first row, then the one below it.
-                let one = &m.data[(y + first.1) * w + x0..][..BLOCK];
-                let two = &m.data[(y + 1 - first.1) * w + x0..][..BLOCK];
-                for x in (0..BLOCK).step_by(2) {
-                    let (p, q) = (one[x + first.0], two[x + 1 - first.0]);
-                    a += p;
-                    c += q;
-                    top = top.max(p).max(q);
+                let one = &m.data[(y + first.1) * w..][..bw * BLOCK];
+                let two = &m.data[(y + 1 - first.1) * w..][..bw * BLOCK];
+                for ((a, c, top), (one, two)) in sums.iter_mut().zip(one.chunks_exact(BLOCK).zip(two.chunks_exact(BLOCK))) {
+                    for x in (0..BLOCK).step_by(2) {
+                        let (p, q) = (one[x + first.0], two[x + 1 - first.0]);
+                        *a += p;
+                        *c += q;
+                        *top = top.max(p).max(q);
+                    }
                 }
             }
-            let mean = (a + c) / (BLOCK * BLOCK / 2) as f32;
-            (top < BRIGHT && mean > DARK).then(|| (a - c) / (0.5 * (a + c)))
+            sums.into_iter().filter_map(|(a, c, top)| {
+                let mean = (a + c) / (BLOCK * BLOCK / 2) as f32;
+                (top < BRIGHT && mean > DARK).then(|| (a - c) / (0.5 * (a + c)))
+            })
         })
         .collect();
     if seen.len() < 16 {

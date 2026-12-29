@@ -256,6 +256,12 @@ libc = { version = "0.2", optional = true }
 # GPUI app's Linux tree (smol), so there it adds no download and no compile unit.
 rustix = { version = "1.1", default-features = false, features = ["fs", "std"] }
 
+# Engine 3 on this computer's graphics card: times, and whether the picture is right
+# (docs/editing.md "On the graphics card").
+[[example]]
+name = "raw_gpu"
+required-features = ["raw-gpu"]
+
 # A review on loopback, for trying its pages in a browser (docs/living-room-review.md).
 [[example]]
 name = "review_room"

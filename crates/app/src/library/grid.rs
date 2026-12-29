@@ -163,15 +163,20 @@ impl LibraryView {
         self.shell.update(cx, |s, cx| s.select_with(cx, f));
     }
 
+    /// A key's move: it waits for an undo under way, which may go back to another photo.
+    fn move_by_key(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut LibrarySession) + 'static) {
+        self.shell.update(cx, |s, cx| s.when_settled(cx, |s, cx| s.select_with(cx, f)));
+    }
+
     /// Arrows: React stepped only with an active photo.
     fn step(&mut self, delta: isize, extend: bool, cx: &mut Context<Self>) {
-        self.select(cx, |l| l.step_active(delta, extend));
+        self.move_by_key(cx, move |l| l.step_active(delta, extend));
     }
 
     /// ↓/↑: the photo below or above.
     fn step_row(&mut self, down: bool, extend: bool, cx: &mut Context<Self>) {
         let cols = self.cols;
-        self.select(cx, |l| {
+        self.move_by_key(cx, move |l| {
             let active = l.selection().active_id;
             let from = active.and_then(|a| l.photos().iter().position(|p| p.id == a));
             // An active photo that is no tile (a stack's child) is above the first row, as for →.
@@ -186,8 +191,8 @@ impl LibraryView {
     }
 
     /// Home/End/Page keys: move the active photo to `photos[target(len, active index)]`.
-    fn jump(&mut self, cx: &mut Context<Self>, target: impl FnOnce(usize, Option<usize>) -> Option<usize>) {
-        self.select(cx, |l| {
+    fn jump(&mut self, cx: &mut Context<Self>, target: impl FnOnce(usize, Option<usize>) -> Option<usize> + 'static) {
+        self.move_by_key(cx, move |l| {
             let active = l.selection().active_id;
             let from = active.and_then(|a| l.photos().iter().position(|p| p.id == a));
             if let Some(ix) = target(l.photos().len(), from) {
@@ -199,15 +204,13 @@ impl LibraryView {
 
     fn page(&mut self, direction: isize, cx: &mut Context<Self>) {
         let step = (self.visible_rows.max(1) * self.cols.max(1)) as isize * direction;
-        self.jump(cx, |len, from| layout::page_target(len, from, step));
+        self.jump(cx, move |len, from| layout::page_target(len, from, step));
     }
 
-    /// A culling key: with an active photo, mark the targets and advance (one write path,
+    /// A culling key: mark the targets, if there are any, and advance (one write path,
     /// `ShellState::apply_mark`).
     fn mark(&mut self, mark: Mark, cx: &mut Context<Self>) {
-        if self.has_active(cx) {
-            self.shell.update(cx, |s, cx| s.apply_mark(mark, true, cx));
-        }
+        self.shell.update(cx, |s, cx| s.apply_mark(mark, true, cx));
     }
 
     // --- rendering ---------------------------------------------------------------------

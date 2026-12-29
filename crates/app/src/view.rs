@@ -375,6 +375,9 @@ impl RootView {
     /// almost always, so it says where to start rather than being the whole session; and the
     /// photo a session over the view ended on is the one selected afterwards.
     fn start_cull(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.shell.read(cx).rows_are_old() {
+            return self.shell.update(cx, |s, cx| s.refuse_old_rows(cx));
+        }
         let shell = self.shell.read(cx);
         let ids = shell.library.selection().ids;
         let several = ids.len() > 1;

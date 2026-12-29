@@ -21,7 +21,7 @@
 use crate::loupe::card::{LoupeCard, ShownCard};
 use crate::loupe::compare::{CompareMode, CompareSession, Verdict};
 use crate::model::{AppModel, AppModelEvent, DeepLinkTarget};
-use crate::shell::mark_history::{self, Direction, MarkHistory, MarkStep, MarksRestored};
+use crate::shell::mark_history::{self, Direction, MarkHistory, MarkStep, MarksRestored, OtherAction, Taken};
 use chairphoto_core::app::{
     with_catalog, with_catalog_as, with_catalog_identified, AppState, CatalogIdentity, CoreEvent, ExportKind,
 };
@@ -35,6 +35,7 @@ use chairphoto_model::compare_duel::DuelSide;
 use chairphoto_model::library::session::{LibrarySession, SelectMods, StepSnapshot};
 use futures::channel::oneshot;
 use gpui_kit::{Context, Entity, EventEmitter, SharedString, Subscription, Task};
+use std::collections::VecDeque;
 
 /// React's column defaults and drag limits (`App.tsx`).
 pub const LEFT_DEFAULT_W: f32 = 210.;
@@ -378,16 +379,21 @@ pub struct Marking {
     pub label: Option<String>,
 }
 
+type HeldKey = Box<dyn FnOnce(&mut ShellState, &mut Context<ShellState>)>;
+
 /// What a queued culling write does once it has run.
 enum AfterMark {
     /// Re-read the rows and the scope, and — for the keyboard — step past the photo marked
     /// (over the rows as they were when the key was pressed). Failures go to the status line.
-    Refresh(Option<StepSnapshot>),
+    /// `selects` is [`ShellState::selects`] at the key: a photo chosen since is not stepped off.
+    /// `held`: the mark waited for an undo, and the keys behind it wait for its step.
+    Refresh { step: Option<StepSnapshot>, selects: u64, held: bool },
     /// Report the result to the caller and touch nothing else: the cull session records its
     /// own decisions and re-reads the rows once, at its end (CullSession.tsx).
     Report(oneshot::Sender<Result<(), String>>),
-    /// A Compare verdict's writes: as `Refresh(None)`, and settle the verdict — written, the
-    /// duel moves on; failed, it stays on the same pair (React awaited `applyMark`).
+    /// A Compare verdict's writes: as `Refresh` without a step, and settle the verdict —
+    /// written, the duel moves on; failed, it stays on the same pair (React awaited
+    /// `applyMark`).
     Verdict(Verdict),
 }
 
@@ -583,6 +589,20 @@ pub struct ShellState {
     /// Undos and redos not finished yet: Compare decides nothing meanwhile, since the pair it
     /// shows may be about to change.
     restoring: usize,
+    /// The photo an undo goes back to once the rows that may list it again are here, and
+    /// `selects` when Ctrl+Z was pressed.
+    returning: Option<(i64, u64)>,
+    /// Keys pressed while an undo is under way, in order: what they mean depends on the photo it
+    /// goes back to ([`Self::when_settled`]).
+    held: VecDeque<HeldKey>,
+    /// A held key is running, or its mark has not stepped on yet.
+    releasing: bool,
+    stepping: bool,
+    /// Counts the selections made by hand: one made meanwhile outranks a step or a return.
+    selects: u64,
+    /// The query revision the rows on screen answer, and the one the newest read asks.
+    rows_query: u64,
+    asked_query: u64,
     /// Bumped by every `catalog:switched`: a mark or burst analysis queued before it names
     /// photos of the catalog that closed and must not be written.
     catalog_generation: u64,
@@ -666,6 +686,13 @@ impl ShellState {
             last_mark: None,
             marks: MarkHistory::default(),
             restoring: 0,
+            returning: None,
+            held: VecDeque::new(),
+            releasing: false,
+            stepping: false,
+            selects: 0,
+            rows_query: 0,
+            asked_query: 0,
             catalog_generation: 0,
             burst_job: 0,
             model: model.clone(),
@@ -832,6 +859,7 @@ impl ShellState {
     }
 
     pub fn clear_selection(&mut self, cx: &mut Context<Self>) {
+        self.selects += 1;
         self.library.clear_selection();
         self.drop_foreign_version();
         cx.notify();
@@ -862,8 +890,45 @@ impl ShellState {
     /// Run a selection verb (a click, a key), then ask for the active photo's storage badge
     /// if it changed — what React's effect on the active id did after a commit.
     pub fn select_with(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut LibrarySession)) {
+        self.selects += 1;
         f(&mut self.library);
         self.after_input(cx);
+    }
+
+    /// Do `f` now, or, while an undo is under way, once it is done: a key pressed right after
+    /// Ctrl+Z means the photo the undo goes back to. Keys keep their order.
+    pub fn when_settled(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut Self, &mut Context<Self>) + 'static) {
+        if self.undoing() {
+            self.held.push_back(Box::new(f));
+        } else {
+            f(self, cx);
+        }
+    }
+
+    /// An undo or redo is under way, or keys wait behind one.
+    pub fn undoing(&self) -> bool {
+        self.restoring > 0 || self.returning.is_some() || self.stepping || !self.held.is_empty()
+    }
+
+    /// Run the held keys, each after what the one before it set off.
+    fn release_held(&mut self, cx: &mut Context<Self>) {
+        while !self.releasing && self.restoring == 0 && self.returning.is_none() && !self.stepping {
+            let Some(key) = self.held.pop_front() else { return };
+            self.releasing = true;
+            key(self, cx);
+            self.releasing = false;
+        }
+    }
+
+    /// The rows on screen are not yet those of the filters: the search or filter just chosen is
+    /// still being read. (A mark's own re-read asks the same question again, and is not this.)
+    pub fn rows_are_old(&self) -> bool {
+        self.rows_query != self.library.query_revision()
+    }
+
+    /// Say so, for an action that would have acted on them.
+    pub fn refuse_old_rows(&self, cx: &mut Context<Self>) {
+        self.model.update(cx, |m, cx| m.set_status("Still finding photos. Try again when they are shown.", cx));
     }
 
     fn after_input(&mut self, cx: &mut Context<Self>) {
@@ -1126,6 +1191,7 @@ impl ShellState {
         }
         let request = self.library.refresh();
         self.rows_pending = Some(request.generation);
+        self.asked_query = self.library.query_revision();
         let state = self.app.clone();
         let query = request.query.clone();
         // Timed while a Develop → Library transition is recorded (`shell::timing`).
@@ -1206,6 +1272,7 @@ impl ShellState {
                 if landed {
                     if self.rows_from.is_some_and(|shown| shown != from) {
                         self.library.clear_selection();
+                        self.returning = None;
                         self.pending_link = None;
                         self.active_version = None;
                         // Compare's pool held the other catalog's ids.
@@ -1224,6 +1291,7 @@ impl ShellState {
                 }
                 if landed {
                     self.rows_pending = None;
+                    self.rows_query = self.asked_query;
                     self.page_landed = request.generation;
                     self.rows_loaded = true;
                     // The splash waits for the first photo list (`shell::splash`).
@@ -1236,7 +1304,11 @@ impl ShellState {
                         self.compare = None;
                     }
                     self.apply_pending_link(cx);
+                    if let Some((photo, selects)) = self.returning.take() {
+                        self.go_back_to(photo, selects);
+                    }
                     self.after_input(cx);
+                    self.release_held(cx);
                     cx.emit(RowsLanded);
                     for (photo, from) in std::mem::take(&mut self.faces_after_rows) {
                         self.refresh_face(photo, from, cx);
@@ -1246,6 +1318,9 @@ impl ShellState {
             // The rows stay as they were: an empty grid would read as "no photos match".
             Err(e) if landed => {
                 self.rows_pending = None;
+                self.rows_query = self.asked_query;
+                self.returning = None;
+                self.release_held(cx);
                 eprintln!("library: rows unavailable: {e}");
                 // A failed list ends the boot too: the splash never hangs over the error.
                 self.model.update(cx, |m, cx| {
@@ -1302,11 +1377,18 @@ impl ShellState {
     /// While Compare is open the mark goes to its focused pane alone, never advancing: Compare
     /// exists to separate one frame from its neighbours, which rating the whole selection
     /// would defeat (App.tsx's Compare key branch and `applyMark`).
+    ///
+    /// While an undo is under way the mark waits for it, and lands on what is selected then.
+    /// While the photos of a new search or filter are still being read it is refused.
     pub fn apply_mark(&mut self, mark: Mark, advance: bool, cx: &mut Context<Self>) {
+        self.when_settled(cx, move |s, cx| s.mark_now(mark, advance, cx));
+    }
+
+    fn mark_now(&mut self, mark: Mark, advance: bool, cx: &mut Context<Self>) {
         if let Some((_, from)) = &self.compare {
             let from = *from;
             if let Some(focused) = self.compare_focused() {
-                self.queue_mark(mark, vec![focused], from, AfterMark::Refresh(None), cx);
+                self.queue_mark(mark, vec![focused], from, self.refresh_after(None), cx);
             }
             return;
         }
@@ -1315,8 +1397,16 @@ impl ShellState {
         if targets.is_empty() {
             return;
         }
+        if self.rows_are_old() {
+            return self.refuse_old_rows(cx);
+        }
         let snapshot = (advance && targets.len() == 1).then(|| self.library.step_snapshot());
-        self.queue_mark(mark, targets, from, AfterMark::Refresh(snapshot), cx);
+        self.stepping = self.releasing && snapshot.is_some();
+        self.queue_mark(mark, targets, from, self.refresh_after(snapshot), cx);
+    }
+
+    fn refresh_after(&self, step: Option<StepSnapshot>) -> AfterMark {
+        AfterMark::Refresh { step, selects: self.selects, held: self.stepping }
     }
 
     /// [`apply_mark`](Self::apply_mark) on named photos rather than the selection, never
@@ -1326,7 +1416,7 @@ impl ShellState {
     /// the order they were made.
     pub fn apply_mark_to(&mut self, mark: Mark, targets: Vec<i64>, from: CatalogIdentity, cx: &mut Context<Self>) {
         if !targets.is_empty() {
-            self.queue_mark(mark, targets, from, AfterMark::Refresh(None), cx);
+            self.queue_mark(mark, targets, from, AfterMark::Refresh { step: None, selects: 0, held: false }, cx);
         }
     }
 
@@ -1349,8 +1439,10 @@ impl ShellState {
     /// What a mark made from the bench lands on now, by the same rule as
     /// [`Self::apply_mark`]: Compare's focused pane, else the selection, else the active photo.
     pub fn marking(&self) -> Option<Marking> {
-        let shown = self.loupe_target()?;
         let selection = self.library.selection();
+        // One selected photo is the one marked, whichever is active.
+        let only = selection.photos.first().copied().filter(|_| self.compare.is_none() && selection.ids.len() == 1);
+        let shown = only.or_else(|| self.loupe_target())?;
         let many = self.compare.is_none() && selection.targets.len() > 1;
         if !many {
             return Some(Marking {
@@ -1423,8 +1515,7 @@ impl ShellState {
                 }
                 if asked > 1 && verdict.is_none() {
                     line = Some(format!(
-                        "Changed {} on {}. Ctrl+Z to undo.",
-                        mark_history::marks_named(changes.iter().map(|c| &c.after)),
+                        "Marked {}. Ctrl+Z to undo.",
                         mark_history::photos(mark_history::photo_count(&changes)),
                     ));
                 }
@@ -1435,13 +1526,13 @@ impl ShellState {
                 })
                 .ok();
             });
-            let (snapshot, verdict) = match after {
+            let ((snapshot, selects, held), verdict) = match after {
                 AfterMark::Report(tx) => {
                     let _ = tx.send(result);
                     return;
                 }
-                AfterMark::Refresh(snapshot) => (snapshot, None),
-                AfterMark::Verdict(verdict) => (None, Some(verdict)),
+                AfterMark::Refresh { step, selects, held } => ((step, selects, held), None),
+                AfterMark::Verdict(verdict) => ((None, 0, false), Some(verdict)),
             };
             this.update(cx, |s, cx| {
                 if s.catalog_generation != generation {
@@ -1454,7 +1545,7 @@ impl ShellState {
                     // The keyboard advances only past a mark that was written (React advanced
                     // after `applyToSelection` resolved; a failed write threw first).
                     Ok(()) => {
-                        if let Some(snapshot) = snapshot {
+                        if let Some(snapshot) = snapshot.filter(|_| s.selects == selects) {
                             s.library.step_active_over(&snapshot, 1, false);
                         }
                         if let Some(line) = line {
@@ -1469,9 +1560,34 @@ impl ShellState {
                 s.refresh_rows(cx);
                 s.refresh_scope(cx);
                 s.after_input(cx);
+                if held {
+                    s.stepping = false;
+                    s.release_held(cx);
+                }
             })
             .ok();
         }));
+    }
+
+    /// Photos of the catalog `from` were changed in a way Ctrl+Z does not take back: the next one
+    /// says so instead of taking back an older mark.
+    pub fn note_other_action(&mut self, action: OtherAction, from: CatalogIdentity) {
+        if self.rows_from == Some(from) {
+            self.marks.other(action);
+        }
+    }
+
+    /// Make `photo` the selected one, unless it is active already (a selection around it stays)
+    /// or a photo has been chosen by hand since `selects`. False: the rows do not list it.
+    fn go_back_to(&mut self, photo: i64, selects: u64) -> bool {
+        if self.selects != selects || self.compare.is_some() || self.library.selection().active_id == Some(photo) {
+            return true;
+        }
+        let listed = self.library.photos().iter().any(|p| p.id == photo);
+        if listed {
+            self.library.select_single(photo);
+        }
+        listed
     }
 
     /// Ctrl+Z / Ctrl+Shift+Z where photos are culled: take the newest marking action back, or
@@ -1479,9 +1595,20 @@ impl ShellState {
     /// keeps it. It waits in the marks' own queue and writes to the catalog the action was
     /// made in, or nowhere. The status line and [`MarksRestored`] say what happened.
     ///
-    /// `refresh` re-reads the rows, as a mark does; the cull session passes `false` and
-    /// re-reads once, at its end.
+    /// `refresh` re-reads the rows, as a mark does, and an action on a single photo goes back to
+    /// that photo, so that the next key means it; the cull session passes `false`: it goes back
+    /// by itself and re-reads once, at its end.
     pub fn undo_marks(&mut self, direction: Direction, refresh: bool, cx: &mut Context<Self>) {
+        // Behind the keys that wait, if any do; else straight into the marks' queue.
+        if self.stepping || !self.held.is_empty() {
+            self.held.push_back(Box::new(move |s, cx| s.undo_now(direction, refresh, cx)));
+        } else {
+            self.undo_now(direction, refresh, cx);
+        }
+    }
+
+    fn undo_now(&mut self, direction: Direction, refresh: bool, cx: &mut Context<Self>) {
+        let selects = self.selects;
         let previous = self.last_mark.take();
         let generation = self.catalog_generation;
         let state = self.app.clone();
@@ -1496,12 +1623,15 @@ impl ShellState {
                     return None;
                 }
                 let compare = s.compare.as_ref().map(|(session, _)| session);
-                let step = s.marks.take(direction, |v| compare.is_some_and(|c| c.decided(v)));
-                if step.is_none() {
-                    let line = if direction == Direction::Undo { "Nothing to undo." } else { "Nothing to redo." };
-                    s.finish_restore(direction, None, Vec::new(), line.into(), cx);
-                }
-                step
+                let line = match s.marks.take(direction, |v| compare.is_some_and(|c| c.decided(v))) {
+                    Taken::Mark(step) => return Some(step),
+                    Taken::Other(action) => action.line().into(),
+                    Taken::Nothing if direction == Direction::Undo => "Nothing to undo.".into(),
+                    Taken::Nothing => "Nothing to redo.".into(),
+                };
+                s.finish_restore(direction, None, Vec::new(), line, cx);
+                s.release_held(cx);
+                None
             });
             let Ok(Some(MarkStep { from, changes, verdict })) = step else { return };
             let wanted = direction.oriented(changes.clone());
@@ -1513,7 +1643,7 @@ impl ShellState {
                 if s.catalog_generation != generation {
                     return;
                 }
-                let (now, line) = match result {
+                let (now, line): (Vec<(i64, Mark)>, String) = match result {
                     Ok(done) => {
                         let moved = !done.restored.is_empty() || changes.is_empty();
                         let now = done.restored.iter().rev().map(|c| (c.photo_id, c.before.clone())).collect();
@@ -1543,11 +1673,17 @@ impl ShellState {
                         (Vec::new(), format!("Could not {what}: {e}"))
                     }
                 };
+                let one = now.first().map(|(photo, _)| *photo).filter(|p| now.iter().all(|(photo, _)| photo == p));
                 s.finish_restore(direction, Some(from), now, line, cx);
                 if refresh {
+                    if let Some(photo) = one.filter(|_| s.rows_from == Some(from)) {
+                        s.returning = (!s.go_back_to(photo, selects)).then_some((photo, selects));
+                        s.after_input(cx);
+                    }
                     s.refresh_rows(cx);
                     s.refresh_scope(cx);
                 }
+                s.release_held(cx);
             })
             .ok();
         }));
@@ -1690,6 +1826,7 @@ impl ShellState {
         if self.rows_from != Some(link.from) {
             return;
         }
+        self.selects += 1;
         let id = link.photo.id;
         if self.library.photos().iter().any(|p| p.id == id) {
             self.library.select(id, SelectMods::default());
@@ -1739,6 +1876,9 @@ impl ShellState {
                 self.catalog_generation += 1;
                 self.marks.clear();
                 self.restoring = 0;
+                self.returning = None;
+                self.held.clear();
+                self.stepping = false;
                 self.surface = Surface::Library;
                 self.counts = Counts::default();
                 self.scope_info = ScopeInfo::default();

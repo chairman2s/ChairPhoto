@@ -1,5 +1,5 @@
 //! Crash markers: remember what the process was doing when it died, so a native crash in
-//! code Rust cannot catch — LibRaw today, a GPU driver if a GPU backend ever lands — does
+//! code Rust cannot catch — LibRaw, or a GPU driver (feature `raw-gpu`) — does
 //! not turn into a crash loop.
 //!
 //! A panic unwinds and is caught; a segfault inside C code or a driver kills the process

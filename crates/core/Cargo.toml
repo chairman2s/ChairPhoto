@@ -141,7 +141,7 @@ cc = { version = "1", features = ["parallel"] }
 
 [dependencies]
 # Only compiled when the `raw` feature is on: engine 3, from sensor data to a linear picture
-# (docs/editing.md "Engine 3"). Pure code with no dependency but rayon.
+# (docs/editing.md "Engine 3"). Pure code with no dependency but rayon (and wgpu with `raw-gpu`).
 chairphoto-rawdev = { path = "../rawdev", optional = true }
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"

@@ -503,7 +503,8 @@ engine**, which forks "<name> (RAW)" with the framing copied and tone and look r
 ### Engine 3: ChairPhoto's own RAW development
 
 `crates/rawdev` (`chairphoto-rawdev`) turns sensor data into a scene-linear picture. It is
-pure code — no file access, no dependency but rayon, the same bytes for any thread count —
+pure code — no file access, no dependency but rayon (and wgpu in a build that may use
+[the graphics card](#on-the-graphics-card)), the same bytes for any thread count —
 and is compiled with the `raw` feature. Everything after the working image (exposure, white
 balance, look, geometry, export) is engine 2's pipeline, with one more display transform
 (["The camera's look"](#the-cameras-look)); the
@@ -568,6 +569,56 @@ same pixels give the same picture
   until the version was opened or exported on this computer.
 - **Reserved.** A neural stage has its place described in `develop/engine3.rs`. It adds a field
   to `RawSettings`, so it is stamped on the version and versions saved before it stay as they are.
+
+#### On the graphics card
+
+With the Cargo feature `raw-gpu` (off by default) engine 3 can develop on a graphics card, through
+Vulkan (`rawdev/gpu/`, `develop/card.rs`). **The processor's picture stays the measure of what a
+version looks like**; a card only gets to it sooner.
+
+- **What runs there**: the denoiser as a whole (the scale where noise is even, look-alike patches,
+  the network, brightness and colour held to the sensor's) and the demosaic net, with the weights
+  the processor uses. The frame goes to the card twice and comes back twice. The rest, sharpening
+  included, stays on the processor, and so do merged bursts.
+- **Not the same bytes.** A card adds in another order, and two makes of card round differently. So
+  who wants the picture decides who draws it (`develop::For`):
+  - `For::Screen` (Darkroom, loupe, thumbnails) may be given a card's picture;
+  - `For::File` (exports and every other file that leaves) is always drawn by the processor, and never
+    takes a card's picture from memory or from the cache. An export of a photo that only a card has
+    drawn therefore develops it once more.
+
+  In the decode cache a card's picture has a key of its own (`|card` and `gpu::REVISION`); a
+  screen that finds both takes the processor's. The *look* that a new edit starts with is written into
+  its record, so both pictures are rendered by the same one.
+- **Trust** (`Gpu::prove`). Before a card is used it develops two small made-up photos, Bayer and
+  X-Trans, and after every picture one of them again. More than 1 level of 255 off anywhere,
+  or 0.01 in the mean, is a fault.
+- **Faults.** Any error, a lost device, too little memory, no answer in 20 seconds, a value that is
+  no number, a failed proof: the photo at hand is developed on the processor from the start, and
+  only the log says so. After the first fault the card is opened anew, after the second it
+  is left alone until the app starts again.
+- **Crashes.** A driver can end the process. Looking for a card and every use of one run under the
+  crash marker `raw-gpu`; its subject is the card, its driver and `gpu::REVISION`, so a new driver
+  or new programs get a fresh chance.
+- **The desktop stays usable**: work is handed over in pieces meant to take about 12 ms, two ahead at
+  most; their size follows the time the last ones took.
+- **Opening it** takes place at the first develop, on a thread of its own. A develop waits at most
+  2 seconds for it and then goes to the processor.
+- **Memory** grows with the photo; `raw_gpu` below prints it. A card with too little of it, or
+  without buffers of 8 bytes per pixel in one piece, is a fault like any other.
+- `CHAIRPHOTO_RAW_GPU=off` in the environment never asks for a card. There is no setting for it yet.
+- **Changing the programs**: bump `gpu::REVISION` when a card draws other pixels. Whatever changes on
+  the processor changes in the WGSL too; `rawdev/gpu/*`'s tests compare each stage with it.
+
+**Trying a computer's card**: this prints the time of each stage, the memory, how far the picture
+lies from the processor's, and *IT WORKS* or *IT DOES NOT WORK* with the reason:
+
+```bash
+cargo run --release -p chairphoto-core --features raw-gpu --example raw_gpu -- PHOTO.ARW
+```
+
+Tests need no card: Mesa's lavapipe plays one (they are `SKIPPED` without it). It shows that the
+picture is right and nothing about speed. No speed on a real card has been measured yet.
 
 #### Merging a burst
 

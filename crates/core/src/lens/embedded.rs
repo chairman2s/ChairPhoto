@@ -18,8 +18,9 @@
 //! Ported from RAWmakase (<https://github.com/pch/rawmakase>, `src/lens/embedded.rs` at
 //! `80b6433`), Copyright (c) 2026 RAWmakase contributors, MIT License — see
 //! `MODULE_LICENSING.md`. Changed: the Fujifilm vignetting gain is not weakened to match
-//! Lightroom (RAWmakase raises it to the power 0.85), there is no `default_on` flag, and a
-//! Sony table may be longer than its count says (zero padding, ignored).
+//! Lightroom (RAWmakase raises it to the power 0.85), there is no `default_on` flag, a Sony
+//! table may be longer than its count says (zero padding, ignored), and an all-zero Sony CA
+//! table is no correction.
 use super::tiff::Tiff;
 use super::{LensCorrection, Radial};
 use std::{fs::File, io::Read, path::Path};
@@ -124,10 +125,13 @@ fn sony(t: &mut Tiff) -> Option<LensCorrection> {
         }
         let (red, blue) = v.get(1..=count)?.split_at(n);
         let scale = |s: &[f32]| s.iter().map(|x| 1. + x / 2_097_152.).collect();
-        Some([
-            Radial::new(knots(n), scale(red))?,
-            Radial::new(knots(n), scale(&blue[..n]))?,
-        ])
+        let red = Radial::new(knots(n), scale(red))?;
+        let blue = Radial::new(knots(n), scale(&blue[..n]))?;
+        // All zeros is what the camera writes for a lens it does not know.
+        [&red, &blue]
+            .iter()
+            .any(|r| r.values.iter().any(|v| (v - 1.).abs() > 1e-7))
+            .then_some([red, blue])
     });
     Some(LensCorrection {
         source: "Sony built-in".into(),
@@ -266,6 +270,15 @@ mod tests {
             table.pop();
             assert!(read_sony(&[(tag, &table)]).is_none(), "{tag:#x} one value short");
         }
+    }
+    /// An ILCE-6000 frame taken with a lens the camera does not know: counts, no values.
+    #[test]
+    fn all_zero_sony_tables_are_no_correction() {
+        let (mut vig, mut ca) = ([0i16; 17], [0i16; 33]);
+        (vig[0], ca[0]) = (11, 22);
+        assert!(read_sony(&[(0x7032, &vig), (0x7035, &ca), (0x7037, &[0; 17])]).is_none());
+        ca[22] = 1; // the smallest value there is, in blue only
+        assert!(read_sony(&[(0x7035, &ca)]).unwrap().chromatic.is_some());
     }
     /// Padding must not make a table out of a count too small for one.
     #[test]

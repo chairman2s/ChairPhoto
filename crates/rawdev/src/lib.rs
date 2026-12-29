@@ -16,6 +16,7 @@ mod conv;
 pub mod demosaic;
 pub mod denoise;
 pub mod dump;
+pub mod green;
 pub mod half;
 pub mod highlights;
 pub mod ingest;

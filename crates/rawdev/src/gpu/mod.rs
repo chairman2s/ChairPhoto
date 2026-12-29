@@ -8,6 +8,10 @@
 //!
 //! Without the feature there is no [`Gpu`] to be had, and every stage runs as it always did.
 
+/// Counted up when the programs change so that a card draws other pixels, or so that one that
+/// failed deserves another try. Part of the decode cache's key for pictures drawn by a card.
+pub const REVISION: u32 = 1;
+
 #[cfg(feature = "gpu")]
 mod compare;
 #[cfg(feature = "gpu")]
@@ -18,11 +22,13 @@ mod device;
 mod network;
 #[cfg(feature = "gpu")]
 mod patches;
+#[cfg(feature = "gpu")]
+mod proof;
 
 #[cfg(feature = "gpu")]
 pub use compare::{apart, Apart};
 #[cfg(feature = "gpu")]
-pub use device::{name_of, Gpu, Pick};
+pub use device::{name_of, Gpu, Moved, Pick};
 
 /// A graphics card, of which this build knows none.
 #[cfg(not(feature = "gpu"))]
@@ -32,6 +38,10 @@ pub enum Gpu {}
 impl Gpu {
     /// What went wrong first, if anything did. From then on this device draws nothing.
     pub fn fault(&self) -> Option<String> {
+        match *self {}
+    }
+
+    pub fn prove(&self, _: &crate::Cfa) -> Option<()> {
         match *self {}
     }
 

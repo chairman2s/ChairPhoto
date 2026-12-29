@@ -6,6 +6,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
@@ -36,6 +37,16 @@ pub enum Pick {
     Any,
 }
 
+/// What a card was given to do.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Moved {
+    /// Additions and multiplications, counted from the programs, not measured.
+    pub operations: f64,
+    /// Bytes copied to the card and back.
+    pub there: u64,
+    pub back: u64,
+}
+
 pub struct Gpu {
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -43,8 +54,13 @@ pub struct Gpu {
     programs: Mutex<HashMap<String, ComputePipeline>>,
     fault: Arc<Mutex<Option<String>>>,
     laps: Mutex<Vec<(&'static str, Duration)>>,
+    moved: Mutex<Moved>,
     /// Operations that take about [`PIECE`].
     pace: Mutex<f64>,
+    /// The test photos of [`Gpu::prove`], for Bayer and for X-Trans.
+    pub(super) proofs: Mutex<[Option<super::proof::Proof>; 2]>,
+    /// The card stopped answering; see [`Gpu::hangs`].
+    hangs: AtomicBool,
 }
 
 fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -122,7 +138,7 @@ impl Gpu {
         let (error, lost) = (keep(&fault), keep(&fault));
         device.on_uncaptured_error(Arc::new(move |e: wgpu::Error| error(e.to_string())));
         device.set_device_lost_callback(move |why, text| lost(format!("the graphics card was lost ({why:?}) {text}")));
-        Ok(Gpu { device, queue, info, programs: Default::default(), fault, laps: Default::default(), pace: Mutex::new(FIRST) })
+        Ok(Gpu { device, queue, info, programs: Default::default(), fault, laps: Default::default(), moved: Default::default(), pace: Mutex::new(FIRST), proofs: Default::default(), hangs: AtomicBool::new(false) })
     }
 
     /// The device and its driver.
@@ -165,8 +181,38 @@ impl Gpu {
         std::mem::take(&mut locked(&self.laps))
     }
 
+    /// What it was given to do since this was last asked.
+    pub fn moved(&self) -> Moved {
+        std::mem::take(&mut locked(&self.moved))
+    }
+
+    pub(super) fn keep_moved(&self, m: Moved) {
+        *locked(&self.moved) = m;
+    }
+
     pub(crate) fn lap(&self, stage: &'static str, since: Instant) {
-        locked(&self.laps).push((stage, since.elapsed()));
+        self.keep_lap(stage, since.elapsed());
+    }
+
+    pub(super) fn keep_lap(&self, stage: &'static str, took: Duration) {
+        locked(&self.laps).push((stage, took));
+    }
+
+    /// Whether the card stopped answering in the middle of its work. Letting go of such a device
+    /// may wait for it for ever: forget it instead.
+    pub fn hangs(&self) -> bool {
+        self.hangs.load(Ordering::Relaxed)
+    }
+
+    /// Lose the device, as a crash of its driver would: to try what follows.
+    pub fn lose(&self) {
+        self.device.destroy();
+    }
+
+    /// Hand the device a program that is none, for tests.
+    #[cfg(test)]
+    pub(super) fn spoil(&self) {
+        let _ = self.program("spoilt", "none", &|| "not a program".into());
     }
 
     /// Room for `len` numbers of four bytes, all zero. Refused, as a fault, where the card has
@@ -189,6 +235,7 @@ impl Gpu {
         let b = self.room(data.len())?;
         if !data.is_empty() {
             self.queue.write_buffer(&b, 0, bytemuck::cast_slice(data));
+            locked(&self.moved).there += 4 * data.len() as u64;
         }
         self.sound().map(|()| b)
     }
@@ -266,6 +313,7 @@ impl Work<'_> {
             self.send()?;
         }
         self.cost += cost;
+        locked(&gpu.moved).operations += cost;
         let pipeline = gpu.program(p.key, p.entry, p.source)?;
         if groups.contains(&0) {
             return Some(());
@@ -313,6 +361,7 @@ impl Work<'_> {
         let Some(piece) = self.sent.pop_front() else { return self.gpu.sound() };
         let timeout = Some(if self.gpu.is_software() { PATIENCE_SOFT } else { PATIENCE });
         if let Err(e) = self.gpu.device.poll(wgpu::PollType::Wait { submission_index: Some(piece.index), timeout }) {
+            self.gpu.hangs.store(true, Ordering::Relaxed);
             self.gpu.fail(format!("the graphics card stopped answering: {e}"));
         }
         let from = std::mem::replace(&mut self.done, Instant::now()).max(piece.at);
@@ -361,6 +410,7 @@ impl Work<'_> {
                 return None;
             }
         }
+        locked(&self.gpu.moved).back += size;
         let view = here.get_mapped_range(..);
         let numbers: &[T] = bytemuck::cast_slice(&view);
         Some(numbers.par_iter().with_min_len(1 << 14).copied().collect())

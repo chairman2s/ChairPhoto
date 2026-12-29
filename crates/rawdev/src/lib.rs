@@ -102,7 +102,11 @@ pub fn develop_measured_on(
     if gpu.fault().is_none() {
         let made = gpu.guarded(|| measured(frame, options, optics, Some(gpu), stop));
         if let (Some(made), None) = (made, gpu.fault()) {
-            return made.map(|(picture, about)| (picture, about, true));
+            let (picture, about) = made?;
+            // Asked each time, right after the work: a card can go wrong at any moment.
+            if gpu.prove(&frame.cfa).is_some() {
+                return Ok((picture, about, true));
+            }
         }
     }
     develop_measured(frame, options, optics, stop).map(|(picture, about)| (picture, about, false))

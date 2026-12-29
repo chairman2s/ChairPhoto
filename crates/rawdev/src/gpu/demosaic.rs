@@ -95,6 +95,11 @@ impl Gpu {
             work.run(program("last"), &numbers, &buffers, groups(across, rows), cost)?;
         }
         let made: Vec<f32> = work.take(&missing, 2 * w * h)?;
+        // Nothing after this stage would mend a value that is no number.
+        if made.par_iter().any(|v| !v.is_finite()) && m.data.par_iter().all(|v| v.is_finite()) {
+            self.fail("the graphics card's answer holds values that are no numbers");
+            return None;
+        }
         let planes = woven(m, &made);
         self.lap("demosaic", since);
         Some(planes)

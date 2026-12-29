@@ -1,0 +1,164 @@
+//! Whether a card draws what the processor draws: a small made-up photo, developed on both.
+
+use super::{apart, Apart, Gpu};
+use crate::{develop_measured, Cfa, Linear, Mosaic, Options};
+
+const SIDES: (usize, usize) = (240, 168);
+
+/// The largest and the mean difference that passes, in steps of 8 bits. Rounding alone moves a
+/// few values in ten thousand by one step.
+const MOST: u8 = 1;
+const MEAN: f64 = 0.01;
+
+/// A small photo with what the stages go by: a slope, an edge, texture down to the pixel, a
+/// blown spot, and noise as at a high ISO, stronger towards the dark side.
+fn photo(cfa: Cfa) -> Mosaic {
+    let (w, h) = SIDES;
+    let wb = [2.0, 1.0, 1.5];
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut dice = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed >> 40) as f32 / (1u64 << 24) as f32
+    };
+    let data = (0..w * h)
+        .map(|i| {
+            let (x, y) = ((i % w) as f32, (i / w) as f32);
+            let c = cfa.at(i % w, i / w);
+            let slope = 0.004 + 0.25 * (x / w as f32).powi(2);
+            let edge = if y > 60.0 + 0.4 * x { 0.4 } else { 1.0 };
+            let weave = 1.0 + 0.5 * (x * 0.8).sin() * (y * 0.6).cos() * (y / h as f32);
+            let spot = if (x - 200.0).hypot(y - 40.0) < 14.0 { 9.0 } else { 1.0 };
+            let v = slope * edge * weave * spot * [0.8, 1.0, 0.6][c] / wb[c];
+            // Twelve even throws make a bell.
+            let bell = (0..12).map(|_| dice()).sum::<f32>() - 6.0;
+            (v + bell * (0.002 * v + 4e-6).sqrt()).min(1.0)
+        })
+        .collect();
+    let cam_to_srgb = [[1.6, -0.5, -0.1], [-0.2, 1.5, -0.3], [0.0, -0.5, 1.5]];
+    Mosaic { width: w, height: h, data, cfa, wb, cam_to_srgb, iso: Some(12800.0), camera: "proof".into() }
+}
+
+/// The photo and the processor's picture of it.
+pub(super) struct Proof {
+    photo: Mosaic,
+    pub(super) picture: Linear,
+}
+
+impl Proof {
+    pub(super) fn new(cfa: Cfa) -> Option<Proof> {
+        let photo = photo(cfa);
+        let (picture, _) = develop_measured(&photo, &Options::default(), None, &|| false).ok()?;
+        Some(Proof { photo, picture })
+    }
+}
+
+impl Gpu {
+    /// Develop a small known photo, with `cfa`'s kind of filter, on the card and compare it with
+    /// the processor's picture. A card that cannot, or whose picture a person could tell apart,
+    /// has a [`Gpu::fault`] from then on.
+    pub fn prove(&self, cfa: &Cfa) -> Option<Apart> {
+        let kind = usize::from(matches!(cfa, Cfa::XTrans(_)));
+        let mut proofs = self.proofs.lock().unwrap_or_else(|e| e.into_inner());
+        if proofs[kind].is_none() {
+            proofs[kind] = Proof::new(*cfa);
+        }
+        let Some(proof) = &proofs[kind] else {
+            self.fail("the processor could not develop the test photo");
+            return None;
+        };
+        let (laps, moved) = (self.laps(), self.moved());
+        let there = self.guarded(|| crate::measured(&proof.photo, &Options::default(), None, Some(self), &|| false));
+        // Its times and its work are nobody's.
+        self.laps();
+        self.keep_moved(moved);
+        laps.into_iter().for_each(|(stage, took)| self.keep_lap(stage, took));
+        let (picture, _) = match there? {
+            Ok(there) => there,
+            Err(e) => {
+                self.fail(format!("the test photo was not developed: {e}"));
+                return None;
+            }
+        };
+        let apart = apart(&proof.picture, &picture, proof.photo.wb, 0.0);
+        if apart.most > MOST || !(apart.mean <= MEAN) {
+            self.fail(format!("the test photo came out {} levels off, {:.4} in the mean", apart.most, apart.mean));
+        }
+        self.fault().is_none().then_some(apart)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::develop_measured_on;
+    use crate::gpu::Pick;
+    use crate::testing::CFAS;
+
+    /// A device of the test's own, since it is broken in it.
+    fn own(test: &str) -> Option<Gpu> {
+        crate::gpu::tests::card(test)?;
+        Gpu::open(Pick::Any).map_err(|e| eprintln!("SKIPPED: {test} — {e}")).ok()
+    }
+
+    #[test]
+    fn a_card_proves_itself_with_every_stage() {
+        let Some(gpu) = own("a_card_proves_itself_with_every_stage") else { return };
+        for cfa in CFAS {
+            let apart = gpu.prove(&cfa);
+            println!("{apart:?} {:?}", gpu.fault());
+            assert!(apart.is_some_and(|a| a.most <= 1));
+            assert!(gpu.laps().is_empty());
+            let photo = photo(cfa);
+            let (_, _, on_card) = develop_measured_on(&gpu, &photo, &Options::default(), None, &|| false).unwrap();
+            assert!(on_card);
+            let stages: Vec<_> = gpu.laps().iter().map(|l| l.0).collect();
+            assert_eq!(stages, ["patches", "network", "demosaic"], "the photo must need them all");
+        }
+    }
+
+    /// Whatever breaks, the picture is the processor's, to the bit, and the card is asked no more.
+    #[test]
+    fn a_broken_card_gives_the_processors_picture() {
+        let test = "a_broken_card_gives_the_processors_picture";
+        let photo = photo(CFAS[0]);
+        let options = Options::default();
+        let whole = develop_measured(&photo, &options, None, &|| false).unwrap();
+        let wrong = |gpu: &Gpu| {
+            let mut proof = Proof::new(CFAS[0]).unwrap();
+            proof.picture.rgb.iter_mut().for_each(|v| *v *= 1.1);
+            gpu.proofs.lock().unwrap()[0] = Some(proof);
+        };
+        let breaks: [(&str, &dyn Fn(&Gpu)); 5] = [
+            ("failed before", &|g| g.fail("broken")),
+            ("lost", &|g| g.lose()),
+            ("draws something else", &wrong),
+            ("no memory", &|g| drop(g.room(usize::MAX / 8))),
+            ("a program it refuses", &|g| g.spoil()),
+        ];
+        for (what, broken) in breaks {
+            let Some(gpu) = own(test) else { return };
+            broken(&gpu);
+            let (picture, about, on_card) = develop_measured_on(&gpu, &photo, &options, None, &|| false).unwrap();
+            println!("{what}: {:?}", gpu.fault());
+            assert!(!on_card && gpu.fault().is_some(), "{what}");
+            assert!(picture == whole.0 && about == whole.1, "{what}");
+        }
+    }
+
+    /// Told to stop at any moment, it says so, and the card is still good.
+    #[test]
+    fn a_develop_on_a_card_stops() {
+        let Some(gpu) = own("a_develop_on_a_card_stops") else { return };
+        let photo = photo(CFAS[0]);
+        let asked = std::sync::atomic::AtomicUsize::new(0);
+        for after in [0, 3, 9, 20] {
+            asked.store(0, std::sync::atomic::Ordering::Relaxed);
+            let stop = || asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= after;
+            let e = develop_measured_on(&gpu, &photo, &Options::default(), None, &stop).err();
+            assert_eq!(e.as_deref(), Some(crate::STOPPED), "after {after}");
+            assert_eq!(gpu.fault(), None);
+        }
+    }
+}

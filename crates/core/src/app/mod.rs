@@ -35,6 +35,8 @@ pub mod events;
 pub mod exports;
 #[cfg(feature = "faces")]
 pub mod faces;
+#[cfg(feature = "find")]
+pub mod find;
 pub mod identity;
 #[cfg(feature = "instagram")]
 pub mod instagram;

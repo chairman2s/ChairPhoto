@@ -18,7 +18,7 @@ name = "chairphoto_core"
 
 [features]
 # The same names as the GPUI app's features (`crates/app/Cargo.toml`), which forward to these.
-default = ["ai", "edit", "raw", "instagram", "collage", "slideshow", "localsend", "map", "faces", "smarttags", "chairframe"]
+default = ["ai", "edit", "raw", "instagram", "collage", "slideshow", "localsend", "map", "faces", "smarttags", "chairframe", "find"]
 ai = ["dep:reqwest", "dep:base64"]
 # Send a photo to a device on the LAN over LocalSend's documented v2 HTTP protocol (UDP
 # multicast discovery + prepare-upload/upload). Send-only. Reuses `reqwest` (HTTP) and the
@@ -75,6 +75,10 @@ smarttags = ["dep:ort", "dep:reqwest", "dep:libloading"]
 # mirroring `faces-cuda`. Additive — implies `smarttags`. Falls back to CPU (never crashing)
 # when the CUDA runtime/cuDNN or a GPU is missing.
 smarttags-cuda = ["smarttags", "ort/cuda"]
+# Find by pointing: twelve photos on screen, tap the closer ones, a few rounds to the photo one
+# remembers (docs/find-by-pointing.md). It searches the picture vectors Smart Tagging's index
+# makes, hence the feature it brings along; no deps of its own.
+find = ["smarttags"]
 # The slideshow → movie engine (renders selected photos to an .mp4 via ffmpeg). No extra
 # Rust deps — it shells out to the external `ffmpeg` binary (detected on PATH at runtime,
 # like exiftool/Chrome) — so this is purely a compile gate. See docs/slideshow.md.

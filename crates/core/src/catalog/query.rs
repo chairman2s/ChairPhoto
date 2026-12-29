@@ -42,6 +42,9 @@ pub struct PhotoQuery {
     pub batch_id: Option<i64>,
     /// Evaluate a saved smart-album rule live (see `catalog/smart_albums.rs`).
     pub smart_album_id: Option<i64>,
+    /// Restrict to exactly these photos (what "Find by pointing" hands to the grid). An empty
+    /// list matches nothing. Ids of the catalog the query runs on.
+    pub only: Option<Vec<i64>>,
     /// Derived boolean facets, ANDed in (e.g. `has-gps`, `mobile`, `published:flickr`).
     pub facets: Vec<String>,
     /// The culling filter (rating / pick / edited state).
@@ -303,6 +306,12 @@ impl Catalog {
             bind.push(Box::new(bid));
         }
 
+        // One bound value however many ids: a list of parameters would hit SQLite's limit.
+        if let Some(ids) = &query.only {
+            wheres.push("p.id IN (SELECT value FROM json_each(?))".to_string());
+            bind.push(Box::new(format!("{ids:?}")));
+        }
+
         // Smart album: a saved RULE evaluated LIVE. Load its rule_json, translate it to
         // WHERE fragments (over the same `p` alias) + bound parameters, and AND them in.
         // The translator is the single source of truth for the field/op allowlist; every
@@ -447,6 +456,26 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         let catalog = Catalog::open(&dir.join("test.chairphoto"), &root).unwrap();
         (catalog, dir.into_subpath("photos"))
+    }
+
+    #[test]
+    fn only_restricts_to_the_listed_photos_and_keeps_the_order() {
+        let (catalog, root) = temp_catalog("only");
+        let ids: Vec<i64> = (0..4)
+            .map(|i| {
+                let path = root.join(format!("p{i}.jpg"));
+                std::fs::write(&path, b"x").unwrap();
+                catalog.upsert_photo(&path, None, i, 1).unwrap().id
+            })
+            .collect();
+        let listed = |only: Vec<i64>| -> Vec<i64> {
+            let query = PhotoQuery { only: Some(only), ..Default::default() };
+            catalog.list_photos(&query).unwrap().iter().map(|p| p.id).collect()
+        };
+        assert_eq!(listed(vec![ids[2], ids[0], 9999]).len(), 2);
+        assert!(!listed(vec![ids[2], ids[0]]).contains(&ids[1]));
+        assert!(listed(vec![]).is_empty(), "no ids: no photos, not every photo");
+        assert_eq!(listed((0..100_000).collect()).len(), 4, "a long list is one parameter");
     }
 
     /// `EXPLAIN QUERY PLAN` for a statement, one row per line. `EXPLAIN` carries the same

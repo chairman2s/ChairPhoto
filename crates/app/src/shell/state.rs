@@ -823,7 +823,7 @@ impl ShellState {
     /// No tag/album/batch/smart-album scope: the collection browser's "All photos" is on.
     pub fn is_all_scope(&self) -> bool {
         let s = self.library.scope();
-        s.tag_id.is_none() && s.album_id.is_none() && s.batch_id.is_none() && s.smart_album_id.is_none()
+        s.tag_id.is_none() && s.album_id.is_none() && s.batch_id.is_none() && s.smart_album_id.is_none() && s.only.is_none()
     }
 
     pub fn clear_selection(&mut self, cx: &mut Context<Self>) {

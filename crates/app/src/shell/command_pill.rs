@@ -155,6 +155,10 @@ impl RootView {
                 |l| l.select_batch(None),
             ));
         }
+        if let Some(ids) = &scope.only {
+            let text = if ids.len() == 1 { "Found: 1 photo".into() } else { format!("Found: {} photos", ids.len()) };
+            bar = bar.child(self.chip("chip-only", text, colors, cx, |l| l.select_only(None)));
+        }
         for key in &scope.facets {
             let label = shell.lists.facets.iter().find(|f| &f.key == key).map_or(key.clone(), |f| f.label.clone());
             let key2 = key.clone();

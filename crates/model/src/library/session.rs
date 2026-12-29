@@ -98,6 +98,8 @@ pub struct LibraryScope {
     pub batch: Option<ImportBatch>,
     /// Evaluate a saved smart-album rule live.
     pub smart_album_id: Option<i64>,
+    /// Exactly these photos: what "Find by pointing" hands over.
+    pub only: Option<Vec<i64>>,
     /// The culling chip: all / unrated / pick / reject / edited.
     pub filter: CullingFilter,
     pub storage_tier: StorageTier,
@@ -118,6 +120,7 @@ pub fn default_scope() -> LibraryScope {
         batch_id: None,
         batch: None,
         smart_album_id: None,
+        only: None,
         filter: CullingFilter::All,
         storage_tier: StorageTier::All,
         facets: Vec::new(),
@@ -156,6 +159,7 @@ impl PartialEq for LibraryScope {
             && self.album_id == other.album_id
             && self.batch_id == other.batch_id
             && self.smart_album_id == other.smart_album_id
+            && self.only == other.only
             && self.filter == other.filter
             && self.storage_tier == other.storage_tier
             && self.facets == other.facets
@@ -175,6 +179,7 @@ impl LibraryScope {
             album_id: self.album_id,
             batch_id: self.batch_id,
             smart_album_id: self.smart_album_id,
+            only: self.only.clone(),
             facets: self.facets.clone(),
             culling_filter: self.filter,
             storage_tier: self.storage_tier,
@@ -427,11 +432,11 @@ impl LibrarySession {
         }
     }
 
-    // The four scopes are one primary filter each (the culling chips and facets still AND
-    // on top — see docs/smart-albums.md), so picking one clears the other three. Clearing one
+    // The scopes are one primary filter each (the culling chips and facets still AND
+    // on top — see docs/smart-albums.md), so picking one clears the others. Clearing one
     // leaves the others alone: there is nothing to be exclusive with.
 
-    /// Pick a tag scope (or clear it). Picking clears the other three scopes.
+    /// Pick a tag scope (or clear it). Picking clears the other scopes.
     pub fn select_tag(&mut self, tag_id: Option<i64>) {
         self.update_scope(false, |s| {
             s.tag_id = tag_id;
@@ -440,11 +445,12 @@ impl LibrarySession {
                 s.batch_id = None;
                 s.batch = None;
                 s.smart_album_id = None;
+                s.only = None;
             }
         });
     }
 
-    /// Pick an album scope (or clear it). Picking clears the other three scopes.
+    /// Pick an album scope (or clear it). Picking clears the other scopes.
     pub fn select_album(&mut self, album_id: Option<i64>) {
         self.update_scope(false, |s| {
             s.album_id = album_id;
@@ -453,11 +459,12 @@ impl LibrarySession {
                 s.batch_id = None;
                 s.batch = None;
                 s.smart_album_id = None;
+                s.only = None;
             }
         });
     }
 
-    /// Pick an import-batch scope (or clear it). Picking clears the other three scopes.
+    /// Pick an import-batch scope (or clear it). Picking clears the other scopes.
     pub fn select_batch(&mut self, batch: Option<ImportBatch>) {
         self.update_scope(false, |s| {
             s.batch_id = batch.as_ref().map(|b| b.id);
@@ -467,20 +474,31 @@ impl LibrarySession {
                 s.tag_id = None;
                 s.album_id = None;
                 s.smart_album_id = None;
+                s.only = None;
             }
         });
     }
 
-    /// Pick a smart-album scope (or clear it). Picking clears the other three scopes.
+    /// Pick a smart-album scope (or clear it). Picking clears the other scopes.
     pub fn select_smart_album(&mut self, smart_album_id: Option<i64>) {
         self.update_scope(false, |s| {
             s.smart_album_id = smart_album_id;
             if smart_album_id.is_some() {
+                s.only = None;
                 s.tag_id = None;
                 s.album_id = None;
                 s.batch_id = None;
                 s.batch = None;
             }
+        });
+    }
+
+    /// Show exactly these photos (or stop). Picking clears every other filter, so that all of
+    /// them are there, and keeps the order.
+    pub fn select_only(&mut self, ids: Option<Vec<i64>>) {
+        self.update_scope(false, |s| match ids {
+            Some(ids) => *s = LibraryScope { only: Some(ids), sort: s.sort, ..default_scope() },
+            None => s.only = None,
         });
     }
 
@@ -876,6 +894,22 @@ mod tests {
         }
 
         #[test]
+        fn exactly_these_photos_clears_every_filter_and_keeps_the_order() {
+            let mut s = LibrarySession::new();
+            s.select_tag(Some(7));
+            s.set_filter(CullingFilter::Pick);
+            s.set_sort(PhotoSort::SharpnessDesc);
+            s.select_only(Some(vec![4, 9]));
+            let query = PhotoQuery { only: Some(vec![4, 9]), sort: PhotoSort::SharpnessDesc, ..default_scope().query() };
+            assert_eq!(s.query(), query);
+            s.select_only(None);
+            assert_eq!(s.scope().only, None);
+            s.select_only(Some(vec![4]));
+            s.select_album(Some(3));
+            assert_eq!((s.scope().only.clone(), s.scope().album_id), (None, Some(3)));
+        }
+
+        #[test]
         fn leaves_the_other_scopes_alone_when_one_is_cleared() {
             let mut s = LibrarySession::new();
             s.select_tag(Some(7));
@@ -899,6 +933,7 @@ mod tests {
                     album_id: None,
                     batch_id: Some(42),
                     smart_album_id: None,
+                    only: None,
                     facets: vec!["has-gps".into()],
                     culling_filter: CullingFilter::Reject,
                     storage_tier: StorageTier::All,

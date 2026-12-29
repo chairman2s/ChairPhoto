@@ -73,6 +73,7 @@ pub fn empty_message(scope: &LibraryScope) -> &'static str {
         || scope.album_id.is_some()
         || scope.batch_id.is_some()
         || scope.smart_album_id.is_some()
+        || scope.only.is_some()
         || !scope.facets.is_empty()
         || !scope.labels.is_empty();
     if filtered {

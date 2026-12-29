@@ -55,6 +55,8 @@ pub mod dev_module;
 pub mod collage;
 #[cfg(feature = "chairframe")]
 pub mod chairframe;
+#[cfg(feature = "find")]
+pub mod find;
 #[cfg(feature = "localsend")]
 pub mod localsend;
 #[cfg(feature = "faces")]
@@ -265,6 +267,9 @@ pub struct MainView {
     pub label: SharedString,
     /// The rail glyph; `None` = a generic dashboard glyph.
     pub icon: Option<Icon>,
+    /// Shown without the collection browser and the inspector beside it: for a view with side
+    /// columns of its own.
+    pub alone: bool,
     pub view: ViewFactory,
 }
 
@@ -499,6 +504,8 @@ pub fn bundled() -> Vec<Rc<dyn Module>> {
     // Modules new since the port, after React's list, in the order they were added.
     #[cfg(feature = "chairframe")]
     modules.push(Rc::new(chairframe::ChairframeModule::default()));
+    #[cfg(feature = "find")]
+    modules.push(Rc::new(find::FindModule));
     modules
 }
 
@@ -525,6 +532,8 @@ pub fn compiled_features() -> Vec<SharedString> {
     features.push("slideshow".into());
     #[cfg(feature = "chairframe")]
     features.push("chairframe".into());
+    #[cfg(feature = "find")]
+    features.push("find".into());
     #[cfg(feature = "map")]
     features.push("map".into());
     #[cfg(feature = "faces")]

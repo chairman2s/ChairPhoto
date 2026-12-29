@@ -1,13 +1,13 @@
-//! What the search believes after each round, and which twelve it shows next.
+//! What the search believes after each round, and which photos it shows next.
 //!
 //! **Belief.** Every photo carries the odds that it is the one the person has in mind. A tap
-//! is read as a choice: "of these twelve, this one is closest to mine". For every photo in the
+//! is read as a choice: "of these, this one is closest to mine". For every photo in the
 //! library we ask how likely that tap would be *if that photo were the one*, and multiply its
 //! odds by the answer ([`Belief::answer`]). The odds of a choice follow the likeness of the
 //! pictures (a softmax with [`Tuning::sharp`]), with a floor for a tap that was a mistake
 //! ([`Tuning::slip`]), so one wrong tap costs a round or two and never the photo.
 //!
-//! **The next twelve** ([`Belief::next`]) are the ones whose answer teaches most: the search
+//! **The next photos** ([`Belief::next`]) are the ones whose answer teaches most: the search
 //! imagines each likely photo as the target and adds, one tile at a time, the photo that makes
 //! the expected answer most telling. A tile that is itself likely to be the target counts for
 //! more ([`Tuning::found`]), which moves the choice from "different from each other" in the
@@ -39,13 +39,13 @@ pub struct Tuning {
     /// Marks of one round repeat each other: `n` of them count as much as `n` to the power of
     /// one minus this would, each on its own.
     pub echo: f32,
-    /// A photo less like all twelve than this is one where a person says "none is close".
+    /// A photo less like all of those shown than this is one where a person says "none is close".
     pub close: f32,
     /// How many times more than its own surprise a tile's chance of being the target counts.
     pub found: f32,
-    /// How many photos stand for the whole belief while the next twelve are chosen.
+    /// How many photos stand for the whole belief while the next ones are chosen.
     pub sample: usize,
-    /// How many photos compete for the next twelve places.
+    /// How many photos compete for the next places.
     pub candidates: usize,
 }
 

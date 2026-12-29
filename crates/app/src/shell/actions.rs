@@ -31,6 +31,8 @@ actions!(
         PanelKeyLeft,
         /// The `]` key, likewise for [`ToggleRightPanel`].
         PanelKeyRight,
+        /// The `/` key: find a photo by pointing (`modules::find`).
+        FindByPointing,
         /// Import ▾ → "Cache previews on import" (session-only, default on).
         ToggleCachePreviews,
         /// The collection browser's "All photos": widen to the whole library, keeping the sort.

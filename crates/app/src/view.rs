@@ -112,6 +112,8 @@ pub struct RootView {
     pub(crate) cull: Option<(Entity<CullView>, Subscription)>,
     /// What the stage showed at the last shell change: a change hands focus to the new view.
     stage_seen: StageView,
+    /// A module's main view was on the stage when the shell last changed.
+    module_seen: bool,
     /// The catalog the dialog was opened on: a switch closes it.
     catalog_epoch: u64,
     /// The Remove-from-catalog confirm while it is open: its serial, and the focus handle
@@ -232,7 +234,10 @@ impl RootView {
             // catalog switch): its view takes the keys.
             cx.observe_in(&shell, window, |this, shell, window, cx| {
                 let stage = shell.read(cx).stage_view();
-                if stage != this.stage_seen {
+                // A module's view that had the keys is gone from the window with them.
+                let back = this.module_seen && shell.read(cx).surface == Surface::Library;
+                this.module_seen = matches!(shell.read(cx).surface, Surface::Module(_));
+                if stage != this.stage_seen || back {
                     this.stage_seen = stage;
                     if this.stacks.is_none() && this.cull.is_none() && shell.read(cx).surface == Surface::Library {
                         this.focus_stage(window, cx);
@@ -299,6 +304,7 @@ impl RootView {
             compare,
             cull: None,
             stage_seen: StageView::Grid,
+            module_seen: false,
             #[cfg(feature = "edit")]
             darkroom,
             catalog_epoch,
@@ -335,6 +341,20 @@ impl RootView {
 
     pub fn cull(&self) -> Option<&Entity<CullView>> {
         self.cull.as_ref().map(|(v, _)| v)
+    }
+
+    /// `/`: the "Find by pointing" view, when its module is on. In a cull session the key does
+    /// nothing, as the other keys of the shell.
+    fn find_by_pointing(&mut self, cx: &mut Context<Self>) {
+        const ID: &str = "find";
+        if self.cull.is_some() || self.stacks.is_some() {
+            return;
+        }
+        if self.modules.read(cx).main_views().iter().any(|(_, v)| v.id.as_ref() == ID) {
+            self.shell.update(cx, |s, cx| s.show_module_view(ID, cx));
+        } else if cfg!(feature = "find") {
+            self.model.update(cx, |m, cx| m.set_status("Turn on Find by pointing in Preferences → Modules to search with /.", cx));
+        }
     }
 
     /// Focus whichever view the Library stage shows: the grid, the loupe or Compare.
@@ -534,6 +554,7 @@ impl Render for RootView {
         let own = self.modules.read(cx).markers_with_a_panel();
         self.inspector.update(cx, |i, cx| i.leave_to_panels(own, cx));
         let rail_views = self.modules.read(cx).main_views();
+        let alone_views: Vec<String> = rail_views.iter().filter(|(_, v)| v.alone).map(|(_, v)| v.id.to_string()).collect();
         let shell_entity = self.shell.clone();
         let model_entity = self.model.clone();
         let shell = shell_entity.read(cx);
@@ -546,8 +567,10 @@ impl Render for RootView {
         let pill = (library && shell.stage_view() != StageView::Compare)
             .then(|| self.render_command_pill(shell, colors, cx));
         let stage = self.render_stage(shell, colors, module_view);
-        let show_left = !narrow && !shell.layout.left_hidden;
-        let show_right = !narrow && !shell.layout.right_hidden && shell.surface != Surface::Develop;
+        // A module's view with side columns of its own takes the whole body.
+        let alone = matches!(&shell.surface, Surface::Module(id) if alone_views.contains(id));
+        let show_left = !narrow && !shell.layout.left_hidden && !alone;
+        let show_right = !narrow && !shell.layout.right_hidden && !alone && shell.surface != Surface::Develop;
         let (left_w, right_w) = (shell.layout.left_w, shell.layout.right_w);
         let bench = library.then(|| {
             let columns = if show_left { left_w } else { 0. } + if show_right { right_w } else { 0. };
@@ -681,6 +704,7 @@ impl Render for RootView {
             .on_action(cx.listener(|this, _: &PublishSelection, window, cx| {
                 module_panel::open_publish_dialog(&this.modules, window, cx);
             }))
+            .on_action(cx.listener(|this, _: &FindByPointing, _, cx| this.find_by_pointing(cx)))
             // Storage and import (#114).
             .on_action(cx.listener(|this, _: &OpenCatalogs, window, cx| this.open_catalogs(window, cx)))
             .on_action(cx.listener(|this, _: &ImportFromCard, window, cx| this.open_import_card(window, cx)))

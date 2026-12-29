@@ -11,7 +11,7 @@
 //! add one row to [`bindings`] with its context, and handle it with `.on_action` on the view
 //! that sets that context (or `cx.on_action` for app-global ones such as [`Quit`]).
 
-use crate::shell::actions::{PanelKeyLeft, PanelKeyRight};
+use crate::shell::actions::{FindByPointing, PanelKeyLeft, PanelKeyRight};
 use gpui_kit::{actions, KeyBinding, NoAction};
 
 /// Key-context names, one per surface that owns keys. Ported surfaces use these names so
@@ -51,6 +51,8 @@ pub mod contexts {
     pub const MENU: &str = "PopupMenu";
     /// The Tag graph's main view (`modules::tag_graph`).
     pub const TAG_GRAPH: &str = "TagGraph";
+    /// "Find by pointing" (`modules::find`).
+    pub const FIND: &str = "FindByPointing";
     /// A focused text input (gpui-base's `Input` context): typed characters are text, not
     /// shortcuts (React's `INPUT`/`TEXTAREA` guard).
     pub const INPUT: &str = "Input";
@@ -59,14 +61,14 @@ pub mod contexts {
 /// Single-key shell shortcuts that must not fire while a menu or a text input has focus.
 /// The Library's culling keys need no entry: they bind in [`contexts::LIBRARY`], which no
 /// menu or input sits inside.
-const MUTED_IN_MENUS_AND_INPUTS: &[&str] = &["[", "]"];
+const MUTED_IN_MENUS_AND_INPUTS: &[&str] = &["[", "]", "/"];
 
 /// One-key shortcuts of views that hold a text input (the loupe holds the faces overlay's
 /// person picker): inside an input they are typed. Without this, "p" in the picker ran Pick
 /// and stepped to the next photo (2026-12-23). `every_plain_key_is_typed_in_an_input` checks
 /// that every unmodified printable binding is listed here or in [`MUTED_IN_MENUS_AND_INPUTS`].
 const TYPED_IN_INPUTS: &[&str] =
-    &["0", "1", "2", "3", "4", "5", "p", "x", "u", "r", "y", "g", "b", "v", "n", "c", "k", "h", "?", "space"];
+    &["0", "1", "2", "3", "4", "5", "p", "x", "u", "r", "y", "g", "b", "v", "n", "c", "k", "h", "?", "space", "f"];
 
 actions!(
     chairphoto,
@@ -92,10 +94,13 @@ pub fn bindings() -> Vec<KeyBinding> {
         KeyBinding::new("ctrl-shift-r", ReloadTheme, Some(contexts::ROOT)),
         KeyBinding::new("[", PanelKeyLeft, Some(contexts::ROOT)),
         KeyBinding::new("]", PanelKeyRight, Some(contexts::ROOT)),
+        KeyBinding::new("/", FindByPointing, Some(contexts::ROOT)),
     ];
     // The Tag graph's window keydown handler (Escape) moves to its focused view.
     #[cfg(feature = "tag-graph")]
     bindings.push(KeyBinding::new("escape", crate::modules::tag_graph::Back, Some(contexts::TAG_GRAPH)));
+    #[cfg(feature = "find")]
+    bindings.extend(crate::modules::find::bindings());
     // A deeper `NoAction` outranks the root binding for the same keystroke.
     for key in MUTED_IN_MENUS_AND_INPUTS {
         bindings.push(KeyBinding::new(key, NoAction, Some(contexts::MENU)));

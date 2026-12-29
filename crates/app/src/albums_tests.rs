@@ -110,6 +110,17 @@ fn albums_are_created_renamed_filled_filtered_and_deleted_from_the_section(cx: &
     })
     .unwrap();
 
+    // The field has the focus: a name typed at once goes into it, and Enter makes the album.
+    click(&app, "album-new", cx);
+    for key in ["t", "r", "i", "p"] {
+        crate::tests::press(&app, key, cx);
+    }
+    assert_eq!(prompt(&app, cx).read_with(cx, |p, cx| p.input.read(cx).value().to_string()), "trip");
+    crate::tests::press(&app, "escape", cx);
+    if has_dialog(&app, cx) {
+        crate::tests::press(&app, "escape", cx);
+    }
+
     name_prompt(&app, "album-new", "  Trip  ", cx);
     assert!(!has_dialog(&app, cx), "OK closes the prompt");
     assert_eq!(albums(&app, cx), [("Trip".to_string(), 0)]);

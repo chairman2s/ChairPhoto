@@ -13,7 +13,7 @@
 //! # File format (little-endian)
 //!
 //! ```text
-//! magic    8  b"CPRAWF04"
+//! magic    8  b"CPRAWF05"
 //! width    u32 · height u32 · orientation u8 (EXIF 1–8)
 //! frames   8×u32 (the camera's rectangle, then the V1 one: x, y, w, h; `crate::framing`)
 //! cam_mul  4×f32 · pre_mul 4×f32 · rgb_cam 9×f32
@@ -45,8 +45,10 @@ use std::path::{Path, PathBuf};
 /// original unmounted still corrects (docs/plans/lens-corrections).
 /// 4: both frames of the picture joined the header and the pixels cover both: a format-3
 /// decode of a camera with a masked border was cut to the wrong rectangle.
-const FORMAT: u32 = 4;
-const MAGIC: &[u8; 8] = b"CPRAWF04";
+/// 5: same layout; the lens reader learned the zero-padded tables of older Sony bodies
+/// (ILCE-6000, ILCE-6300), whose format-4 entries say the file has none.
+const FORMAT: u32 = 5;
+const MAGIC: &[u8; 8] = b"CPRAWF05";
 /// Far above any real table set (a few KB of JSON); a larger length is a damaged file.
 const MAX_LENS_JSON: usize = 256 * 1024;
 const EXT: &str = "rawf";
@@ -568,6 +570,21 @@ mod tests {
         write_in(&r, &key("/p.ARW|1|2", "0.22.0"), &d).unwrap();
         assert!(read_in(&r, &key("/p.ARW|1|2", "0.23.0")).is_none());
         assert!(read_in(&r, &key("/p.ARW|1|2", "0.22.0")).is_some());
+        std::fs::remove_dir_all(&r).ok();
+    }
+
+    /// A format-4 entry may say "no lens tables" for a file that has them: it is never read,
+    /// and the next trim removes it.
+    #[test]
+    fn an_entry_of_the_previous_format_is_a_miss_and_is_trimmed() {
+        let r = root("format4");
+        let k = key("/p.ARW|1|2", "dec");
+        write_in(&r, &k, &decode(8, 8, 1)).unwrap();
+        let old = r.join("rawf4-dec");
+        std::fs::rename(dir_for(&r, "dec"), &old).unwrap();
+        assert!(read_in(&r, &k).is_none());
+        trim_in(&r, "dec", u64::MAX);
+        assert!(!old.exists());
         std::fs::remove_dir_all(&r).ok();
     }
 

@@ -76,8 +76,9 @@ pub fn start_notice(network: &str) -> Vec<String> {
     vec![
         format!("For the length of the review, ChairPhoto answers devices on {network} and no others. Nothing is sent to the internet."),
         "Anyone on that network who has the address (the QR code) can join as a guest: there is no password. You see who joined and can remove a guest.".into(),
+        "Any device that is given the TV's address can show what the TV shows, without joining: the photos, the picks, the names and the QR code. You see how many screens do, and can give the TV a new address.".into(),
         "The connection is plain HTTP: someone else on your Wi-Fi who listens to it can see the copies and what guests enter.".into(),
-        "Guests get screen-size copies made for the review, never the originals, and no folder, place or camera data.".into(),
+        "Guests get screen-size copies made for the review, never the originals, and no folder, place or camera data. People are named to them only where naming is switched on, and never those under a private tag.".into(),
         "Nothing guests enter changes your catalog until you accept it afterwards.".into(),
     ]
 }
@@ -465,7 +466,7 @@ mod tests {
     #[test]
     fn the_notice_says_what_is_not_protected() {
         let notice = start_notice("192.168.178.x").join(" ");
-        for said in ["192.168.178.x", "no password", "plain HTTP", "remove a guest", "never the originals", "until you accept"] {
+        for said in ["192.168.178.x", "no password", "plain HTTP", "remove a guest", "never the originals", "until you accept", "the TV's address", "without joining", "private tag"] {
             assert!(notice.contains(said), "{said}");
         }
     }

@@ -62,6 +62,40 @@ fn rig_for(photos: usize, allowed: Allowed, open_for: Duration) -> Rig {
     Rig { room, log, stop, port }
 }
 
+/// A review on loopback that takes `127.0.0.x` for its home network, so that a test can be
+/// several devices. `None` when this computer cannot send from `127.0.0.2`.
+fn wide_rig(photos: usize) -> Option<Rig> {
+    std::net::TcpListener::bind((Ipv4Addr::new(127, 0, 0, 2), 0)).ok()?;
+    let ins: Vec<PhotoIn> = (0..photos).map(|i| PhotoIn { uuid: format!("uuid-{i}"), ..Default::default() }).collect();
+    let (log, stop) = (Arc::new(Log::default()), Arc::new(AtomicBool::new(false)));
+    let lan = Lan { address: Ipv4Addr::LOCALHOST, mask: Ipv4Addr::new(255, 255, 255, 0) };
+    let room = open(Setup { lan, review: Review::new("Christmas", Allowed::ALL, TvMode::Owner, ins), open_for: Duration::from_secs(600), recorder: log.clone(), stop: stop.clone() }).unwrap();
+    for i in 0..photos {
+        room.put_copy(Some((jpeg(i as u8), 60, 40)));
+    }
+    let port = room.shared.port;
+    Some(Rig { room, log, stop, port })
+}
+
+/// A connection to `port` from `127.0.0.<device>`.
+fn connect_from(device: u8, port: u16) -> std::io::Result<TcpStream> {
+    let socket = tokio::net::TcpSocket::new_v4()?;
+    socket.bind(SocketAddr::from((Ipv4Addr::new(127, 0, 0, device), 0)))?;
+    let stream = crate::app::runtime().block_on(socket.connect(SocketAddr::from((Ipv4Addr::LOCALHOST, port))))?.into_std()?;
+    stream.set_nonblocking(false)?;
+    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+    Ok(stream)
+}
+
+/// What `127.0.0.<device>` is answered to a GET of `path`: the status, or `None` for nothing.
+fn get_from(device: u8, port: u16, path: &str) -> Option<u16> {
+    let mut stream = connect_from(device, port).ok()?;
+    let _ = stream.write_all(format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n").as_bytes());
+    let mut answer = Vec::new();
+    let _ = stream.read_to_end(&mut answer);
+    String::from_utf8_lossy(&answer).split(' ').nth(1)?.parse().ok()
+}
+
 fn rig(photos: usize) -> Rig {
     rig_for(photos, Allowed::ALL, Duration::from_secs(600))
 }
@@ -106,7 +140,7 @@ impl Rig {
     }
 
     fn tv(&self, path: &str) -> String {
-        format!("/tv/{}{path}", self.room.shared.tv_code)
+        format!("/tv/{}{path}", self.room.shared.tv_code().0)
     }
 
     /// Join as `name`; the key.
@@ -189,7 +223,7 @@ fn a_guest_joins_picks_rates_tags_and_names_and_the_tv_and_the_record_have_it() 
     assert_eq!(tv["tv"]["now"]["suggested"], json!([{ "text": "Oma's cake", "by": [1] }]));
     assert_eq!(tv["tv"]["now"]["average"], json!(4.0), "everyone in the room (one guest) has rated");
     assert_eq!(rig.get(&rig.tv("")).unwrap().0, 200);
-    let code = rig.room.shared.tv_code.to_lowercase();
+    let code = rig.room.shared.tv_code().0.to_lowercase();
     assert_eq!(rig.get(&format!("/tv/{}-{}/state", &code[..4], &code[4..])).unwrap().0, 200, "as it is typed: any case, with the dash");
 
     // The record, in the order it happened.
@@ -244,7 +278,7 @@ fn a_wrong_or_old_address_is_answered_with_nothing_to_learn_from() {
         format!("/r/{old_token}/"),
         format!("/r/{}x/", rig.token()),
         format!("/r/{}/", &rig.token()[..31]),
-        format!("/tv/{}", old.room.shared.tv_code),
+        format!("/tv/{}", old.room.shared.tv_code().0),
         "/tv/AAAAAAAA/state".to_string(),
         "/index.html".to_string(),
         "/photo/0".to_string(),
@@ -680,11 +714,224 @@ fn addresses_and_codes_are_long_random_and_different_each_time() {
     assert_eq!(a.token().len(), 32);
     assert!(a.token().bytes().all(|c| c.is_ascii_hexdigit()));
     assert_ne!(a.token(), b.token());
-    assert_ne!(a.room.shared.tv_code, b.room.shared.tv_code);
-    assert_eq!(a.room.shared.tv_code.len(), 8);
-    assert!(a.room.shared.tv_code.bytes().all(|c| b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789".contains(&c)));
+    assert_ne!(a.room.shared.tv_code().0, b.room.shared.tv_code().0);
+    assert_eq!(a.room.shared.tv_code().0.len(), 8);
+    assert!(a.room.shared.tv_code().0.bytes().all(|c| b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789".contains(&c)));
     let tv = a.room.tv_address();
     assert_eq!(tv.len(), format!("http://127.0.0.1:{}/tv/", a.port).len() + 9, "{tv}");
     assert_ne!(a.join("Anna"), a.join("Tom"));
     assert!(same("abc", "abc") && !same("abc", "abd") && !same("abc", "abcd") && !same("", "a"));
+}
+
+// ── Many, slow or hostile devices ─────────────────────────────────────────────
+
+#[test]
+fn one_device_cannot_take_every_connection() {
+    let Some(rig) = wide_rig(1) else {
+        eprintln!("SKIPPED: one_device_cannot_take_every_connection — cannot bind 127.0.0.2 here");
+        return;
+    };
+    // One device opens more connections than the review serves at once, and says nothing.
+    let silent: Vec<TcpStream> = (0..MAX_CONNECTIONS + 12).filter_map(|_| connect_from(2, rig.port).ok()).collect();
+    assert!(silent.len() > MAX_CONNECTIONS, "{}", silent.len());
+    // Everyone else is still answered, at once.
+    assert_eq!(get_from(1, rig.port, &rig.guest("")), Some(200));
+    assert_eq!(get_from(3, rig.port, &rig.tv("")), Some(200));
+    drop(silent);
+}
+
+#[test]
+fn a_device_that_connects_and_says_nothing_is_struck_out_for_a_while() {
+    let Some(rig) = wide_rig(1) else {
+        eprintln!("SKIPPED: a_device_that_connects_and_says_nothing_is_struck_out_for_a_while — cannot bind 127.0.0.2 here");
+        return;
+    };
+    // Each silent connection that runs into the read timeout is a wrong try.
+    // (Only so many are served at once for one address; the rest are dropped unread.)
+    let mut waited = 0;
+    while waited < rules::WRONG_TRIES {
+        let silent: Vec<TcpStream> = (0..PER_DEVICE).filter_map(|_| connect_from(2, rig.port).ok()).collect();
+        waited += silent.len() as u32;
+        std::thread::sleep(READ_TIMEOUT + Duration::from_millis(300));
+    }
+    assert!(READ_TIMEOUT * 4 < STRIKES_LAST, "the rounds above fit into the time wrong tries count for");
+    assert_eq!(get_from(2, rig.port, &rig.guest("")), None, "the silent device is not answered");
+    assert_eq!(get_from(1, rig.port, &rig.guest("")), Some(200), "another one is");
+}
+
+#[test]
+fn the_tvs_address_is_slowed_too() {
+    let rig = rig(1);
+    let path = rig.tv("/state?since=0");
+    for i in 0..rules::TV_PER_MINUTE {
+        assert_eq!(rig.get(&path).unwrap().0, 200, "request {i}");
+    }
+    assert_eq!(rig.get(&path).unwrap().0, 429);
+    assert_eq!(rig.get(&rig.tv("/photo/0")).unwrap().0, 429, "the copies count as well");
+    assert_eq!(rig.get(&rig.guest("")).unwrap().0, 200, "the guests' address has its own count");
+}
+
+/// A page from anywhere can make a browser on the home network ask this address for
+/// pictures. That must not lock the device (the TV, a guest's phone, the owner's PC) out.
+#[test]
+fn a_page_from_elsewhere_cannot_lock_a_device_out() {
+    let rig = rig(1);
+    for i in 0..rules::WRONG_TRIES + 10 {
+        assert_eq!(rig.get(&format!("/pixel-{i}.png")).unwrap(), (404, vec![]));
+        assert_eq!(rig.get("/").unwrap(), (404, vec![]));
+        // Under another name for the address (a name pointed at it): nothing to learn, no try.
+        let other = rig.raw(format!("GET {} HTTP/1.1\r\nHost: evil.example:{}\r\n\r\n", rig.guest(""), rig.port).as_bytes());
+        assert_eq!(other.map(|(status, body, _)| (status, body.len())), Some((404, 0)));
+    }
+    assert_eq!(rig.get(&rig.guest("")).unwrap().0, 200);
+    assert_eq!(rig.get(&rig.tv("")).unwrap().0, 200);
+}
+
+#[test]
+fn a_device_that_guessed_is_answered_again_after_a_while() {
+    let rig = rig(1);
+    for _ in 0..rules::WRONG_TRIES {
+        assert_eq!(rig.get("/tv/AAAA-AAAA").unwrap().0, 404);
+    }
+    assert_eq!(rig.get(&rig.guest("")), None);
+    std::thread::sleep(STRIKES_LAST + Duration::from_millis(200));
+    assert_eq!(rig.get(&rig.guest("")).unwrap().0, 200, "the lockout is for a while, not for the review");
+    // And then the count starts again.
+    for _ in 0..rules::WRONG_TRIES {
+        assert_eq!(rig.get("/tv/AAAA-AAAA").unwrap().0, 404);
+    }
+    assert_eq!(rig.get(&rig.guest("")), None);
+}
+
+/// A phone that asks for a copy and then reads slowly must not be sent the rest after the
+/// review has ended, by the owner or by a catalog switch.
+#[test]
+fn a_copy_stops_leaving_when_the_review_ends() {
+    for by_switch in [false, true] {
+        let (log, stop) = (Arc::new(Log::default()), Arc::new(AtomicBool::new(false)));
+        let review = Review::new("Christmas", Allowed::ALL, TvMode::Owner, vec![PhotoIn { uuid: "big".into(), ..Default::default() }]);
+        let room = open(Setup { lan: Lan::loopback(), review, open_for: Duration::from_secs(600), recorder: log.clone(), stop: stop.clone() }).unwrap();
+        // Far more than the sockets between the two ends hold.
+        let size = 96 << 20;
+        room.put_copy(Some((vec![7u8; size], 60, 40)));
+        let port = room.shared.port;
+        let rig = Rig { room, log, stop, port };
+        let key = rig.join("Anna");
+        let mut stream = rig.connect().unwrap();
+        stream.write_all(format!("GET {} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n", rig.guest(&format!("photo/0?key={key}"))).as_bytes()).unwrap();
+        let mut first = [0u8; 4096];
+        stream.read_exact(&mut first).unwrap();
+        assert!(first.starts_with(b"HTTP/1.1 200"));
+        if by_switch {
+            rig.stop.store(true, Ordering::SeqCst);
+        } else {
+            rig.room.close(Ended::Owner);
+        }
+        rig.wait_gone();
+        std::thread::sleep(Duration::from_millis(300));
+        let mut rest = Vec::new();
+        let _ = stream.read_to_end(&mut rest);
+        assert!(first.len() + rest.len() < size, "by_switch {by_switch}: all {} bytes still left", first.len() + rest.len());
+    }
+}
+
+/// The record is what the owner decides from afterwards: it must hold the changes in the
+/// order they were made, whoever's request finished first.
+#[test]
+fn the_record_has_every_change_in_the_order_it_was_made() {
+    let rig = rig(1);
+    rig.join("Anna");
+    let shared = &rig.room.shared;
+    std::thread::scope(|scope| {
+        for thread in 0..8 {
+            scope.spawn(move || {
+                for i in 0..3000 {
+                    let _ = shared.act(1, Action::Pick { photo: 0, on: (i + thread) % 2 == 0 }, 0);
+                }
+            });
+        }
+    });
+    let picked = !rig.room.look().picked_by(0).is_empty();
+    rig.room.close(Ended::Owner);
+    wait_for(|| rig.room.is_recorded());
+    let changes = rig.log.changes.lock().unwrap();
+    let picks: Vec<bool> = changes.iter().filter_map(|c| if let Change::Pick { on, .. } = c { Some(*on) } else { None }).collect();
+    assert!(picks.windows(2).all(|w| w[0] != w[1]), "each recorded pick undoes the one before");
+    assert_eq!(picks.last().copied().unwrap_or(false), picked, "the record ends as the review did");
+}
+
+// ── The TV's screens ──────────────────────────────────────────────────────────
+
+/// The TV's address is a pass to look: the owner sees which devices show it, and can take
+/// the pass back by giving the TV a new address.
+#[test]
+fn the_owner_sees_the_screens_and_a_new_tv_address_ends_them() {
+    let rig = rig(1);
+    assert_eq!(rig.room.screens(), Vec::<IpAddr>::new());
+    assert_eq!(rig.get(&rig.tv("")).unwrap().0, 200);
+    assert_eq!(rig.room.screens(), Vec::<IpAddr>::new(), "the page alone shows nothing yet");
+    let seen = rig.tv_state(0)["tv"]["version"].as_u64().unwrap();
+    assert_eq!(rig.room.screens(), [IpAddr::from(Ipv4Addr::LOCALHOST)]);
+
+    // A screen is waiting for news when the owner replaces the address.
+    let old = rig.tv(&format!("/state?since={seen}"));
+    let old_page = rig.tv("");
+    let old_address = rig.room.tv_address();
+    let waiting = std::thread::scope(|scope| {
+        let waiting = scope.spawn(|| rig.get(&old));
+        std::thread::sleep(Duration::from_millis(300));
+        rig.room.new_tv_code();
+        waiting.join().unwrap()
+    });
+    assert_eq!(waiting.unwrap().0, 410, "the screen is told the review has ended for it");
+    assert_eq!(rig.room.screens(), Vec::<IpAddr>::new());
+    assert_ne!(rig.room.tv_address(), old_address);
+    assert_eq!(rig.get(&old_page).unwrap(), (404, vec![]), "the old address is a wrong one now");
+    assert_eq!(rig.get(&rig.tv("")).unwrap().0, 200);
+    // Guests are untouched.
+    let anna = rig.join("Anna");
+    assert_eq!(rig.state(&anna, 0).0, 200);
+}
+
+#[test]
+fn only_so_many_screens_show_the_tvs_page() {
+    let Some(rig) = wide_rig(1) else {
+        eprintln!("SKIPPED: only_so_many_screens_show_the_tvs_page — cannot bind 127.0.0.2 here");
+        return;
+    };
+    let state = rig.tv("/state?since=0");
+    for device in 0..TV_SCREENS as u8 {
+        assert_eq!(get_from(10 + device, rig.port, &state), Some(200));
+    }
+    assert_eq!(rig.room.screens().len(), TV_SCREENS);
+    assert_eq!(get_from(30, rig.port, &state), Some(429), "one screen too many");
+    assert_eq!(get_from(10, rig.port, &state), Some(200), "one of them asks again");
+    rig.room.new_tv_code();
+    assert_eq!(get_from(30, rig.port, &rig.tv("/state?since=0")), Some(200), "with the new address there is room");
+}
+
+// ── Time ──────────────────────────────────────────────────────────────────────
+
+/// A computer that sleeps stops the clock `Instant` reads; the review must still close
+/// when the time on the wall says so.
+#[test]
+fn the_time_is_up_on_whichever_clock_says_so_first() {
+    let (now, wall) = (Instant::now(), SystemTime::now());
+    let hour = Duration::from_secs(3600);
+    assert!(!time_is_up(now + hour, wall + hour, now, wall));
+    assert!(time_is_up(now + hour, wall + hour, now + hour, wall), "awake for an hour");
+    assert!(time_is_up(now + hour, wall + hour, now + Duration::from_secs(60), wall + hour), "asleep for most of it");
+    assert!(!time_is_up(now + hour, wall + hour, now, wall - hour), "the clock was set back: the other one still counts");
+}
+
+#[test]
+fn a_review_whose_wall_clock_time_has_passed_closes() {
+    let rig = rig(1);
+    assert!(rig.room.seconds_left() > 500);
+    // As after a sleep: the steady clock says ten minutes are left, the wall clock none.
+    *lock(&rig.room.shared.deadline_wall) = SystemTime::now() - Duration::from_secs(1);
+    assert_eq!(rig.room.seconds_left(), 0);
+    rig.wait_gone();
+    assert_eq!(rig.room.ended(), Some(Ended::Time));
+    assert_eq!(rig.get(&rig.guest("")), None);
 }

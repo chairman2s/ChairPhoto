@@ -220,17 +220,22 @@ pub fn guests(conn: &Connection, session: i64) -> rusqlite::Result<Vec<(u32, Str
     rows.collect()
 }
 
+/// Of a guest who was not removed. A removal deletes what the guest entered, in one
+/// transaction; this keeps the rule where the record is read as well, whatever was written
+/// after it.
+const PRESENT: &str = "guest IN (SELECT number FROM review__guests g WHERE g.session_id = ?1 AND g.removed_at IS NULL)";
+
 /// What guests entered in a session, with `photos` as they are now (one per place).
 pub fn entered(conn: &Connection, session: i64, photos: Vec<RecordPhoto>) -> rusqlite::Result<Record> {
     let place = |r: &rusqlite::Row, i: usize| r.get::<_, i64>(i).map(|p| p.max(0) as usize);
     let mut record = Record { photos, ..Default::default() };
-    let mut stmt = conn.prepare("SELECT guest, place FROM review__picks WHERE session_id = ?1 ORDER BY guest, place")?;
+    let mut stmt = conn.prepare(&format!("SELECT guest, place FROM review__picks WHERE session_id = ?1 AND {PRESENT} ORDER BY guest, place"))?;
     record.picks = stmt.query_map([session], |r| Ok((r.get(0)?, place(r, 1)?)))?.collect::<rusqlite::Result<_>>()?;
-    let mut stmt = conn.prepare("SELECT guest, place, stars FROM review__stars WHERE session_id = ?1 ORDER BY guest, place")?;
+    let mut stmt = conn.prepare(&format!("SELECT guest, place, stars FROM review__stars WHERE session_id = ?1 AND {PRESENT} ORDER BY guest, place"))?;
     record.stars = stmt.query_map([session], |r| Ok((r.get(0)?, place(r, 1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
-    let mut stmt = conn.prepare("SELECT guest, place, text FROM review__tags WHERE session_id = ?1 ORDER BY guest, place, label")?;
+    let mut stmt = conn.prepare(&format!("SELECT guest, place, text FROM review__tags WHERE session_id = ?1 AND {PRESENT} ORDER BY guest, place, label"))?;
     record.tags = stmt.query_map([session], |r| Ok((r.get(0)?, place(r, 1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
-    let mut stmt = conn.prepare("SELECT guest, place, face_id, name FROM review__names WHERE session_id = ?1 ORDER BY guest, place, face_id")?;
+    let mut stmt = conn.prepare(&format!("SELECT guest, place, face_id, name FROM review__names WHERE session_id = ?1 AND {PRESENT} ORDER BY guest, place, face_id"))?;
     record.names = stmt.query_map([session], |r| Ok((r.get(0)?, place(r, 1)?, r.get(2)?, r.get(3)?)))?.collect::<rusqlite::Result<_>>()?;
     Ok(record)
 }
@@ -282,6 +287,20 @@ pub fn decided(conn: &Connection, session: i64, kind: Kind, place: usize, key: &
         |r| r.get(0),
     )
     .optional()
+}
+
+/// Everything decided in a session: kind, place and key, as [`decide`] wrote them.
+pub fn decisions(conn: &Connection, session: i64) -> rusqlite::Result<std::collections::HashSet<(String, usize, String)>> {
+    let mut stmt = conn.prepare("SELECT kind, place, key FROM review__decisions WHERE session_id = ?1")?;
+    let rows = stmt.query_map([session], |r| Ok((r.get(0)?, r.get::<_, i64>(1)?.max(0) as usize, r.get(2)?)))?;
+    rows.collect()
+}
+
+impl Kind {
+    /// The key [`decisions`] has for a decision of this kind.
+    pub fn key(self, place: usize, key: &str) -> (String, usize, String) {
+        (self.word().to_string(), place, key.to_string())
+    }
 }
 
 /// Delete a session and everything entered in it.
@@ -344,6 +363,28 @@ mod tests {
         assert_eq!(guests(&conn, s).unwrap(), [(1, "Anna".to_string()), (2, "Tom".to_string())]);
         assert_eq!(photos(&conn, s).unwrap(), ["uuid-a", "uuid-b"]);
         assert_eq!(faces(&conn, s, 1).unwrap(), [FaceAt { face: 7, rect: [0.1, 0.2, 0.3, 0.4] }]);
+    }
+
+    /// Whatever order the record was written in, what a removed guest entered is not read.
+    #[test]
+    fn what_a_removed_guest_entered_is_never_read() {
+        let conn = db();
+        let s = open(&conn);
+        for change in [
+            Change::Joined { guest: 1, name: "Anna".into(), at: 1 },
+            Change::Joined { guest: 2, name: "Tom".into(), at: 1 },
+            Change::Pick { guest: 1, photo: 0, on: true, at: 2 },
+            Change::Removed { guest: 2 },
+            // These were accepted before the removal and written after it.
+            Change::Pick { guest: 2, photo: 0, on: true, at: 2 },
+            Change::Stars { guest: 2, photo: 0, stars: 5, at: 2 },
+            Change::Tag { guest: 2, photo: 0, text: "Rude".into(), on: true, at: 2 },
+            Change::Name { guest: 2, photo: 1, face: 7, name: Some("Nobody".into()), at: 2 },
+        ] {
+            record(&conn, s, &change).unwrap();
+        }
+        let got = entered(&conn, s, vec![RecordPhoto::default(); 2]).unwrap();
+        assert_eq!((got.picks, got.stars, got.tags, got.names), (vec![(1, 0)], vec![], vec![], vec![]));
     }
 
     #[test]

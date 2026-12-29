@@ -464,6 +464,39 @@ mod people {
         assert!(offer(&rig.state, rig.id(), session).unwrap().proposals.names.is_empty());
     }
 
+    /// A person under a private tag is not named to guests: the padlock on a tag (or on
+    /// People as a whole) says the name stays on this computer.
+    #[test]
+    fn a_person_whose_tag_is_private_is_not_named_to_guests() {
+        let rig = Rig::new("faces-private");
+        let photo = rig.photo("a.jpg");
+        rig.with(|c| c.set_setting("modules.enabled", "faces").unwrap());
+        let faces: Vec<i64> = ["[0.1,0.25,0.2,0.5]", "[0.4,0.25,0.2,0.5]", "[0.7,0.25,0.2,0.5]"].iter().map(|bbox| face(&rig, photo, bbox)).collect();
+        let (open_tag, own, under) = rig.with(|c| {
+            let tags = (c.create_tag("People|Oma Else").unwrap(), c.create_tag("People|Herr Geheim").unwrap(), c.create_tag("People|Clients|Frau Akte").unwrap());
+            c.set_tag_private(tags.1, true, false).unwrap();
+            // Only the parent carries the flag; the name under it never got its own.
+            let clients = c.find_tag_id_by_path("People|Clients").unwrap().unwrap();
+            c.set_tag_private(clients, true, false).unwrap();
+            c.conn().execute("UPDATE tags SET private = 0 WHERE id = ?1", [tags.2]).unwrap();
+            tags
+        });
+        for (face, tag) in faces.iter().zip([open_tag, own, under]) {
+            rig.with(|c| crate::app::faces::assign(c, *face, tag).unwrap());
+        }
+        let guests = rig.start(&[photo]);
+        let anna = guests.join("Anna");
+        let (view, text) = guests.state(&anna);
+        let names: Vec<Option<&str>> = view["photos"][0]["faces"].as_array().unwrap().iter().map(|f| f["name"].as_str()).collect();
+        assert_eq!(names, [Some("Oma Else"), None, None], "the boxes are there to tap; the private names are not told");
+        assert!(!text.contains("Geheim") && !text.contains("Akte") && !text.contains("Clients"), "{text}");
+        // Not on the TV either.
+        guests.running.room.remote(crate::review::state::Remote::Begin);
+        let tv = serde_json::to_string(&guests.running.room.look().tv()).unwrap();
+        assert!(tv.contains("Oma Else") || !tv.contains("name"), "{tv}");
+        assert!(!tv.contains("Geheim") && !tv.contains("Akte"), "{tv}");
+    }
+
     #[test]
     fn a_name_never_reaches_another_face_that_got_the_same_id() {
         let rig = Rig::new("face-id");
@@ -484,6 +517,71 @@ mod people {
         assert_eq!((done.accepted, done.problems.len()), (0, 1));
         assert_eq!(person_of(&rig, photo, is), None);
     }
+}
+
+/// Guests who suggest as much as the limits let them must not stall the app afterwards:
+/// reading the earlier reviews, the offer and applying every decision hold the catalog
+/// lock, and stay short.
+#[test]
+fn a_flood_of_suggestions_is_read_and_settled_quickly() {
+    use crate::review::rules::{MAX_GUESTS, TAGS_PER_GUEST, TAGS_PER_PHOTO, TAGS_PER_REVIEW};
+    let rig = Rig::new("flood");
+    let photos: Vec<i64> = (0..10).map(|i| rig.photo(&format!("p{i}.jpg"))).collect();
+    let guests = rig.start(&photos);
+    let session = guests.running.session;
+    // Straight into the record, as the server writes it: every guest the room holds gives
+    // as many tags as one guest may, of as many different ones as a review takes.
+    assert!(TAGS_PER_GUEST <= TAGS_PER_PHOTO * photos.len());
+    let mut rows = 0;
+    rig.with(|c| {
+        for guest in 1..=MAX_GUESTS as u32 {
+            store::record(c.conn(), session, &Change::Joined { guest, name: format!("G{guest}"), at: 1 }).unwrap();
+            for n in 0..TAGS_PER_GUEST {
+                let text = format!("made up {}", (guest as usize * 7 + n * 13) % TAGS_PER_REVIEW);
+                store::record(c.conn(), session, &Change::Tag { guest, photo: n % photos.len(), text, on: true, at: 2 }).unwrap();
+                store::record(c.conn(), session, &Change::Stars { guest, photo: n % photos.len(), stars: 1 + (n % 5) as u8, at: 2 }).unwrap();
+                rows += 1;
+            }
+        }
+    });
+    let session = guests.end();
+
+    let began = Instant::now();
+    let earlier = past(&rig.state, rig.id()).unwrap();
+    let offered = offer(&rig.state, rig.id(), session).unwrap().proposals;
+    let read = began.elapsed();
+    assert!(offered.tags.len() > rows / 2, "{} suggestions of {rows} rows", offered.tags.len());
+    assert_eq!(earlier[0].undecided, offered.tags.len() + offered.ratings.len());
+
+    let mut decisions: Vec<Decision> = offered.tags.iter().enumerate().map(|(i, t)| Decision::Tag { photo: t.photo, text: t.text.clone(), accept: i % 2 == 0 }).collect();
+    decisions.extend(offered.ratings.iter().map(|r| Decision::Rating { photo: r.photo, stars: Some(r.rounded) }));
+    let began = Instant::now();
+    let done = settle(&rig.state, rig.id(), session, &decisions).unwrap();
+    let settled = began.elapsed();
+    assert_eq!((done.accepted + done.dropped, done.problems), (decisions.len(), vec![]));
+    assert!(offer(&rig.state, rig.id(), session).unwrap().proposals.tags.is_empty());
+    eprintln!("flood: {} suggestions read in {read:?}, {} decisions settled in {settled:?}", offered.tags.len(), decisions.len());
+    // Generous for a debug build on a busy machine; the work is a few hundred statements.
+    assert!(read < Duration::from_secs(3), "reading took {read:?}");
+    assert!(settled < Duration::from_secs(10), "settling took {settled:?}");
+}
+
+#[test]
+fn a_review_does_not_start_on_a_network_the_computer_is_not_on() {
+    let rig = Rig::new("network-gone");
+    let photo = rig.photo("a.jpg");
+    // What the form held when the Wi-Fi was left, or anything else that is not a network
+    // of this computer now.
+    let gone = Lan { address: Ipv4Addr::new(192, 168, 250, 250), mask: Ipv4Addr::new(255, 255, 255, 0) };
+    if net::has_address(gone.address) != Some(false) {
+        eprintln!("SKIPPED: a_review_does_not_start_on_a_network_the_computer_is_not_on — this computer has 192.168.250.250, or cannot list its addresses");
+        return;
+    }
+    let refused = super::start(&rig.state, rig.id(), Start { lan: gone, ..rig.plan(&[photo]) }, rig.renderer()).err().unwrap();
+    assert!(refused.contains("no longer on the network"), "{refused}");
+    assert_eq!(rig.with(|c| count(c, "SELECT COUNT(*) FROM sqlite_master WHERE name = 'review__sessions'")), 0, "refused before anything was opened");
+    let public = Lan { address: Ipv4Addr::new(0, 0, 0, 0), mask: Ipv4Addr::new(0, 0, 0, 0) };
+    assert!(super::start(&rig.state, rig.id(), Start { lan: public, ..rig.plan(&[photo]) }, rig.renderer()).is_err(), "never every address");
 }
 
 #[test]

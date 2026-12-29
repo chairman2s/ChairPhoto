@@ -216,6 +216,8 @@ pub struct Review {
     names: BTreeMap<(u32, usize, i64), String>,
     /// Every tag there is to tap, as first written: those on the photos, then those suggested.
     chips: Vec<String>,
+    /// How many of them are on the photos.
+    own_chips: usize,
     phase: Phase,
     /// The owner's choice for the TV.
     chosen: usize,
@@ -247,6 +249,7 @@ impl Review {
             stars: BTreeMap::new(),
             tags: BTreeMap::new(),
             names: BTreeMap::new(),
+            own_chips: chips.len(),
             chips,
             phase: Phase::Lobby,
             chosen: 0,
@@ -315,9 +318,10 @@ impl Review {
     /// after it, so two people are never one line on the TV.
     pub fn join(&mut self, name: &str, now: i64) -> Result<(u32, Change), Refusal> {
         let name = rules::clean_name(name).ok_or(Refusal::BadText)?;
-        // Removed guests keep their numbers, so they are bounded too: someone removed again
-        // and again cannot grow the list without end.
-        if self.present_count() >= rules::MAX_GUESTS || self.guests.len() >= rules::MAX_GUESTS * 4 {
+        // Only who is in the room counts. A removed guest keeps their number and frees
+        // their place: whoever fills the room with made-up names cannot close it for good.
+        // (The list still grows only as fast as the owner removes, one click each.)
+        if self.present_count() >= rules::MAX_GUESTS {
             return Err(Refusal::Full);
         }
         let taken = |n: &str| self.guests.iter().any(|g| !g.removed && same_label(&g.name, n));
@@ -444,6 +448,11 @@ impl Review {
                 let text = match self.chips.iter().find(|c| same_label(c, &text)) {
                     Some(known) => known.clone(),
                     None => {
+                        // A new one, and the review takes only so many: every phone is told
+                        // the whole list, and the owner has to read it afterwards.
+                        if self.chips.len() >= self.own_chips + rules::TAGS_PER_REVIEW {
+                            return Err(Refusal::TooMany);
+                        }
                         self.chips.push(text.clone());
                         self.chips.sort_by_key(|c| c.to_lowercase());
                         text
@@ -952,38 +961,53 @@ pub fn rounded_stars(average: f32) -> u8 {
 /// What to offer the owner from `record`. A tag the photo has, and a name the face has, are
 /// not offered again.
 pub fn proposals(record: &Record) -> Proposals {
+    use std::collections::HashMap;
     let mut out = Proposals::default();
     let photo = |i: usize| record.photos.get(i);
+    // Each "is it there already" below is looked up, not searched: a record can hold as
+    // much as the limits let every guest enter.
+    let mut at: HashMap<(usize, String), usize> = HashMap::new();
     for (guest, i, text) in &record.tags {
         let Some(p) = photo(*i) else { continue };
         if p.tags.iter().any(|t| same_label(t, text)) {
             continue;
         }
-        match out.tags.iter_mut().find(|t| t.photo == *i && same_label(&t.text, text)) {
-            Some(t) => t.by.push(*guest),
-            None => out.tags.push(TagProposal { photo: *i, text: text.clone(), by: vec![*guest] }),
+        match at.get(&(*i, text.to_lowercase())) {
+            Some(&n) => out.tags[n].by.push(*guest),
+            None => {
+                at.insert((*i, text.to_lowercase()), out.tags.len());
+                out.tags.push(TagProposal { photo: *i, text: text.clone(), by: vec![*guest] });
+            }
         }
     }
     out.tags.sort_by(|a, b| a.photo.cmp(&b.photo).then(b.by.len().cmp(&a.by.len())).then_with(|| a.text.to_lowercase().cmp(&b.text.to_lowercase())));
+    let mut named: HashMap<(usize, i64, String), usize> = HashMap::new();
     for (guest, i, face, name) in &record.names {
         let Some(current) = photo(*i).and_then(|p| p.faces.iter().find(|(f, _)| f == face)).map(|(_, n)| n.clone()) else { continue };
         if current.as_deref().is_some_and(|c| same_label(c, name)) {
             continue;
         }
-        match out.names.iter_mut().find(|n| n.photo == *i && n.face == *face && same_label(&n.name, name)) {
-            Some(n) => n.by.push(*guest),
-            None => out.names.push(NameProposal { photo: *i, face: *face, name: name.clone(), by: vec![*guest], current }),
+        match named.get(&(*i, *face, name.to_lowercase())) {
+            Some(&n) => out.names[n].by.push(*guest),
+            None => {
+                named.insert((*i, *face, name.to_lowercase()), out.names.len());
+                out.names.push(NameProposal { photo: *i, face: *face, name: name.clone(), by: vec![*guest], current });
+            }
         }
     }
     out.names.sort_by(|a, b| (a.photo, a.face).cmp(&(b.photo, b.face)).then(b.by.len().cmp(&a.by.len())));
+    let mut rated: HashMap<usize, usize> = HashMap::new();
     for (guest, i, stars) in &record.stars {
         let Some(p) = photo(*i) else { continue };
         if !(1..=5).contains(stars) {
             continue;
         }
-        match out.ratings.iter_mut().find(|r| r.photo == *i) {
-            Some(r) => r.by.push((*guest, *stars)),
-            None => out.ratings.push(RatingProposal { photo: *i, by: vec![(*guest, *stars)], average: 0.0, rounded: 0, owner: p.owner_stars }),
+        match rated.get(i) {
+            Some(&n) => out.ratings[n].by.push((*guest, *stars)),
+            None => {
+                rated.insert(*i, out.ratings.len());
+                out.ratings.push(RatingProposal { photo: *i, by: vec![(*guest, *stars)], average: 0.0, rounded: 0, owner: p.owner_stars });
+            }
         }
     }
     for r in &mut out.ratings {
@@ -991,13 +1015,17 @@ pub fn proposals(record: &Record) -> Proposals {
         r.rounded = rounded_stars(r.average);
     }
     out.ratings.sort_by_key(|r| r.photo);
+    let mut picked: HashMap<usize, usize> = HashMap::new();
     for (guest, i) in &record.picks {
         if photo(*i).is_none() {
             continue;
         }
-        match out.picks.iter_mut().find(|p| p.photo == *i) {
-            Some(p) => p.by.push(*guest),
-            None => out.picks.push(PickTally { photo: *i, by: vec![*guest] }),
+        match picked.get(i) {
+            Some(&n) => out.picks[n].by.push(*guest),
+            None => {
+                picked.insert(*i, out.picks.len());
+                out.picks.push(PickTally { photo: *i, by: vec![*guest] });
+            }
         }
     }
     out.picks.sort_by(|a, b| b.by.len().cmp(&a.by.len()).then(a.photo.cmp(&b.photo)));

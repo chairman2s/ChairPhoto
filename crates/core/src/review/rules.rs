@@ -8,7 +8,7 @@
 
 /// The most photos one review shows: their copies are held in memory.
 pub const MAX_PHOTOS: usize = 300;
-/// The most guests in the room at once. Four times as many may ever join one review.
+/// The most guests in the room at once. A guest the owner removed leaves a place free.
 pub const MAX_GUESTS: usize = 24;
 /// How often one device may join one review (a phone handed around, a page reloaded in a
 /// private window).
@@ -19,8 +19,13 @@ pub const NAME_CHARS: usize = 24;
 pub const LABEL_CHARS: usize = 40;
 /// Tags one guest may suggest for one photo.
 pub const TAGS_PER_PHOTO: usize = 12;
-/// Tags one guest may suggest in a whole review.
-pub const TAGS_PER_GUEST: usize = 600;
+/// Tags one guest may suggest in a whole review. With [`MAX_GUESTS`] this bounds what the
+/// owner is asked to decide afterwards, and what the app reads under the catalog lock.
+pub const TAGS_PER_GUEST: usize = 60;
+/// Different tags all guests together may suggest in one review, beside those on the photos.
+pub const TAGS_PER_REVIEW: usize = 300;
+/// What one device may ask of the TV's address in a minute.
+pub const TV_PER_MINUTE: u32 = 600;
 /// What one guest may send in a minute before the rest is refused.
 pub const ACTIONS_PER_MINUTE: u32 = 600;
 /// A request's body, in bytes: the longest is a tag of [`LABEL_CHARS`] characters as JSON.

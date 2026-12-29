@@ -42,19 +42,30 @@ fn the_room_is_full_at_the_limit() {
         join(&mut r, &format!("G{i}"));
     }
     assert_eq!(r.join("One more", 10), Err(Refusal::Full));
-    // Removing one makes room for one; but not for ever.
+    // Removing one makes room for one.
     r.remove(1).unwrap();
     assert!(r.join("One more", 10).is_ok());
-    let mut joined = r.guests().len();
-    while joined < rules::MAX_GUESTS * 4 {
-        let last = r.guests().last().unwrap().number;
-        r.remove(last).unwrap();
-        r.join("Again", 10).unwrap();
-        joined += 1;
+    assert_eq!(r.join("And another", 10), Err(Refusal::Full));
+}
+
+/// Whoever fills the room with made-up guests must not close it for good: once the owner
+/// has removed them there is room again, however many there were.
+#[test]
+fn removed_guests_do_not_use_up_the_room() {
+    let mut r = review();
+    for round in 0..6 {
+        for i in 0..rules::MAX_GUESTS {
+            let number = r.join(&format!("G{i}"), 10).unwrap_or_else(|e| panic!("round {round}, guest {i}: {e:?}")).0;
+            assert_eq!(number as usize, round * rules::MAX_GUESTS + i + 1, "numbers are never given twice");
+        }
+        assert_eq!(r.join("One more", 10), Err(Refusal::Full));
+        for guest in r.guests().to_vec() {
+            if !guest.removed {
+                r.remove(guest.number).unwrap();
+            }
+        }
     }
-    let last = r.guests().last().unwrap().number;
-    r.remove(last).unwrap();
-    assert_eq!(r.join("Again", 10), Err(Refusal::Full), "removed guests are counted too");
+    assert!(r.join("Anna", 10).is_ok());
 }
 
 #[test]
@@ -195,6 +206,39 @@ fn tags_are_limited_a_photo_and_a_guest() {
     assert_eq!(r.act(anna, Action::Tag { photo: 1, text: "a/b".into(), on: true }, 1), Ok(Some(Change::Tag { guest: anna, photo: 1, text: "a b".into(), on: true, at: 1 })), "never a level of the tag tree");
     assert_eq!(r.act(anna, Action::Tag { photo: 1, text: "x".repeat(41), on: true }, 1), Err(Refusal::BadText));
     assert_eq!(r.act(anna, Action::Tag { photo: 1, text: "\n".into(), on: true }, 1), Err(Refusal::BadText));
+}
+
+/// What a flood of made-up tags can come to is bounded: so many for one guest, and so many
+/// different ones in a review, however many guests there are.
+#[test]
+fn suggested_tags_are_limited_a_guest_and_a_review() {
+    assert!(rules::TAGS_PER_GUEST <= 60 && rules::TAGS_PER_REVIEW <= 300);
+    let photos: Vec<PhotoIn> = (0..10).map(|i| photo(&format!("p{i}"), &[])).collect();
+    let mut r = Review::new("Flood", Allowed::ALL, TvMode::Owner, photos);
+    for _ in 0..10 {
+        r.settle_next(Copy::Ready(60, 40));
+    }
+    let tag = |r: &mut Review, guest: u32, n: usize, text: String| r.act(guest, Action::Tag { photo: n % 10, text, on: true }, 1);
+    let mut different = 0;
+    let mut guest = 0;
+    while different < rules::TAGS_PER_REVIEW {
+        guest = join(&mut r, &format!("G{guest}"));
+        for n in 0..rules::TAGS_PER_GUEST.min(rules::TAGS_PER_REVIEW - different) {
+            assert!(tag(&mut r, guest, n, format!("made up {different}")).is_ok(), "guest {guest}, tag {n}");
+            different += 1;
+        }
+    }
+    // One guest's own limit.
+    let first = 1;
+    assert_eq!(tag(&mut r, first, 3, "made up 299".into()), Err(Refusal::TooMany), "a guest who gave {} already", rules::TAGS_PER_GUEST);
+    // The review's: a new guest can agree with a tag that is there, and add no new one.
+    let late = join(&mut r, "Late");
+    assert_eq!(tag(&mut r, late, 0, "something new".into()), Err(Refusal::TooMany));
+    assert!(tag(&mut r, late, 0, "MADE UP 17".into()).is_ok());
+    assert_eq!(r.phone(late, 10).unwrap().chips.len(), rules::TAGS_PER_REVIEW);
+    // Taking one back makes room for one.
+    r.act(first, Action::Tag { photo: 0, text: "made up 0".into(), on: false }, 1).unwrap();
+    assert!(tag(&mut r, late, 1, "something new".into()).is_ok());
 }
 
 // ── Faces ─────────────────────────────────────────────────────────────────────

@@ -33,7 +33,8 @@
 use super::{with_catalog_as, AppState, CatalogIdentity};
 use crate::catalog::{Catalog, CatalogError};
 use crate::export::ResolvedItem;
-use crate::review::net::{self, Lan};
+use crate::review::net::{self, Lan, Network};
+use std::collections::HashSet;
 use crate::review::rules::{same_label, MAX_PHOTOS};
 use crate::review::server::{self, Ended, Recorder, Room, Setup};
 use crate::review::state::{self, Allowed, Change, Decision, FaceIn, PhotoIn, Proposals, RecordPhoto, Review, TvMode};
@@ -50,8 +51,9 @@ fn now() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
 }
 
-/// The home networks a review can open on; empty when the computer is on none.
-pub fn networks() -> Vec<Lan> {
+/// The home networks a review can open on, the one the computer is on first; empty when
+/// it is on none.
+pub fn networks() -> Vec<Network> {
     net::home_networks()
 }
 
@@ -128,13 +130,18 @@ pub fn start(state: &AppState, expected: CatalogIdentity, start: Start, render: 
     if ids.is_empty() {
         return Err("Select the photos to review first.".into());
     }
+    // The form listed the networks a while ago: the one chosen must still be one now.
+    if !net::is_home_network(start.lan) {
+        return Err(format!("This computer is no longer on the network {} was on. Choose a network again.", start.lan.address));
+    }
     let title = start.title.trim().to_string();
     let (planned, allowed, session, (stop, job)) = with_catalog_as(state, expected, |c| {
         store::ensure_schema(c.conn())?;
         let allowed = Allowed { people: start.allowed.people && faces_enabled(c), ..start.allowed };
+        let private = c.private_subtree_tag_ids()?;
         let mut planned = Vec::with_capacity(ids.len());
         for &id in &ids {
-            planned.push(plan(c, id, allowed.people, start.file_names)?);
+            planned.push(plan(c, id, allowed.people, start.file_names, &private)?);
         }
         let rows: Vec<(String, Vec<FaceAt>)> = planned.iter().map(|p| (p.input.uuid.clone(), p.faces.clone())).collect();
         let session = store::open_session(c.conn(), &title, allowed, &rows, now())?;
@@ -176,7 +183,7 @@ fn file_name(path: &str) -> String {
 }
 
 /// What guests may know of a photo, and what its copy is made from.
-fn plan(c: &Catalog, photo_id: i64, people: bool, file_names: bool) -> crate::catalog::Result<Planned> {
+fn plan(c: &Catalog, photo_id: i64, people: bool, file_names: bool, private: &HashSet<i64>) -> crate::catalog::Result<Planned> {
     let photo = c.get_photo(photo_id)?;
     let item = if crate::scanner::is_video(Path::new(&photo.path)) {
         None
@@ -185,11 +192,11 @@ fn plan(c: &Catalog, photo_id: i64, people: bool, file_names: bool) -> crate::ca
         let version = c.cover_of(photo_id)?.map(|(id, _, _)| id);
         crate::export::resolve_originals(c, &[photo_id], &[], version).items.into_iter().next()
     };
-    let faces = if people { faces_of(c, photo_id, item.as_ref()) } else { Vec::new() };
+    let faces = if people { faces_of(c, photo_id, item.as_ref(), private) } else { Vec::new() };
     let input = PhotoIn {
         uuid: photo.uuid.clone(),
         label: file_names.then(|| file_name(&photo.path)).filter(|n| !n.is_empty()),
-        tags: guest_tags(c, photo_id)?,
+        tags: guest_tags(c, photo_id, private)?,
         faces: faces.iter().map(|(_, told)| told.clone()).collect(),
         owner_stars: photo.rating.clamp(0, 5) as u8,
     };
@@ -199,8 +206,7 @@ fn plan(c: &Catalog, photo_id: i64, people: bool, file_names: bool) -> crate::ca
 /// The tags on a photo that guests may see: not a private one (or one under a private
 /// one), not an automatic one, and not a person: who is in a photo is told through its
 /// faces, and only when naming is allowed.
-fn guest_tags(c: &Catalog, photo_id: i64) -> crate::catalog::Result<Vec<String>> {
-    let private = c.private_subtree_tag_ids()?;
+fn guest_tags(c: &Catalog, photo_id: i64, private: &HashSet<i64>) -> crate::catalog::Result<Vec<String>> {
     let people = people_root(c);
     let mut out: Vec<String> = Vec::new();
     for tag in c.get_photo_tags(photo_id)? {
@@ -230,8 +236,12 @@ fn people_root(_: &Catalog) -> Option<String> {
 /// A photo's faces: each as the catalog has it (for the record) and as guests are told it,
 /// on the copy. A face the version's crop cut away, or one on a version that straightens or
 /// corrects perspective (where a box cannot be followed), is left out; so is an ignored one.
+///
+/// Who a face is, is told only for a confirmed face whose person tag is not private
+/// (`private`: every tag in a private subtree). A person under a padlocked tag — often
+/// People as a whole — keeps their box, which guests can tap, and is not named to them.
 #[cfg(feature = "faces")]
-fn faces_of(c: &Catalog, photo_id: i64, item: Option<&ResolvedItem>) -> Vec<(FaceAt, FaceIn)> {
+fn faces_of(c: &Catalog, photo_id: i64, item: Option<&ResolvedItem>, private: &HashSet<i64>) -> Vec<(FaceAt, FaceIn)> {
     use crate::chairframe::crop::{through_version_crop, turned_rect, CropRect};
     let Some(item) = item else { return Vec::new() };
     let mut out = Vec::new();
@@ -247,14 +257,16 @@ fn faces_of(c: &Catalog, photo_id: i64, item: Option<&ResolvedItem>) -> Vec<(Fac
         let (Some(a), Some(b)) = (through_version_crop((x, y), edit), through_version_crop((x + w, y + h), edit)) else { continue };
         let on_copy = turned_rect(CropRect { x: a.0, y: a.1, w: b.0 - a.0, h: b.1 - a.1 }, item.rotation);
         let rect = [on_copy.x, on_copy.y, on_copy.w, on_copy.h].map(|v| v.clamp(0.0, 1.0) as f32);
-        let name = (face.state == "confirmed").then_some(face.person_name).flatten().and_then(|n| crate::review::rules::clean_label(&n));
+        // No tag id means nothing vouches for the name being tellable: then it is not told.
+        let tellable = face.state == "confirmed" && face.person_tag_id.is_some_and(|tag| !private.contains(&tag));
+        let name = tellable.then_some(face.person_name).flatten().and_then(|n| crate::review::rules::clean_label(&n));
         out.push((FaceAt { face: face.id, rect: [x, y, w, h] }, FaceIn { face: face.id, rect, name }));
     }
     out
 }
 
 #[cfg(not(feature = "faces"))]
-fn faces_of(_: &Catalog, _: i64, _: Option<&ResolvedItem>) -> Vec<(FaceAt, FaceIn)> {
+fn faces_of(_: &Catalog, _: i64, _: Option<&ResolvedItem>, _: &HashSet<i64>) -> Vec<(FaceAt, FaceIn)> {
     Vec::new()
 }
 
@@ -349,28 +361,12 @@ fn offer_in(c: &Catalog, session: i64) -> crate::catalog::Result<Offer> {
     let record = store::entered(conn, session, as_now)?;
     let mut proposals = state::proposals(&record);
     let there = |place: usize| photos.get(place).is_some_and(|p| p.photo_id.is_some());
-    let open = |kind, place: usize, key: &str| store::decided(conn, session, kind, place, key).map(|d| d.is_none());
-    let mut keep = Vec::new();
-    for t in std::mem::take(&mut proposals.tags) {
-        if there(t.photo) && open(Kind::Tag, t.photo, &store::tag_key(&t.text))? {
-            keep.push(t);
-        }
-    }
-    proposals.tags = keep;
-    let mut keep = Vec::new();
-    for n in std::mem::take(&mut proposals.names) {
-        if there(n.photo) && open(Kind::Name, n.photo, &store::name_key(n.face, &n.name))? {
-            keep.push(n);
-        }
-    }
-    proposals.names = keep;
-    let mut keep = Vec::new();
-    for r in std::mem::take(&mut proposals.ratings) {
-        if there(r.photo) && open(Kind::Rating, r.photo, "")? {
-            keep.push(r);
-        }
-    }
-    proposals.ratings = keep;
+    // Read once: a review can hold as many suggestions as its limits let every guest make.
+    let decided = store::decisions(conn, session)?;
+    let open = |kind: Kind, place: usize, key: &str| !decided.contains(&kind.key(place, key));
+    proposals.tags.retain(|t| there(t.photo) && open(Kind::Tag, t.photo, &store::tag_key(&t.text)));
+    proposals.names.retain(|n| there(n.photo) && open(Kind::Name, n.photo, &store::name_key(n.face, &n.name)));
+    proposals.ratings.retain(|r| there(r.photo) && open(Kind::Rating, r.photo, ""));
     proposals.picks.retain(|p| there(p.photo));
     Ok(Offer { session, title: row.title, guests: store::guests(conn, session)?, photos, proposals })
 }
@@ -414,10 +410,13 @@ pub fn settle(state: &AppState, expected: CatalogIdentity, session: i64, decisio
     with_catalog_as(state, expected, |c| {
         store::ensure_schema(c.conn())?;
         let mut out = Settled::default();
+        // What is offered is read once, and [`apply`] takes out of it what it decides: a
+        // second decision about the same thing, or another name for a face that has just
+        // been named, then finds nothing offered. (Reading it afresh for every decision
+        // made a long list take as long as the list is long, squared, under this lock.)
+        let mut offered = offer_in(c, session)?;
         for decision in decisions {
-            // Read afresh for each: an accepted name changes what the next one may be.
-            let offered = offer_in(c, session)?;
-            match apply(c, &offered, decision) {
+            match apply(c, &mut offered, decision) {
                 Ok(true) => out.accepted += 1,
                 Ok(false) => out.dropped += 1,
                 Err(why) => out.problems.push(why),
@@ -428,27 +427,31 @@ pub fn settle(state: &AppState, expected: CatalogIdentity, session: i64, decisio
 }
 
 /// `Ok(true)`: accepted and in the catalog. `Ok(false)`: dropped. `Err`: why not.
-fn apply(c: &Catalog, offered: &Offer, decision: &Decision) -> Result<bool, String> {
+fn apply(c: &Catalog, offered: &mut Offer, decision: &Decision) -> Result<bool, String> {
     let conn = c.conn();
     let session = offered.session;
     let words = |e: CatalogError| e.to_string();
     let sql = |e: rusqlite::Error| e.to_string();
-    let photo_id = |place: usize| offered.photos.get(place).and_then(|p| p.photo_id).ok_or_else(|| "That photo is no longer in the catalog.".to_string());
-    let name_of = |place: usize| offered.photos.get(place).map(|p| p.name.clone()).unwrap_or_default();
+    let ids: Vec<Option<i64>> = offered.photos.iter().map(|p| p.photo_id).collect();
+    let names: Vec<String> = offered.photos.iter().map(|p| p.name.clone()).collect();
+    let photo_id = |place: usize| ids.get(place).copied().flatten().ok_or_else(|| "That photo is no longer in the catalog.".to_string());
+    let name_of = |place: usize| names.get(place).cloned().unwrap_or_default();
     match decision {
         Decision::Tag { photo, text, accept } => {
-            let offer = offered.proposals.tags.iter().find(|t| t.photo == *photo && same_label(&t.text, text));
-            let offer = offer.ok_or_else(|| format!("Nobody suggested the tag \u{201C}{text}\u{201D} for {}.", name_of(*photo)))?;
+            let at = offered.proposals.tags.iter().position(|t| t.photo == *photo && same_label(&t.text, text));
+            let at = at.ok_or_else(|| format!("Nobody suggested the tag \u{201C}{text}\u{201D} for {}.", name_of(*photo)))?;
+            let offer = offered.proposals.tags[at].clone();
             if *accept {
                 let tag = tag_for(c, &offer.text).map_err(words)?;
                 c.assign_tag(photo_id(*photo)?, tag).map_err(|e| format!("\u{201C}{}\u{201D} on {}: {e}", offer.text, name_of(*photo)))?;
             }
             store::decide(conn, session, Kind::Tag, *photo, &store::tag_key(&offer.text), *accept, now()).map_err(sql)?;
+            offered.proposals.tags.remove(at);
             Ok(*accept)
         }
         Decision::Name { photo, face, name, accept } => {
             let offer = offered.proposals.names.iter().find(|n| n.photo == *photo && n.face == *face && same_label(&n.name, name));
-            let offer = offer.ok_or_else(|| format!("Nobody suggested the name \u{201C}{name}\u{201D} for that face on {}.", name_of(*photo)))?;
+            let offer = offer.ok_or_else(|| format!("Nobody suggested the name \u{201C}{name}\u{201D} for that face on {}.", name_of(*photo)))?.clone();
             if *accept {
                 photo_id(*photo)?;
                 name_face(c, *face, &offer.name).map_err(|e| format!("{} on {}: {e}", offer.name, name_of(*photo)))?;
@@ -458,10 +461,12 @@ fn apply(c: &Catalog, offered: &Offer, decision: &Decision) -> Result<bool, Stri
                 }
             }
             store::decide(conn, session, Kind::Name, *photo, &store::name_key(*face, &offer.name), *accept, now()).map_err(sql)?;
+            offered.proposals.names.retain(|n| !(n.photo == *photo && n.face == *face && (*accept || same_label(&n.name, name))));
             Ok(*accept)
         }
         Decision::Rating { photo, stars } => {
-            let offer = offered.proposals.ratings.iter().find(|r| r.photo == *photo).ok_or_else(|| format!("Nobody rated {}.", name_of(*photo)))?;
+            let at = offered.proposals.ratings.iter().position(|r| r.photo == *photo).ok_or_else(|| format!("Nobody rated {}.", name_of(*photo)))?;
+            let offer = offered.proposals.ratings[at].clone();
             if let Some(stars) = stars {
                 if !offer.offers(*stars) {
                     return Err(format!("{}: {stars} stars is neither the average nor what one guest gave.", name_of(*photo)));
@@ -474,6 +479,7 @@ fn apply(c: &Catalog, offered: &Offer, decision: &Decision) -> Result<bool, Stri
                 c.set_culling(id, Some(i64::from(*stars)), None, None).map_err(words)?;
             }
             store::decide(conn, session, Kind::Rating, *photo, "", stars.is_some(), now()).map_err(sql)?;
+            offered.proposals.ratings.remove(at);
             Ok(stars.is_some())
         }
         Decision::Album { name, at_least } => {

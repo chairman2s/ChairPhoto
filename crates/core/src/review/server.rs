@@ -12,24 +12,37 @@
 //!
 //! `/r/<token>/…` for guests, with a token of 122 random bits (the QR code), and
 //! `/tv/<code>…` for the TV, with a code short enough to type on a remote (40 bits). Every
-//! other address is answered `404` with no body, and counted: a device that asked for
-//! [`rules::WRONG_TRIES`] wrong ones is no longer answered at all, so neither can be found
-//! by trying. Joining answers a key that names the guest from then on; a guest's requests
-//! are counted by the minute.
+//! other address is answered `404` with no body. A wrong token or code is a wrong try, and
+//! so is a request that is not one, or a connection that says nothing: a device with
+//! [`rules::WRONG_TRIES`] of them is not answered at all for a minute, so neither address
+//! can be found by trying. What cannot be a guess does not count — an address under
+//! neither `/r/` nor `/tv/`, or another name for this computer — because any page can make
+//! a browser ask for those, and that must not lock the TV or a phone out. Joining answers a
+//! key that names the guest from then on; a guest's requests, and each device's requests
+//! to the TV's address, are counted by the minute.
+//!
+//! # Many connections
+//!
+//! [`MAX_CONNECTIONS`] are served at once and [`PER_DEVICE`] of them for one address, so
+//! one device cannot keep the others out. (Someone with many addresses on the home network
+//! still can: the review answers the home network, and that is who is on it.)
 //!
 //! # Closing
 //!
-//! [`Room::close`] — by the owner, the time limit, the job's abort flag (a catalog switch or
-//! a newer review; looked at every 100 ms and before every answer), a failed record, or the
-//! [`Room`] being dropped — drops the copies and the keys, wakes every waiting request (each
-//! is told `410` once, so a phone can say the review has ended), and ends the listener: after
-//! that the address refuses connections.
+//! [`Room::close`] — by the owner, the time limit (on the clock that keeps running while
+//! the computer sleeps, too), the computer leaving the network, the job's abort flag (a
+//! catalog switch or a newer review; looked at every 100 ms and before every answer), a
+//! failed record, or the [`Room`] being dropped — drops the copies and the keys, wakes every
+//! waiting request (each is told `410` once, so a phone can say the review has ended), stops
+//! every answer that is still being sent, and ends the listener: after that the address
+//! refuses connections.
 //!
 //! # Locks
 //!
 //! Each mutex here is a leaf: held for a few statements, never across an `await`, a write to
-//! a socket, or the recorder. Changes reach the recorder through a queue, in the order they
-//! were accepted, on a blocking thread.
+//! a socket, or the recorder. Changes reach the recorder through a queue, on a blocking
+//! thread; each is put on the queue while the review's mutex is still held, so the queue has
+//! them in the order they were made.
 
 use super::http::{self, Method, Request, Response};
 use super::net::Lan;
@@ -40,7 +53,7 @@ use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::{mpsc, watch, Notify, Semaphore};
 
 const PHONE_PAGE: &str = include_str!("pages/phone.html");
@@ -51,8 +64,18 @@ const READ_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 5 
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long a phone or the TV waits for news before it is told "nothing new".
 const POLL: Duration = Duration::from_secs(25);
+/// How long wrong tries count against a device.
+const STRIKES_LAST: Duration = Duration::from_secs(if cfg!(test) { 6 } else { 60 });
 /// Connections served at once: every guest waiting for news, the TV, and pictures loading.
 const MAX_CONNECTIONS: usize = 128;
+/// Connections served at once for one address: a browser opens six to one place.
+const PER_DEVICE: u32 = 8;
+/// Screens that can show the TV's page at once.
+pub const TV_SCREENS: usize = 4;
+/// How long after its last request a screen still counts as showing the page.
+const SCREEN_SEEN: Duration = Duration::from_secs(40);
+/// How often the listener looks whether the computer still has its address.
+const LOOK_AT_NETWORK: Duration = Duration::from_secs(3);
 
 /// Why a review ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,6 +86,8 @@ pub enum Ended {
     Catalog,
     /// What guests entered could no longer be recorded.
     Record(String),
+    /// The computer no longer has the address the review was open on.
+    Network,
 }
 
 impl Ended {
@@ -72,6 +97,7 @@ impl Ended {
             Ended::Time => "Its time was up.".into(),
             Ended::Catalog => "The catalog was closed, or another review was started.".into(),
             Ended::Record(why) => format!("It could not be recorded: {why}"),
+            Ended::Network => "The computer left the network it was open on.".into(),
         }
     }
 }
@@ -105,7 +131,8 @@ struct Shared {
     lan: Lan,
     port: u16,
     token: String,
-    tv_code: String,
+    /// The TV's code, and how often the owner has replaced it.
+    tv_code: Mutex<(String, u64)>,
     qr_png: Arc<Vec<u8>>,
     review: Mutex<Review>,
     /// Key → guest.
@@ -116,8 +143,7 @@ struct Shared {
     barred: Mutex<std::collections::HashSet<IpAddr>>,
     /// Guest → the minute and what they sent in it.
     rates: Mutex<HashMap<u32, (u64, u32)>>,
-    /// Device → wrong addresses asked for, and joins.
-    devices: Mutex<HashMap<IpAddr, (u32, u32)>>,
+    devices: Mutex<HashMap<IpAddr, Device>>,
     copies: RwLock<Vec<Arc<Vec<u8>>>>,
     /// Counts every change and the close: what waiting requests wake on.
     news: watch::Sender<u64>,
@@ -132,7 +158,44 @@ struct Shared {
     record: mpsc::UnboundedSender<Entry>,
     opened: Instant,
     deadline: Instant,
+    /// The same moment on the clock that keeps running while the computer sleeps.
+    deadline_wall: Mutex<SystemTime>,
     sent: AtomicU64,
+}
+
+/// What is counted for one address of the home network.
+#[derive(Default)]
+struct Device {
+    /// Wrong tries, and when the first of them was.
+    strikes: u32,
+    struck_since: Option<Instant>,
+    joins: u32,
+    /// Connections being served now.
+    open: u32,
+    /// The minute, and its requests to the TV's address.
+    tv: (u64, u32),
+    /// When it last asked for the TV's state: it is a screen showing the page.
+    screen: Option<Instant>,
+}
+
+/// One connection being served; dropping it gives the device its place back.
+struct Visit<'a> {
+    shared: &'a Shared,
+    device: IpAddr,
+}
+
+impl Drop for Visit<'_> {
+    fn drop(&mut self) {
+        if let Some(device) = lock(&self.shared.devices).get_mut(&self.device) {
+            device.open = device.open.saturating_sub(1);
+        }
+    }
+}
+
+/// Whether a review's time is up: on either clock. `Instant` stands still while the computer
+/// sleeps, the wall clock can be set back; whichever passes first closes it.
+fn time_is_up(deadline: Instant, deadline_wall: SystemTime, now: Instant, now_wall: SystemTime) -> bool {
+    now >= deadline || now_wall >= deadline_wall
 }
 
 /// A leaf lock: nothing panics while holding one, and if something did, the data is still
@@ -172,16 +235,34 @@ impl Shared {
 
     /// Change the review, then wake who waits for news if it moved.
     fn change<T>(&self, f: impl FnOnce(&mut Review) -> T) -> T {
+        self.change_recorded(|r| (f(r), None))
+    }
+
+    /// Change the review and put what changed on the record's queue **before the review's
+    /// mutex is let go**: two changes are then on the queue in the order they were made,
+    /// whichever request finishes first. (The queue never blocks: it has no bound.)
+    fn change_recorded<T>(&self, f: impl FnOnce(&mut Review) -> (T, Option<Change>)) -> T {
         let (out, moved) = {
             let mut review = lock(&self.review);
             let before = review.version();
-            let out = f(&mut review);
+            let (out, change) = f(&mut review);
+            if let Some(change) = change {
+                let _ = self.record.send(Entry::Change(change));
+            }
             (out, review.version() != before)
         };
         if moved {
             self.news.send_modify(|n| *n += 1);
         }
         out
+    }
+
+    /// What a guest does, and what their phone is told after it.
+    fn act(&self, guest: u32, action: Action, have: usize) -> Result<super::state::PhoneView, Refusal> {
+        self.change_recorded(|r| match r.act(guest, action, now()) {
+            Err(refusal) => (Err(refusal), None),
+            Ok(change) => (r.phone(guest, have), change),
+        })
     }
 
     fn close(&self, why: Ended) {
@@ -196,12 +277,69 @@ impl Shared {
         self.wake.notify_one();
     }
 
+    /// A wrong try. They count for [`STRIKES_LAST`] from the first one.
     fn strike(&self, device: IpAddr) {
-        lock(&self.devices).entry(device).or_default().0 += 1;
+        let mut devices = lock(&self.devices);
+        let device = devices.entry(device).or_default();
+        if device.struck_since.is_none_or(|since| since.elapsed() >= STRIKES_LAST) {
+            device.struck_since = Some(Instant::now());
+            device.strikes = 0;
+        }
+        device.strikes += 1;
     }
 
     fn struck_out(&self, device: IpAddr) -> bool {
-        lock(&self.devices).get(&device).is_some_and(|(wrong, _)| *wrong >= rules::WRONG_TRIES)
+        lock(&self.devices).get(&device).is_some_and(|d| d.strikes >= rules::WRONG_TRIES && d.struck_since.is_some_and(|since| since.elapsed() < STRIKES_LAST))
+    }
+
+    /// A place for one more connection from `device`, while it has fewer than [`PER_DEVICE`].
+    fn visit(&self, device: IpAddr) -> Option<Visit<'_>> {
+        let mut devices = lock(&self.devices);
+        let counted = devices.entry(device).or_default();
+        // A network of one address (the computer itself, in tests) has one device for all.
+        let most = if self.lan.mask == std::net::Ipv4Addr::BROADCAST { MAX_CONNECTIONS as u32 } else { PER_DEVICE };
+        if counted.open >= most {
+            return None;
+        }
+        counted.open += 1;
+        Some(Visit { shared: self, device })
+    }
+
+    /// One request to the TV's address from `device`, counted against its minute; a request
+    /// for the state makes it one of the screens, of which there are at most [`TV_SCREENS`].
+    fn tv_request(&self, device: IpAddr, state: bool) -> Result<(), Response> {
+        let minute = self.opened.elapsed().as_secs() / 60;
+        let mut devices = lock(&self.devices);
+        let screens = devices.iter().filter(|(d, c)| **d != device && c.screen.is_some_and(|at| at.elapsed() < SCREEN_SEEN)).count();
+        let counted = devices.entry(device).or_default();
+        if counted.tv.0 != minute {
+            counted.tv = (minute, 0);
+        }
+        counted.tv.1 += 1;
+        if counted.tv.1 > rules::TV_PER_MINUTE {
+            return Err(Response::error(429, Refusal::TooMany.words()));
+        }
+        if state {
+            if screens >= TV_SCREENS {
+                return Err(Response::error(429, "Enough screens show this review."));
+            }
+            counted.screen = Some(Instant::now());
+        }
+        Ok(())
+    }
+
+    fn tv_code(&self) -> (String, u64) {
+        lock(&self.tv_code).clone()
+    }
+
+    /// Resolves once the review is closed.
+    async fn closed(&self) {
+        let mut news = self.news.subscribe();
+        while !self.is_closed() {
+            if news.changed().await.is_err() {
+                return;
+            }
+        }
     }
 
     /// The guest `key` names, counting this request against their minute.
@@ -227,7 +365,8 @@ impl Shared {
     }
 
     fn seconds_left(&self) -> u64 {
-        self.deadline.saturating_duration_since(Instant::now()).as_secs()
+        let wall = lock(&self.deadline_wall).duration_since(SystemTime::now()).unwrap_or_default();
+        self.deadline.saturating_duration_since(Instant::now()).min(wall).as_secs()
     }
 }
 
@@ -244,8 +383,32 @@ impl Room {
 
     /// What is typed into the TV's browser.
     pub fn tv_address(&self) -> String {
-        let code = &self.shared.tv_code;
+        let (code, _) = self.shared.tv_code();
         format!("http://{}/tv/{}-{}", self.shared.host(), &code[..4], &code[4..])
+    }
+
+    /// The devices that show the TV's page now: each one's address on the home network.
+    /// The TV's address lets a device see the photos, the picks and the names, and the QR
+    /// code that lets guests in; it is not a guest and has no row among them.
+    pub fn screens(&self) -> Vec<IpAddr> {
+        let devices = lock(&self.shared.devices);
+        let mut out: Vec<IpAddr> = devices.iter().filter(|(_, c)| c.screen.is_some_and(|at| at.elapsed() < SCREEN_SEEN)).map(|(d, _)| *d).collect();
+        out.sort();
+        out
+    }
+
+    /// Give the TV a new address: every screen showing the old one is told the review has
+    /// ended, and the old address is a wrong one from now on. This is how the owner turns a
+    /// screen off that should not be showing the review.
+    pub fn new_tv_code(&self) {
+        {
+            let mut code = lock(&self.shared.tv_code);
+            *code = (random_code(), code.1 + 1);
+        }
+        for device in lock(&self.shared.devices).values_mut() {
+            device.screen = None;
+        }
+        self.shared.news.send_modify(|n| *n += 1);
     }
 
     pub fn qr(&self) -> Option<Qr> {
@@ -274,11 +437,13 @@ impl Room {
     /// from another device: to shut them out for good, end the review and start another,
     /// which has a new address.
     pub fn remove(&self, guest: u32) -> Result<(), Refusal> {
-        let change = self.shared.change(|r| r.remove(guest))?;
+        self.shared.change_recorded(|r| match r.remove(guest) {
+            Ok(change) => (Ok(()), Some(change)),
+            Err(refusal) => (Err(refusal), None),
+        })?;
         if let Some(device) = lock(&self.shared.homes).get(&guest).copied() {
             lock(&self.shared.barred).insert(device);
         }
-        let _ = self.shared.record.send(Entry::Change(change));
         Ok(())
     }
 
@@ -383,7 +548,7 @@ pub fn open(setup: Setup) -> std::io::Result<Room> {
         lan: setup.lan,
         port,
         token,
-        tv_code: random_code(),
+        tv_code: Mutex::new((random_code(), 0)),
         qr_png: Arc::new(qr_png),
         review: Mutex::new(setup.review),
         keys: Mutex::default(),
@@ -402,6 +567,7 @@ pub fn open(setup: Setup) -> std::io::Result<Room> {
         record,
         opened,
         deadline: opened + setup.open_for,
+        deadline_wall: Mutex::new(SystemTime::now() + setup.open_for),
         sent: AtomicU64::new(0),
     });
     let runtime = crate::app::runtime();
@@ -443,14 +609,22 @@ async fn accept(shared: Arc<Shared>, listener: std::net::TcpListener) {
     };
     let permits = Arc::new(Semaphore::new(MAX_CONNECTIONS));
     let mut tick = tokio::time::interval(Duration::from_millis(100));
+    let mut looked = Instant::now();
     while !shared.closed.load(Ordering::SeqCst) {
         tokio::select! {
             _ = shared.wake.notified() => {}
             _ = tick.tick() => {
                 if shared.stop.load(Ordering::SeqCst) {
                     shared.close(Ended::Catalog);
-                } else if Instant::now() >= shared.deadline {
+                } else if time_is_up(shared.deadline, *lock(&shared.deadline_wall), Instant::now(), SystemTime::now()) {
                     shared.close(Ended::Time);
+                } else if looked.elapsed() >= LOOK_AT_NETWORK {
+                    looked = Instant::now();
+                    // The Wi-Fi was left, or the address given to another network: what
+                    // listens here is no longer on the network the owner opened it on.
+                    if super::net::has_address(shared.lan.address) == Some(false) {
+                        shared.close(Ended::Network);
+                    }
                 }
             }
             accepted = listener.accept() => {
@@ -463,6 +637,8 @@ async fn accept(shared: Arc<Shared>, listener: std::net::TcpListener) {
                 let shared = shared.clone();
                 tokio::spawn(async move {
                     let _permit = permit;
+                    // One address has so many connections and no more: the rest are dropped.
+                    let Some(_visit) = shared.visit(peer.ip()) else { return };
                     serve(&shared, stream, peer.ip()).await;
                 });
             }
@@ -474,7 +650,12 @@ async fn accept(shared: Arc<Shared>, listener: std::net::TcpListener) {
 
 async fn serve(shared: &Shared, mut stream: tokio::net::TcpStream, device: IpAddr) {
     let response = match tokio::time::timeout(READ_TIMEOUT, http::read(&mut stream)).await {
-        Err(_) | Ok(Err(http::Bad::Gone)) => return,
+        Ok(Err(http::Bad::Gone)) => return,
+        // It connected and said nothing, or not all of it: that held a place for nothing.
+        Err(_) => {
+            shared.strike(device);
+            return;
+        }
         Ok(Err(bad)) => {
             shared.strike(device);
             bad.status().map(Response::empty)
@@ -484,7 +665,17 @@ async fn serve(shared: &Shared, mut stream: tokio::net::TcpStream, device: IpAdd
     // Closed while it was being answered: nothing of the review leaves any more.
     let Some(response) = response.filter(|r| !shared.is_closed() || r.status == 410) else { return };
     shared.sent.fetch_add(response.body.len() as u64, Ordering::Relaxed);
-    let _ = tokio::time::timeout(WRITE_TIMEOUT, response.write(&mut stream)).await;
+    let write = tokio::time::timeout(WRITE_TIMEOUT, response.write(&mut stream));
+    if response.status == 410 {
+        let _ = write.await;
+        return;
+    }
+    // A copy that is still leaving when the review closes stops there: the socket is
+    // dropped with the rest unsent.
+    tokio::select! {
+        _ = write => {}
+        _ = shared.closed() => {}
+    }
 }
 
 /// The answer to a request; `None` to say nothing.
@@ -496,22 +687,25 @@ async fn answer(shared: &Shared, request: &Request, device: IpAddr) -> Option<Re
     // elsewhere that points a guest's browser here under another name is not answered.
     let host = shared.host();
     if request.host.as_deref() != Some(host.as_str()) {
-        shared.strike(device);
+        // Not a try either: under another name no token is looked at, so nothing is learnt.
         return Some(Response::empty(404));
     }
     if request.origin.as_ref().is_some_and(|o| *o != format!("http://{host}")) {
         return Some(Response::empty(403));
     }
     let parts: Vec<&str> = request.path.split('/').filter(|p| !p.is_empty()).collect();
+    let (tv_code, tv_turn) = shared.tv_code();
     match parts.as_slice() {
-        // Browsers ask for it unasked: not a wrong try.
-        ["favicon.ico"] => Some(Response::empty(404)),
         ["r", token, rest @ ..] if same(token, &shared.token) => Some(guest_route(shared, request, rest, device).await),
-        ["tv", code, rest @ ..] if request.method == Method::Get && same(&code.replace('-', "").to_ascii_uppercase(), &shared.tv_code) => Some(tv_route(shared, request, rest).await),
-        _ => {
+        ["tv", code, rest @ ..] if request.method == Method::Get && same(&code.replace('-', "").to_ascii_uppercase(), &tv_code) => Some(tv_route(shared, request, rest, device, tv_turn).await),
+        // A wrong token or code: a try at finding the right one.
+        ["r", ..] | ["tv", ..] => {
             shared.strike(device);
             Some(Response::empty(404))
         }
+        // Anything else cannot be a guess (what a browser asks for unasked, what a page
+        // from elsewhere makes it ask for): no answer to learn from, and no wrong try.
+        _ => Some(Response::empty(404)),
     }
 }
 
@@ -567,19 +761,22 @@ async fn guest_route(shared: &Shared, request: &Request, rest: &[&str], device: 
             }
             {
                 let mut devices = lock(&shared.devices);
-                let joins = &mut devices.entry(device).or_default().1;
+                let joins = &mut devices.entry(device).or_default().joins;
                 if *joins >= rules::JOINS_PER_DEVICE {
                     return refused(Refusal::TooMany);
                 }
                 *joins += 1;
             }
-            match shared.change(|r| r.join(&join.name, now())) {
+            let joined = shared.change_recorded(|r| match r.join(&join.name, now()) {
+                Ok((guest, change)) => (Ok(guest), Some(change)),
+                Err(refusal) => (Err(refusal), None),
+            });
+            match joined {
                 Err(refusal) => refused(refusal),
-                Ok((guest, change)) => {
+                Ok(guest) => {
                     let key = random_hex();
                     lock(&shared.keys).insert(key.clone(), guest);
                     lock(&shared.homes).insert(guest, device);
-                    let _ = shared.record.send(Entry::Change(change));
                     Response::json(200, &serde_json::json!({ "key": key, "number": guest }))
                 }
             }
@@ -622,15 +819,9 @@ async fn guest_route(shared: &Shared, request: &Request, rest: &[&str], device: 
                 "name" => Action::Name { photo: act.photo, face: act.face, name: act.name },
                 _ => return Response::empty(400),
             };
-            let done = shared.change(|r| r.act(guest, action, now()).and_then(|change| Ok((change, r.phone(guest, act.have)?))));
-            match done {
+            match shared.act(guest, action, act.have) {
                 Err(refusal) => refused(refusal),
-                Ok((change, view)) => {
-                    if let Some(change) = change {
-                        let _ = shared.record.send(Entry::Change(change));
-                    }
-                    Response::json(200, &view)
-                }
+                Ok(view) => Response::json(200, &view),
             }
         }
         (Method::Get, ["photo", place]) => match shared.guest(request.query("key").unwrap_or("")) {
@@ -650,7 +841,10 @@ fn copy(shared: &Shared, place: &str) -> Response {
     }
 }
 
-async fn tv_route(shared: &Shared, request: &Request, rest: &[&str]) -> Response {
+async fn tv_route(shared: &Shared, request: &Request, rest: &[&str], device: IpAddr, turn: u64) -> Response {
+    if let Err(response) = shared.tv_request(device, rest == ["state"]) {
+        return response;
+    }
     match rest {
         [] => Response::new(200, http::HTML, TV_PAGE.as_bytes().to_vec()),
         ["qr.png"] => Response { status: 200, content_type: http::PNG, body: shared.qr_png.clone() },
@@ -660,7 +854,8 @@ async fn tv_route(shared: &Shared, request: &Request, rest: &[&str]) -> Response
             let mut news = shared.news.subscribe();
             let until = tokio::time::Instant::now() + POLL;
             loop {
-                if shared.is_closed() {
+                // Closed, or the owner gave the TV a new address: this screen is done.
+                if shared.is_closed() || shared.tv_code().1 != turn {
                     return ended();
                 }
                 let view = lock(&shared.review).tv();

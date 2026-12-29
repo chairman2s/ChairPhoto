@@ -737,25 +737,41 @@ with the white balance, the lens data and the look the picture will have.
   preview stands in as before. When the develop fails after a draft was shown, the draft is
   taken back and the open ends as it did before there were drafts.
 
-Measured on three busy threads with the unoptimized core (December 2026, `develop:` log
-lines; load 5 to 6):
+Measured on three threads with the unoptimized core (December 2026, `develop:` log lines;
+load 2 to 3, no preview cached):
 
 | | draft resident after | of which | the picture |
 |---|---|---|---|
-| 24 MP Sony, first open | 0.6 to 1.0 s | read 0.36 to 0.45 s, draft 0.08 to 0.23 s, look 0.17 to 0.28 s | 9 to 10 s |
-| 18 MP Canon 7D, first open | 2.3 s | read 1.8 to 1.9 s, draft 0.2 s, look 0.2 s | 20 s |
-| 20 MP Canon 6D, first open | 2.8 to 3.2 s | read 2.3 to 2.7 s, draft 0.26 s, look 0.2 s | 15 s |
-| cache hit, or made ahead | 4 to 18 ms | read 2.4 to 5 ms, draft 1.6 to 15 ms, look kept 0.1 ms | 0.8 to 1.1 s from the cache |
+| 24 MP Sony, first open | 0.32 to 0.36 s | unpack 0.08 s, draft 0.07 to 0.12 s, look 0.15 to 0.17 s | 4.3 s |
+| 18 MP Canon 7D, first open | 0.80 to 0.96 s | unpack 0.51 to 0.55 s, draft 0.13 to 0.18 s, look 0.15 to 0.23 s | 10.4 s |
+| 20 MP Canon 6D, first open | 0.73 to 0.96 s | unpack 0.52 to 0.58 s, draft 0.08 to 0.22 s, look 0.12 to 0.16 s | 5.6 s |
+| cache hit, or made ahead | 4 to 17 ms | read 2.5 to 3.6 ms, draft 1.7 to 14 ms, look kept 0.1 ms | 0.27 to 0.45 s from the cache |
 
-"Read" is the unpack with the camera's JPEG read beside it, and on a photo whose 2048 px
-preview does not exist yet it is that preview being made (`thumbnails::preview_bytes`: 1.8 to
-2.7 s for the Canons, 0.36 to 0.45 s for the Sony), not the unpack. With the preview there, as
-after an import, the read is the unpack alone. On a quiet core, one thread: Sony ARW 24 MP
-0.14 to 0.17 s (LibRaw 0.05 s, `Readout::normalize` 0.09 s), Canon 7D 0.42 s (LibRaw 0.35 s,
-normalize 0.065 s), Canon 6D 0.47 to 0.50 s (0.39 to 0.42 s and 0.07 s), Nikon Z 6 0.34 s in
-LibRaw. The Canons and the Nikon are Huffman coded, which LibRaw decodes at about 20 ms a
-megapixel on one thread whatever the compiler flags (`-march=native` and `x86-64-v3` measured:
-no faster) and whether it reads the file or a buffer in memory.
+The camera's JPEG the look is measured against is read beside the unpack and no longer
+decides the wait (`thumbnails::camera_picture`, 0.03 to 0.04 s for the Sony, 0.26 to 0.51 s
+for the Canons, whose embedded JPEG is the full frame). It is the cached 2048 px preview when
+there is one. When there is none the preview is not made on the way, as it was: in a dev
+build that took 1.8 s for a Canon (0.9 s shrinking the 18 MP JPEG, 0.3 s converting and
+encoding, 0.4 s shrinking the full frame again for the 512 px tier) and 0.36 s for a Sony
+(most of it the Adobe RGB conversion of its 1616 px JPEG), all of it core's own per-pixel
+loops, which a dev build does not optimize. The embedded JPEG is instead decoded, made as
+small as the preview by the same averaging and converted the same way in `rawdev`, and
+nothing is written. A look measured so paints within 0.09 to 0.50 levels of 255 on average
+(3 at most) of the one measured against the cached preview, with the exposure 0 to 0.008 EV
+apart, on six test photos; a photo that has its preview gets the same look as before.
+
+The unpack alone, on a quiet core and one thread: Sony ARW 24 MP 0.11 s (LibRaw
+0.05 s), Canon 7D 0.39 to 0.43 s (LibRaw 0.35 s), Canon 6D 0.42 to 0.45 s (LibRaw 0.39 to
+0.42 s), Nikon Z 6 0.34 s in LibRaw. The Canons and the Nikon are Huffman coded,
+which LibRaw decodes at about 20 ms a megapixel on one thread whatever the compiler flags
+(`-march=native` and `x86-64-v3` measured: no faster) and whether it reads the file or a
+buffer in memory. `normalize` takes 51 ms for 24 MP on one thread and 19 ms on three
+(`rawdev`'s `ingest_speed` example).
+
+In the app (a dev build drawing with a software GPU) the first frame of a stage costs more
+than the draft: a cold Sony's draft is on screen 1.4 s after the click and its picture after
+6.4 s; a cold Canon 6D's draft is resident after 2.0 s and on screen after 5.5 s, its picture
+after 11.6 s, while the image pool makes the photo's preview and zoom tiers beside it.
 
 The look is measured on the draft as it is (`look::of_photo`, `colour::match_photo_rgb8`): on
 a quiet core 83 to 100 ms for the match and 97 to 122 ms for the fit, half of what they took,

@@ -74,7 +74,7 @@ mod tests {
             })
             .collect();
         let mut preview = RgbImage::from_raw(64, 64, bytes.clone()).unwrap();
-        adobe_rgb_to_srgb(&mut preview);
+        adobe_rgb_to_srgb_plain(&mut preview);
         let mut ours = bytes;
         chairphoto_rawdev::colour::adobe_rgb8_to_srgb(&mut ours);
         assert!(preview.as_raw() == &ours);

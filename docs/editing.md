@@ -552,16 +552,31 @@ same pixels give the same picture
     burst each get their own.
   - *Colour fringes towards the corners* (`rawdev/fringe.rs`). A lens draws red and blue at
     slightly other sizes than green. How far is measured per tile and fitted as one law of the
-    radius; red is then moved onto green before the demosaic. **Blue is measured and not
-    moved**: on photos the measure was not tuned on, the frame read blue about twice as far
-    out as the developed picture showed it (Sony a6300, Canon 80D), which left a fringe as
-    large on the other side; red read true on all of them. Nothing is done where
-    the tiles scatter by more than a quarter of a pixel round the law (photos mostly out of
-    focus, few edges), where the shift is under 0.15 px, at clipped photosites, or within the
-    radius where the shift is under 0.1 px. **Single frames only**: a merged burst reads its
-    colours from the frames again and is not corrected. The frame's centre is taken for the
-    lens's, so a strongly decentred crop or a shifted lens is corrected less well or not at all.
-  No lens or camera table is used, and nothing is read from maker notes.
+    radius; red is then moved onto green before the demosaic. A tile's shift is what the
+    colour shows more than green over the two slopes multiplied, so a subject with more
+    contrast in red than in green reads the same, and a tile where the two show different
+    things (correlation under 0.5) does not count. **Blue is moved by half of its reading,
+    and only where red is moved**: the frame reads blue one to four times as far out as the
+    developed picture shows it (its outline is softer than green's, which is not a mere
+    displacement), and red moved alone turns a soft purple seam into a harder blue one.
+    How much is done falls off instead of switching: in full where the tiles scatter by a
+    quarter of a pixel round the law, nothing from 0.4 px (photos mostly out of focus, few
+    edges); in full up to a noise of 0.004 (green's standard deviation at a tenth of white),
+    nothing from 0.008, because the denoiser draws a noisy frame's colours together where it
+    finds detail (the same scene read 0.94 px at ISO 100 and 0.42 px at ISO 25600). Nothing
+    is done where the law moves nothing by 0.6 px (a phone's lens read twice what was
+    there), at clipped photosites or values that are no numbers, or within the radius where
+    the shift is under 0.1 px. **Single frames only**: a merged burst reads its colours from
+    the frames again and is not corrected. The frame's centre is taken for the lens's, so a
+    strongly decentred crop or a shifted lens is corrected less well or not at all.
+  - *The camera's own table.* The develop says what it moved (`rawdev::develop_told`,
+    `fringe::Moved`: each colour's law and the share of its way it is taken to have gone),
+    and `engine3::told` takes that share out of the camera's red and blue scales in the lens
+    tables that travel with the picture (`LensCorrection::already_on_green`), so the *Lens*
+    switch does not correct the same fringe a second time. The tables go where the picture
+    goes: the decode cache, the stage and an export. A draft and a merged burst are not
+    moved and keep the camera's tables as they are.
+  No lens or camera table is used by the engine, and nothing is read from maker notes.
 - **Not clipped.** Colours outside sRGB have negative channels and rebuilt highlights are above
   1; exposure, white balance and geometry keep them, and the display transform brings them into
   range. So a value of 1 does not mean the sensor clipped: *◩ Clipping* reads a one-bit map

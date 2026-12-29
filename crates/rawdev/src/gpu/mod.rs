@@ -11,6 +11,8 @@
 #[cfg(feature = "gpu")]
 mod compare;
 #[cfg(feature = "gpu")]
+mod demosaic;
+#[cfg(feature = "gpu")]
 mod device;
 #[cfg(feature = "gpu")]
 mod network;
@@ -38,6 +40,10 @@ impl Gpu {
     }
 
     pub(crate) fn clean(&self, _: &crate::denoise::small::Small, _: &crate::denoise::small::Input) -> Option<Vec<f32>> {
+        match *self {}
+    }
+
+    pub(crate) fn fill_in(&self, _: &crate::Mosaic, _: crate::Stop) -> Option<crate::demosaic::Planes> {
         match *self {}
     }
 

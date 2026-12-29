@@ -35,6 +35,16 @@ impl Weights {
         }
         Weights { inputs, outputs, w: out, bias: b }
     }
+
+    #[cfg(feature = "gpu")]
+    pub fn weight(&self, output: usize, input: usize) -> f32 {
+        self.w[output / 8 * self.inputs + input][output % 8]
+    }
+
+    #[cfg(feature = "gpu")]
+    pub fn bias(&self, output: usize) -> f32 {
+        self.bias[output / 8][output % 8]
+    }
 }
 
 /// One layer applied to one row, checked once and then run in as many pieces as suits the

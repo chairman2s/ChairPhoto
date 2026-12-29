@@ -231,7 +231,7 @@ fn finish_on(
     if stop() {
         return Err(STOPPED.into());
     }
-    Ok(demosaic::interpolate(frame))
+    demosaic::interpolate_on(frame, gpu, stop).ok_or(STOPPED.into())
 }
 
 #[cfg(test)]

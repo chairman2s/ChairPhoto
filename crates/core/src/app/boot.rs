@@ -46,7 +46,7 @@ pub struct Boot<T> {
 /// The front end chooses the pool's runner: the GPUI app's renders decoded pixels
 /// (`media::render_image`, converted to its texture format on the worker).
 pub fn boot_with<T: Clone + Send + 'static>(state: &AppState, runner: image_pool::Runner<T>) -> Boot<T> {
-    // Before anything can call into LibRaw (or, one day, a GPU driver): turn the previous
+    // Before anything can call into LibRaw or a GPU driver: turn the previous
     // run's leftover crash markers into strikes (crash_marker.rs).
     let strikes = match app_data_dir() {
         Ok(dir) => {

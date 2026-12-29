@@ -13,7 +13,8 @@
 //! light, which shows where noise drowns the signal; [`crate::level`] puts that right.
 
 use crate::conv::{Pass, Weights, BLOCK};
-use crate::{level, Cfa, Linear, Mosaic};
+use crate::gpu::Gpu;
+use crate::{level, Cfa, Linear, Mosaic, Stop};
 use rayon::prelude::*;
 use std::sync::OnceLock;
 
@@ -59,19 +60,20 @@ pub fn interpolate(m: &Mosaic) -> Planes {
     out
 }
 
+/// [`interpolate`], the net on a graphics card where there is one; `None` once that fails or
+/// `stop` says so.
+pub(crate) fn interpolate_on(m: &Mosaic, gpu: Option<&Gpu>, stop: Stop) -> Option<Planes> {
+    let Some(gpu) = gpu else { return Some(interpolate(m)) };
+    let mut out = gpu.fill_in(m, stop)?;
+    level::hold(m, &mut out);
+    Some(out)
+}
+
 /// [`interpolate`] without the correction for strong noise.
 pub(crate) fn fill_in(m: &Mosaic) -> Planes {
-    let (net, side) = match m.cfa {
-        Cfa::Bayer(_) => (Net::bayer(), 2),
-        Cfa::XTrans(_) => (Net::xtrans(), 6),
-    };
-    let home = |x: usize, y: usize| if side == 2 { BAYER[y][x] } else { XTRANS[y][x] };
-    let place = (0..side * side).map(|i| (i % side, i / side)).find(|&(ox, oy)| {
-        (0..side * side).all(|i| m.cfa.at(i % side + ox, i / side + oy) as u8 == home(i % side, i / side))
-    });
-    match place {
-        Some((ox, oy)) if m.width >= 16 && m.height >= 16 => net.run(m, (side - ox) % side, (side - oy) % side),
-        _ => average(m),
+    match Net::of(m) {
+        Some((net, sx, sy)) => net.run(m, sx, sy),
+        None => average(m),
     }
 }
 
@@ -91,11 +93,11 @@ const XTRANS: [[u8; 6]; 6] = [
     [0, 2, 1, 2, 0, 1],
 ];
 /// The two colours missing under each filter, in the order the nets give them.
-const MISSING: [[usize; 2]; 3] = [[1, 2], [0, 2], [0, 1]];
+pub(crate) const MISSING: [[usize; 2]; 3] = [[1, 2], [0, 2], [0, 1]];
 
 /// The square-root scale: `x / sqrt(|x| + E)`, smooth through zero, defined for noise below
 /// black.
-const E: f32 = 4e-4;
+pub(crate) const E: f32 = 4e-4;
 
 #[inline(always)]
 fn encode_all(v: &mut [f32]) {
@@ -168,7 +170,7 @@ fn blend_all((out, b): (&mut [f32], &Blend)) {
         }
     }
 }
-const SOFT: f32 = 0.05;
+pub(crate) const SOFT: f32 = 0.05;
 const MOST_EXTRA: usize = 7;
 
 wide!(encode, encode_all, &mut [f32]);
@@ -177,19 +179,19 @@ wide!(blend, blend_all, (&mut [f32], &Blend));
 
 /// One trained net. Layers work on quads (2×2 photosites); the first and last have a weight
 /// set for each of the `phases`² ways a quad can lie on the pattern (Bayer 1, X-Trans 3).
-struct Net {
-    phases: usize,
-    channels: usize,
-    first_side: usize,
-    skip_side: usize,
-    first: Vec<Weights>,
-    body: Vec<Weights>,
+pub(crate) struct Net {
+    pub(crate) phases: usize,
+    pub(crate) channels: usize,
+    pub(crate) first_side: usize,
+    pub(crate) skip_side: usize,
+    pub(crate) first: Vec<Weights>,
+    pub(crate) body: Vec<Weights>,
     /// The last convolution, 3×3 quads of every channel: the correction, then the gates and
     /// what they are measured against.
-    last: Vec<Weights>,
+    pub(crate) last: Vec<Weights>,
     /// The linear windows, eight outputs each: the one that always counts, then `extra` more.
-    windows: Vec<Weights>,
-    extra: usize,
+    pub(crate) windows: Vec<Weights>,
+    pub(crate) extra: usize,
 }
 
 /// Quads per tile, multiples of 3. A tile's rows sit in the processor's near caches, and the
@@ -206,6 +208,20 @@ impl Net {
     fn xtrans() -> &'static Net {
         static NET: OnceLock<Net> = OnceLock::new();
         NET.get_or_init(|| Net::parse(include_bytes!("demosaic_xtrans.bin")))
+    }
+
+    /// The net for a frame, and how far into the net's pattern the frame begins. `None` for a
+    /// pattern the nets do not know and for a sliver.
+    pub(crate) fn of(m: &Mosaic) -> Option<(&'static Net, usize, usize)> {
+        let (net, side) = match m.cfa {
+            Cfa::Bayer(_) => (Net::bayer(), 2),
+            Cfa::XTrans(_) => (Net::xtrans(), 6),
+        };
+        let home = |x: usize, y: usize| if side == 2 { BAYER[y][x] } else { XTRANS[y][x] };
+        let (ox, oy) = (0..side * side).map(|i| (i % side, i / side)).find(|&(ox, oy)| {
+            (0..side * side).all(|i| m.cfa.at(i % side + ox, i / side + oy) as u8 == home(i % side, i / side))
+        })?;
+        (m.width >= 16 && m.height >= 16).then_some((net, (side - ox) % side, (side - oy) % side))
     }
 
     /// `u32` phases, channels, body layers, first and linear window sides, extra windows; then
@@ -507,7 +523,7 @@ fn weave(from: &[&[f32]], cells: usize, line: &mut [f32]) {
 
 /// Positions outside the frame, folded back in about a line the pattern is symmetric around,
 /// so a mirrored photosite keeps its colour.
-struct Mirror {
+pub(crate) struct Mirror {
     shift: isize,
     lo: isize,
     hi: isize,
@@ -516,7 +532,7 @@ struct Mirror {
 
 impl Mirror {
     /// `shift`: how far into the home pattern the axis starts; `side`: the pattern's.
-    fn new(n: usize, shift: usize, side: usize) -> Self {
+    pub(crate) fn new(n: usize, shift: usize, side: usize) -> Self {
         let (n, shift) = (n as isize, shift as isize);
         // Bayer mirrors about any photosite; X-Trans about every third, home column 2, 5, …
         let (lo, hi) = if side == 2 {
@@ -528,7 +544,7 @@ impl Mirror {
         Mirror { shift, lo, hi, n }
     }
     #[inline]
-    fn at(&self, home: isize) -> usize {
+    pub(crate) fn at(&self, home: isize) -> usize {
         let mut i = home - self.shift;
         while i < 0 || i >= self.n {
             i = if i < 0 { 2 * self.lo - i } else { 2 * self.hi - i };

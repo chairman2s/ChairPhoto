@@ -98,10 +98,10 @@ fn render_from_raw(path: &Path, catalog: crate::app::CatalogIdentity, photo_id: 
     let want = crate::develop::Want::for_record(edit_json)?;
     // Thumbnails are asked for by the screenful: a first engine-3 develop takes too long for one.
     // The camera's own shows until the version was opened or exported.
-    if crate::develop::offline::would_develop(catalog, photo_id, path, &want) {
+    if crate::develop::offline::would_develop(crate::develop::For::Screen, catalog, photo_id, path, &want) {
         return Err("this version's picture has not been made on this computer yet".into());
     }
-    let (token, image) = crate::develop::offline::working_image_for(catalog, photo_id, path, &want, budget)?;
+    let (token, image) = crate::develop::offline::working_image_for(crate::develop::For::Screen, catalog, photo_id, path, &want, budget)?;
     let out = render_image_opts(RenderSource::Working { token, image }, edit_json, COVER_EDGE, RenderOpts::default())?;
     super::encode_jpeg(&out, 85)
 }

@@ -96,6 +96,9 @@ pub enum MadeBy {
         clipped: Arc<ClipMap>,
         /// This photo is one the engine does not sharpen, whatever the settings say.
         no_sharpening: bool,
+        /// A graphics card drew it. Nobody can tell it from the processor's picture, but its
+        /// last bits differ, so no file is written from it (`develop::For::File`).
+        on_card: bool,
     },
     /// Engine 3's draft (`develop::draft`): the sensor data binned to screen size, shown while
     /// the image itself is made. **No record's image**: nothing but the Darkroom's stage draws

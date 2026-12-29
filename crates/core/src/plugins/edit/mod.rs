@@ -1396,7 +1396,7 @@ mod tests {
             bits[i as usize / 8] |= 0x80 >> (i % 8);
         }
         let settings = crate::develop::engine3::new_settings().unsharpened();
-        img.made_by = MadeBy::Engine3 { settings, clipped: std::sync::Arc::new(ClipMap { bits }), no_sharpening: false };
+        img.made_by = MadeBy::Engine3 { settings, clipped: std::sync::Arc::new(ClipMap { bits }), no_sharpening: false, on_card: false };
         std::sync::Arc::new(img)
     }
 

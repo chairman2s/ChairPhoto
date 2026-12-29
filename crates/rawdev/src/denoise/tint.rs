@@ -80,9 +80,14 @@ fn quiet_by(m: &Mosaic, estimate: &mut [f32], var_of: &(impl Fn(usize, f32) -> f
         })
         .collect();
     let mut kept: Vec<([f32; 3], f32)> = Vec::new();
+    // One set of buffers for all reaches: new ones would cost each thread more than the sums do.
+    let [mut along, mut once, mut twice] = [0; 3].map(|_| vec![[0f32; 8]; cw * ch]);
     for r in REACH {
-        let wide = (r > 0).then(|| means(&means(&own, cw, ch, r), cw, ch, r));
-        let around = wide.as_ref().unwrap_or(&own);
+        if r > 0 {
+            means(&own, cw, ch, r, &mut along, &mut once);
+            means(&once, cw, ch, r, &mut along, &mut twice);
+        }
+        let around = if r > 0 { &twice } else { &own };
         // Sum of the squared weights of a box taken twice.
         let n = (2 * r + 1) as f32;
         let spread = ((2.0 * n * n + 1.0) / (3.0 * n * n * n)).powi(2);
@@ -137,8 +142,9 @@ fn quiet_by(m: &Mosaic, estimate: &mut [f32], var_of: &(impl Fn(usize, f32) -> f
 type Seven = [f32; 8];
 
 /// [`box_mean`] of seven pictures at once, with every sum in its order: the same numbers. Sums
-/// along a row wait for one another, and seven of them wait no longer than one.
-fn means(d: &[Seven], w: usize, h: usize, r: usize) -> Vec<Seven> {
+/// along a row wait for one another, and seven of them wait no longer than one. `a` is room for
+/// the means along the rows.
+fn means(d: &[Seven], w: usize, h: usize, r: usize, a: &mut [Seven], out: &mut [Seven]) {
     let line = |(out, src): (&mut [Seven], &[Seven])| {
         let n = src.len();
         let mut count = r.min(n);
@@ -155,17 +161,15 @@ fn means(d: &[Seven], w: usize, h: usize, r: usize) -> Vec<Seven> {
             out[i] = sum.map(|s| (s / count as f64) as f32);
         }
     };
-    let mut a = vec![[0f32; 8]; w * h];
     a.par_chunks_mut(w).zip(d.par_chunks(w)).for_each(line);
-    let mut out = vec![[0f32; 8]; w * h];
     out.par_chunks_mut(w).enumerate().for_each(|(y, o)| {
         let (y0, y1, o) = (y.saturating_sub(r), (y + r + 1).min(h), o.as_flattened_mut());
+        o.fill(0.0);
         for row in a[y0 * w..y1 * w].chunks_exact(w) {
             o.iter_mut().zip(row.as_flattened()).for_each(|(o, v)| *o += v);
         }
         o.iter_mut().for_each(|v| *v /= (y1 - y0) as f32);
     });
-    out
 }
 
 /// Where a photosite lies between the centres of `n` cells: the first of the two and how far on.
@@ -382,7 +386,8 @@ mod tests {
         let z = normals(w * h * 7, 11);
         let d: Vec<Seven> = (0..w * h).map(|i| std::array::from_fn(|p| if p < 7 { z[i * 7 + p] * 10f32.powi(p as i32 - 3) } else { 0.0 })).collect();
         for r in [1, 2, 4, 16, 40] {
-            let all = means(&d, w, h, r);
+            let [mut a, mut all] = [0; 2].map(|_| vec![[7f32; 8]; w * h]);
+            means(&d, w, h, r, &mut a, &mut all);
             for p in 0..7 {
                 let one = box_mean(&d.iter().map(|v| v[p]).collect::<Vec<_>>(), w, h, r);
                 assert!(all.iter().zip(&one).all(|(a, b)| a[p].to_bits() == b.to_bits()), "reach {r}, number {p}");

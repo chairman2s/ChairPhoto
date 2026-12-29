@@ -15,5 +15,19 @@ edition = "2021"
 [lib]
 name = "chairphoto_rawdev"
 
+[features]
+# The slow stages on a graphics card, through Vulkan (docs/editing.md "On the graphics card").
+# Off by default. `wgpu` is in the tree already: the interface library draws with it.
+gpu = ["dep:wgpu", "dep:bytemuck"]
+
 [dependencies]
 rayon = "1"
+# 32-bit float programs in WGSL, translated by wgpu for Vulkan. No other backend: the engine's
+# GPU path is for Linux desktops, and every backend adds its own ways to be wrong.
+wgpu = { version = "29", default-features = false, features = ["std", "vulkan", "wgsl"], optional = true }
+# Numbers as the bytes a buffer takes; a dependency of `wgpu` itself.
+bytemuck = { version = "1", optional = true }
+
+[[example]]
+name = "gpu"
+required-features = ["gpu"]

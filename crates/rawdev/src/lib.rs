@@ -18,6 +18,7 @@ pub mod denoise;
 pub mod draft;
 pub mod dump;
 pub mod fringe;
+pub mod gpu;
 pub mod green;
 pub mod half;
 pub mod highlights;
@@ -128,10 +129,37 @@ pub struct Told {
     /// colour fringes afterwards (the camera's own table) must leave these colours out, or
     /// they are corrected twice.
     pub moved: fringe::Moved,
+    /// Whether the slow stages ran on a graphics card ([`develop_told_on`]).
+    pub on_card: bool,
 }
 
 /// [`develop_measured`], and which colours the develop itself moved onto green.
 pub fn develop_told(frame: &Mosaic, options: &Options, optics: Option<sharpen::Optics>, stop: Stop) -> Result<Told, String> {
+    told_on(frame, options, optics, None, stop)
+}
+
+/// [`develop_told`] with the slow stages on a graphics card. Once anything goes wrong with the
+/// card the whole picture is made on the processor instead, so none is ever half the one and
+/// half the other, and what is told is of the picture that is given. Close to the
+/// processor's, not the same bits: see [`gpu`].
+pub fn develop_told_on(gpu: &gpu::Gpu, frame: &Mosaic, options: &Options, optics: Option<sharpen::Optics>, stop: Stop) -> Result<Told, String> {
+    options.check()?;
+    if gpu.fault().is_none() {
+        // The times are kept for one picture only.
+        gpu.laps();
+        let made = gpu.guarded(|| told_on(frame, options, optics, Some(gpu), stop));
+        if let (Some(made), None) = (made, gpu.fault()) {
+            let made = made?;
+            // Asked each time, right after the work: a card can go wrong at any moment.
+            if gpu.prove(&frame.cfa, options.revision).is_some() {
+                return Ok(made);
+            }
+        }
+    }
+    develop_told(frame, options, optics, stop)
+}
+
+fn told_on(frame: &Mosaic, options: &Options, optics: Option<sharpen::Optics>, gpu: Option<&gpu::Gpu>, stop: Stop) -> Result<Told, String> {
     frame.check()?;
     options.check()?;
     let mut frame = copy(frame);
@@ -139,10 +167,10 @@ pub fn develop_told(frame: &Mosaic, options: &Options, optics: Option<sharpen::O
     let model = noise::NoiseModel::measure(&frame);
     let ceilings = highlights::ceilings(&frame);
     let noise = (options.denoise > 0.0).then(|| denoise::Noise::frame(model));
-    let (planes, moved) = finish_told(&mut frame, noise, options, ALONE, stop)?;
+    let (planes, moved) = finish_told(&mut frame, noise, options, ALONE, gpu, stop)?;
     let picture = planes.to_linear(&frame.cam_to_srgb);
     let capture = sharpen::Capture::with(&frame, &model, ceilings, sharpen::left(options.denoise), &picture, optics);
-    Ok(Told { picture, capture, moved })
+    Ok(Told { picture, capture, moved, on_card: gpu.is_some() })
 }
 
 /// The frame to work on: a copy, made by all threads together.
@@ -243,15 +271,17 @@ pub(crate) const MERGED: bool = false;
 
 /// The stages a single frame and a merged burst share: highlights, denoise, demosaic.
 pub(crate) fn finish(frame: &mut Mosaic, noise: Option<denoise::Noise>, options: &Options, alone: bool, stop: Stop) -> Result<demosaic::Planes, String> {
-    finish_told(frame, noise, options, alone, stop).map(|(planes, _)| planes)
+    finish_told(frame, noise, options, alone, None, stop).map(|(planes, _)| planes)
 }
 
-/// [`finish`], and which colours were moved onto green on the way.
+/// [`finish`], and which colours were moved onto green on the way; with the slow stages on a
+/// graphics card, where there is one.
 fn finish_told(
     frame: &mut Mosaic,
     noise: Option<denoise::Noise>,
     options: &Options,
     alone: bool,
+    gpu: Option<&gpu::Gpu>,
     stop: Stop,
 ) -> Result<(demosaic::Planes, fringe::Moved), String> {
     // Before the denoiser: it finds each filter's ceiling by the pile of values at it, which
@@ -261,7 +291,7 @@ fn finish_told(
     // are as the lens drew them.
     let calm = noise.as_ref().map_or(1.0, |n| fringe::calm(&n.model));
     if let Some(n) = noise {
-        *frame = denoise::run_unless(frame, &n, options.denoise, Default::default(), stop).ok_or(STOPPED)?;
+        *frame = denoise::run_on(frame, &n, options.denoise, Default::default(), gpu, stop).ok_or(STOPPED)?;
     }
     if stop() {
         return Err(STOPPED.into());
@@ -272,7 +302,7 @@ fn finish_told(
         // before the demosaic, which expects the three colours to show an edge in one place.
         moved = fringe::align(frame, calm);
     }
-    Ok((demosaic::interpolate(frame), moved))
+    Ok((demosaic::interpolate_on(frame, gpu, stop).ok_or(STOPPED)?, moved))
 }
 
 #[cfg(test)]

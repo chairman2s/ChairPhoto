@@ -1034,7 +1034,9 @@ dependencies = [
 name = "chairphoto-rawdev"
 version = "2026.10.0"
 dependencies = [
+ "bytemuck",
  "rayon",
+ "wgpu",
 ]
 
 [[package]]

@@ -9,15 +9,16 @@ use super::utnet::half;
 use crate::Cfa;
 use rayon::prelude::*;
 use std::collections::BTreeMap;
+use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 /// Tile side in photosites (a multiple of 16 for Bayer and 24 for X-Trans) and what two
 /// neighbouring tiles share.
-const TILE: usize = 768;
-const SHARED: usize = 96;
+pub(crate) const TILE: usize = 768;
+pub(crate) const SHARED: usize = 96;
 /// Outermost photosites of a tile, which saw nothing beyond it.
-const TRIM: isize = 8;
+pub(crate) const TRIM: isize = 8;
 /// The pattern the weights were trained on starts on this colour row.
 const BAYER: [[u8; 6]; 6] = {
     let (a, b) = ([0, 1, 0, 1, 0, 1], [1, 2, 1, 2, 1, 2]);
@@ -110,6 +111,29 @@ pub(crate) struct Input<'a> {
     pub stop: crate::Stop<'a>,
 }
 
+/// The tiles of a frame.
+pub(crate) struct Tiles {
+    /// Where columns and rows of tiles begin.
+    xs: Vec<isize>,
+    ys: Vec<isize>,
+    /// Of every tile, row after row, whether its answer is asked for.
+    wanted: Vec<bool>,
+    /// The first photosites of those that are.
+    pub at: Vec<(isize, isize)>,
+    /// Photosites after which the filters repeat.
+    pub period: usize,
+}
+
+/// The network's layers, to be run elsewhere.
+#[cfg(feature = "gpu")]
+pub(crate) struct Layers<'a> {
+    pub head: &'a Conv,
+    pub tail: &'a Conv,
+    pub halve: &'a [Conv; 2],
+    pub double: &'a [Conv; 2],
+    pub blocks: [Vec<(&'a Conv, &'a Conv)>; 5],
+}
+
 impl Small {
     /// `CPN1`, u32 3 (Bayer) or 4 (X-Trans), u32 channels ×3, u32 blocks ×5, then the tensors
     /// as half floats in the order the training script lists them.
@@ -158,7 +182,7 @@ impl Small {
     }
 
     /// How far left of and above the frame the trained pattern starts.
-    fn origin(&self, cfa: &Cfa) -> Option<(usize, usize)> {
+    pub(crate) fn origin(&self, cfa: &Cfa) -> Option<(usize, usize)> {
         let trained = match cfa {
             Cfa::Bayer(_) if self.cell == 4 => &BAYER,
             Cfa::XTrans(_) if self.cell == 6 => &XTRANS,
@@ -169,12 +193,16 @@ impl Small {
         })
     }
 
-    /// The clean stabilised frame wherever `share` is above 0; `None` if that is nowhere, or if
-    /// it was trained for other sensors.
-    pub(crate) fn clean(&self, f: &Input) -> Option<Vec<f32>> {
-        let (ox, oy) = self.origin(&f.cfa)?;
-        let (w, h) = (f.width, f.height);
-        let mean = local_mean(f);
+    /// Where the tiles lie, and which of them are asked for; `None` if none is, or if the network
+    /// was trained for other sensors.
+    pub(crate) fn tiles(&self, f: &Input) -> Option<Tiles> {
+        self.tiles_where(&f.cfa, [f.width, f.height], |xs, mut ys| ys.any(|y| f.share[y * f.width..][xs.clone()].iter().any(|s| *s > 0.0)))
+    }
+
+    /// [`Small::tiles`] for a frame of `[w, h]`; `asks` tells whether anything in the part
+    /// `(columns, rows)` of it is asked for.
+    pub(crate) fn tiles_where(&self, cfa: &Cfa, [w, h]: [usize; 2], asks: impl Fn(Range<usize>, Range<usize>) -> bool) -> Option<Tiles> {
+        let (ox, oy) = self.origin(cfa)?;
         let period = if self.cell == 4 { 2 } else { 6 };
         let starts = |n: usize, o: usize| -> Vec<isize> {
             let mut v = vec![-(o as isize) - 2 * period as isize * 6];
@@ -185,21 +213,38 @@ impl Small {
         };
         let (xs, ys) = (starts(w, ox), starts(h, oy));
         let tiles: Vec<(isize, isize)> = ys.iter().flat_map(|y| xs.iter().map(move |x| (*x, *y))).collect();
+        // Patches do the rest: tiles where the answer has no share are skipped.
+        let wanted = |t: &(isize, isize)| {
+            let cut = |a: isize, n: usize| (a.max(0) as usize).min(n)..((a + TILE as isize).max(0) as usize).min(n);
+            asks(cut(t.0, w), cut(t.1, h))
+        };
+        let wanted: Vec<bool> = tiles.iter().map(wanted).collect();
+        let at: Vec<(isize, isize)> = tiles.into_iter().zip(&wanted).filter(|(_, w)| **w).map(|(t, _)| t).collect();
+        (!at.is_empty()).then_some(Tiles { xs, ys, wanted, at, period })
+    }
+
+    #[cfg(feature = "gpu")]
+    pub(crate) fn cell(&self) -> usize {
+        self.cell
+    }
+
+    #[cfg(feature = "gpu")]
+    pub(crate) fn layers(&self) -> Layers<'_> {
+        let blocks = std::array::from_fn(|l| self.blocks[l].iter().map(|b| (&b.0, &b.1)).collect());
+        Layers { head: &self.head, tail: &self.tail, halve: &self.halve, double: &self.double, blocks }
+    }
+
+    /// The clean stabilised frame wherever `share` is above 0; `None` if that is nowhere, or if
+    /// it was trained for other sensors.
+    pub(crate) fn clean(&self, f: &Input) -> Option<Vec<f32>> {
+        let Tiles { xs, ys, wanted, at: tiles, period } = self.tiles(f)?;
+        let (w, h) = (f.width, f.height);
+        let mean = local_mean(f);
         let sum = vec![0f32; w * h];
         let ramp = |i: isize| {
             let edge = (i.min(TILE as isize - 1 - i) - TRIM).max(0) as f32 + 0.5;
             (edge / (SHARED as isize - 2 * TRIM) as f32).min(1.0)
         };
-        // Patches do the rest: tiles where the answer has no share are skipped.
-        let wanted = |t: &(isize, isize)| {
-            let cut = |a: isize, n: usize| (a.max(0) as usize).min(n)..((a + TILE as isize).max(0) as usize).min(n);
-            cut(t.1, h).any(|y| f.share[y * w..][cut(t.0, w)].iter().any(|s| *s > 0.0))
-        };
-        let wanted: Vec<bool> = tiles.iter().map(wanted).collect();
-        let tiles: Vec<(isize, isize)> = tiles.into_iter().zip(&wanted).filter(|(_, w)| **w).map(|(t, _)| t).collect();
-        if tiles.is_empty() {
-            return None;
-        }
         let ramps: Vec<f32> = (0..TILE as isize).map(ramp).collect();
         // Tiles finish in any order and are added in their own, so that the sums round the
         // same way however many threads there are.

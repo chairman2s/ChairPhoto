@@ -851,13 +851,13 @@ pub fn align(m: &mut Mosaic, calm: f64) -> Moved {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     const BAYER: Cfa = Cfa::Bayer([0, 1, 1, 2]);
 
     /// Soft blobs of many colours, red drawn `red` times and blue `blue` times the size of green.
-    fn scene(w: usize, h: usize, cfa: Cfa, red: f32, blue: f32) -> Mosaic {
+    pub(crate) fn scene(w: usize, h: usize, cfa: Cfa, red: f32, blue: f32) -> Mosaic {
         scene_of(w, h, cfa, red, blue, &|_, v| v)
     }
 

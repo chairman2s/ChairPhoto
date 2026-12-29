@@ -104,6 +104,10 @@ review = ["dep:libc"]
 # clang/libclang (bindgen) at build time; no system LibRaw. `git submodule update --init`
 # after cloning. Build without it: `--no-default-features --features ai,edit`.
 raw = ["dep:base64", "dep:chairphoto-rawdev"]
+# Engine 3's slow stages on the graphics card, through Vulkan (docs/editing.md "On the graphics
+# card"). Off by default until it was measured on real cards; brings wgpu, which the front end's
+# interface library already has. Without a card it can trust, everything stays on the processor.
+raw-gpu = ["raw", "chairphoto-rawdev/gpu"]
 # Test-only, a pure compile gate (no extra deps): exposes the slideshow module's frame-root
 # override (`app::slideshow::test_hooks::set_test_frame_root`) outside `#[cfg(test)]`, so a
 # *consumer*
@@ -137,7 +141,7 @@ cc = { version = "1", features = ["parallel"] }
 
 [dependencies]
 # Only compiled when the `raw` feature is on: engine 3, from sensor data to a linear picture
-# (docs/editing.md "Engine 3"). Pure code with no dependency but rayon.
+# (docs/editing.md "Engine 3"). Pure code with no dependency but rayon (and wgpu with `raw-gpu`).
 chairphoto-rawdev = { path = "../rawdev", optional = true }
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
@@ -251,6 +255,12 @@ libc = { version = "0.2", optional = true }
 # at 1.1.4 with `fs` and `std` via async-io (`cargo tree --workspace -i rustix`), in the
 # GPUI app's Linux tree (smol), so there it adds no download and no compile unit.
 rustix = { version = "1.1", default-features = false, features = ["fs", "std"] }
+
+# Engine 3 on this computer's graphics card: times, and whether the picture is right
+# (docs/editing.md "On the graphics card").
+[[example]]
+name = "raw_gpu"
+required-features = ["raw-gpu"]
 
 # A review on loopback, for trying its pages in a browser (docs/living-room-review.md).
 [[example]]

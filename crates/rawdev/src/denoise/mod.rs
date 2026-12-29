@@ -5,15 +5,16 @@
 //! What comes out never differs from what went in by more than noise can explain, so a clean
 //! photo passes through almost untouched and nothing is painted in that the sensor did not see.
 
-mod even;
-mod layers;
+pub(crate) mod even;
+pub(crate) mod layers;
 pub mod network;
-mod patches;
+pub(crate) mod patches;
 pub mod small;
 mod tint;
 pub mod utnet;
-mod vst;
+pub(crate) mod vst;
 
+use crate::gpu::Gpu;
 use crate::noise::{lattice, NoiseModel};
 use crate::{Cfa, Mosaic, Stop};
 use rayon::prelude::*;
@@ -41,7 +42,7 @@ const FREE: f32 = 3.0;
 const MOST: f32 = 5.0;
 /// Side of the cells in which an estimate is compared with the sensor's brightness, a whole
 /// number of every filter pattern; five cells, twice over, are averaged.
-const CELL: usize = 12;
+pub(crate) const CELL: usize = 12;
 
 /// Where the first estimate of the clean mosaic comes from.
 #[derive(Clone, Copy, Default)]
@@ -73,6 +74,11 @@ pub fn run_with(m: &Mosaic, noise: &Noise, strength: f32, guess: Guess) -> Mosai
 
 /// [`run_with`], or `None` soon after `stop` says so.
 pub fn run_unless(m: &Mosaic, noise: &Noise, strength: f32, guess: Guess, stop: Stop) -> Option<Mosaic> {
+    run_on(m, noise, strength, guess, None, stop)
+}
+
+/// [`run_unless`] with the slowest steps on a graphics card; `None` as well once that fails.
+pub(crate) fn run_on(m: &Mosaic, noise: &Noise, strength: f32, guess: Guess, gpu: Option<&Gpu>, stop: Stop) -> Option<Mosaic> {
     let guess = match guess {
         Guess::BuiltIn => small::built_in(&m.cfa).map_or(Guess::Patches, Guess::Small),
         g => g,
@@ -93,7 +99,6 @@ pub fn run_unless(m: &Mosaic, noise: &Noise, strength: f32, guess: Guess, stop: 
     };
     let tables = Tables::new(&curves);
     let scene = Scene::new(m, &noise.model, &tables, unit.as_deref(), hard, strength.min(1.0));
-    let stable = scene.stable();
     let seen = seen(m, &noise.model, unit.as_deref());
     // Not on a clean photo, where a network would cost time for nothing one can see, and not
     // where a burst was merged: it learnt the noise of single frames.
@@ -115,7 +120,18 @@ pub fn run_unless(m: &Mosaic, noise: &Noise, strength: f32, guess: Guess, stop: 
         network,
         stop,
     };
-    let stable = lift(&stable, &grid);
+    let held = |data: Vec<f32>| Mosaic { data, camera: m.camera.clone(), ..*m };
+    // All of it on the card, but for merged bursts and whatever else has noise of its own.
+    if let (Some(gpu), None, Guess::Small(_) | Guess::Patches) = (gpu, &unit, &guess) {
+        if gpu.denoises(m) {
+            let net = match guess {
+                Guess::Small(net) if grid.network.iter().any(|n| *n > 0.0) => Some(net),
+                _ => None,
+            };
+            return gpu.denoise(m, &noise.model, &tables, curves[1].to(1.0), strength.min(1.0), &grid, net).map(held);
+        }
+    }
+    let stable = lift(&scene.stable(), &grid);
     // Of the photosite `i`. Its row and column without a division, which costs more than the
     // rest: half a photosite off, the product cannot round to another row.
     let across = 1.0 / w as f64;
@@ -123,7 +139,6 @@ pub fn run_unless(m: &Mosaic, noise: &Noise, strength: f32, guess: Guess, stop: 
         let y = ((i as f64 + 0.5) * across) as usize;
         noise.model.variance(m.cfa.at(i - y * w, y), x) * unit.as_ref().map_or(1.0, |u| u[i] * u[i])
     };
-    let held = |data: Vec<f32>| Mosaic { data, camera: m.camera.clone(), ..*m };
     if let Guess::Given(e) = guess {
         if e.len() == m.data.len() {
             let e = scene.level(e.to_vec());
@@ -150,7 +165,10 @@ pub fn run_unless(m: &Mosaic, noise: &Noise, strength: f32, guess: Guess, stop: 
             return Some(held(out));
         }
     }
-    let clean = patches::denoise(&stable, &grid);
+    let clean = match gpu {
+        Some(gpu) => gpu.patches(&stable, &grid)?,
+        None => patches::denoise(&stable, &grid),
+    };
     if stop() {
         return None;
     }
@@ -177,7 +195,14 @@ pub fn run_unless(m: &Mosaic, noise: &Noise, strength: f32, guess: Guess, stop: 
             share: &share,
             stop,
         };
-        if let Some(e) = net.clean(&input) {
+        let clean = match gpu {
+            Some(gpu) => gpu.clean(net, &input),
+            None => net.clean(&input),
+        };
+        if gpu.is_some_and(|g| g.fault().is_some()) {
+            return None;
+        }
+        if let Some(e) = clean {
             let mut there = scene.hold(&stable, &e, &grid, false, None);
             even::even(m, &mut there, &grid, &|y, x, out| scene.variance(y, x, out));
             out.par_iter_mut().zip(&there).zip(&share).for_each(|((o, there), share)| {

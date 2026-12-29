@@ -1,0 +1,458 @@
+//! Colour fringes at the edges of the frame. A lens draws red, green and blue at slightly
+//! different sizes, so away from the centre an edge falls on other photosites in red and in blue
+//! than in green: up to two or three pixels in the corners of a kit zoom, seen as a red or blue
+//! seam along every branch and roof. This moves red and blue onto green.
+//!
+//! Nothing but the frame is asked. **How far** is read from it: on small planes of the frame,
+//! each colour beside the green at its own photosites, every tile says by how much its detail
+//! sits further out than green's. A lens does this in rings round the centre, so the tiles are
+//! made to agree on one law of the radius (`a·r + b·r³`), and where they do not agree to a
+//! quarter of a pixel nothing is done: tiles out of focus show colours side by side for
+//! another reason, and their answers scatter. **Moving** is done before the demosaic, on the
+//! colour's difference to green: that is smooth where the colour itself has detail, so reading it
+//! between photosites loses little.
+//!
+//! Bayer frames only. A merged burst is left alone: its colours are read again from the frames
+//! it was made of.
+
+use crate::{Cfa, Mosaic};
+use rayon::prelude::*;
+
+/// Tile side, in pixels of the quarter-size planes (128 photosites).
+const TILE: usize = 32;
+/// A place this bright (mean of its four photosites and their greens) may be clipped.
+const BRIGHT: f32 = 0.9;
+/// A place this dark is ruled by noise.
+const DARK: f32 = 0.004;
+/// The least detail (mean squared slope of the relative detail, per pixel) a tile needs to count.
+const TEXTURE: f64 = 2e-5;
+/// Tiles that count, and how many of them beyond 0.7 of the way to the corner, for a law: fewer
+/// say nothing of the corners.
+const TILES: usize = 100;
+const OUTER: usize = 20;
+/// The tiles' scatter round the law (px) up to which it is believed.
+const SPREAD: f64 = 0.25;
+/// A law that moves nothing this far (px) is left out; one that moves anything further than
+/// [`MOST`] is no lens's.
+const LEAST: f64 = 0.15;
+const MOST: f64 = 4.0;
+
+/// How far apart a colour and green are drawn: at `r` of the way from the centre to a corner the
+/// colour shows what green shows `a * r + b * r³` pixels further out. So a negative value is a
+/// colour drawn larger than green, a positive one a colour drawn smaller.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Law {
+    pub a: f64,
+    pub b: f64,
+}
+
+impl Law {
+    pub fn at(&self, r: f64) -> f64 {
+        self.a * r + self.b * r * r * r
+    }
+}
+
+/// Where red and blue are in the 2×2 pattern, as (x, y).
+fn places(m: &Mosaic) -> Option<[(usize, usize); 2]> {
+    let Cfa::Bayer(p) = m.cfa else { return None };
+    let at = |c: u8| p.iter().position(|v| *v == c).map(|i| (i % 2, i / 2));
+    let (r, b) = (at(0)?, at(2)?);
+    (p.iter().filter(|v| **v == 1).count() == 2 && r.0 != b.0 && r.1 != b.1 && m.width >= 8 * TILE && m.height >= 8 * TILE).then_some([r, b])
+}
+
+/// `i`, mirrored into `0..n` without repeating the border.
+#[inline]
+fn mirror(i: isize, n: usize) -> usize {
+    let n = n as isize;
+    (if i < 0 { -i } else if i >= n { 2 * n - 2 - i } else { i }) as usize
+}
+
+fn kernel(sigma: f32, radius: usize) -> Vec<f32> {
+    let k: Vec<f32> = (0..=2 * radius).map(|i| (-((i as f32 - radius as f32) / sigma).powi(2) / 2.0).exp()).collect();
+    let sum: f32 = k.iter().sum();
+    k.into_iter().map(|v| v / sum).collect()
+}
+
+/// A Gaussian blur of a `w`-wide plane, mirrored at the borders.
+fn blur(src: &[f32], w: usize, k: &[f32]) -> Vec<f32> {
+    let (h, r) = (src.len() / w, k.len() / 2);
+    let mut across = vec![0f32; src.len()];
+    across.par_chunks_mut(w).zip(src.par_chunks(w)).for_each(|(out, row)| {
+        // The middle a tap at a time, which the compiler turns into wide sums; the ends by
+        // mirroring.
+        if w > 2 * r {
+            for (i, k) in k.iter().enumerate() {
+                out[r..w - r].iter_mut().zip(&row[i..]).for_each(|(o, v)| *o += k * v);
+            }
+        }
+        for x in (0..r.min(w)).chain(w.saturating_sub(r).max(r)..w) {
+            out[x] = k.iter().enumerate().map(|(i, k)| k * row[mirror(x as isize + i as isize - r as isize, w)]).sum();
+        }
+    });
+    let mut out = vec![0f32; src.len()];
+    out.par_chunks_mut(w).enumerate().for_each(|(y, out)| {
+        for (i, k) in k.iter().enumerate() {
+            let from = &across[mirror(y as isize + i as isize - r as isize, h) * w..][..w];
+            out.iter_mut().zip(from).for_each(|(o, v)| *o += k * v);
+        }
+    });
+    out
+}
+
+/// One tile's answer: its place (share of the way to the corner), the shift it shows, and how
+/// much detail said so.
+struct Tile {
+    r: f64,
+    shift: f64,
+    detail: f64,
+}
+
+/// What each tile of the frame says about the colour at `(px, py)`.
+fn tiles(m: &Mosaic, (px, py): (usize, usize)) -> Vec<Tile> {
+    let (w, h) = (m.width, m.height);
+    let (qw, qh) = (w / 4, h / 4);
+    let at = |x: isize, y: isize| m.data[mirror(y, h) * w + mirror(x, w)];
+    // Quarter-size planes: the colour, the green at its photosites, and how bright the place is.
+    let n = qw * qh;
+    let (mut colour, mut green, mut top) = (vec![0f32; n], vec![0f32; n], vec![0f32; n]);
+    (colour.par_chunks_mut(qw), green.par_chunks_mut(qw), top.par_chunks_mut(qw)).into_par_iter().enumerate().for_each(|(qy, (c, g, t))| {
+        for qx in 0..qw {
+            let (mut sc, mut sg, mut st) = (0f32, 0f32, 0f32);
+            for (dx, dy) in [(0, 0), (2, 0), (0, 2), (2, 2)] {
+                let (x, y) = ((px + 4 * qx + dx).min(w - 1) as isize, (py + 4 * qy + dy).min(h - 1) as isize);
+                let own = at(x, y);
+                let beside = 0.25 * (at(x - 1, y) + at(x + 1, y) + at(x, y - 1) + at(x, y + 1));
+                sc += own;
+                sg += beside;
+                st += own.max(beside);
+            }
+            (c[qx], g[qx], t[qx]) = (0.25 * sc, 0.25 * sg, 0.25 * st);
+        }
+    });
+    let (fine, wide) = (kernel(0.75, 3), kernel(2.5, 8));
+    // Detail relative to the surroundings, so that a colour cast or the white balance is no
+    // difference between the planes.
+    let detail = |plane: &[f32]| -> (Vec<f32>, Vec<f32>) {
+        let (f, low) = (blur(plane, qw, &fine), blur(plane, qw, &wide));
+        (f.iter().zip(&low).map(|(f, low)| (f - low) / low.max(1e-3)).collect(), low)
+    };
+    let ((dc, low_c), (dg, low_g)) = rayon::join(|| detail(&colour), || detail(&green));
+    let usable: Vec<bool> = (0..n).map(|i| top[i] < BRIGHT && low_c[i].min(low_g[i]) > DARK).collect();
+    // A place counts when all of its 5×5 does.
+    let good = |x: usize, y: usize| (y.saturating_sub(2)..(y + 3).min(qh)).all(|v| (x.saturating_sub(2)..(x + 3).min(qw)).all(|u| usable[v * qw + u]));
+    let (cx, cy, half) = ((w as f64 - 1.0) / 2.0, (h as f64 - 1.0) / 2.0, 0.5 * (w as f64).hypot(h as f64));
+    let (tw, th) = (qw / TILE, qh / TILE);
+    (0..tw * th)
+        .into_par_iter()
+        .filter_map(|t| {
+            let (x0, y0) = (t % tw * TILE, t / tw * TILE);
+            let (mut gg, mut gd, mut count) = (0f64, 0f64, 0usize);
+            for y in y0.max(1)..(y0 + TILE).min(qh - 1) {
+                let ry = (4 * y + py + 1) as f64 - cy;
+                for x in x0.max(1)..(x0 + TILE).min(qw - 1) {
+                    if !good(x, y) {
+                        continue;
+                    }
+                    let i = y * qw + x;
+                    let rx = (4 * x + px + 1) as f64 - cx;
+                    // The colour's own slope along the radius, per photosite.
+                    let (sx, sy) = ((dc[i + 1] - dc[i - 1]) as f64 / 8.0, (dc[i + qw] - dc[i - qw]) as f64 / 8.0);
+                    let slope = (sx * rx + sy * ry) / rx.hypot(ry).max(1e-6);
+                    gg += slope * slope;
+                    gd += slope * (dc[i] - dg[i]) as f64;
+                    count += 1;
+                }
+            }
+            let r = ((4 * (y0 + TILE / 2) + py + 1) as f64 - cy).hypot((4 * (x0 + TILE / 2) + px + 1) as f64 - cx) / half;
+            (2 * count >= TILE * TILE && gg > 1e-9).then(|| Tile { r, shift: gd / gg, detail: gg / count as f64 })
+        })
+        .collect()
+}
+
+/// The law most tiles agree on, `None` where they are too few or too scattered, or it is too
+/// small to matter.
+fn law(tiles: &[Tile]) -> Option<Law> {
+    let t: Vec<&Tile> = tiles.iter().filter(|t| t.detail > TEXTURE).collect();
+    if t.len() < TILES || t.iter().filter(|t| t.r > 0.7).count() < OUTER {
+        return None;
+    }
+    let weight: Vec<f64> = t.iter().map(|t| t.detail.min(50.0 * TEXTURE).sqrt()).collect();
+    let mut trust = vec![1f64; t.len()];
+    let (mut law, mut spread) = (Law { a: 0.0, b: 0.0 }, 0.0);
+    for _ in 0..8 {
+        // Least squares for `shift = a r + b r³`, each tile by its detail and by how well it
+        // agreed last time.
+        let (mut s11, mut s13, mut s33, mut y1, mut y3) = (0f64, 0f64, 0f64, 0f64, 0f64);
+        for ((t, w), k) in t.iter().zip(&weight).zip(&trust) {
+            let (w2, r, r3) = ((w * k).powi(2), t.r, t.r.powi(3));
+            s11 += w2 * r * r;
+            s13 += w2 * r * r3;
+            s33 += w2 * r3 * r3;
+            y1 += w2 * r * t.shift;
+            y3 += w2 * r3 * t.shift;
+        }
+        let det = s11 * s33 - s13 * s13;
+        if !(det > 1e-12 * s11 * s33) {
+            return None;
+        }
+        law = Law { a: (y1 * s33 - y3 * s13) / det, b: (y3 * s11 - y1 * s13) / det };
+        let mut off: Vec<f64> = t.iter().map(|t| (t.shift - law.at(t.r)).abs()).collect();
+        let errors = off.clone();
+        let middle = off.len() / 2;
+        spread = 1.4826 * *off.select_nth_unstable_by(middle, f64::total_cmp).1 + 1e-3;
+        for (k, e) in trust.iter_mut().zip(&errors) {
+            *k = if *e < 1.5 * spread { 1.0 } else { 1.5 * spread / e };
+        }
+    }
+    let most = (3..=10).map(|i| law.at(i as f64 / 10.0).abs()).fold(0.0, f64::max);
+    (law.a.is_finite() && law.b.is_finite() && spread <= SPREAD && (LEAST..=MOST).contains(&most)).then_some(law)
+}
+
+/// How far red and blue lie outside green in this frame, each `None` where the frame does not
+/// say so clearly.
+pub fn measure(m: &Mosaic) -> [Option<Law>; 2] {
+    let Some([red, blue]) = places(m) else { return [None, None] };
+    let (r, b) = rayon::join(|| law(&tiles(m, red)), || law(&tiles(m, blue)));
+    [r, b]
+}
+
+/// Green at every photosite: where the filter is red or blue, from the two neighbours along
+/// the flatter direction, bent by the photosite's own colour (Hamilton and Adams).
+fn green_everywhere(m: &Mosaic) -> Vec<f32> {
+    let (w, h) = (m.width, m.height);
+    let mut out = vec![0f32; w * h];
+    out.par_chunks_mut(w).enumerate().for_each(|(y, out)| {
+        let row = |dy: isize| &m.data[mirror(y as isize + dy, h) * w..][..w];
+        let (far_up, up, here, down, far_down) = (row(-2), row(-1), row(0), row(1), row(2));
+        out.copy_from_slice(here);
+        let first = (0..2).find(|x| m.cfa.at(*x, y) != 1).unwrap_or(0);
+        let one = |x: usize, l2: f32, l: f32, r: f32, r2: f32| -> f32 {
+            let c = here[x];
+            let (bend_h, bend_v) = (2.0 * c - l2 - r2, 2.0 * c - far_up[x] - far_down[x]);
+            let (gh, gv) = (0.5 * (l + r) + 0.25 * bend_h, 0.5 * (up[x] + down[x]) + 0.25 * bend_v);
+            let (dh, dv) = ((l - r).abs() + bend_h.abs(), (up[x] - down[x]).abs() + bend_v.abs());
+            if dh < dv {
+                gh
+            } else if dv < dh {
+                gv
+            } else {
+                0.5 * (gh + gv)
+            }
+        };
+        for x in (first..w).step_by(2) {
+            out[x] = if x >= 2 && x + 2 < w {
+                one(x, here[x - 2], here[x - 1], here[x + 1], here[x + 2])
+            } else {
+                let col = |dx: isize| here[mirror(x as isize + dx, w)];
+                one(x, col(-2), col(-1), col(1), col(2))
+            };
+        }
+    });
+    out
+}
+
+/// Shifts below [`NOTHING`] pixels are not made at all, and grow to their full size at
+/// [`WHOLE`]: the middle of the frame, where there is nothing to gain, stays as it was.
+const NOTHING: f32 = 0.1;
+const WHOLE: f32 = 0.3;
+
+/// Catmull-Rom weights for a place `t` of the way from the second of four samples to the third.
+#[inline]
+fn cubic(t: f32) -> [f32; 4] {
+    let (t2, t3) = (t * t, t * t * t);
+    [-0.5 * t3 + t2 - 0.5 * t, 1.5 * t3 - 2.5 * t2 + 1.0, -1.5 * t3 + 2.0 * t2 + 0.5 * t, 0.5 * t3 - 0.5 * t2]
+}
+
+/// Move the colour at `(px, py)` by `law`, so that it lies on `green`.
+fn shift(m: &mut Mosaic, green: &[f32], (px, py): (usize, usize), law: Law) {
+    let (w, h) = (m.width, m.height);
+    let (pw, ph) = ((w - px).div_ceil(2), (h - py).div_ceil(2));
+    if pw < 2 || ph < 2 {
+        return;
+    }
+    let (cx, cy, half) = ((w as f32 - 1.0) / 2.0, (h as f32 - 1.0) / 2.0, 0.5 * (w as f32).hypot(h as f32));
+    let (a, b) = (law.a as f32 / half, law.b as f32 / (half * half * half));
+    // The shift at a photosite, in pixels along x and y; `None` where it is too small to make.
+    let moved = |x: usize, y: usize| -> Option<(f32, f32)> {
+        let (rx, ry) = (x as f32 - cx, y as f32 - cy);
+        let r2 = rx * rx + ry * ry;
+        let s = a + b * r2;
+        let size = s.abs() * r2.sqrt();
+        if size <= NOTHING {
+            return None;
+        }
+        let part = ((size - NOTHING) / (WHOLE - NOTHING)).min(1.0);
+        Some((part * s * rx, part * s * ry))
+    };
+    // What each photosite of the colour holds more than the green of the place its light came
+    // from.
+    let mut over = vec![0f32; pw * ph];
+    over.par_chunks_mut(pw).enumerate().for_each(|(j, over)| {
+        let y = py + 2 * j;
+        for (i, o) in over.iter_mut().enumerate() {
+            let x = px + 2 * i;
+            let (sx, sy) = moved(x, y).unwrap_or((0.0, 0.0));
+            let (u, v) = ((x as f32 + sx).clamp(0.0, w as f32 - 1.0), (y as f32 + sy).clamp(0.0, h as f32 - 1.0));
+            let (x0, y0) = ((u as usize).min(w - 2), (v as usize).min(h - 2));
+            let (fx, fy) = (u - x0 as f32, v - y0 as f32);
+            let g = &green[y0 * w + x0..];
+            let there = (g[0] * (1.0 - fx) + g[1] * fx) * (1.0 - fy) + (g[w] * (1.0 - fx) + g[w + 1] * fx) * fy;
+            *o = m.data[y * w + x] - there;
+        }
+    });
+    let data = &m.data;
+    let new: Vec<f32> = (0..pw * ph)
+        .into_par_iter()
+        .with_min_len(4 * pw)
+        .map(|n| {
+            let (i, j) = (n % pw, n / pw);
+            let (x, y) = (px + 2 * i, py + 2 * j);
+            let old = data[y * w + x];
+            let Some((sx, sy)) = moved(x, y) else { return old };
+            let (u, v) = ((i as f32 - 0.5 * sx).clamp(0.0, pw as f32 - 1.0), (j as f32 - 0.5 * sy).clamp(0.0, ph as f32 - 1.0));
+            let (i0, j0) = ((u as usize).min(pw - 2), (v as usize).min(ph - 2));
+            let (fx, fy) = (u - i0 as f32, v - j0 as f32);
+            // The colour's own photosites round the place its value comes from.
+            let c = &data[(py + 2 * j0) * w + px + 2 * i0..];
+            let four = [c[0], c[2], c[2 * w], c[2 * w + 2]];
+            let (low, high) = four.iter().fold((old, old), |(l, h), v| (l.min(*v), h.max(*v)));
+            // Beside anything clipped the colour says nothing of the green there.
+            if high > BRIGHT {
+                return old;
+            }
+            let (kx, ky) = (cubic(fx), cubic(fy));
+            let mut more = 0f32;
+            for (dj, ky) in ky.iter().enumerate() {
+                let row = &over[mirror(j0 as isize + dj as isize - 1, ph) * pw..][..pw];
+                let line: f32 = if i0 >= 1 && i0 + 2 < pw {
+                    kx.iter().zip(&row[i0 - 1..]).map(|(k, v)| k * v).sum()
+                } else {
+                    kx.iter().enumerate().map(|(di, k)| k * row[mirror(i0 as isize + di as isize - 1, pw)]).sum()
+                };
+                more += ky * line;
+            }
+            // Never beyond what the colour itself read there: green's detail may shape the
+            // value between them, not invent a new one.
+            (green[y * w + x] + more).clamp(low, high)
+        })
+        .collect();
+    m.data.par_chunks_mut(w).enumerate().filter(|(y, _)| y % 2 == py && y / 2 < ph).for_each(|(y, row)| {
+        let from = &new[(y - py) / 2 * pw..][..pw];
+        row.iter_mut().skip(px).step_by(2).zip(from).for_each(|(o, v)| *o = *v);
+    });
+}
+
+/// Move red and blue onto green where [`measure`] finds them apart. Returns what it found.
+pub fn align(m: &mut Mosaic) -> [Option<Law>; 2] {
+    let found = measure(m);
+    let Some(at) = places(m).filter(|_| found.iter().any(Option::is_some)) else { return found };
+    let green = green_everywhere(m);
+    for (place, law) in at.into_iter().zip(found) {
+        if let Some(law) = law {
+            shift(m, &green, place, law);
+        }
+    }
+    found
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BAYER: Cfa = Cfa::Bayer([0, 1, 1, 2]);
+
+    /// Soft blobs of many colours, red drawn `red` times and blue `blue` times the size of green.
+    fn scene(w: usize, h: usize, cfa: Cfa, red: f32, blue: f32) -> Mosaic {
+        let (cx, cy) = ((w as f32 - 1.0) / 2.0, (h as f32 - 1.0) / 2.0);
+        let wb = [2.0, 1.0, 1.5];
+        let light = |x: f32, y: f32, c: usize| -> f32 {
+            // Blobs some 30 pixels across: detail of the size the measure reads.
+            let (u, v) = (0.019 * x + 0.007 * y, 0.0163 * y - 0.0057 * x);
+            let cell = (u.floor() as i32 * 31 + v.floor() as i32 * 17).rem_euclid(7) as f32 / 7.0;
+            let (fu, fv) = (u - u.floor() - 0.5, v - v.floor() - 0.5);
+            let blob = (1.0 - (fu * fu + fv * fv) * 5.0).clamp(0.0, 1.0);
+            (0.08 + 0.5 * blob * (0.4 + 0.6 * cell)) * ([0.9, 1.0, 0.8][c] + 0.2 * (cell - 0.5) * [1.0, 0.0, -1.0][c])
+        };
+        let data = (0..w * h)
+            .map(|i| {
+                let (x, y) = (i % w, i / w);
+                let c = cfa.at(x, y);
+                let size = [1.0 / red, 1.0, 1.0 / blue][c];
+                light(cx + (x as f32 - cx) * size, cy + (y as f32 - cy) * size, c) / wb[c]
+            })
+            .collect();
+        Mosaic { width: w, height: h, data, cfa, wb, cam_to_srgb: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], iso: None, camera: String::new() }
+    }
+
+    /// Red drawn 0.15 % larger and blue 0.1 % smaller than green are found to a fifth of a pixel in
+    /// the corners, in every Bayer pattern, and moved onto green.
+    #[test]
+    fn colours_a_lens_spread_are_found_and_moved_back() {
+        let (w, h) = (1440, 1312);
+        let half = 0.5 * (w as f64).hypot(h as f64);
+        for pattern in [[0, 1, 1, 2], [1, 0, 2, 1], [2, 1, 1, 0], [1, 2, 0, 1]] {
+            let mut m = scene(w, h, Cfa::Bayer(pattern), 1.0015, 0.999);
+            let [red, blue] = measure(&m).map(|l| l.expect("a clear shift"));
+            assert!((red.at(1.0) + 0.0015 * half).abs() < 0.2, "{pattern:?}: red {red:?}");
+            assert!((blue.at(1.0) - 0.001 * half).abs() < 0.2, "{pattern:?}: blue {blue:?}");
+            let green: Vec<f32> = (0..w * h).filter(|i| m.cfa.at(i % w, i / w) == 1).map(|i| m.data[i]).collect();
+            assert_eq!(align(&mut m), [Some(red), Some(blue)]);
+            assert!(green.iter().eq((0..w * h).filter(|i| m.cfa.at(i % w, i / w) == 1).map(|i| &m.data[i])), "green is the measure and stays");
+            // What is left, read without the thresholds.
+            let [(rx, ry), (bx, by)] = places(&m).unwrap();
+            for (name, place) in [("red", (rx, ry)), ("blue", (bx, by))] {
+                let t = tiles(&m, place);
+                let outer: Vec<f64> = t.iter().filter(|t| t.r > 0.6 && t.detail > TEXTURE).map(|t| t.shift).collect();
+                let mean = outer.iter().sum::<f64>() / outer.len() as f64;
+                assert!(outer.len() > 20 && mean.abs() < 0.2, "{pattern:?}: {name} still {mean} px out in {} tiles", outer.len());
+            }
+        }
+    }
+
+    /// Colours that lie on each other, a frame with nothing in it, an X-Trans frame and a small
+    /// one are left exactly as they are.
+    #[test]
+    fn nothing_is_moved_without_a_clear_shift() {
+        let xtrans = Cfa::XTrans([[1, 1, 0, 1, 1, 2], [1, 1, 2, 1, 1, 0], [2, 0, 1, 0, 2, 1], [1, 1, 2, 1, 1, 0], [1, 1, 0, 1, 1, 2], [0, 2, 1, 2, 0, 1]]);
+        let mut flat = scene(1440, 1312, BAYER, 1.0, 1.0);
+        flat.data.iter_mut().for_each(|v| *v = 0.2);
+        for mut m in [scene(1440, 1312, BAYER, 1.0, 1.0), flat, scene(1440, 1312, xtrans, 1.002, 0.998), scene(480, 400, BAYER, 1.002, 0.998)] {
+            let before = m.data.clone();
+            assert_eq!(align(&mut m), [None, None]);
+            assert!(before == m.data);
+        }
+    }
+
+    /// Clipped photosites keep their values, and no value leaves the range of the colour's own
+    /// photosites round it.
+    #[test]
+    fn what_clipped_stays_and_nothing_overshoots() {
+        let (w, h) = (1440, 1312);
+        let mut m = scene(w, h, BAYER, 1.002, 0.998);
+        for y in 900..1000 {
+            for x in 100..260 {
+                m.data[y * w + x] = 1.0;
+            }
+        }
+        let before = m.clone();
+        assert!(align(&mut m).iter().all(Option::is_some));
+        let (low, high) = before.data.iter().fold((f32::MAX, f32::MIN), |(l, h), v| (l.min(*v), h.max(*v)));
+        for (i, (a, b)) in before.data.iter().zip(&m.data).enumerate() {
+            assert!(*a < BRIGHT || a == b, "clipped value at {}, {} moved", i % w, i / w);
+            assert!((low..=high).contains(b));
+        }
+        assert!(before.data != m.data);
+    }
+
+    /// The same bytes whatever the number of threads.
+    #[test]
+    fn the_threads_do_not_show() {
+        let run = |n| {
+            rayon::ThreadPoolBuilder::new().num_threads(n).build().unwrap().install(|| {
+                let mut m = scene(1440, 1312, BAYER, 1.0015, 0.999);
+                (align(&mut m), m.data)
+            })
+        };
+        assert!(run(1) == run(3));
+    }
+}

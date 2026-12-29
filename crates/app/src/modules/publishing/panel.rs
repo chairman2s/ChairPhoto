@@ -11,7 +11,7 @@
 //! publish job, shown step by step ([`Stage`]: preparing, rendering, uploading); Cancel stops
 //! it until the upload starts, and an upload in flight is left to finish.
 
-use super::{Album, PublishRequest, PublishService, PublishSubject, VersionPicker, NO_ROWS};
+use super::{Album, PublishRequest, PublishService, PublishSubject, VersionPicker, NO_ROWS, NO_VERSIONS};
 use crate::model::AppModel;
 use crate::modules::{dialog, ModuleSettings};
 use crate::shell::style::Colors;
@@ -120,10 +120,7 @@ impl PublishPanel {
             status: String::new(),
             _subscriptions: subscriptions,
         };
-        VersionPicker::load(&panel.app, &panel.subject, cx, |p: &mut Self, versions, cx| {
-            p.versions.versions = versions;
-            cx.notify();
-        });
+        VersionPicker::load(&panel.app, &panel.subject, cx, |p: &mut Self| &mut p.versions);
         panel.prefill_tags(window, cx);
         panel.load_albums(cx);
         panel
@@ -288,6 +285,11 @@ impl PublishPanel {
             return;
         };
         if self.busy || (self.service.has_albums() && self.album.is_empty()) {
+            return;
+        }
+        if !self.versions.ready() {
+            self.status = NO_VERSIONS.into();
+            cx.notify();
             return;
         }
         self.attempt += 1;
@@ -503,7 +505,7 @@ impl Render for PublishPanel {
         let name = self.service.name();
         let mut body = body
             .child(ui::label("Version", colors))
-            .child(div().child(self.versions.menu("publish-panel-version", this.clone(), |p: &mut Self, v, _| p.versions.chosen = v)))
+            .child(div().child(self.versions.menu("publish-panel-version", this.clone(), |p: &mut Self, v, _| p.versions.pick(v))))
             .child(ui::label("Title", colors))
             .child(div().id("publish-panel-title").child(Input::new(&self.title)).test_support())
             .child(ui::label("Description", colors))

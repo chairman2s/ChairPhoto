@@ -34,7 +34,8 @@ marker stays module-owned and posts appear in the inspector's "Published to" pan
 `.access_token` / `.access_secret`), renders the **selected version** to a temp JPEG through
 the export path (`resolve_originals` + `write_item_jpeg`) at **full resolution**, and uploads
 off the UI thread into the chosen album. An edited version is the full-res RAW decode with
-the crop applied; an unedited one is the embedded full-size preview. The original's EXIF and
+the crop applied; an unedited one is the camera's embedded picture, or the RAW
+developed when that picture is too small. The original's EXIF and
 GPS are copied in.
 
 ## Albums

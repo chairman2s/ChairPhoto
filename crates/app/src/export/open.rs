@@ -19,11 +19,12 @@ pub enum ExportDialog {
 
 impl RootView {
     /// Export: the selection's targets (else nothing — the button is disabled then), bound to
-    /// the catalog the rows came from; Show off renders the inspector's active version.
+    /// the catalog the rows came from. Each photo goes out as the Library shows it, but the open
+    /// one in the version active in the inspector, when there is one.
     pub(crate) fn open_export(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (targets, from, version, batch) = {
             let s = self.shell.read(cx);
-            let version = s.active_version().map(|v| ActiveVersion { id: v.id, name: v.name.clone() });
+            let version = s.active_version().map(|v| ActiveVersion { id: v.id, photo_id: v.photo_id, name: v.name.clone() });
             (s.library.selection().targets.clone(), s.rows_from(), version, s.library.scope().batch.clone())
         };
         let Some(from) = from.filter(|_| !targets.is_empty()) else {

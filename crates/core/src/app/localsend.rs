@@ -20,7 +20,7 @@
 //! Originals are only read.
 
 use super::{AppState, CatalogIdentity, CoreEvent, EventSink, LocalSendProgress, CATALOG_CHANGED};
-use crate::export::ResolvedItem;
+use crate::export::{ResolvedItem, Versions};
 pub use crate::localsend::{Device, SEND_CANCELLED};
 use crate::publishing::{upload_file_name, JobTempDir};
 use std::path::{Path, PathBuf};
@@ -85,8 +85,7 @@ pub struct LocalSendJob {
     pub job: u64,
 }
 
-/// Claim a send of `photo_ids` (`version_id` applies to its own photo only; the others go
-/// unedited, as in export).
+/// Claim a send of `photo_ids`, each in the version `versions` says.
 ///
 /// `expected`: the catalog the ids were read from — `Some` from a front end that captured it
 /// (fails closed with [`CATALOG_CHANGED`] once another catalog is open), `None` for "the open
@@ -97,7 +96,7 @@ pub fn claim_send(
     state: &AppState,
     expected: Option<CatalogIdentity>,
     photo_ids: &[i64],
-    version_id: Option<i64>,
+    versions: Versions,
 ) -> Result<LocalSendJob, String> {
     if photo_ids.is_empty() {
         return Err("Select at least one photo to send.".into());
@@ -108,7 +107,7 @@ pub fn claim_send(
         return Err(CATALOG_CHANGED.into());
     }
     // An unmounted NAS / offline original is skipped (and counted as failed), not fatal.
-    let resolved = crate::export::resolve_originals(catalog, photo_ids, &[], version_id);
+    let resolved = crate::export::resolve_originals(catalog, photo_ids, &[], versions);
     if resolved.items.is_empty() {
         return Err("None of the selected photos are available (originals offline?).".into());
     }
@@ -138,6 +137,11 @@ impl LocalSendJob {
     /// version it is rendered from (`None` = the unedited original).
     pub fn sent_as(&self) -> Vec<(i64, Option<String>)> {
         self.items.iter().map(|i| (i.photo_id, i.version_name.clone())).collect()
+    }
+
+    /// The same by version id, for the record of what was published.
+    pub fn sent_versions(&self) -> Vec<(i64, Option<i64>)> {
+        self.items.iter().map(|i| (i.photo_id, i.version_id)).collect()
     }
 
     /// Render and send with the production [`full_resolution`] renderer. Blocking: runs the
@@ -327,7 +331,7 @@ mod tests {
         let dir = TestTmpDir::new("localsend-send");
         let (state, progress, ids) = setup(&dir, 3);
         let receiver = Receiver::start(Script { pin: Some("4321".into()), ..Script::default() });
-        let job = claim_send(&state, None, &ids, None).unwrap();
+        let job = claim_send(&state, None, &ids, Versions::Shown).unwrap();
         let job_id = job.job;
         let dirs = Arc::new(Mutex::new(Vec::new()));
         let outcome = job.run_with(&device(&receiver), Some(" 4321 "), &copying(dirs.clone())).unwrap();
@@ -362,7 +366,7 @@ mod tests {
         let (state, _, ids) = setup(&dir, 1);
         let receiver = Receiver::start(Script { pin: Some("4321".into()), ..Script::default() });
         let dirs = Arc::new(Mutex::new(Vec::new()));
-        let job = claim_send(&state, None, &ids, None).unwrap();
+        let job = claim_send(&state, None, &ids, Versions::Shown).unwrap();
         let err = job.run_with(&device(&receiver), None, &copying(dirs.clone())).unwrap_err().error;
         assert!(err.contains("requires a PIN"), "{err}");
         assert!(!dirs.lock().unwrap()[0].exists(), "a failed send removes its renders");
@@ -375,7 +379,7 @@ mod tests {
         let dir = TestTmpDir::new("localsend-cancel");
         let (state, progress, ids) = setup(&dir, 2);
         let receiver = Receiver::start(Script { hold_from: Some(0), ..Script::default() });
-        let job = claim_send(&state, None, &ids, None).unwrap();
+        let job = claim_send(&state, None, &ids, Versions::Shown).unwrap();
         let abort = job.abort_handle();
         let dirs = Arc::new(Mutex::new(Vec::new()));
         let dev = device(&receiver);
@@ -399,7 +403,7 @@ mod tests {
         let dir = TestTmpDir::new("localsend-reject");
         let (state, _, ids) = setup(&dir, 5);
         let receiver = Receiver::start(Script { reject: Some(3), ..Script::default() });
-        let job = claim_send(&state, None, &ids, None).unwrap();
+        let job = claim_send(&state, None, &ids, Versions::Shown).unwrap();
         let dirs = Arc::new(Mutex::new(Vec::new()));
         let stopped = job.run_with(&device(&receiver), None, &copying(dirs.clone())).unwrap_err();
         assert_eq!(stopped.sent, ids[..3], "the first three reached the device");
@@ -417,7 +421,7 @@ mod tests {
         let dir = TestTmpDir::new("localsend-cancel3");
         let (state, _, ids) = setup(&dir, 5);
         let receiver = Receiver::start(Script { hold_from: Some(3), ..Script::default() });
-        let job = claim_send(&state, None, &ids, None).unwrap();
+        let job = claim_send(&state, None, &ids, Versions::Shown).unwrap();
         let abort = job.abort_handle();
         let (dev, render) = (device(&receiver), copying(Arc::default()));
         let run = std::thread::spawn(move || job.run_with(&dev, None, &render));
@@ -437,7 +441,7 @@ mod tests {
         let receiver = Receiver::start(Script::default());
         let rendered = Arc::new(Mutex::new(Vec::new()));
 
-        let job = claim_send(&state, None, &ids, None).unwrap();
+        let job = claim_send(&state, None, &ids, Versions::Shown).unwrap();
         let other = TestTmpDir::new("localsend-switch-b");
         let (b, _, _) = setup(&other, 1);
         let catalog_b = b.catalog.lock().unwrap().take().unwrap();
@@ -445,8 +449,8 @@ mod tests {
         let err = job.run_with(&device(&receiver), None, &copying(rendered.clone())).unwrap_err().error;
         assert_eq!(err, SEND_CANCELLED);
 
-        let older = claim_send(&state, None, &ids, None).unwrap();
-        let newer = claim_send(&state, None, &ids, None).unwrap();
+        let older = claim_send(&state, None, &ids, Versions::Shown).unwrap();
+        let newer = claim_send(&state, None, &ids, Versions::Shown).unwrap();
         assert!(newer.job > older.job);
         let err = older.run_with(&device(&receiver), None, &copying(rendered.clone())).unwrap_err().error;
         assert_eq!(err, SEND_CANCELLED);
@@ -467,7 +471,7 @@ mod tests {
         let catalog_b = b.catalog.lock().unwrap().take();
         *state.catalog.lock().unwrap() = catalog_b;
         let before = state.jobs.localsend.job_ids_issued();
-        let err = claim_send(&state, Some(read), &ids, None).err().unwrap();
+        let err = claim_send(&state, Some(read), &ids, Versions::Shown).err().unwrap();
         assert_eq!(err, CATALOG_CHANGED);
         assert_eq!(state.jobs.localsend.job_ids_issued(), before, "nothing claimed");
     }
@@ -481,7 +485,7 @@ mod tests {
         // Photo 0's original goes offline.
         std::fs::remove_file(dir.join("library/IMG_0.jpg")).unwrap();
         let receiver = Receiver::start(Script::default());
-        let job = claim_send(&state, None, &ids, None).unwrap();
+        let job = claim_send(&state, None, &ids, Versions::Shown).unwrap();
         assert_eq!(job.photo_count(), 2);
         let fail_second: ItemRenderer = {
             let id = ids[1];
@@ -497,14 +501,14 @@ mod tests {
         assert_eq!(receiver.file_names(), ["IMG_2.jpg"]);
 
         let all_fail: ItemRenderer = Arc::new(|_, _| Err("no".into()));
-        let job = claim_send(&state, None, &ids, None).unwrap();
+        let job = claim_send(&state, None, &ids, Versions::Shown).unwrap();
         let err = job.run_with(&device(&receiver), None, &all_fail).unwrap_err().error;
         assert!(err.contains("could be rendered"), "{err}");
 
         std::fs::remove_file(dir.join("library/IMG_1.jpg")).unwrap();
         std::fs::remove_file(dir.join("library/IMG_2.jpg")).unwrap();
-        let err = claim_send(&state, None, &ids, None).err().unwrap();
+        let err = claim_send(&state, None, &ids, Versions::Shown).err().unwrap();
         assert!(err.contains("None of the selected photos are available"), "{err}");
-        assert!(claim_send(&state, None, &[], None).is_err(), "an empty selection is refused");
+        assert!(claim_send(&state, None, &[], Versions::Shown).is_err(), "an empty selection is refused");
     }
 }

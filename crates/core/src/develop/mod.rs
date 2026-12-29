@@ -32,6 +32,7 @@ pub mod burst;
 pub mod cache;
 pub mod engine3;
 pub mod look;
+pub(crate) mod new_edit;
 pub mod offline;
 pub mod session;
 #[cfg(test)]

@@ -1360,7 +1360,7 @@ fn non_exportable_tag_is_dropped_but_descendants_export() {
 
 #[test]
 fn export_handoff_copies_original_and_sidecar_and_skips_offline() {
-    use chairphoto_core::export::{resolve_originals, write_exports, ExportPreset};
+    use chairphoto_core::export::{resolve_originals, write_exports, ExportPreset, Versions};
     let (catalog, root) = temp_catalog("export");
 
     // A photo with a real file on disk + an existing (well-formed) XMP sidecar that
@@ -1382,7 +1382,7 @@ fn export_handoff_copies_original_and_sidecar_and_skips_offline() {
     catalog.assign_tag(have, owl).unwrap();
 
     let dest = root.parent().unwrap().join("export-out");
-    let resolved = resolve_originals(&catalog, &[have, gone], &[], None);
+    let resolved = resolve_originals(&catalog, &[have, gone], &[], Versions::Shown);
     assert_eq!(resolved.skipped_offline, 1);
     let result = write_exports(&resolved, ExportPreset::HandOff, &dest, &[]).unwrap();
 
@@ -1406,14 +1406,14 @@ fn export_handoff_copies_original_and_sidecar_and_skips_offline() {
     catalog.add_tag_to_group(grp, street).unwrap();
     let bundle = catalog.assemble_hashtag_bundle(grp, None).unwrap();
     assert_eq!(bundle, vec!["#streetphotography".to_string()]);
-    write_exports(&resolve_originals(&catalog, &[have], &[], None), ExportPreset::ShowOff, &dest, &bundle)
+    write_exports(&resolve_originals(&catalog, &[have], &[], Versions::Shown), ExportPreset::ShowOff, &dest, &bundle)
         .unwrap();
     let tags_txt = std::fs::read_to_string(dest.join("hashtags.txt")).unwrap();
     assert!(tags_txt.contains("#streetphotography"));
 
     // Re-exporting the same photo doesn't clobber: a disambiguated copy appears.
     let again =
-        write_exports(&resolve_originals(&catalog, &[have], &[], None), ExportPreset::HandOff, &dest, &[])
+        write_exports(&resolve_originals(&catalog, &[have], &[], Versions::Shown), ExportPreset::HandOff, &dest, &[])
             .unwrap();
     assert_eq!(again.exported, 1);
     assert!(dest.join("DSC1 (2).ARW").is_file());

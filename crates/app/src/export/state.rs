@@ -230,6 +230,12 @@ pub fn export_line(r: &ExportResult) -> String {
     if r.errors > 0 {
         line += &format!(" {} failed.", r.errors);
     }
+    if r.from_preview > 0 {
+        line += &format!(
+            " {} may be smaller than you asked for: the RAW could not be developed, so the camera's own preview was used.",
+            r.from_preview
+        );
+    }
     line
 }
 
@@ -254,13 +260,15 @@ mod tests {
 
     #[test]
     fn result_lines_name_what_was_skipped_and_what_failed() {
-        let r = ExportResult { exported: 3, skipped_offline: 0, errors: 0 };
+        let r = ExportResult { exported: 3, ..ExportResult::default() };
         assert_eq!(export_line(&r), "Exported 3.");
-        let r = ExportResult { exported: 1, skipped_offline: 2, errors: 1 };
+        let r = ExportResult { exported: 1, skipped_offline: 2, errors: 1, from_preview: 0 };
         assert_eq!(
             export_line(&r),
             "Exported 1. 2 skipped — original offline/missing (connect the NAS to include them). 1 failed."
         );
+        let r = ExportResult { exported: 2, from_preview: 1, ..ExportResult::default() };
+        assert!(export_line(&r).starts_with("Exported 2. 1 may be smaller"), "{}", export_line(&r));
         let b = BundleWriteResult { exported: 1, skipped_offline: 0, errors: 0 };
         assert_eq!(bundle_line(&b), "Bundle written. 1 original exported.");
     }

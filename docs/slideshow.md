@@ -21,8 +21,8 @@ action**, "Make slideshow", enabled when at least two photos are selected. It op
 settings dialog, then encodes in the **background** with a progress bar, and offers to
 reveal or open the finished `.mp4`.
 
-Each photo is rendered from its **Original** — a multi-photo selection has no single
-active version.
+Each photo is rendered as the Library shows it: its cover or latest edit, else the original
+(docs/editing.md "Which version goes out").
 
 ## Pipeline
 

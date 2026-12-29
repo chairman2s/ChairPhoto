@@ -300,6 +300,11 @@ impl<K: Copy + Eq + std::hash::Hash> ImageLru<K> {
 pub trait Submit: Send + Sync {
     /// Submit in priority order, most urgent first (`ImagePool::submit_batch`).
     fn submit_batch(&self, batch: Vec<(JobKey, Respond<Loaded>)>);
+    /// The same for what is on the screen now and must not wait behind a render that is
+    /// already running (`ImagePool::submit_ahead`). A pool with no such lane submits as usual.
+    fn submit_ahead(&self, batch: Vec<(JobKey, Respond<Loaded>)>) {
+        self.submit_batch(batch)
+    }
     /// Take a queued job off the pool (`ImagePool::cancel`). A rendering one stays.
     fn cancel(&self, key: &JobKey) -> bool;
 }
@@ -307,6 +312,10 @@ pub trait Submit: Send + Sync {
 impl Submit for ImagePool<Loaded> {
     fn submit_batch(&self, batch: Vec<(JobKey, Respond<Loaded>)>) {
         ImagePool::submit_batch(self, batch)
+    }
+
+    fn submit_ahead(&self, batch: Vec<(JobKey, Respond<Loaded>)>) {
+        ImagePool::submit_ahead(self, batch)
     }
 
     fn cancel(&self, key: &JobKey) -> bool {

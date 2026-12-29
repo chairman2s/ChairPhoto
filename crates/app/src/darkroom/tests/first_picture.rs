@@ -436,3 +436,20 @@ fn a_reopen_that_fails_under_the_draft_does_not_freeze_the_stage(cx: &mut TestAp
     assert!(rig.edit_jobs().len() > jobs, "the stage was left frozen");
     assert_eq!(drawn(&rig).1["tone"]["ev"], json!(1));
 }
+
+// ── The stage before its first frame ────────────────────────────────────────
+
+/// Until the stage has a frame it shows the photo's thumbnail, which the filmstrip has, in the
+/// frame's place; the first frame takes its place.
+#[gpui_kit::test]
+fn the_thumbnail_stands_on_the_stage_until_the_first_frame(cx: &mut TestAppContext) {
+    let (rig, _session) = open("dk-first-placeholder", None, cx);
+    let photo = rig.ids[0];
+    cx.run_until_parked();
+    assert!(!rig.present("dk-frame", cx) && !rig.present("dk-placeholder", cx), "nothing to show yet");
+    rig.pool.finish(&JobKey::photo(photo, ImageKind::Thumb), Ok(pixels(6, 4)));
+    cx.run_until_parked();
+    assert!(rig.present("dk-placeholder", cx), "the thumbnail was there and the stage stayed empty");
+    show(&rig, cx);
+    assert!(rig.present("dk-frame", cx) && !rig.present("dk-placeholder", cx));
+}

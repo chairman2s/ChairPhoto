@@ -434,12 +434,20 @@ impl DarkroomStage {
         self.cancel_older(generation, Some(&job));
         self.outstanding.push((generation, job.clone()));
         let done = self.done.clone();
-        self.pool.submit_batch(vec![(
+        let batch: Vec<(JobKey, chairphoto_core::image_pool::Respond<Loaded>)> = vec![(
             job,
             Box::new(move |result| {
                 let _ = done.unbounded_send(FrameDone { generation, tier, result });
             }),
-        )]);
+        )];
+        // A frame of an image in memory (the RAW's draft or picture) takes a fraction of a
+        // second and is what the person is looking at: it does not wait behind renders that
+        // are running, which may be making a preview from the file for seconds. A frame of the
+        // camera's preview may be such a render itself, and takes its turn.
+        match self.source {
+            SourceToken::Preview => self.pool.submit_batch(batch),
+            _ => self.pool.submit_ahead(batch),
+        }
         generation
     }
 
@@ -586,6 +594,24 @@ mod tests {
             cx.new(|cx| DarkroomStage::new(pool, 42, identity(1), SourceToken::Preview, "{}".into(), cx))
         });
         (pool, stage)
+    }
+
+    /// A frame of the RAW's draft or picture goes ahead of renders that are running; a frame of
+    /// the camera's preview, which may be made from the file for seconds, takes its turn.
+    #[gpui_kit::test]
+    fn frames_of_an_image_in_memory_go_ahead(cx: &mut TestAppContext) {
+        for (source, ahead) in [(SourceToken::Preview, false), (SourceToken::Draft { photo_id: 42, generation: 1 }, true), (SourceToken::Working { photo_id: 42, generation: 1 }, true)] {
+            let pool = Arc::new(FakePool::default());
+            let stage = cx.update(|cx| {
+                let pool: Arc<dyn Submit> = pool.clone();
+                cx.new(|cx| DarkroomStage::new(pool, 42, identity(1), source.clone(), "{}".into(), cx))
+            });
+            stage.update(cx, |s, cx| s.edit_changed(r#"{"tone":{"ev":1}}"#.into(), cx));
+            cx.run_until_parked();
+            let asked: Vec<JobKey> = pool.batches.lock().unwrap().iter().flatten().cloned().collect();
+            assert!(!asked.is_empty(), "{source:?}");
+            assert_eq!(*pool.ahead.lock().unwrap(), if ahead { asked } else { Vec::new() }, "{source:?}");
+        }
     }
 
     /// Held, the frame shown stays; a request made before may still land or fail without a word,

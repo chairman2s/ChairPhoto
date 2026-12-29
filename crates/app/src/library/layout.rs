@@ -82,6 +82,18 @@ pub fn failed_label(status: Option<StorageStatus>) -> (&'static str, &'static st
     }
 }
 
+/// How far ↓ or ↑ moves from photo `from`: one row, in the same column. Below a full row that
+/// has only a shorter one under it, that is the last photo; from the last row, or up from the
+/// first, nowhere.
+pub fn row_step(len: usize, from: usize, cols: usize, down: bool) -> isize {
+    let cols = cols.max(1);
+    match down {
+        false if from >= cols => -(cols as isize),
+        true if from / cols < len.saturating_sub(1) / cols => ((from + cols).min(len - 1) - from) as isize,
+        _ => 0,
+    }
+}
+
 /// The index a page key moves to: `delta` photos from `from` (or from the start when
 /// nothing is active), clamped to the rows.
 pub fn page_target(len: usize, from: Option<usize>, delta: isize) -> Option<usize> {
@@ -139,6 +151,18 @@ mod tests {
         assert_eq!(failed_label(Some(StorageStatus::Archived)), ("☁", "On NAS"));
         assert_eq!(failed_label(Some(StorageStatus::Missing)), ("⚠", "Missing"));
         assert_eq!(failed_label(Some(StorageStatus::LocalOnly)), ("⚠", "No preview"));
+    }
+
+    #[test]
+    fn a_row_step_keeps_the_column_and_stops_at_the_ends() {
+        // 10 photos in rows of 4: the last row holds 8 and 9.
+        assert_eq!(row_step(10, 1, 4, true), 4);
+        assert_eq!(row_step(10, 5, 4, true), 4);
+        assert_eq!(row_step(10, 7, 4, true), 2, "nothing right below: the last photo");
+        assert_eq!(row_step(10, 8, 4, true), 0, "already on the last row");
+        assert_eq!(row_step(10, 9, 4, false), -4);
+        assert_eq!(row_step(10, 3, 4, false), 0);
+        assert_eq!(row_step(0, 0, 4, true), 0);
     }
 
     #[test]

@@ -168,6 +168,23 @@ impl LibraryView {
         self.select(cx, |l| l.step_active(delta, extend));
     }
 
+    /// ↓/↑: the photo below or above.
+    fn step_row(&mut self, down: bool, extend: bool, cx: &mut Context<Self>) {
+        let cols = self.cols;
+        self.select(cx, |l| {
+            let active = l.selection().active_id;
+            let from = active.and_then(|a| l.photos().iter().position(|p| p.id == a));
+            // An active photo that is no tile (a stack's child) is above the first row, as for →.
+            let delta = match from {
+                Some(from) => layout::row_step(l.photos().len(), from, cols, down),
+                None => if down { 1 } else { 0 },
+            };
+            if delta != 0 {
+                l.step_active(delta, extend);
+            }
+        });
+    }
+
     /// Home/End/Page keys: move the active photo to `photos[target(len, active index)]`.
     fn jump(&mut self, cx: &mut Context<Self>, target: impl FnOnce(usize, Option<usize>) -> Option<usize>) {
         self.select(cx, |l| {
@@ -656,6 +673,10 @@ impl Render for LibraryView {
             .on_action(cx.listener(|this, _: &SelectPrevious, _, cx| this.step(-1, false, cx)))
             .on_action(cx.listener(|this, _: &ExtendNext, _, cx| this.step(1, true, cx)))
             .on_action(cx.listener(|this, _: &ExtendPrevious, _, cx| this.step(-1, true, cx)))
+            .on_action(cx.listener(|this, _: &SelectBelow, _, cx| this.step_row(true, false, cx)))
+            .on_action(cx.listener(|this, _: &SelectAbove, _, cx| this.step_row(false, false, cx)))
+            .on_action(cx.listener(|this, _: &ExtendBelow, _, cx| this.step_row(true, true, cx)))
+            .on_action(cx.listener(|this, _: &ExtendAbove, _, cx| this.step_row(false, true, cx)))
             .on_action(cx.listener(|this, _: &SelectFirst, _, cx| this.jump(cx, |len, _| (len > 0).then_some(0))))
             .on_action(cx.listener(|this, _: &SelectLast, _, cx| this.jump(cx, |len, _| len.checked_sub(1))))
             .on_action(cx.listener(|this, _: &PageDown, _, cx| this.page(1, cx)))

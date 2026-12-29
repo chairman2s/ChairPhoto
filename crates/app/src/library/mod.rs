@@ -34,14 +34,19 @@ use gpui_kit::{actions, KeyBinding};
 actions!(
     library,
     [
-        /// →/↓: the next photo (Shift extends the selection).
+        /// →: the next photo (Shift extends the selection). In the loupe and Compare, ↓ too.
         SelectNext,
-        /// ←/↑: the previous photo.
+        /// ←: the previous photo; ↑ too, as above.
         SelectPrevious,
-        /// Shift+→/↓.
+        /// Shift+→.
         ExtendNext,
-        /// Shift+←/↑.
+        /// Shift+←.
         ExtendPrevious,
+        /// ↓ / ↑ in the grid: the photo below, or above (Shift extends).
+        SelectBelow,
+        SelectAbove,
+        ExtendBelow,
+        ExtendAbove,
         /// Home: the first photo.
         SelectFirst,
         /// End: the last photo.
@@ -94,13 +99,13 @@ pub fn bindings() -> Vec<KeyBinding> {
     let c = Some(contexts::LIBRARY);
     let mut b = vec![
         KeyBinding::new("right", SelectNext, c),
-        KeyBinding::new("down", SelectNext, c),
+        KeyBinding::new("down", SelectBelow, c),
         KeyBinding::new("left", SelectPrevious, c),
-        KeyBinding::new("up", SelectPrevious, c),
+        KeyBinding::new("up", SelectAbove, c),
         KeyBinding::new("shift-right", ExtendNext, c),
-        KeyBinding::new("shift-down", ExtendNext, c),
+        KeyBinding::new("shift-down", ExtendBelow, c),
         KeyBinding::new("shift-left", ExtendPrevious, c),
-        KeyBinding::new("shift-up", ExtendPrevious, c),
+        KeyBinding::new("shift-up", ExtendAbove, c),
         KeyBinding::new("home", SelectFirst, c),
         KeyBinding::new("end", SelectLast, c),
         KeyBinding::new("pagedown", PageDown, c),

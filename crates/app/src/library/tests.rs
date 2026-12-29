@@ -144,10 +144,9 @@ fn keys_move_and_extend_the_selection(cx: &mut TestAppContext) {
     click_tile(&app, ids[2], Modifiers::default(), cx);
     press(&app, "right", cx);
     assert_eq!(selection(&app, cx), (Some(ids[3]), vec![ids[3]]));
-    press(&app, "down", cx);
-    assert_eq!(selection(&app, cx).0, Some(ids[4]), "↓ is the next photo, as in React");
+    press(&app, "right", cx);
     press(&app, "shift-left", cx);
-    press(&app, "shift-up", cx);
+    press(&app, "shift-left", cx);
     assert_eq!(selection(&app, cx), (Some(ids[2]), vec![ids[2], ids[3], ids[4]]));
     press(&app, "home", cx);
     assert_eq!(selection(&app, cx), (Some(ids[0]), vec![ids[0]]));
@@ -159,6 +158,31 @@ fn keys_move_and_extend_the_selection(cx: &mut TestAppContext) {
     assert_eq!(selection(&app, cx).0, Some(ids[0]), "a screenful back clamps to the first photo");
     press(&app, "ctrl-a", cx);
     assert_eq!(selection(&app, cx).1, ids);
+}
+
+/// ↓ and ↑ go to the photo below and above, by the columns on screen; Shift takes the photos
+/// between along.
+#[gpui_kit::test]
+fn down_and_up_move_by_a_row(cx: &mut TestAppContext) {
+    let dir = TempDir::new("grid-down");
+    let app = start(cx);
+    open_catalog_with_photos(&app, &dir, 40, cx);
+    // In the grid's order, which is not the ids' (p10 comes before p2).
+    let ids = rows(&app, cx);
+    // The second frame knows the grid's measured width.
+    render(&app, cx);
+    render(&app, cx);
+    let cols = library_view(&app, cx).read_with(cx, |v, _| v.columns());
+    assert!(cols > 1 && 2 * cols + 1 < ids.len(), "{cols} columns: several rows");
+    app.wired.shell.update(cx, |s, cx| s.select_with(cx, |l| l.select_single(ids[1])));
+    render(&app, cx);
+    press(&app, "down", cx);
+    assert_eq!(selection(&app, cx), (Some(ids[1 + cols]), vec![ids[1 + cols]]));
+    press(&app, "up", cx);
+    press(&app, "up", cx);
+    assert_eq!(selection(&app, cx).0, Some(ids[1]), "the first row is the end");
+    press(&app, "shift-down", cx);
+    assert_eq!(selection(&app, cx).1, ids[1..=1 + cols]);
 }
 
 /// A culling key writes the mark to the catalog and, with one photo targeted, advances to

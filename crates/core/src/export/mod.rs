@@ -5,10 +5,10 @@
 //! Presets implemented here (G1):
 //! - **Hand-off**: the RAW/original + its existing XMP sidecar (interchange for
 //!   darktable/Lightroom — metadata rides in the sidecar).
-//! - **Show off**: a JPEG. With no edited version selected it's the embedded full-size
-//!   preview; for the selected version it renders the crop + tone from the
-//!   full-resolution source — a true RAW decode (LibRaw) when the `raw` feature is on,
-//!   else the embedded preview. Keywords + rating/label + any filled IPTC fields are then
+//! - **Show off**: a JPEG of the version [`Versions`] picks — the photo's Library face, unless
+//!   the caller says otherwise — rendered from the full-resolution source. An unedited photo is
+//!   the camera's embedded picture when that is big enough for the size asked for; a RAW whose
+//!   embedded picture is smaller is developed as a new edit of it would be. Keywords + rating/label + any filled IPTC fields are then
 //!   embedded into the JPEG (XMP + legacy IPTC, via exiftool) and mirrored into a paired
 //!   `.xmp` sidecar. (Note: rendering runs sequentially; a large Show-off selection is
 //!   slow but stays off the UI thread — see the command.)
@@ -21,7 +21,7 @@
 //! is pure filesystem work and is called from `spawn_blocking`.
 
 use crate::app::CatalogIdentity;
-use crate::catalog::{Catalog, ExportKeywords, IptcFields};
+use crate::catalog::{Catalog, ExportKeywords, IptcFields, PhotoVersion};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -30,13 +30,72 @@ use std::process::Command;
 pub enum ExportPreset {
     /// RAW/original + its XMP sidecar.
     HandOff,
-    /// A JPEG: the selected version rendered from the full-resolution source, or the
-    /// embedded full-size preview when nothing is edited.
+    /// A JPEG, sized and encoded as [`JpegOptions`] says.
     ShowOff,
     /// Like Show-off, but resized to Instagram's feed width (1080px) — the platform
     /// downscales anything larger, so this matches what Instagram actually displays
     /// (1080×1080 square, 1080×1350 portrait, …) and avoids a double recompression.
     Instagram,
+}
+
+/// Which version of each photo goes out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Versions {
+    /// Every photo as the Library shows it: its face (`Catalog::cover_of`), which is the pinned
+    /// cover or else the latest edit, and the original only for a photo without one.
+    Shown,
+    /// The same, but this photo in this version (`None` = the original).
+    ShownBut(i64, Option<i64>),
+    /// Every photo as it was taken.
+    Originals,
+}
+
+impl Versions {
+    /// The version photo `id` goes out in, `None` for the original. An error when the one asked
+    /// for is gone or another photo's: sending the original in its place would be a lie.
+    pub fn of(self, catalog: &Catalog, id: i64) -> Result<Option<PhotoVersion>, String> {
+        let version = match self {
+            Versions::Originals => None,
+            Versions::ShownBut(photo, version) if photo == id => version,
+            Versions::Shown | Versions::ShownBut(..) => catalog.cover_of(id).map_err(|e| e.to_string())?.map(|(v, ..)| v),
+        };
+        let Some(vid) = version else { return Ok(None) };
+        let found = catalog.get_version(vid).map_err(|e| e.to_string())?.filter(|v| v.photo_id == id);
+        found.map(Some).ok_or_else(|| format!("version {vid} of photo {id} no longer exists"))
+    }
+
+    /// How many of `photo_ids` go out with an edit.
+    pub fn count_edited(self, catalog: &Catalog, photo_ids: &[i64]) -> usize {
+        let edited = |id: &&i64| matches!(self.of(catalog, **id), Ok(Some(v)) if edits_anything(&v.edit_json));
+        photo_ids.iter().filter(edited).count()
+    }
+}
+
+/// Whether a version's record changes the picture: an empty or `{}` one has no crop or tone.
+fn edits_anything(edit_json: &str) -> bool {
+    let t = edit_json.trim();
+    !t.is_empty() && t != "{}"
+}
+
+/// What the user chooses about a Show-off JPEG.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JpegOptions {
+    /// Scaled down so that the long edge is at most this, never up; `None` = full size.
+    pub long_edge: Option<u32>,
+    /// 1 to 100.
+    pub quality: u8,
+    /// Whether the file says where the photo was taken: its GPS position and the place names
+    /// (city, state, country) of its IPTC fields.
+    pub location: bool,
+}
+
+/// The JPEG quality of an export nobody chose another for.
+pub const JPEG_QUALITY: u8 = 92;
+
+impl Default for JpegOptions {
+    fn default() -> Self {
+        JpegOptions { long_edge: None, quality: JPEG_QUALITY, location: false }
+    }
 }
 
 /// Instagram's maximum feed image width in pixels. Every supported aspect (square,
@@ -51,6 +110,9 @@ pub struct ExportResult {
     /// Photos whose original couldn't be resolved (offline NAS / missing).
     pub skipped_offline: usize,
     pub errors: usize,
+    /// Of the exported: RAWs that could not be developed, so what was written is the picture
+    /// the camera put in the file, smaller than was asked for or of unknown standing.
+    pub from_preview: usize,
 }
 
 /// One resolved photo: its best available original plus the keywords to emit (G2). For
@@ -64,7 +126,9 @@ pub struct ResolvedItem {
     pub catalog: CatalogIdentity,
     pub original: PathBuf,
     pub keywords: ExportKeywords,
-    /// The selected version's edit record (`None` = export the unedited original).
+    /// The version going out, `None` for the original.
+    pub version_id: Option<i64>,
+    /// Its edit record.
     pub edit_json: Option<String>,
     /// Where the frames of a merged burst are, when `edit_json` is one's.
     pub burst: Vec<crate::develop_source::FrameAt>,
@@ -81,15 +145,26 @@ pub struct ResolvedItem {
     /// draw the photo (`media::decode_tier` → `thumbnails::rotate_image`), so it goes out the
     /// way the user sees it.
     pub rotation: i64,
+    /// What a new edit of this photo would be made with, for an unedited RAW that has to be
+    /// developed.
+    pub new_edit: NewEdit,
+}
+
+/// What the catalog knows that a new edit starts from.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct NewEdit {
+    /// `develop_source::new_edit_engine`.
+    pub engine: u32,
+    /// The learned look of the photo's camera (`app::camera_looks::of_photo`).
+    pub camera_look: Option<String>,
 }
 
 impl ResolvedItem {
-    /// The selected version's record, and whether it edits anything: an empty or `{}`
-    /// record has no crop or tone, so it exports as the unedited original.
+    /// The version's record, and whether it edits anything; one that does not exports as the
+    /// unedited original.
     fn edit(&self) -> (&str, bool) {
         let edit_json = self.edit_json.as_deref().unwrap_or("");
-        let t = edit_json.trim();
-        (edit_json, !t.is_empty() && t != "{}")
+        (edit_json, edits_anything(edit_json))
     }
 }
 
@@ -116,34 +191,37 @@ pub struct ResolvedExport {
 /// `languages`; empty = canonical + neutral synonyms). Unreachable originals are
 /// counted as `skipped_offline`; resolver errors are counted (not fatal) so one bad
 /// row doesn't abort the export. Run this under the catalog lock, then release it.
-/// `selected_version_id` is the version active in the UI (Show-off renders it from the
-/// full-res source); it applies only to *its* photo — other photos in the selection
-/// export unedited.
+/// `versions` says which version of each photo is rendered; a photo whose version is gone counts
+/// as an error.
 pub fn resolve_originals(
     catalog: &Catalog,
     photo_ids: &[i64],
     languages: &[String],
-    selected_version_id: Option<i64>,
+    versions: Versions,
 ) -> ResolvedExport {
     let mut out = ResolvedExport {
         items: Vec::new(),
         skipped_offline: 0,
         resolve_errors: 0,
     };
-    // Fetch the selected version once; attach it to the matching photo below.
-    let selected = selected_version_id.and_then(|vid| catalog.get_version(vid).ok().flatten());
+    let engine = catalog.get_setting(crate::develop_source::NEW_EDIT_ENGINE_KEY).ok().flatten();
+    let engine = crate::develop_source::new_edit_engine(engine.as_deref());
     for &id in photo_ids {
         match catalog.resolve_photo_path(id) {
             Ok(Some(original)) => {
                 let keywords = catalog
                     .assemble_export_keywords(id, languages)
                     .unwrap_or_default();
-                let (edit_json, version_name) = match &selected {
-                    Some(v) if v.photo_id == id => {
-                        (Some(v.edit_json.clone()), Some(v.name.clone()))
+                let version = match versions.of(catalog, id) {
+                    Ok(version) => version,
+                    Err(e) => {
+                        eprintln!("export: {e}");
+                        out.resolve_errors += 1;
+                        continue;
                     }
-                    _ => (None, None),
                 };
+                let version_id = version.as_ref().map(|v| v.id);
+                let (edit_json, version_name) = version.map(|v| (v.edit_json, v.name)).unzip();
                 // Rating/label/IPTC for the metadata stamp (Show-off). Best-effort — a
                 // missing photo row or empty IPTC just means fewer fields embedded.
                 let (rating, label) = catalog
@@ -159,12 +237,14 @@ pub fn resolve_originals(
                     original,
                     keywords,
                     burst: edit_json.as_deref().map(|j| crate::develop_source::burst_frames(catalog, j)).unwrap_or_default(),
+                    version_id,
                     edit_json,
                     version_name,
                     rating,
                     label,
                     iptc,
                     rotation,
+                    new_edit: NewEdit { engine, camera_look: camera_look(catalog, id) },
                 });
             }
             Ok(None) => out.skipped_offline += 1,
@@ -172,6 +252,16 @@ pub fn resolve_originals(
         }
     }
     out
+}
+
+#[cfg(all(feature = "edit", feature = "raw"))]
+fn camera_look(catalog: &Catalog, id: i64) -> Option<String> {
+    crate::app::camera_looks::of_photo(catalog, id)
+}
+
+#[cfg(not(all(feature = "edit", feature = "raw")))]
+fn camera_look(_: &Catalog, _: i64) -> Option<String> {
+    None
 }
 
 /// Write the resolved originals to `dest_dir` using `preset`, plus an optional reach
@@ -185,7 +275,7 @@ pub fn write_exports(
     hashtags: &[String],
 ) -> Result<ExportResult, String> {
     let never = std::sync::atomic::AtomicBool::new(false);
-    write_exports_with(resolved, preset, dest_dir, hashtags, &never, &|_, _| {}).map(|run| run.result)
+    write_exports_with(resolved, preset, JpegOptions::default(), dest_dir, hashtags, &never, &|_, _| {}).map(|run| run.result)
 }
 
 /// What [`write_exports_with`] did: its counts, and whether `abort` stopped it early.
@@ -203,20 +293,23 @@ pub struct ExportRun {
 pub fn write_exports_with(
     resolved: &ResolvedExport,
     preset: ExportPreset,
+    jpeg: JpegOptions,
     dest_dir: &Path,
     hashtags: &[String],
     abort: &std::sync::atomic::AtomicBool,
     on_progress: &dyn Fn(usize, usize),
 ) -> Result<ExportRun, String> {
-    write_exports_hooked(resolved, preset, dest_dir, hashtags, abort, on_progress, &|_| {})
+    write_exports_hooked(resolved, preset, jpeg, dest_dir, hashtags, abort, on_progress, &|_| {})
 }
 
 /// [`write_exports_with`], calling `before_write(target)` once each photo's destination name
 /// is reserved and before its bytes are written — where a test lets an overlapping export of
 /// the same folder run.
+#[allow(clippy::too_many_arguments)]
 fn write_exports_hooked(
     resolved: &ResolvedExport,
     preset: ExportPreset,
+    jpeg: JpegOptions,
     dest_dir: &Path,
     hashtags: &[String],
     abort: &std::sync::atomic::AtomicBool,
@@ -226,15 +319,15 @@ fn write_exports_hooked(
     use std::sync::atomic::Ordering;
     if abort.load(Ordering::Relaxed) {
         return Ok(ExportRun {
-            result: ExportResult { exported: 0, skipped_offline: resolved.skipped_offline, errors: resolved.resolve_errors },
+            result: ExportResult { skipped_offline: resolved.skipped_offline, errors: resolved.resolve_errors, ..ExportResult::default() },
             stopped: true,
         });
     }
     std::fs::create_dir_all(dest_dir).map_err(|e| e.to_string())?;
     let mut result = ExportResult {
-        exported: 0,
         skipped_offline: resolved.skipped_offline,
         errors: resolved.resolve_errors,
+        ..ExportResult::default()
     };
     let total = resolved.items.len();
     on_progress(0, total);
@@ -243,13 +336,19 @@ fn write_exports_hooked(
             return Ok(ExportRun { result, stopped: true });
         }
         let outcome = match preset {
-            ExportPreset::HandOff => export_handoff(item, dest_dir, before_write),
-            ExportPreset::ShowOff => export_jpeg(item, dest_dir, None, before_write),
-            ExportPreset::Instagram => export_jpeg(item, dest_dir, Some(INSTAGRAM_WIDTH), before_write),
+            ExportPreset::HandOff => export_handoff(item, dest_dir, before_write).map(|()| Made::AsAsked),
+            ExportPreset::ShowOff => export_jpeg(item, dest_dir, Fit::LongEdge(jpeg.long_edge.unwrap_or(0)), jpeg, before_write),
+            ExportPreset::Instagram => export_jpeg(item, dest_dir, Fit::Width(INSTAGRAM_WIDTH), jpeg, before_write),
         };
         match outcome {
-            Ok(()) => result.exported += 1,
-            Err(_) => result.errors += 1,
+            Ok(made) => {
+                result.exported += 1;
+                result.from_preview += usize::from(made == Made::FromPreview);
+            }
+            Err(e) => {
+                eprintln!("export: {} failed: {e}", item.original.display());
+                result.errors += 1;
+            }
         }
         on_progress(i + 1, total);
     }
@@ -392,18 +491,16 @@ fn embed_sidecar_metadata(sidecar: &Path, item: &ResolvedItem) -> Result<(), Str
     run_exiftool(cmd)
 }
 
-/// Write a `<stem>[ - <version>].jpg` (no overwrite). An *edited* version renders from
-/// the full-resolution source (a true RAW decode when available) so the crop is exact;
-/// an unedited export uses the cached embedded full-size preview (fast, near-native).
-/// `max_width`, when set, downscales to that width (Instagram preset) — never upscales.
+/// Write a `<stem>[ - <version>].jpg` (no overwrite) of [`render_export_jpeg`]'s picture.
 fn export_jpeg(
     item: &ResolvedItem,
     dest_dir: &Path,
-    max_width: Option<u32>,
+    fit: Fit,
+    options: JpegOptions,
     before_write: &dyn Fn(&Path),
-) -> Result<(), String> {
+) -> Result<Made, String> {
     let original = &item.original;
-    let jpeg = render_export_jpeg(item, max_width.map_or(Fit::Full, Fit::Width))?;
+    let (jpeg, made) = render_export_jpeg(item, fit, options.quality)?;
 
     let stem = original
         .file_stem()
@@ -431,10 +528,10 @@ fn export_jpeg(
     // Stamp the keywords + rating/label + IPTC into the JPEG and a paired sidecar.
     // Best-effort: the pixels are already written, so a metadata failure (e.g. exiftool
     // missing) must not fail the export — log and move on, like the hand-off keyword write.
-    if let Err(e) = embed_export_metadata(&target, item) {
+    if let Err(e) = embed_export_metadata(&target, item, options.location) {
         eprintln!("export: metadata embed failed for {}: {e}", target.display());
     }
-    Ok(())
+    Ok(made)
 }
 
 /// Render a single resolved item to a JPEG at `out_path` (used by the Instagram poster to
@@ -445,12 +542,17 @@ pub fn write_item_jpeg(
     max_width: Option<u32>,
     out_path: &Path,
 ) -> Result<(), String> {
-    let jpeg = render_export_jpeg(item, max_width.map_or(Fit::Full, Fit::Width))?;
+    write_item(item, max_width.map_or(Fit::Full, Fit::Width), out_path)
+}
+
+fn write_item(item: &ResolvedItem, fit: Fit, out_path: &Path) -> Result<(), String> {
+    let (jpeg, _) = render_export_jpeg(item, fit, JPEG_QUALITY)?;
     if let Some(parent) = out_path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     std::fs::write(out_path, jpeg).map_err(|e| e.to_string())?;
-    if let Err(e) = embed_export_metadata(out_path, item) {
+    // With the location: docs/localsend.md, docs/flickr.md and docs/smugmug.md promise it.
+    if let Err(e) = embed_export_metadata(out_path, item, true) {
         eprintln!("export: metadata embed failed for {}: {e}", out_path.display());
     }
     Ok(())
@@ -466,16 +568,7 @@ pub fn write_item_jpeg_with_long_edge(
     max_long_edge: Option<u32>,
     out_path: &Path,
 ) -> Result<(), String> {
-    let jpeg = render_export_jpeg(item, Fit::LongEdge(max_long_edge.unwrap_or(0)))?;
-
-    if let Some(parent) = out_path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    std::fs::write(out_path, &jpeg).map_err(|e| e.to_string())?;
-    if let Err(e) = embed_export_metadata(out_path, item) {
-        eprintln!("export: metadata embed failed for {}: {e}", out_path.display());
-    }
-    Ok(())
+    write_item(item, Fit::LongEdge(max_long_edge.unwrap_or(0)), out_path)
 }
 
 /// Carry the original's camera EXIF + GPS into the rendered JPEG, then embed the item's
@@ -488,14 +581,17 @@ pub fn write_item_jpeg_with_long_edge(
 /// Orientation (`thumbnails::extract_and_decode`), the edited sources are oriented, and the
 /// user rotation is baked in ([`render_export_jpeg`]) — so the copied Orientation is reset
 /// to 1, or a viewer would turn the picture a second time.
-fn embed_export_metadata(jpeg: &Path, item: &ResolvedItem) -> Result<(), String> {
+///
+/// Without `location` neither the GPS position nor the IPTC place names go in, and so none
+/// reach the sidecar either, which is made from the JPEG.
+fn embed_export_metadata(jpeg: &Path, item: &ResolvedItem, location: bool) -> Result<(), String> {
     let mut args: Vec<String> = Vec::new();
 
     // Copy camera EXIF + GPS from the original (first, so our authored tags below win).
     args.push("-tagsfromfile".into());
     args.push(item.original.to_string_lossy().into_owned());
     args.push("-EXIF:all".into());
-    args.push("-GPS:all".into());
+    args.push(if location { "-GPS:all" } else { "--GPS:all" }.into());
     // The pixels are already upright; don't let a copied Orientation re-rotate them.
     args.push("-Orientation#=1".into());
     // Nor carry what describes the original's stored frame: its IFD1 thumbnail (stored
@@ -544,12 +640,14 @@ fn embed_export_metadata(jpeg: &Path, item: &ResolvedItem) -> Result<(), String>
         ("XMP-dc:Rights", &f.copyright),
         ("XMP-photoshop:Credit", &f.credit),
         ("XMP-photoshop:Source", &f.source),
+    ];
+    let places = [
         ("XMP-photoshop:City", &f.city),
         ("XMP-photoshop:State", &f.state),
         ("XMP-photoshop:Country", &f.country),
         ("XMP-iptcCore:CountryCode", &f.country_code),
     ];
-    for (tag, val) in iptc_pairs {
+    for (tag, val) in iptc_pairs.into_iter().chain(places.into_iter().filter(|_| location)) {
         if push_if(&mut args, tag, val) {
             authored = true;
         }
@@ -599,31 +697,110 @@ fn run_exiftool(mut cmd: Command) -> Result<(), String> {
 }
 
 /// JPEG bytes for every JPEG export (Show-off, Instagram, and `write_item_jpeg*` for
-/// LocalSend, slideshow frames and the platform uploads). Unedited, unturned and full size →
-/// the cached embedded preview as-is (fast). Otherwise decode the full-resolution source,
-/// apply the crop + tone, turn it by the user rotation, size it to `fit`, and encode.
+/// LocalSend, slideshow frames and the platform uploads), and what they were made from.
+/// An unedited photo is its embedded picture when that is as big as `fit` needs
+/// ([`preview_is_enough`]); unturned, at full size and at that picture's own quality or better,
+/// its cached bytes as they are. Otherwise the full-resolution source is decoded, the crop +
+/// tone applied, the user rotation too, and the result sized to `fit` and encoded.
 ///
 /// The order is the grid's: the edit renders on the photo's own (EXIF-oriented) frame, the
 /// frame its crop was drawn on, and the user rotation turns the result
 /// (`media::decode_tier` turns a cover thumbnail the same way).
-fn render_export_jpeg(item: &ResolvedItem, fit: Fit) -> Result<Vec<u8>, String> {
+fn render_export_jpeg(item: &ResolvedItem, fit: Fit, quality: u8) -> Result<(Vec<u8>, Made), String> {
     let (_, has_edit) = item.edit();
     let resized = !matches!(fit, Fit::Full | Fit::LongEdge(0));
     let upright = item.rotation.rem_euclid(360) == 0;
+    let mut made = Made::AsAsked;
+    let mut developed = None;
+    if !has_edit && crate::scanner::is_raw(&item.original) && !preview_is_enough(item, fit) {
+        match develop_unedited(item) {
+            Ok(img) => developed = Some(crate::thumbnails::rotate_image(img, item.rotation)),
+            Err(e) => {
+                eprintln!("export: {} is the camera's preview, not developed: {e}", item.original.display());
+                made = Made::FromPreview;
+            }
+        }
+    }
     // Fast path: ship the embedded full-size preview (already cached for the loupe), which
     // is already in the photo's EXIF orientation. Avoids a needless decode/re-encode.
-    if !has_edit && !resized && upright {
-        return crate::thumbnails::zoom_bytes(&item.original);
+    if developed.is_none() && !has_edit && !resized && upright && quality >= JPEG_QUALITY {
+        return Ok((crate::thumbnails::zoom_bytes(&item.original)?, made));
     }
 
     // Otherwise we need pixels in hand (to crop, turn and/or resize).
-    let img = render_export_image(item)?;
+    let img = match developed {
+        Some(img) => img,
+        None => render_export_image(item)?,
+    };
     let img = match fit {
         Fit::Full => img,
         Fit::Width(w) => downscale_to_width(img, w),
         Fit::LongEdge(limit) => downscale_to_long_edge(img, limit),
     };
-    encode_jpeg(&img, 92)
+    Ok((encode_jpeg(&img, quality.clamp(1, 100))?, made))
+}
+
+/// What an exported picture was made from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Made {
+    /// The source and size asked for.
+    AsAsked,
+    /// The camera's embedded preview, because the RAW could not be developed.
+    FromPreview,
+}
+
+/// Cameras write their JPEG a few pixels smaller than the RAW's picture (a Z8's is 8256 wide of
+/// 8280). From this share of the RAW's long edge the embedded picture counts as full size.
+const FULL_SIZE_SHARE: f64 = 0.98;
+
+/// Whether an unedited RAW's embedded picture has the pixels `fit` asks for: as many as the size
+/// wanted, or as the RAW itself. False when nobody can tell how big the RAW is.
+fn preview_is_enough(item: &ResolvedItem, fit: Fit) -> bool {
+    let Ok(preview) = crate::thumbnails::zoom_bytes(&item.original) else { return false };
+    let size = image::ImageReader::new(std::io::Cursor::new(preview)).with_guessed_format().ok().and_then(|r| r.into_dimensions().ok());
+    size.is_some_and(|size| is_enough(size, item.rotation.rem_euclid(180) != 0, fit, || raw_long_edge(&item.original)))
+}
+
+/// Whether an embedded picture of `size`, which goes out on its side when `turned`, is enough for
+/// `fit`. `raw`: the RAW's long edge, asked for only when it matters.
+fn is_enough((w, h): (u32, u32), turned: bool, fit: Fit, raw: impl FnOnce() -> Option<u32>) -> bool {
+    let wanted = match fit {
+        Fit::Width(want) => want <= if turned { h } else { w },
+        Fit::LongEdge(want) if want > 0 => want <= w.max(h),
+        Fit::Full | Fit::LongEdge(_) => false,
+    };
+    wanted || raw().is_some_and(|full| w.max(h) as f64 >= full as f64 * FULL_SIZE_SHARE)
+}
+
+/// The long edge of the RAW's picture, without decoding it.
+#[cfg(feature = "raw")]
+fn raw_long_edge(original: &Path) -> Option<u32> {
+    match crate::raw::probe(original) {
+        crate::raw::RawSupport::Supported(id) => Some(id.width.max(id.height)),
+        crate::raw::RawSupport::Unsupported { .. } => None,
+    }
+}
+
+#[cfg(not(feature = "raw"))]
+fn raw_long_edge(_: &Path) -> Option<u32> {
+    None
+}
+
+/// An unedited RAW at full size, as a new edit of it starts (docs/editing.md): the engine new
+/// edits use, and the camera's look or its exposure match.
+#[cfg(all(feature = "edit", feature = "raw"))]
+fn develop_unedited(item: &ResolvedItem) -> Result<image::DynamicImage, String> {
+    use crate::develop::{new_edit, offline, Want};
+    let want = Want::New { engine3: item.new_edit.engine == 3 };
+    let budget = crate::develop::cache::DEFAULT_BUDGET_GB * 1024 * 1024 * 1024;
+    let (token, image) = offline::working_image_for(item.catalog, item.photo_id, &item.original, &want, budget)?;
+    let record = new_edit::record(&item.original, &image, item.new_edit.camera_look.as_deref());
+    render_working(item.photo_id, token, image, &record)
+}
+
+#[cfg(not(all(feature = "edit", feature = "raw")))]
+fn develop_unedited(_: &ResolvedItem) -> Result<image::DynamicImage, String> {
+    Err("this build has no RAW engine".into())
 }
 
 /// The pixels every JPEG export is made from, and ChairFrame's
@@ -685,10 +862,21 @@ fn export_from_raw(
     edit_json: &str,
     burst: &[crate::develop_source::FrameAt],
 ) -> Result<image::DynamicImage, String> {
-    use crate::plugins::edit::{parity, render_image_opts, RenderOpts, RenderSource};
     let budget = crate::develop::cache::DEFAULT_BUDGET_GB * 1024 * 1024 * 1024;
     let want = crate::develop::Want::for_record(edit_json)?.with_frames(|| burst.to_vec());
     let (token, image) = crate::develop::offline::working_image_for(catalog, photo_id, original, &want, budget)?;
+    render_working(photo_id, token, image, edit_json)
+}
+
+/// `edit_json` rendered from `image` at full size, and checked against the view at Fit.
+#[cfg(all(feature = "edit", feature = "raw"))]
+fn render_working(
+    photo_id: i64,
+    token: crate::plugins::edit::SourceToken,
+    image: std::sync::Arc<crate::plugins::edit::WorkingImage>,
+    edit_json: &str,
+) -> Result<image::DynamicImage, String> {
+    use crate::plugins::edit::{parity, render_image_opts, RenderOpts, RenderSource};
     let out = render_image_opts(
         RenderSource::Working { token: token.clone(), image: image.clone() },
         edit_json,
@@ -1084,13 +1272,15 @@ mod tone_match_tests {
             keywords: Default::default(),
             edit_json: Some(edit_json.into()),
             burst: Vec::new(),
+            version_id: None,
             version_name: None,
+            new_edit: super::NewEdit::default(),
             rating: 0,
             label: String::new(),
             iptc: Default::default(),
             rotation: 0,
         };
-        render_export_jpeg(&item, super::Fit::Full).unwrap()
+        render_export_jpeg(&item, super::Fit::Full, super::JPEG_QUALITY).unwrap().0
     }
 
     fn write_temp_jpeg(prefix: &str, jpeg: &[u8]) -> TempJpeg {
@@ -1452,7 +1642,7 @@ mod user_rotation_tests {
         }
 
         fn resolve(&self) -> ResolvedExport {
-            crate::app::with_catalog(&self.state, |c| Ok(resolve_originals(c, &[self.id], &[], None))).unwrap()
+            crate::app::with_catalog(&self.state, |c| Ok(resolve_originals(c, &[self.id], &[], Versions::Shown))).unwrap()
         }
 
         /// The loupe's zoom tier of the photo, as the GPUI app draws it.
@@ -1644,6 +1834,215 @@ mod user_rotation_tests {
     }
 }
 
+/// What goes out: which version, how big, and with what about the place.
+#[cfg(test)]
+mod what_goes_out_tests {
+    use super::*;
+    use crate::test_support::TestTmpDir;
+
+    const CROP: &str = r#"{"crop":{"x":0,"y":0,"w":0.5,"h":1}}"#;
+
+    fn jpeg(path: &Path, w: u32, h: u32) {
+        let img = image::RgbImage::from_fn(w, h, |x, y| image::Rgb([(x * 255 / w) as u8, (y * 255 / h) as u8, 90]));
+        std::fs::write(path, encode_jpeg(&image::DynamicImage::ImageRgb8(img), 95).unwrap()).unwrap();
+    }
+
+    struct Rig {
+        catalog: Catalog,
+        dir: TestTmpDir,
+        _cache: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl Rig {
+        fn new(tag: &str) -> Rig {
+            let cache = crate::thumbnails::tests::test_lock();
+            let dir = TestTmpDir::new(tag);
+            std::env::set_var("XDG_CACHE_HOME", dir.join("cache"));
+            std::fs::create_dir_all(dir.join("photos")).unwrap();
+            let catalog = Catalog::open(&dir.join("t.chairphoto"), &dir.join("photos")).unwrap();
+            Rig { catalog, dir, _cache: cache }
+        }
+
+        fn add(&self, name: &str) -> i64 {
+            self.catalog.upsert_photo(&self.dir.join("photos").join(name), None, 1, 1).unwrap().id
+        }
+
+        fn photo(&self, name: &str) -> i64 {
+            jpeg(&self.dir.join("photos").join(name), 160, 90);
+            self.add(name)
+        }
+
+        fn export(&self, ids: &[i64], versions: Versions, options: JpegOptions, to: &str) -> (ExportResult, PathBuf) {
+            let dest = self.dir.join(to);
+            let resolved = resolve_originals(&self.catalog, ids, &[], versions);
+            let never = std::sync::atomic::AtomicBool::new(false);
+            (write_exports_with(&resolved, ExportPreset::ShowOff, options, &dest, &[], &never, &|_, _| {}).unwrap().result, dest)
+        }
+    }
+
+    fn size(p: impl AsRef<Path>) -> (u32, u32) {
+        image::image_dimensions(p).unwrap()
+    }
+
+    /// Every photo goes out with the look its thumbnail has, whichever of them is active.
+    #[test]
+    fn each_photo_goes_out_as_the_library_shows_it() {
+        let rig = Rig::new("export-faces");
+        let [plain, edited, pinned, two] = ["a.jpg", "b.jpg", "c.jpg", "d.jpg"].map(|n| rig.photo(n));
+        let c = &rig.catalog;
+        c.create_version_with(edited, "Half", CROP, crate::catalog::NewVersion::Change).unwrap();
+        c.create_version_with(pinned, "Not this", CROP, crate::catalog::NewVersion::Change).unwrap();
+        c.set_cover_pin(pinned, crate::catalog::CoverPin::Original).unwrap();
+        let first = c.create_version_with(two, "First", CROP, crate::catalog::NewVersion::Change).unwrap();
+        c.create_version_with(two, "Latest", r#"{"crop":{"x":0,"y":0,"w":0.25,"h":1}}"#, crate::catalog::NewVersion::Change).unwrap();
+        let all = [plain, edited, pinned, two];
+
+        assert_eq!(Versions::Shown.count_edited(c, &all), 2);
+        let (r, out) = rig.export(&all, Versions::Shown, JpegOptions::default(), "shown");
+        assert_eq!((r.exported, r.errors), (4, 0));
+        assert_eq!(size(out.join("a.jpg")), (160, 90));
+        assert_eq!(size(out.join("b - Half.jpg")), (80, 90));
+        assert_eq!(size(out.join("c.jpg")), (160, 90), "pinned to the original");
+        assert_eq!(size(out.join("d - Latest.jpg")), (40, 90));
+
+        let (_, out) = rig.export(&all, Versions::ShownBut(two, Some(first)), JpegOptions::default(), "picked");
+        assert_eq!(size(out.join("d - First.jpg")), (80, 90), "the version picked for the open photo");
+        assert_eq!(size(out.join("b - Half.jpg")), (80, 90), "and the others as shown");
+
+        assert_eq!(Versions::Originals.count_edited(c, &all), 0);
+        let (_, out) = rig.export(&all, Versions::Originals, JpegOptions::default(), "originals");
+        assert!(["a.jpg", "b.jpg", "c.jpg", "d.jpg"].iter().all(|n| size(out.join(n)) == (160, 90)));
+    }
+
+    #[test]
+    fn a_version_that_is_gone_is_an_error_not_the_original() {
+        let rig = Rig::new("export-gone");
+        let (a, b) = (rig.photo("a.jpg"), rig.photo("b.jpg"));
+        let others = rig.catalog.create_version_with(b, "B's", CROP, crate::catalog::NewVersion::Change).unwrap();
+        for version in [others, 9999] {
+            let (r, out) = rig.export(&[a], Versions::ShownBut(a, Some(version)), JpegOptions::default(), "out");
+            assert_eq!((r.exported, r.errors), (0, 1));
+            assert!(std::fs::read_dir(out).unwrap().next().is_none());
+        }
+    }
+
+    #[test]
+    fn the_long_edge_and_the_quality_are_the_ones_chosen() {
+        let rig = Rig::new("export-size");
+        let id = rig.photo("a.jpg");
+        let write = |long_edge, quality, to: &str| {
+            let out = rig.export(&[id], Versions::Shown, JpegOptions { long_edge, quality, location: false }, to).1.join("a.jpg");
+            (size(&out), std::fs::metadata(&out).unwrap().len())
+        };
+        assert_eq!(write(Some(80), 92, "small").0, (80, 45));
+        assert_eq!(write(Some(4000), 92, "big").0, (160, 90), "never enlarged");
+        assert!(write(None, 40, "rough").1 < write(None, 92, "fine").1);
+    }
+
+    #[test]
+    fn an_embedded_picture_is_enough_when_it_has_the_pixels_asked_for() {
+        let (a7c, z8) = ((1616, 1080), (8256, 5504));
+        let of = |full| move || Some(full);
+        assert!(!is_enough(a7c, false, Fit::Full, of(6000)));
+        assert!(!is_enough(a7c, false, Fit::LongEdge(0), of(6000)), "0 is full size");
+        assert!(!is_enough(a7c, false, Fit::LongEdge(2048), of(6000)));
+        assert!(is_enough(a7c, false, Fit::LongEdge(1616), || panic!("nobody needs the RAW's size")));
+        assert!(is_enough(a7c, false, Fit::Width(1080), || None));
+        assert!(!is_enough((1080, 1616), false, Fit::Width(1200), of(6000)), "a portrait's width");
+        assert!(!is_enough(a7c, true, Fit::Width(1200), of(6000)), "turned by the user");
+        assert!(is_enough(z8, false, Fit::Full, of(8280)), "a few pixels short is full size");
+        assert!(is_enough(z8, false, Fit::LongEdge(9000), of(8280)));
+        assert!(!is_enough(z8, false, Fit::Full, || None), "nobody can tell");
+    }
+
+    /// A file named as a RAW that LibRaw does not know, with a small picture inside.
+    #[test]
+    fn a_raw_that_cannot_be_developed_goes_out_as_the_preview_and_says_so() {
+        let rig = Rig::new("export-preview");
+        let (thumb, raw) = (rig.dir.join("thumb.jpg"), rig.dir.join("photos/a.NEF"));
+        jpeg(&thumb, 120, 80);
+        let tmp = rig.dir.join("big.jpg");
+        jpeg(&tmp, 600, 400);
+        let mut cmd = Command::new("exiftool");
+        cmd.arg("-q").arg("-overwrite_original").arg(format!("-ThumbnailImage<={}", thumb.display())).arg(&tmp);
+        if run_exiftool(cmd).is_err() {
+            println!("SKIPPED: a_raw_that_cannot_be_developed_goes_out_as_the_preview_and_says_so — needs exiftool");
+            return;
+        }
+        std::fs::rename(&tmp, &raw).unwrap();
+        let id = rig.add("a.NEF");
+        let (r, out) = rig.export(&[id], Versions::Shown, JpegOptions::default(), "full");
+        assert_eq!((r.exported, r.from_preview, r.errors), (1, 1, 0));
+        assert_eq!(size(out.join("a.jpg")), (120, 80));
+        let small = JpegOptions { long_edge: Some(100), ..JpegOptions::default() };
+        assert_eq!(rig.export(&[id], Versions::Shown, small, "small").0.from_preview, 0, "as big as was asked for");
+    }
+
+    #[test]
+    fn the_place_goes_out_only_when_asked() {
+        let rig = Rig::new("export-place");
+        let id = rig.photo("a.jpg");
+        let mut cmd = Command::new("exiftool");
+        cmd.args(["-q", "-overwrite_original", "-GPSLatitude=59.9", "-GPSLatitudeRef=N", "-GPSLongitude=10.7", "-GPSLongitudeRef=E", "-Model=Some Camera"])
+            .arg(rig.dir.join("photos/a.jpg"));
+        if run_exiftool(cmd).is_err() {
+            println!("SKIPPED: the_place_goes_out_only_when_asked — needs exiftool");
+            return;
+        }
+        let iptc = IptcFields { title: "Harbour".into(), city: "Oslo".into(), country: "Norway".into(), ..IptcFields::default() };
+        rig.catalog.set_iptc(id, &iptc).unwrap();
+        for location in [false, true] {
+            let options = JpegOptions { location, ..JpegOptions::default() };
+            let (_, out) = rig.export(&[id], Versions::Shown, options, if location { "with" } else { "without" });
+            for file in ["a.jpg", "a.jpg.xmp"] {
+                let said = Command::new("exiftool").args(["-a", "-G", "-s"]).arg(out.join(file)).output().unwrap();
+                let said = String::from_utf8_lossy(&said.stdout).into_owned();
+                for place in ["GPSLatitude", "Oslo", "Norway"] {
+                    assert_eq!(said.contains(place), location, "{file}, {place}:\n{said}");
+                }
+                assert!(said.contains("Harbour") && said.contains("Some Camera"), "{said}");
+            }
+        }
+        assert!(!JpegOptions::default().location);
+    }
+
+    /// With real RAWs (`CHAIRPHOTO_RAW_CORPUS`): every unedited one comes out at full size, close
+    /// to the camera's own picture, and how long it took.
+    #[cfg(all(feature = "edit", feature = "raw"))]
+    #[test]
+    fn corpus_unedited_raws_come_out_at_full_size() {
+        let Ok(dir) = std::env::var("CHAIRPHOTO_RAW_CORPUS") else {
+            println!("SKIPPED: corpus_unedited_raws_come_out_at_full_size — set CHAIRPHOTO_RAW_CORPUS");
+            return;
+        };
+        let _serial = crate::develop::serial();
+        let rig = Rig::new("export-corpus");
+        let mut files: Vec<_> = std::fs::read_dir(dir).unwrap().flatten().map(|e| e.path()).filter(|p| crate::scanner::is_raw(p)).collect();
+        files.sort();
+        for (i, path) in files.iter().enumerate() {
+            let name = path.file_name().unwrap().to_string_lossy();
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(std::fs::canonicalize(path).unwrap(), rig.dir.join("photos").join(&*name)).unwrap();
+            let id = rig.add(&name);
+            let preview = image::load_from_memory(&crate::thumbnails::zoom_bytes(path).unwrap()).unwrap();
+            let full = raw_long_edge(path).unwrap();
+            let t = std::time::Instant::now();
+            let (r, out) = rig.export(&[id], Versions::Shown, JpegOptions::default(), &format!("out{i}"));
+            let took = t.elapsed();
+            assert_eq!((r.exported, r.from_preview), (1, 0), "{name}");
+            let made = image::open(out.join(&*name).with_extension("jpg")).unwrap();
+            use image::GenericImageView as _;
+            let (w, h) = made.dimensions();
+            assert!(w.max(h) as f64 >= full as f64 * FULL_SIZE_SHARE, "{name}: {w}x{h} of {full}");
+            let small = |i: &image::DynamicImage| i.resize_exact(300, 200, image::imageops::FilterType::Triangle).to_rgb8();
+            let (a, b) = (small(&made), small(&preview));
+            let diff = a.as_raw().iter().zip(b.as_raw()).map(|(a, b)| a.abs_diff(*b) as f64).sum::<f64>() / a.as_raw().len() as f64;
+            println!("{name}: camera's {}x{}, exported {w}x{h} in {took:.1?}, {diff:.1} levels from the camera's", preview.width(), preview.height());
+        }
+        crate::develop::offline::clear();
+    }
+}
+
 /// Overlapping photo exports into one folder (#115, Codex gate).
 #[cfg(test)]
 mod overlap_tests {
@@ -1660,7 +2059,9 @@ mod overlap_tests {
             keywords: ExportKeywords::default(),
             edit_json: None,
             burst: Vec::new(),
+            version_id: None,
             version_name: None,
+            new_edit: super::NewEdit::default(),
             rating: 0,
             label: String::new(),
             iptc: IptcFields::default(),
@@ -1706,11 +2107,11 @@ mod overlap_tests {
             let (b, dest, never, tags_b) = (&b, &dest, &never, &tags_b);
             let second = s.spawn(move || {
                 wait(&go_rx);
-                let r = write_exports_hooked(b, ExportPreset::HandOff, dest, tags_b, never, &|_, _| {}, &|_| {});
+                let r = write_exports_hooked(b, ExportPreset::HandOff, JpegOptions::default(), dest, tags_b, never, &|_, _| {}, &|_| {});
                 done_tx.send(()).unwrap();
                 r
             });
-            let ra = write_exports_hooked(&a, ExportPreset::HandOff, &dest, &tags_a, &never, &|_, _| {}, &|_| {
+            let ra = write_exports_hooked(&a, ExportPreset::HandOff, JpegOptions::default(), &dest, &tags_a, &never, &|_, _| {}, &|_| {
                 go_tx.send(()).unwrap();
                 wait(&done_rx);
             });

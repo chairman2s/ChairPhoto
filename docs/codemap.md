@@ -42,7 +42,7 @@ pixels ──core/media.rs on ImagePool──▶ app/image_store.rs (ImageStore,
 | Events core → UI | `core/app/events.rs` `CoreEvent`; `app/events.rs` |
 | App-wide UI state | `app/model.rs` `AppModel`; `app/shell/state.rs` `ShellState`; `app/view.rs` (root view) |
 | Keys and actions | `app/keymap.rs`, `app/shell/actions.rs` |
-| Pixels on screen | `app/image_store.rs` `ImageStore`; `core/media.rs`; `core/image_pool.rs` `ImagePool` |
+| Pixels on screen | `app/image_store.rs` `ImageStore`; `app/storage/returned.rs` (storage that comes back); `core/media.rs`; `core/image_pool.rs` `ImagePool` |
 | Thumbnails / preview cache | `core/thumbnails/mod.rs` |
 | Native-crash guard | `core/crash_marker.rs` |
 | Per-machine prefs | `app/machine_prefs.rs` `MachinePrefs`, `app/shell/layout_prefs.rs` |
@@ -57,11 +57,14 @@ layer.
 | Feature | UI (`app/`) | Model (`model/`) | Service (`core/app/`) | Domain (`core/`) | Doc |
 |---|---|---|---|---|---|
 | Library grid, selection | `library/` (`grid.rs` `LibraryView`, `layout.rs`) | `library/session.rs` `LibrarySession`, `library/query.rs` `LibraryQuery` | `mod.rs` | `catalog/query.rs` | — |
+| Marks and their undo | `shell/state.rs` (`apply_mark`, `undo_marks`, `marking`), `shell/mark_history.rs` | — | — | `catalog/marks.rs` (`mark_photos`, `restore_marks`) | `marking-and-finding.md` |
+| Search box, stars and date filters, filter chips | `shell/find.rs`, `shell/command_pill.rs` | `library/session.rs` (`LibraryScope`) | — | `catalog/search.rs`, `catalog/dates.rs`, `catalog/query.rs` | `marking-and-finding.md` |
 | Shell chrome (title bar, command pill, bench, sidebar) | `shell/` | `shell_timing.rs` | — | — | `appearance.md` |
 | Inspector, culling signals | `inspector/`, `shell/inspector.rs` | — | `iptc.rs` | `photo_signals.rs`, `catalog/culling.rs` | — |
 | Loupe, compare, cull, duel, proof sheet | `loupe/` | `compare_duel.rs`, `darkroom/spreads.rs` | — | `media.rs` | — |
 | Darkroom (Develop) | `darkroom/` (`session.rs` `Darkroom`, `view.rs`, `stage.rs`) | `darkroom/`, `editing.rs`, `presets.rs` | `editing.rs` | `plugins/edit/` (render engine), `framing.rs`, `develop/`, `raw/`, `lens/`, `catalog/edits.rs` | `editing.md` |
 | RAW engine 3 | `darkroom/session.rs` (`follow_engine`), `preferences/editors.rs` (`set_engine`) | `editing.rs` (`RawStamp`), `darkroom/develop_source.rs` | `editing.rs` (`develop_open`) | `raw/mosaic.rs` (`decode_mosaic`), `develop/engine3.rs`, `develop/mod.rs` (`Want`), `develop/cache.rs`, `develop_source.rs` (`RawSettings`); `rawdev/lib.rs` (`develop`) | `editing.md` ("Engine 3") |
+| First picture (engine 3's draft) | `darkroom/session.rs` (`on_draft`, `stage_token`, `restage`, `standin`, `parked`, `stamp`, `open_session`), `darkroom/stage.rs` (`request`: frames go ahead in the pool), `darkroom/view.rs` (`dk-placeholder`), tests `darkroom/tests/first_picture.rs` | `darkroom/develop_source.rs` (`draft_token`, `is_preparing`), `darkroom/filmstrip.rs` (`around`) | — | `develop/draft.rs`, `develop/session.rs` (`first_picture`, `drafted`, `draft_source`, `preload_drafts`, `cached_first`, `drafts_ahead`, `trim`), `image_pool.rs` (`submit_ahead`), `app/editing.rs` (`Around`), `develop/look.rs` (`of_photo`), `thumbnails/teacher.rs` (`camera_picture`), `develop/cache.rs` (`write_draft_in`), `plugins/edit/source.rs` (`SourceToken::Draft`, `MadeBy::Draft`), `plugins/edit/mod.rs` (`DRAFT_REFUSED`), `media.rs` (`render_edit`); `rawdev/draft.rs`, `rawdev/colour.rs` (`match_photo_rgb8`, `shrink_rgb8`, `adobe_rgb8_to_srgb`), `rawdev/ingest.rs` (`Readout::normalize`), `rawdev/examples/look_speed.rs`, `ingest_speed.rs` | `editing.md` ("The first picture") |
 | Sharpening (engine 3) | `darkroom/session.rs` (`Resharpen`, `set_sharpening`), `darkroom/stage.rs` (`hold`), `darkroom/view.rs` (`render_detail`) | `editing.rs` (`sharpening`, `with_sharpening`) | — | `develop_source.rs` (`Sharpen`), `develop/engine3.rs` (`image_from`), `develop/cache.rs`, `raw/optics.rs` (f-number, pitch); `rawdev/sharpen.rs`, pinned by `rawdev/tests/sharpening.rs` | `editing.md` ("Capture sharpening") |
 | Merge burst | `storage/state.rs` (`merge_burst`), `shell/state.rs` (`burst_targets`), `library/grid_menu.rs`, `library/stacks.rs` (`MergeGroup`) | — | `burst_merge.rs` (`merge_claimed`) | `develop/burst.rs`, `develop_source.rs` (`BurstFrame`), `catalog/merged.rs` (which versions need a photo); `rawdev/burst/`, `rawdev/lib.rs` (`develop_burst_unless`) | `editing.md` ("Merging a burst") |
 | Camera look (engine 3) | `storage/state.rs` (`start_camera_looks`), `preferences/editors.rs` | `editing.rs` (`RawStamp::with_display`) | `camera_looks.rs` (`learn_claimed`) | `develop/look.rs`; `rawdev/colour.rs` (`fit`, `photo_look`, `paint`), `rawdev/ingest.rs` (`reduced`) | `editing.md` ("The camera's look") |
@@ -83,6 +86,7 @@ layer.
 | Faces | `modules/faces/` | — | `faces.rs`, `faces/` | `plugins/faces/` (`engine.rs`, `matcher.rs`, `indexer.rs`, `store.rs`, `regions.rs`), `xmp/regions/` | `face-tagging.md` |
 | AI tagging | `modules/ai_tagging/` | — | `ai.rs` | `plugins/ai/` | `ai-tagging.md` |
 | Smart Tagging (CLIP) | `modules/smart_tagging/` | — | `smarttags.rs` | `plugins/smarttags/` | `ai-tagging.md` |
+| Find by pointing | `modules/find/` (`Finder`, `view.rs` `FindView`), `/` in `view.rs` `find_by_pointing` | `find.rs` (`Session`, `Job`) | `find.rs` (`load`, `Library`) | `find/` (`rounds.rs` `Pool`, `search.rs` `Belief`, `Odds`, `facts.rs`, `vectors.rs`), `examples/find_rounds.rs` | `find-by-pointing.md` |
 | Map, geotagging | `modules/map/` | — | — | `plugins/map/` (`geocode.rs`, `cluster.rs`, `tiles/`), `xmp/gps.rs` | `map-and-geotagging.md` |
 | Statistics | `modules/statistics/` | `statistics.rs` | — | `catalog/stats.rs` | `statistics.md` |
 | Tag graph | `modules/tag_graph/` | `tag_graph/` | — | — | `tag-graph.md` |
@@ -93,6 +97,7 @@ layer.
 | Flickr / SmugMug / Instagram | `modules/flickr/`, `modules/smugmug/`, `modules/instagram/` | — | `flickr.rs`, `smugmug.rs`, `instagram.rs` | `flickr/`, `smugmug/`, `instagram/` | `flickr.md`, `smugmug.md`, `instagram.md` |
 | LocalSend / Snapchat | `modules/localsend/` | `publishing.rs` | `localsend.rs` | `localsend/` | `localsend.md`, `adr/0001-*` |
 | ChairFrame publishing | `modules/chairframe/` (`Sender`, `form.rs` `SendForm`, `settings.rs`, `published.rs` the inspector's block) | `chairframe.rs` | `chairframe.rs` (`open`, `picture`, `claim_send`, `SendJob::run`, `published`, `remove`, `forget`, `leftovers`, `server_moved`) | `chairframe/` (`shape.rs`, `crop.rs`, `client.rs` `Client`, `render.rs`, `naming.rs`, `store.rs`, `test_server.rs`) | `chairframe.md` |
+| Living-room review | `modules/living_room/` (`ReviewHost`, `view.rs` `Console`) | `review.rs` | `review.rs` (`start`, `past`, `offer`, `settle`, `discard`) | `review/` (`state.rs` `Review`, `server.rs` `Room`, `rules.rs`, `http.rs`, `net.rs`, `copies.rs`, `qr.rs`, `store.rs`, `pages/`) | `living-room-review.md` |
 | Performance harness | `crates/app/examples/*_bench.rs` | — | — | `catalog/performance_harness.rs`, `thumbnails/bench.rs`, `plugins/edit/bench.rs` | `performance-harness.md` |
 
 ## Tests

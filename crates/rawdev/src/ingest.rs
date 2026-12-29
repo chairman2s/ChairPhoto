@@ -57,14 +57,57 @@ impl Readout<'_> {
     pub fn normalize(&self) -> Result<Vec<f32>, String> {
         self.check()?;
         let scale = 1.0 / (self.clip_level() - self.common_black());
+        // Each row of the black tile, laid out as wide as the picture: the loop below then
+        // has no remainder to take per photosite, and the compiler makes vectors of it. The
+        // arithmetic of a photosite is what it always was, so the values are too.
+        let black: Vec<f32> =
+            self.black.chunks(self.black_cols).flat_map(|tile| tile.iter().copied().cycle().take(self.width)).collect();
         let mut out = vec![0f32; self.width * self.height];
         out.par_chunks_mut(self.width).enumerate().for_each(|(y, dst)| {
-            let black = &self.black[(y % self.black_rows) * self.black_cols..][..self.black_cols];
-            for (x, (d, &s)) in dst.iter_mut().zip(self.row(y)).enumerate() {
-                *d = (s as f32 - black[x % self.black_cols]) * scale;
+            let black = &black[(y % self.black_rows) * self.width..][..self.width];
+            for ((d, &s), b) in dst.iter_mut().zip(self.row(y)).zip(black) {
+                *d = (s as f32 - b) * scale;
             }
         });
         Ok(out)
+    }
+
+    /// How many photosites of the rectangle hold each value. Counted in as many bands of rows
+    /// as there are threads, and within a band into four tables in turn, so that a run of
+    /// equal values does not wait for its own last count to be stored; whole numbers add up
+    /// the same either way.
+    fn counts(&self) -> Vec<u32> {
+        const VALUES: usize = 65536;
+        let band = self.height.div_ceil(rayon::current_num_threads().max(1)).max(1);
+        let bands: Vec<usize> = (0..self.height).step_by(band).collect();
+        bands
+            .par_iter()
+            .map(|&from| {
+                let mut counts = vec![0u32; 4 * VALUES];
+                let (a, rest) = counts.split_at_mut(VALUES);
+                let (b, rest) = rest.split_at_mut(VALUES);
+                let (c, d) = rest.split_at_mut(VALUES);
+                for y in from..(from + band).min(self.height) {
+                    let fours = self.row(y).chunks_exact(4);
+                    for &s in fours.remainder() {
+                        a[s as usize] += 1;
+                    }
+                    for s in fours {
+                        a[s[0] as usize] += 1;
+                        b[s[1] as usize] += 1;
+                        c[s[2] as usize] += 1;
+                        d[s[3] as usize] += 1;
+                    }
+                }
+                (0..VALUES).map(|v| a[v] + b[v] + c[v] + d[v]).collect::<Vec<u32>>()
+            })
+            .reduce(
+                || vec![0u32; VALUES],
+                |mut sum, part| {
+                    sum.iter_mut().zip(&part).for_each(|(s, p)| *s += p);
+                    sum
+                },
+            )
     }
 
     /// The value the sensor clips at: the stated white level, or a lower one when the picture
@@ -72,12 +115,7 @@ impl Readout<'_> {
     /// picture that merely ends below white has no such wall and keeps the stated level, so
     /// its exposure is never rescaled by its content.
     fn clip_level(&self) -> f32 {
-        let mut counts = vec![0u32; 65536];
-        for y in 0..self.height {
-            for &s in self.row(y) {
-                counts[s as usize] += 1;
-            }
-        }
+        let counts = self.counts();
         let n = (self.width * self.height) as u64;
         let range = self.white - self.common_black();
         // Hot photosites may sit above the wall.
@@ -188,6 +226,38 @@ mod tests {
         let got = r.normalize().unwrap();
         let want = [0.08, 0.08, 0.10, 0.14, 0.14, 0.16];
         assert!(got.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-6), "{got:?}");
+    }
+
+    /// The loops as they were written first, photosite by photosite: what `normalize` and
+    /// `counts` must give to the bit, whatever the tile, the rectangle and the thread count.
+    #[test]
+    fn the_fast_loops_give_what_the_plain_ones_gave() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let (stride, rows) = (157usize, 203usize);
+        let samples: Vec<u16> = (0..stride * rows).map(|_| if next() % 7 == 0 { 15000 } else { (next() % 16000) as u16 }).collect();
+        for (black_rows, black_cols, left, top, width, height) in [(1, 1, 0, 0, 157, 203), (2, 2, 3, 5, 149, 190), (2, 2, 1, 0, 1, 1), (4, 6, 7, 2, 131, 201), (12, 12, 0, 1, 5, 130), (3, 1, 2, 2, 150, 67)] {
+            let black: Vec<f32> = (0..black_rows * black_cols).map(|i| 500.0 + (i * 37 % 11) as f32 * 0.25).collect();
+            let r = Readout { samples: &samples, stride, left, top, width, height, black, black_rows, black_cols, white: 16383.0 };
+            let mut counts = vec![0u32; 65536];
+            (0..height).flat_map(|y| r.row(y)).for_each(|&s| counts[s as usize] += 1);
+            let scale = 1.0 / (r.clip_level() - r.common_black());
+            let plain: Vec<u32> = (0..height)
+                .flat_map(|y| (0..width).map(move |x| (x, y)))
+                .map(|(x, y)| ((r.row(y)[x] as f32 - r.black[(y % black_rows) * black_cols + x % black_cols]) * scale).to_bits())
+                .collect();
+            for threads in [1, 3] {
+                let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
+                let (got, counted) = pool.install(|| (r.normalize().unwrap(), r.counts()));
+                assert!(counted == counts, "{black_rows}x{black_cols} on {threads} threads: counts");
+                assert!(got.iter().map(|v| v.to_bits()).eq(plain.iter().copied()), "{black_rows}x{black_cols} on {threads} threads: values");
+            }
+        }
     }
 
     #[test]

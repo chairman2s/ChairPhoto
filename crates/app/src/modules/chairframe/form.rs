@@ -930,7 +930,7 @@ impl Render for SendForm {
         }
         let mut controls = div().w(px(CONTROLS_W)).flex().flex_col().gap(px(12.)).child(self.albums(colors, cx));
         if let Some(p) = self.photos.get(self.at) {
-            let versions = VersionPicker { versions: p.versions.clone(), chosen: p.version };
+            let versions = VersionPicker::of(p.versions.clone(), p.version);
             let menu = versions.menu("chairframe-version", cx.entity().downgrade(), |f: &mut Self, v, cx| f.pick_version(v, cx));
             let part = |label: &'static str| div().flex().flex_col().gap(px(6.)).child(ui::label(label, colors));
             controls = controls

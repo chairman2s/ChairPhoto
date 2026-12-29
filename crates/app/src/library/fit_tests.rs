@@ -125,11 +125,12 @@ fn bench_pile_thumbnails_fill_their_cell(cx: &mut TestAppContext) {
     }
     cx.run_until_parked();
     render(&app, cx);
+    // The photo the inspector shows has the border.
+    let shown = app.wired.shell.read_with(cx, |s, _| s.loupe_target().map(|p| p.id));
     cx.update_window(app.window(), |_, window, _| {
         for &(id, image) in &frames {
             let cell = ("bench-thumb", id as u64);
-            let marked = window.find(cell).label().unwrap_or_default().ends_with("(marking)");
-            let border = if marked { 2. } else { 0. };
+            let border = if Some(id) == shown { 2. } else { 0. };
             assert_fills(&format!("bench photo {id} {image:?}"), window, cell, ("bench-thumb-picture", id as u64), border);
         }
     })

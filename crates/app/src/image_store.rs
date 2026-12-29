@@ -98,13 +98,17 @@
 //!   reopened rows get their tiers back instead of refusing the cached ones forever, and a
 //!   view whose catalog has closed asks once and waits for the switch event.
 //!
+//! - **A failure is remembered**, so that drawing does not ask for the photo sixty times a
+//!   second, until the photo is opened again ([`ImageStore::navigate_window_as`]) or, when its
+//!   file could not be found, until storage is seen to be back (`crate::storage::returned`).
+//!
 //! The pool is behind [`Submit`] so tests can hold responders and deliver them in any order.
 
 use chairphoto_core::app::{CatalogIdentity, CATALOG_CHANGED};
 #[cfg(feature = "faces")]
 use chairphoto_core::image_pool::AvatarJob;
 use chairphoto_core::image_pool::{ImageKind, ImagePool, JobKey, Respond};
-use chairphoto_core::media::DecodedImage;
+use chairphoto_core::media::{DecodedImage, NO_COPY};
 use chairphoto_model::darkroom::filmstrip::CoverLook;
 use futures::channel::mpsc::{unbounded, UnboundedSender};
 use futures::StreamExt as _;
@@ -300,6 +304,11 @@ impl<K: Copy + Eq + std::hash::Hash> ImageLru<K> {
 pub trait Submit: Send + Sync {
     /// Submit in priority order, most urgent first (`ImagePool::submit_batch`).
     fn submit_batch(&self, batch: Vec<(JobKey, Respond<Loaded>)>);
+    /// The same for what is on the screen now and must not wait behind a render that is
+    /// already running (`ImagePool::submit_ahead`). A pool with no such lane submits as usual.
+    fn submit_ahead(&self, batch: Vec<(JobKey, Respond<Loaded>)>) {
+        self.submit_batch(batch)
+    }
     /// Take a queued job off the pool (`ImagePool::cancel`). A rendering one stays.
     fn cancel(&self, key: &JobKey) -> bool;
 }
@@ -307,6 +316,10 @@ pub trait Submit: Send + Sync {
 impl Submit for ImagePool<Loaded> {
     fn submit_batch(&self, batch: Vec<(JobKey, Respond<Loaded>)>) {
         ImagePool::submit_batch(self, batch)
+    }
+
+    fn submit_ahead(&self, batch: Vec<(JobKey, Respond<Loaded>)>) {
+        ImagePool::submit_ahead(self, batch)
     }
 
     fn cancel(&self, key: &JobKey) -> bool {
@@ -1042,6 +1055,10 @@ impl ImageStore {
         behind: usize,
         also: &[(i64, ImageKind)],
     ) {
+        // Opening a photo is asking for it again, once.
+        if let Some(&opened) = photos.get(index) {
+            self.failed.retain(|k, _| k.photo != opened);
+        }
         let wanted = window_of(photos, index, kind, ahead, behind);
         self.set_claim(owner, wanted.iter().chain(also).copied());
         self.submit(&wanted, true, None);
@@ -1069,6 +1086,24 @@ impl ImageStore {
         let wanted = window_of(photos, index, kind, ahead, behind);
         self.reask_foreign(from, &wanted, cx);
         self.navigate_window_as(owner, photos, index, kind, ahead, behind, also);
+    }
+
+    /// The photos whose file could not be found when they were asked for, those a view holds first.
+    pub fn unreachable(&self) -> Vec<i64> {
+        let lost = |claimed| {
+            self.failed.iter().filter(move |(k, e)| e.starts_with(NO_COPY) && self.is_claimed(k.photo, k.kind) == claimed)
+        };
+        let mut seen = HashSet::new();
+        lost(true).chain(lost(false)).map(|(k, _)| k.photo).filter(|&p| seen.insert(p)).collect()
+    }
+
+    /// Storage came back (`crate::storage::returned`): what could not be found is asked for
+    /// again when it is next drawn.
+    pub fn retry_unreachable(&mut self, cx: &mut Context<Self>) {
+        self.failed.retain(|_, e| !e.starts_with(NO_COPY));
+        #[cfg(feature = "faces")]
+        self.avatar_failed.retain(|_, e| !e.starts_with(NO_COPY));
+        cx.notify();
     }
 
     /// The Darkroom filmstrip's frames (#134): `owner` holds exactly `wanted`'s thumbnail

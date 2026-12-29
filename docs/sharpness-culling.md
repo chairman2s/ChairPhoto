@@ -164,8 +164,11 @@ there before.
 
 The signals above are read in the grid and the loupe, both of which are surrounded by
 panels. **Cull session** (`components/CullSession.tsx`) is the mode for actually getting
-through a shoot: one photo, full viewport, keyboard only, resumable. Scoped like the other
-two culling actions — the selection if there is one, otherwise the whole view.
+through a shoot: one photo, full viewport, keyboard only, resumable. With two or more photos
+selected it goes through those. Otherwise it goes through the whole view, starting at the one
+selected photo if there is one: a single photo is selected almost all the time, so it is where
+to start, not what to cull. When a session over the view ends, the photo it stopped on is the
+one selected in the grid.
 
 The keymap is the app's existing culling keymap, **unchanged**: `0`–`5` rate, `p`/`x`/`u`
 pick/reject/clear, `r y g b v` label and `n` clears it, arrows navigate. A session mode
@@ -174,11 +177,17 @@ defeat its purpose. It adds only what a grid cannot have: `space` to move on wit
 deciding, `h` for the key list, `Esc` to end. Every decision advances, exactly as it does
 in the grid; `←` goes back so a mis-hit is corrected in place.
 
-- **The cursor is a photo id in catalog settings** (`cull.cursor.photo_id`). An index would
+- **The cursor is a photo id in catalog settings**, one per set of photos (`cull.cursors`, the
+  50 newest). A set is the hand-picked photos, or the view's scope and filters, so a short
+  session elsewhere does not move the place in a long one (`CullSet`). An index would
   point at a different frame next session, because the set differs; `localStorage` would be
   wrong because a photo id means nothing outside the catalog it came from. On opening,
-  the session either resumes at that photo or says it is not in this set — never silently
-  starts over.
+  the session starts at the one selected photo, else resumes at the saved one, else says that
+  one is not in this set — never silently starts over. Started at a selected photo while
+  another place is saved, it says "You left off at photo 500" and `l` goes there; the saved place
+  is overwritten only once this session decides something or `l` was pressed. The single place
+  older versions kept for everything (`cull.cursor.photo_id`) is used once, by the first set that
+  has its photo.
 - **The set is frozen at the start**, as Compare freezes its own. Culling changes the very
   fields the view is usually filtered by, so a live list would delete photos out from under
   the cursor the moment one was rated, skipping frames unseen.

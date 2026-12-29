@@ -1,0 +1,249 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Living-room review</title>
+<style>
+/* Sizes are in rem, and 1rem is a hundredth of the screen's width (set by the script), so
+   the page is the same picture on any TV. No animation, no flexbox, no web font: a TV's
+   browser is old and slow. */
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;background:#14120F;color:#EFE9E0;font-family:"Helvetica Neue",Helvetica,Arial,sans-serif;overflow:hidden;cursor:none}
+[hidden]{display:none!important}
+.abs{position:absolute}
+.eyebrow{font-size:.95rem;letter-spacing:.16em;text-transform:uppercase;color:#E0A458;font-weight:bold}
+.dim{color:#A8A093}.mute{color:#6F675C}
+.dot{display:inline-block;width:.9rem;height:.9rem;border-radius:50%;margin-right:.55rem;vertical-align:baseline}
+.pill{display:inline-block;height:2.5rem;line-height:2.4rem;padding:0 1.1rem 0 .9rem;margin:0 .6rem .6rem 0;border:1px solid #2E2A25;border-radius:1.3rem;font-size:1.25rem;white-space:nowrap;background:#1B1815}
+/* lobby */
+#lobby{left:0;top:0;width:100%;height:100%}
+#qrcard{left:6rem;top:50%;margin-top:-17rem;width:34rem;height:34rem;background:#fff;border-radius:2rem;padding:1.5rem}
+#qrcard img{display:block;width:100%;height:100%;image-rendering:pixelated;image-rendering:crisp-edges}
+#how{left:46rem;top:50%;margin-top:-17rem;right:5rem}
+#how h1{font-size:4.4rem;line-height:1.05;margin:1rem 0 1.4rem;font-weight:bold;letter-spacing:-.02em}
+.step{font-size:1.7rem;color:#A8A093;margin:.55rem 0}
+.step b{display:inline-block;width:2.4rem;height:2.4rem;line-height:2.3rem;text-align:center;border-radius:50%;border:1px solid #E0A458;color:#E0A458;font-size:1.2rem;margin-right:.9rem}
+#roomhead{margin-top:2.6rem;font-size:1rem;letter-spacing:.14em;text-transform:uppercase;color:#6F675C;margin-bottom:.9rem}
+#foot{left:6rem;right:5rem;bottom:2.4rem;font-size:1.15rem;color:#6F675C}
+#foot b{color:#10B981;font-weight:normal}
+/* showing */
+#show{left:0;top:0;width:100%;height:100%}
+#stage{left:0;top:0;bottom:0;right:25rem;background:#0D0C0A;overflow:hidden}
+#frame{position:absolute}
+#pic{display:block;width:100%;height:100%}
+.who{position:absolute;white-space:nowrap;background:#E0A458;color:#241C10;font-size:1.1rem;font-weight:bold;padding:.25rem .9rem;border-radius:1rem;margin-top:.5rem}
+#side{right:0;top:0;bottom:0;width:25rem;background:#1B1815;border-left:1px solid #241F1B;padding:2rem 1.8rem}
+#where{font-size:1.05rem;color:#A8A093}
+#stitle{font-size:1.7rem;font-weight:bold;margin:.2rem 0 0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.block{margin-top:1.7rem;padding-top:1.4rem;border-top:1px solid #241F1B}
+.lab{font-size:.85rem;letter-spacing:.14em;text-transform:uppercase;color:#6F675C;margin-bottom:.8rem}
+.line{font-size:1.45rem;margin:.35rem 0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.line .heart{color:#E0A458;margin-right:.6rem}
+.tag{display:inline-block;height:2.2rem;line-height:2.1rem;padding:0 .9rem;margin:0 .5rem .5rem 0;border-radius:1.1rem;font-size:1.15rem;border:1px dashed #3A352E;color:#A8A093;white-space:nowrap;max-width:100%;overflow:hidden;text-overflow:ellipsis;vertical-align:top}
+.tag.new{border:1px solid #E0A458;color:#E0A458}
+.tag.new i{display:inline-block;width:.6rem;height:.6rem;border-radius:50%;margin-left:.35rem}
+#avg{font-size:4rem;font-weight:bold;line-height:1;color:#FFD700}
+#avg small{font-size:1.4rem;color:#A8A093;font-weight:normal;margin-left:.6rem}
+#rated{font-size:1.3rem;color:#A8A093}
+#mini{right:1.8rem;bottom:1.8rem;left:auto;width:21.4rem}
+#mini img{float:left;width:7rem;height:7rem;background:#fff;border-radius:.6rem;padding:.4rem;image-rendering:pixelated;image-rendering:crisp-edges}
+#mini div{margin-left:8rem;padding-top:1.2rem;font-size:1.1rem;color:#A8A093;line-height:1.35}
+#mini b{color:#EFE9E0;display:block;font-size:1.3rem}
+/* results */
+#res{left:0;top:0;width:100%;height:100%;padding:3rem 4rem}
+#res h1{font-size:3.2rem;margin:.6rem 0 2rem;letter-spacing:-.02em}
+.card{position:relative;float:left;width:21.4rem;height:17.2rem;margin:0 1.6rem 1.6rem 0;background:#1B1815;border:1px solid #241F1B;border-radius:1rem;overflow:hidden}
+.card .img{height:12.6rem;background:#0D0C0A center/cover no-repeat}
+.card .rank{position:absolute;left:.8rem;top:.8rem;width:2.8rem;height:2.8rem;line-height:2.8rem;text-align:center;border-radius:50%;background:#E0A458;color:#241C10;font-weight:bold;font-size:1.4rem}
+.card .info{padding:.8rem 1rem;font-size:1.3rem;white-space:nowrap}
+.card .info .n{color:#E0A458;font-weight:bold;margin-right:.8rem}
+.card .info .s{float:right;color:#FFD700}
+.card .info .dot{width:.75rem;height:.75rem;margin-right:.3rem}
+#over{left:0;top:38%;width:100%;text-align:center}
+#over h1{font-size:4rem;margin:1rem 0}
+#over p{font-size:1.6rem;color:#A8A093}
+</style>
+</head>
+<body>
+<div id="lobby" class="abs" hidden>
+  <div id="qrcard" class="abs"><img id="qr" alt="QR code to join"></div>
+  <div id="how" class="abs">
+    <div class="eyebrow">Living-room review</div>
+    <h1 id="ltitle"></h1>
+    <div class="step"><b>1</b>Point your phone's camera at the code</div>
+    <div class="step"><b>2</b>Type your name</div>
+    <div class="step"><b>3</b>Pick your favourites</div>
+    <div id="roomhead">In the room</div>
+    <div id="room"></div>
+  </div>
+  <div id="foot" class="abs"></div>
+</div>
+
+<div id="show" class="abs" hidden>
+  <div id="stage" class="abs"><div id="frame"><img id="pic" alt=""><div id="names"></div></div></div>
+  <div id="side" class="abs">
+    <div id="where"></div>
+    <div id="stitle"></div>
+    <div class="block" id="pickblock"><div class="lab">Chosen by</div><div id="picked"></div></div>
+    <div class="block" id="starblock"><div class="lab">Stars</div><div id="avg" hidden></div><div id="rated"></div></div>
+    <div class="block" id="tagblock"><div class="lab">Tags</div><div id="tags"></div></div>
+    <div id="mini" class="abs"><img id="qr2" alt=""><div><b>Join in</b>Scan with your phone's camera</div></div>
+  </div>
+</div>
+
+<div id="res" class="abs" hidden>
+  <div class="eyebrow">Living-room review</div>
+  <h1 id="rtitle">The results</h1>
+  <div id="cards"></div>
+</div>
+
+<div id="over" class="abs" hidden>
+  <div class="eyebrow">Living-room review</div>
+  <h1>The review has ended</h1>
+  <p>Thank you for choosing.</p>
+</div>
+
+<script>
+(function () {
+  'use strict';
+  // Names and tags are typed by guests: they are put on the page as text (textContent),
+  // never as markup.
+  var COLOURS = ['#E8825A', '#5AA9E8', '#B58AE0', '#6FCF7C', '#F2C94C', '#E86A9A', '#4FD1C5', '#C0A16B'];
+  var base = location.pathname.replace(/\/?$/, '/');
+  var since = 0, fails = 0, T = null, shown = -1;
+
+  function $(id) { return document.getElementById(id); }
+  function show(id, on) { $(id).hidden = !on; }
+  function el(tag, cls, text) { var e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; }
+  function clear(node) { while (node.firstChild) node.removeChild(node.firstChild); }
+  function colour(n) { return COLOURS[(n - 1) % COLOURS.length]; }
+  function dot(n) { var d = el('i', 'dot'); d.style.background = colour(n); return d; }
+  function guest(n) { for (var i = 0; i < T.guests.length; i++) if (T.guests[i].n === n) return T.guests[i].name; return ''; }
+
+  function fit() { document.documentElement.style.fontSize = (window.innerWidth / 100) + 'px'; if (T) draw(0, ''); }
+  window.onresize = fit;
+
+  function left(seconds) {
+    var m = Math.floor(seconds / 60), h = Math.floor(m / 60);
+    if (h > 0) return h + ' h ' + (m % 60) + ' min';
+    return m > 0 ? m + ' min' : 'under a minute';
+  }
+
+  function place(p) {
+    var stage = $('stage'), frame = $('frame');
+    var sw = stage.clientWidth, sh = stage.clientHeight;
+    var scale = Math.min(sw / p.w, sh / p.h);
+    var w = Math.round(p.w * scale), h = Math.round(p.h * scale);
+    frame.style.width = w + 'px'; frame.style.height = h + 'px';
+    frame.style.left = Math.round((sw - w) / 2) + 'px'; frame.style.top = Math.round((sh - h) / 2) + 'px';
+  }
+
+  function drawPhoto(now) {
+    var p = now.photo, i, k, line, t;
+    if (p.state === 1) {
+      show('frame', true); place(p);
+      if (shown !== p.i) { shown = p.i; $('pic').src = base + 'photo/' + p.i; }
+    } else { show('frame', false); shown = -1; }
+    $('stitle').textContent = T.title;
+    // who chose it
+    show('pickblock', T.allowed.favourite);
+    var picked = $('picked'); clear(picked);
+    for (i = 0; i < now.picked.length; i++) {
+      line = el('div', 'line'); line.appendChild(dot(now.picked[i]));
+      line.appendChild(document.createTextNode(guest(now.picked[i]))); picked.appendChild(line);
+    }
+    if (!now.picked.length) picked.appendChild(el('div', 'line mute', 'Nobody yet'));
+    // stars: the average only once everyone has rated, or in the results
+    show('starblock', T.allowed.stars);
+    var avg = $('avg'); clear(avg);
+    if (now.average != null) {
+      avg.hidden = false; avg.appendChild(document.createTextNode(now.average.toFixed(1) + ' \u2605'));
+      avg.appendChild(el('small', '', 'from ' + now.rated));
+      $('rated').textContent = '';
+    } else {
+      avg.hidden = true;
+      $('rated').textContent = now.rated ? now.rated + ' of ' + T.guests.length + ' have rated' : 'Waiting for everyone to rate';
+    }
+    // tags: the photo's own, then what guests suggest
+    show('tagblock', T.allowed.tags || p.tags.length > 0);
+    var tags = $('tags'); clear(tags);
+    for (i = 0; i < p.tags.length; i++) tags.appendChild(el('span', 'tag', p.tags[i]));
+    for (i = 0; i < now.suggested.length; i++) {
+      t = el('span', 'tag new', now.suggested[i].text);
+      for (k = 0; k < now.suggested[i].by.length; k++) { var d = el('i'); d.style.background = colour(now.suggested[i].by[k]); t.appendChild(d); }
+      tags.appendChild(t);
+    }
+    if (!p.tags.length && !now.suggested.length) tags.appendChild(el('div', 'line mute', 'None yet'));
+    // names given to faces
+    var names = $('names'); clear(names);
+    for (i = 0; i < now.names.length; i++) {
+      var r = now.names[i].rect, label = el('div', 'who', now.names[i].name);
+      label.style.left = (r[0] * 100) + '%'; label.style.top = ((r[1] + r[3]) * 100) + '%';
+      names.appendChild(label);
+    }
+  }
+
+  function drawResults() {
+    var cards = $('cards'); clear(cards);
+    for (var r = 0; r < T.results.length && r < 8; r++) {
+      var row = T.results[r], card = el('div', 'card');
+      var img = el('div', 'img'); img.style.backgroundImage = 'url(' + base + 'photo/' + row.i + ')'; card.appendChild(img);
+      card.appendChild(el('div', 'rank', String(r + 1)));
+      var info = el('div', 'info');
+      info.appendChild(el('span', 'n', '\u2665 ' + row.by.length));
+      for (var k = 0; k < row.by.length; k++) info.appendChild(dot(row.by[k]));
+      if (row.average != null) info.appendChild(el('span', 's', row.average.toFixed(1) + ' \u2605'));
+      card.appendChild(info); cards.appendChild(card);
+    }
+    if (!T.results.length) cards.appendChild(el('div', 'step', 'Nothing was chosen.'));
+  }
+
+  function draw(seconds, network) {
+    var lobby = T.phase === 'lobby', large = !!T.now, i;
+    show('over', false);
+    show('lobby', lobby); show('show', !lobby && large); show('res', T.phase === 'results' && !large);
+    if (lobby) {
+      $('ltitle').textContent = T.title || 'Pick your favourites';
+      var room = $('room'); clear(room);
+      for (i = 0; i < T.guests.length; i++) { var pill = el('span', 'pill'); pill.appendChild(dot(T.guests[i].n)); pill.appendChild(document.createTextNode(T.guests[i].name)); room.appendChild(pill); }
+      if (!T.guests.length) room.appendChild(el('div', 'step', 'Nobody yet. Be the first.'));
+      if (network) {
+        var foot = $('foot'); clear(foot);
+        foot.appendChild(el('b', '', '\u25CF '));
+        foot.appendChild(document.createTextNode('Only on this Wi-Fi (' + network + '). Nothing goes to the internet. Open for ' + left(seconds) + ' more.'));
+      }
+    } else if (large) {
+      drawPhoto(T.now);
+      $('where').textContent = T.phase === 'results' ? 'Place ' + (T.rank + 1) + ' of ' + T.results.length : 'Photo ' + (T.now.photo.i + 1) + ' of ' + T.total;
+    } else {
+      drawResults();
+    }
+  }
+
+  function poll() {
+    var x = new XMLHttpRequest();
+    x.open('GET', base + 'state?since=' + since, true);
+    x.timeout = 40000;
+    x.onreadystatechange = function () {
+      if (x.readyState !== 4) return;
+      var data = null;
+      try { data = JSON.parse(x.responseText); } catch (e) {}
+      if (x.status === 200 && data && data.tv) {
+        fails = 0; T = data.tv; since = T.version; draw(data.left, data.network); poll(); return;
+      }
+      fails++;
+      if (x.status === 410 || fails > 8) { show('lobby', false); show('show', false); show('res', false); show('over', true); if (x.status === 410) return; }
+      setTimeout(poll, 2000);
+    };
+    x.send();
+  }
+
+  $('qr').src = base + 'qr.png'; $('qr2').src = base + 'qr.png';
+  document.documentElement.style.fontSize = (window.innerWidth / 100) + 'px';
+  poll();
+})();
+</script>
+</body>
+</html>

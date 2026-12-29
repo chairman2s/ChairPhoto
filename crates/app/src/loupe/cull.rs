@@ -1,16 +1,20 @@
 //! The cull session (`CullSession.tsx`): one photo, full screen, keyboard only, resumable.
 //!
-//! - **A frozen list.** The rows to cull (the selection, else the whole view) are copied when
-//!   the session starts, with the catalog they came from. Culling changes the very fields the
+//! - **A frozen list.** The rows to cull (two or more selected, else the whole view, from the
+//!   one selected photo on) are copied when the session starts, with the catalog they came from. Culling changes the very fields the
 //!   view is filtered by; a live list would pull photos out from under the cursor.
 //! - **Decisions land at once on screen, in the background in the catalog.** Each decision is
 //!   recorded in the session and the cursor moves on; the write goes through the shell's one
 //!   culling queue ([`ShellState::apply_mark_reported`]), bound to the session's catalog. A
 //!   write that fails takes the decision back off the photo and says so ("Not saved — …").
 //!   The grid's rows are re-read once, when the session ends — not per keystroke.
-//! - **Resumable.** The cursor is saved as a photo id in the catalog's settings
-//!   (`cull.cursor.photo_id`, 400 ms after the last move, and at the end); the next session
-//!   over a list holding that photo resumes there.
+//! - **Undo.** Ctrl+Z takes the last mark back through the shell's queue
+//!   ([`ShellState::undo_marks`]) and returns to its photo; Ctrl+Shift+Z makes it again. Keys
+//!   pressed meanwhile wait: they mean the photo it returns to.
+//! - **Resumable.** The cursor is saved as a photo id in the catalog's settings, one per set
+//!   of photos ([`CullSet`], `cull.cursors`; 400 ms after the last move, and at the end); the
+//!   next session over the same set resumes there, unless one selected photo says where to
+//!   start. Then L goes to the saved place, which is kept until this session decides something.
 //! - **Preload.** Each move asks for the photo's preview first, then N+1, N−1, N+2…N+5 —
 //!   further ahead than behind, because culling moves forward.
 //!
@@ -23,10 +27,11 @@ use crate::library::*;
 use crate::loupe::view::file_name;
 use crate::loupe::zoom::fitted;
 use crate::loupe::*;
+use crate::shell::mark_history::{Direction, MarksRestored};
 use crate::shell::state::{Mark, ShellState};
 use crate::storage::ui;
 use chairphoto_core::app::{with_catalog_as, AppState, CatalogIdentity};
-use chairphoto_core::catalog::{Photo, PickState};
+use chairphoto_core::catalog::{Photo, PhotoQuery, PhotoSort, PickState};
 use chairphoto_core::image_pool::ImageKind;
 use gpui_kit::assets::IconName;
 use gpui_kit::prelude::*;
@@ -34,17 +39,66 @@ use gpui_kit::{
     div, px, relative, AnyElement, Context, Entity, EventEmitter, FocusHandle, ObjectFit, Subscription, Task,
     TestSupportExt as _, Window,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
-/// Where the cursor is kept: catalog settings, since a photo id means nothing outside its
-/// catalog.
-pub const CURSOR_KEY: &str = "cull.cursor.photo_id";
+/// Where the cursors are kept: catalog settings, since a photo id means nothing outside its
+/// catalog. A JSON list of `[set, photo id]`, the newest first.
+pub const CURSOR_KEY: &str = "cull.cursors";
+/// The one place kept for all sets, before each had its own. Used once, by the first set that
+/// has its photo and no place of its own, then emptied.
+pub const OLD_CURSOR_KEY: &str = "cull.cursor.photo_id";
+/// Under the keys in the help. One text, which wraps inside the card.
+const HELP_NOTE: &str = "Every decision moves you on, as it does in the grid. Press the left arrow to go back and \
+                         change one. Where you stop is remembered, so the next session over these photos resumes there.";
+/// How many sets' cursors are kept.
+const CURSORS_KEPT: usize = 50;
 /// The cursor is saved this long after the last move.
 pub const CURSOR_DEBOUNCE: Duration = Duration::from_millis(400);
 /// Preload window (React prefetched 5 ahead and 1 behind).
 pub const PRELOAD_AHEAD: usize = 5;
 pub const PRELOAD_BEHIND: usize = 1;
+
+/// The photos a session goes through, as the name its cursor is saved under, and where it
+/// starts.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CullSet {
+    key: String,
+    /// The one photo that was selected: the session starts there, not at the saved cursor.
+    pub start: Option<i64>,
+}
+
+impl CullSet {
+    /// Everything `query` lists. Named by the query, not by its photos: an import, or a photo
+    /// that a decision takes out of the view, leaves it the same set. The order is no part of
+    /// it either.
+    pub fn view(query: &PhotoQuery, start: Option<i64>) -> Self {
+        let query = PhotoQuery { sort: PhotoSort::default(), window: None, ..query.clone() };
+        CullSet { key: format!("view-{:016x}", fnv1a(format!("{query:?}").bytes())), start }
+    }
+
+    /// The photos picked by hand, whatever order they were picked in.
+    pub fn picked(ids: &[i64]) -> Self {
+        let mut ids = ids.to_vec();
+        ids.sort_unstable();
+        let hash = fnv1a(ids.iter().flat_map(|id| id.to_le_bytes()));
+        CullSet { key: format!("picked-{}-{hash:016x}", ids.len()), start: None }
+    }
+}
+
+/// FNV-1a: `std`'s hasher may change between Rust versions, and these names are stored.
+fn fnv1a(bytes: impl Iterator<Item = u8>) -> u64 {
+    bytes.fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3))
+}
+
+/// The cursor saved for `set` in [`CURSOR_KEY`]'s value.
+fn cursor_of(saved: Option<&str>, set: &str) -> Option<i64> {
+    cursors(saved).into_iter().find(|(s, _)| s == set).map(|(_, id)| id)
+}
+
+fn cursors(saved: Option<&str>) -> Vec<(String, i64)> {
+    saved.and_then(|s| serde_json::from_str(s).ok()).unwrap_or_default()
+}
 
 /// What this session did to one photo. Absent fields: left as they were.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -94,6 +148,8 @@ impl CullStats {
 #[derive(Debug, Clone)]
 pub struct CullState {
     photos: Vec<Photo>,
+    /// Where each photo is in `photos`, by id.
+    index: HashMap<i64, usize>,
     /// `None` until the saved cursor has been read.
     at: Option<usize>,
     decisions: HashMap<i64, Decision>,
@@ -103,13 +159,19 @@ pub struct CullState {
     visited: HashSet<i64>,
     pub help: bool,
     pub resume_note: Option<String>,
+    /// Where an earlier session was left, when this one started at another photo: offered until
+    /// a decision is made here, and kept as the saved place until then.
+    left_off: Option<usize>,
     pub failure: Option<String>,
+    /// What the last undo or redo did; gone with the next move.
+    pub undone: Option<String>,
     pub summary: Option<CullStats>,
 }
 
 impl CullState {
     pub fn new(photos: Vec<Photo>) -> Self {
         CullState {
+            index: photos.iter().enumerate().map(|(i, p)| (p.id, i)).collect(),
             photos,
             at: None,
             decisions: HashMap::new(),
@@ -118,7 +180,9 @@ impl CullState {
             visited: HashSet::new(),
             help: false,
             resume_note: None,
+            left_off: None,
             failure: None,
+            undone: None,
             summary: None,
         }
     }
@@ -135,18 +199,25 @@ impl CullState {
         self.at.and_then(|i| self.photos.get(i))
     }
 
-    /// Start at the saved photo when this list holds it, else at the beginning (saying why
-    /// when a saved one was not found).
-    pub fn resume(&mut self, saved: Option<&str>) {
-        let saved_id = saved.and_then(|s| s.trim().parse::<i64>().ok());
-        match saved_id.and_then(|id| self.photos.iter().position(|p| p.id == id)) {
+    /// Start at `start` when this list holds it, else at the saved photo, else at the beginning
+    /// (saying why when a saved one was not found).
+    pub fn resume(&mut self, start: Option<i64>, saved: Option<i64>) {
+        let place = |id: Option<i64>| id.and_then(|id| self.index.get(&id).copied());
+        let (start, left_off) = (place(start), place(saved));
+        if let Some(i) = start {
+            self.left_off = left_off.filter(|&l| l != i);
+            self.resume_note =
+                self.left_off.map(|l| format!("You left off at photo {}. Press L to go there.", l + 1));
+            return self.move_to(i);
+        }
+        match left_off {
             Some(i) => {
                 self.resume_note =
                     Some(format!("Resumed where you left off — photo {} of {}.", i + 1, self.photos.len()));
                 self.move_to(i);
             }
             None => {
-                if saved.is_some_and(|s| !s.is_empty()) {
+                if saved.is_some() {
                     self.resume_note =
                         Some("The photo you left off at isn't in this set — starting from the beginning.".into());
                 }
@@ -159,6 +230,31 @@ impl CullState {
         if let Some(p) = self.photos.get(i) {
             self.visited.insert(p.id);
             self.at = Some(i);
+            self.undone = None;
+        }
+    }
+
+    /// To the place an earlier session was left at, if it is on offer.
+    fn go_to_left_off(&mut self) -> bool {
+        let Some(i) = self.drop_offer() else { return false };
+        self.move_to(i);
+        true
+    }
+
+    fn drop_offer(&mut self) -> Option<usize> {
+        let left_off = self.left_off.take()?;
+        self.resume_note = None;
+        Some(left_off)
+    }
+
+    /// Show `photo`, if it is in the set and not on screen already.
+    fn go_to(&mut self, photo: i64) -> bool {
+        match self.index.get(&photo).copied() {
+            Some(i) if Some(i) != self.at => {
+                self.move_to(i);
+                true
+            }
+            _ => false,
         }
     }
 
@@ -179,6 +275,7 @@ impl CullState {
     /// sequence number, for [`rollback`](Self::rollback) if its write fails.
     pub fn decide(&mut self, mark: &Mark) -> Option<(i64, u64)> {
         let id = self.current()?.id;
+        self.drop_offer();
         self.seq += 1;
         self.decisions.entry(id).or_default().merge(mark);
         self.decision_seq.insert(id, self.seq);
@@ -193,8 +290,39 @@ impl CullState {
             self.decisions.remove(&photo);
             self.decision_seq.remove(&photo);
         }
-        let name = self.photos.iter().find(|p| p.id == photo).map(|p| file_name(&p.path)).unwrap_or_default();
+        let name = self.index.get(&photo).map(|&i| file_name(&self.photos[i].path)).unwrap_or_default();
         self.failure = Some(format!("{name}: {error}"));
+    }
+
+    /// An undo or redo put `mark` on `photo`. A decision of this session goes back to what the
+    /// photo came in with, or to the decision before it; a mark from before the session is
+    /// put right on the frozen row.
+    pub fn restored(&mut self, photo: i64, mark: &Mark, direction: Direction) {
+        let Some(row) = self.index.get(&photo).map(|&i| &mut self.photos[i]) else { return };
+        let decision = self.decisions.entry(photo).or_default();
+        let (decided, as_it_came) = match mark {
+            Mark::Rating(r) => (decision.rating.is_some(), *r == row.rating),
+            Mark::Pick(p) => (decision.pick.is_some(), *p == row.pick_state),
+            Mark::Label(l) => (decision.label.is_some(), *l == row.label),
+        };
+        if as_it_came {
+            match mark {
+                Mark::Rating(_) => decision.rating = None,
+                Mark::Pick(_) => decision.pick = None,
+                Mark::Label(_) => decision.label = None,
+            }
+        } else if decided || direction == Direction::Redo {
+            decision.merge(mark);
+        } else {
+            match mark {
+                Mark::Rating(r) => row.rating = *r,
+                Mark::Pick(p) => row.pick_state = *p,
+                Mark::Label(l) => row.label = l.clone(),
+            }
+        }
+        if *decision == Decision::default() {
+            self.decisions.remove(&photo);
+        }
     }
 
     /// The current photo as it now stands: its frozen row overlaid with this session's
@@ -224,9 +352,22 @@ impl CullState {
     }
 }
 
-/// The session ended: back to the grid.
+/// The session ended, on the photo `last`: back to the grid.
 #[derive(Debug, Clone, PartialEq)]
-pub struct CullEnded(pub CullStats);
+pub struct CullEnded {
+    pub stats: CullStats,
+    pub last: Option<i64>,
+}
+
+/// A key of the session, as it waits for an undo under way.
+#[derive(Debug, Clone)]
+enum Key {
+    Step(isize),
+    LeftOff,
+    Decide(Mark),
+    Undo(Direction),
+    Finish,
+}
 
 /// The full-screen session. See the module docs.
 pub struct CullView {
@@ -234,6 +375,7 @@ pub struct CullView {
     shell: Entity<ShellState>,
     images: Entity<ImageStore>,
     from: CatalogIdentity,
+    set: CullSet,
     pub state: CullState,
     focus: FocusHandle,
     started: Instant,
@@ -241,7 +383,11 @@ pub struct CullView {
     save: Option<Task<()>>,
     /// Set by `finish`: no more decisions; the summary shows once the cursor is saved.
     finishing: bool,
-    _observers: [Subscription; 1],
+    /// Keys pressed while an undo is under way, in order.
+    held: VecDeque<Key>,
+    /// The place came from [`OLD_CURSOR_KEY`]: saving this session's own place empties that.
+    from_old: bool,
+    _observers: [Subscription; 3],
 }
 
 impl EventEmitter<CullEnded> for CullView {}
@@ -254,33 +400,48 @@ impl CullView {
         shell: Entity<ShellState>,
         images: Entity<ImageStore>,
         photos: Vec<Photo>,
+        set: CullSet,
         from: CatalogIdentity,
         cx: &mut Context<Self>,
     ) -> Self {
         let read = {
             let app = app.clone();
-            cx.background_executor().spawn(async move { with_catalog_as(&app, from, |c| c.get_setting(CURSOR_KEY)) })
+            cx.background_executor().spawn(async move {
+                with_catalog_as(&app, from, |c| Ok((c.get_setting(CURSOR_KEY)?, c.get_setting(OLD_CURSOR_KEY)?)))
+            })
         };
         cx.spawn(async move |this, cx| {
-            let saved = read.await.ok().flatten();
+            let (saved, old) = read.await.unwrap_or_default();
             this.update(cx, |v, cx| {
-                v.state.resume(saved.as_deref());
+                let mut saved = cursor_of(saved.as_deref(), &v.set.key);
+                if saved.is_none() {
+                    saved = old.and_then(|id| id.parse().ok()).filter(|id| v.state.index.contains_key(id));
+                    v.from_old = saved.is_some();
+                }
+                v.state.resume(v.set.start, saved);
                 v.moved(false, cx);
             })
             .ok();
         })
         .detach();
-        let _observers = [cx.observe(&images, |_, _, cx| cx.notify())];
+        let _observers = [
+            cx.observe(&images, |_, _, cx| cx.notify()),
+            cx.subscribe(&shell, |this, _, restored: &MarksRestored, cx| this.on_restored(restored, cx)),
+            cx.observe(&shell, |this, _, cx| this.release(cx)),
+        ];
         CullView {
             app,
             shell,
             images,
             from,
+            set,
             state: CullState::new(photos),
             focus: cx.focus_handle(),
             started: cx.background_executor().now(),
             save: None,
             finishing: false,
+            held: VecDeque::new(),
+            from_old: false,
             _observers,
         }
     }
@@ -295,13 +456,13 @@ impl CullView {
             let ids: Vec<i64> = self.state.photos().iter().map(|p| p.id).collect();
             self.images.update(cx, |s, _| s.navigate_window(&ids, at, ImageKind::Preview, PRELOAD_AHEAD, PRELOAD_BEHIND));
         }
-        if save {
+        if save && self.state.left_off.is_none() {
             if let Some(id) = self.state.current().map(|p| p.id) {
                 let timer = cx.background_executor().timer(CURSOR_DEBOUNCE);
-                let (app, from) = (self.app.clone(), self.from);
+                let (app, from, set, old) = (self.app.clone(), self.from, self.set.key.clone(), self.from_old);
                 self.save = Some(cx.spawn(async move |_, cx| {
                     timer.await;
-                    let write = cx.background_executor().spawn(async move { save_cursor(&app, from, id) });
+                    let write = cx.background_executor().spawn(async move { save_cursor(&app, from, &set, id, old) });
                     write.await;
                 }));
             }
@@ -309,12 +470,34 @@ impl CullView {
         cx.notify();
     }
 
-    fn step(&mut self, delta: isize, cx: &mut Context<Self>) {
-        if self.blocked() {
-            return;
-        }
-        if self.state.step(delta) {
-            self.moved(true, cx);
+    /// A key: now, or once the undo under way is done and has returned to its photo.
+    fn key(&mut self, key: Key, cx: &mut Context<Self>) {
+        self.held.push_back(key);
+        self.release(cx);
+    }
+
+    fn release(&mut self, cx: &mut Context<Self>) {
+        while !self.shell.read(cx).undoing() {
+            match self.held.pop_front() {
+                None => return,
+                Some(_) if self.blocked() => {}
+                Some(Key::Step(delta)) => {
+                    if self.state.step(delta) {
+                        self.moved(true, cx);
+                    }
+                }
+                Some(Key::LeftOff) => {
+                    if self.state.go_to_left_off() {
+                        self.moved(true, cx);
+                    }
+                }
+                Some(Key::Decide(mark)) => self.decide_now(mark, cx),
+                Some(Key::Undo(direction)) => {
+                    // The grid's rows are re-read when the session ends, as for a mark.
+                    self.shell.update(cx, |s, cx| s.undo_marks(direction, false, cx));
+                }
+                Some(Key::Finish) => self.finish(cx),
+            }
         }
     }
 
@@ -322,11 +505,12 @@ impl CullView {
         self.finishing || self.state.summary.is_some() || self.state.at().is_none()
     }
 
+    fn decide(&mut self, mark: Mark, cx: &mut Context<Self>) {
+        self.key(Key::Decide(mark), cx);
+    }
+
     /// Record, move on, write in the background; a failed write is rolled back.
-    pub fn decide(&mut self, mark: Mark, cx: &mut Context<Self>) {
-        if self.blocked() {
-            return;
-        }
+    fn decide_now(&mut self, mark: Mark, cx: &mut Context<Self>) {
         let Some((photo, seq)) = self.state.decide(&mark) else { return };
         let answer = self.shell.update(cx, |s, cx| s.apply_mark_reported(mark, photo, self.from, cx));
         cx.spawn(async move |this, cx| {
@@ -343,30 +527,59 @@ impl CullView {
         self.moved(true, cx);
     }
 
+    /// An undo or redo ran: the photos show what they hold now, and one photo comes back on
+    /// screen.
+    fn on_restored(&mut self, restored: &MarksRestored, cx: &mut Context<Self>) {
+        if self.blocked() {
+            return;
+        }
+        if restored.from.is_none_or(|from| from == self.from) {
+            for (photo, mark) in &restored.now {
+                self.state.restored(*photo, mark, restored.direction);
+            }
+            if let [(photo, _)] = restored.now.as_slice() {
+                if self.state.go_to(*photo) {
+                    self.moved(true, cx);
+                }
+            }
+        }
+        self.state.undone = Some(restored.line.to_string());
+        self.release(cx);
+        cx.notify();
+    }
+
     fn escape(&mut self, cx: &mut Context<Self>) {
-        if let Some(stats) = self.state.summary.clone() {
-            cx.emit(CullEnded(stats));
+        if self.state.summary.is_some() {
+            self.leave(cx);
         } else if self.state.help {
             self.state.help = false;
             cx.notify();
         } else {
-            self.finish(cx);
+            self.key(Key::Finish, cx);
         }
     }
 
-    /// End the session: save the cursor now (not on the debounce), then show the summary.
-    pub fn finish(&mut self, cx: &mut Context<Self>) {
+    /// From the summary back to the grid.
+    fn leave(&mut self, cx: &mut Context<Self>) {
+        if let Some(stats) = self.state.summary.clone() {
+            cx.emit(CullEnded { stats, last: self.state.current().map(|p| p.id) });
+        }
+    }
+
+    /// End the session: save the cursor now (not on the debounce), then show the summary. An
+    /// earlier session's place still on offer stays the saved one.
+    fn finish(&mut self, cx: &mut Context<Self>) {
         if self.finishing || self.state.summary.is_some() {
             return;
         }
         self.finishing = true;
         self.save = None;
         let stats = self.state.stats(cx.background_executor().now().saturating_duration_since(self.started));
-        let cursor = self.state.current().map(|p| p.id);
-        let (app, from) = (self.app.clone(), self.from);
+        let cursor = self.state.current().filter(|_| self.state.left_off.is_none()).map(|p| p.id);
+        let (app, from, set, old) = (self.app.clone(), self.from, self.set.key.clone(), self.from_old);
         let write = cx.background_executor().spawn(async move {
             if let Some(id) = cursor {
-                save_cursor(&app, from, id);
+                save_cursor(&app, from, &set, id, old);
             }
         });
         cx.spawn(async move |this, cx| {
@@ -425,21 +638,21 @@ impl CullView {
             .child(row("Labelled", stats.labelled.to_string()))
             .child(row("Time", time))
             .when(stats.remaining > 0, |d| {
+                let place = match self.state.left_off {
+                    Some(i) => format!("Your earlier place, photo {}, is kept.", i + 1),
+                    None => "Your place is saved — starting a session again picks up here.".into(),
+                };
                 d.child(
                     div()
                         .text_color(colors.mute)
                         .text_size(TEXT_BODY)
-                        .child("Your place is saved — starting a session again picks up here."),
+                        .child(place),
                 )
             })
             .child(ui::clickable(
                 ui::primary("cull-done", "Back to the grid", true, colors),
                 true,
-                cx.listener(|this, _, _, cx| {
-                    if let Some(stats) = this.state.summary.clone() {
-                        cx.emit(CullEnded(stats));
-                    }
-                }),
+                cx.listener(|this, _, _, cx| this.leave(cx)),
             ))
             .test_support()
             .into_any_element()
@@ -447,9 +660,19 @@ impl CullView {
 }
 
 /// Persist the cursor in the session's catalog (never another one); a failure costs only the
-/// resume point.
-fn save_cursor(app: &AppState, from: CatalogIdentity, id: i64) {
-    if let Err(e) = with_catalog_as(app, from, |c| c.set_setting(CURSOR_KEY, &id.to_string())) {
+/// resume point. `old`: the session began at [`OLD_CURSOR_KEY`]'s place, which is now used up.
+fn save_cursor(app: &AppState, from: CatalogIdentity, set: &str, id: i64, old: bool) {
+    if let Err(e) = with_catalog_as(app, from, |c| {
+        let mut all = cursors(c.get_setting(CURSOR_KEY)?.as_deref());
+        all.retain(|(s, _)| s != set);
+        all.insert(0, (set.to_string(), id));
+        all.truncate(CURSORS_KEPT);
+        c.set_setting(CURSOR_KEY, &serde_json::to_string(&all).unwrap_or_default())?;
+        if old {
+            c.set_setting(OLD_CURSOR_KEY, "")?;
+        }
+        Ok(())
+    }) {
         eprintln!("cull: cursor not saved: {e}");
     }
 }
@@ -471,14 +694,11 @@ impl Render for CullView {
             .occlude()
             .bg(gpui_kit::black())
             .text_color(colors.txt)
-            .on_action(cx.listener(|this, _: &CullNext, _, cx| this.step(1, cx)))
-            .on_action(cx.listener(|this, _: &CullPrevious, _, cx| this.step(-1, cx)))
+            .on_action(cx.listener(|this, _: &CullNext, _, cx| this.key(Key::Step(1), cx)))
+            .on_action(cx.listener(|this, _: &CullPrevious, _, cx| this.key(Key::Step(-1), cx)))
             .on_action(cx.listener(|this, _: &CullEscape, _, cx| this.escape(cx)))
-            .on_action(cx.listener(|this, _: &CullConfirm, _, cx| {
-                if let Some(stats) = this.state.summary.clone() {
-                    cx.emit(CullEnded(stats));
-                }
-            }))
+            .on_action(cx.listener(|this, _: &CullConfirm, _, cx| this.leave(cx)))
+            .on_action(cx.listener(|this, _: &CullLeftOff, _, cx| this.key(Key::LeftOff, cx)))
             .on_action(cx.listener(|this, _: &CullHelp, _, cx| {
                 if !this.blocked() {
                     this.state.help = !this.state.help;
@@ -500,6 +720,8 @@ impl Render for CullView {
             .on_action(cx.listener(|this, _: &LabelBlue, _, cx| this.decide(Mark::Label("Blue".into()), cx)))
             .on_action(cx.listener(|this, _: &LabelPurple, _, cx| this.decide(Mark::Label("Purple".into()), cx)))
             .on_action(cx.listener(|this, _: &LabelNone, _, cx| this.decide(Mark::Label(String::new()), cx)))
+            .on_action(cx.listener(|this, _: &UndoMarks, _, cx| this.key(Key::Undo(Direction::Undo), cx)))
+            .on_action(cx.listener(|this, _: &RedoMarks, _, cx| this.key(Key::Undo(Direction::Redo), cx)))
             .test_support();
 
         if let Some(stats) = self.state.summary.clone() {
@@ -574,6 +796,11 @@ impl Render for CullView {
         }
         if at + 1 == total {
             state = state.child(div().id("cull-end").text_color(colors.mute).child("End of set — Esc for the summary.").test_support());
+        }
+        if let Some(line) = self.state.undone.clone() {
+            state = state.child(
+                div().id("cull-undone").text_color(colors.dim).child(line.clone()).aria_label(line).test_support(),
+            );
         }
         if let Some(f) = self.state.failure.clone() {
             let line = format!("Not saved — {f}");
@@ -658,27 +885,21 @@ impl Render for CullView {
                             arrow_key("cull-help-back-key", "cull-help-back-arrow", IconName::ArrowLeft, "↑", "← ↑"),
                             "back",
                         ))
+                        .child(row("Ctrl+Z".into_any_element(), "undo the last mark"))
+                        .child(row("Ctrl+Shift+Z".into_any_element(), "make it again"))
+                        .child(row("L".into_any_element(), "go to where you left off, when it is offered"))
                         .child(row("Esc".into_any_element(), "end the session"))
                         .child(
                             div()
                                 .id("cull-help-note")
-                                .max_w(px(380.))
-                                .flex()
-                                .flex_wrap()
-                                .items_center()
-                                .gap(px(4.))
+                                .w(px(380.))
                                 .text_size(TEXT_BODY)
                                 .text_color(colors.mute)
-                                .child("Every decision moves you on, exactly as it does in the grid — press")
-                                .child(ui::sized_icon("cull-help-note-arrow", IconName::ArrowLeft))
-                                .child(
-                                    "to go back and change one. Where you stop is remembered, so the next session resumes here.",
-                                )
-                                .aria_label(
-                                    "Every decision moves you on, exactly as it does in the grid — press ← to go back and change one. Where you stop is remembered, so the next session resumes here.",
-                                )
+                                .child(HELP_NOTE)
+                                .aria_label(HELP_NOTE)
                                 .test_support(),
-                        ),
+                        )
+                        .test_support(),
                 )
                 .test_support()
         });
@@ -731,22 +952,55 @@ mod tests {
     #[test]
     fn resume_at_the_saved_photo_or_the_start() {
         let mut s = state(5);
-        s.resume(Some("3"));
+        s.resume(None, Some(3));
         assert_eq!(s.at(), Some(2));
         assert_eq!(s.resume_note.as_deref(), Some("Resumed where you left off — photo 3 of 5."));
         let mut s = state(5);
-        s.resume(Some("99"));
+        s.resume(None, Some(99));
         assert_eq!(s.at(), Some(0));
         assert!(s.resume_note.unwrap().contains("isn't in this set"));
         let mut s = state(5);
-        s.resume(None);
+        s.resume(None, None);
         assert_eq!((s.at(), s.resume_note), (Some(0), None));
+        // The one selected photo comes before the saved place, which is offered.
+        let mut s = state(5);
+        s.resume(Some(4), Some(2));
+        assert_eq!(s.at(), Some(3));
+        assert_eq!(s.resume_note.as_deref(), Some("You left off at photo 2. Press L to go there."));
+        assert_eq!(s.stats(Duration::ZERO).remaining, 4, "the photos before it were not seen");
+    }
+
+    #[test]
+    fn a_sets_name_is_its_photos_or_its_view() {
+        let picked = |ids: &[i64]| CullSet::picked(ids).key;
+        assert_eq!(picked(&[3, 1, 2]), picked(&[1, 2, 3]));
+        assert_ne!(picked(&[1, 2]), picked(&[1, 2, 3]));
+        let all = PhotoQuery::default();
+        let view = |q: &PhotoQuery| CullSet::view(q, None).key;
+        assert_eq!(view(&all), view(&PhotoQuery { sort: PhotoSort::SharpnessAsc, ..all.clone() }));
+        assert_ne!(view(&all), view(&PhotoQuery { tag_id: Some(4), ..all.clone() }));
+        assert_eq!(cursor_of(Some("57"), "x"), None, "not a list: no cursor");
+        assert_eq!(cursor_of(Some(r#"[["x",7],["y",8]]"#), "y"), Some(8));
+    }
+
+    /// An undo of a mark on a whole large library: each photo is looked up once, not searched for.
+    #[test]
+    fn a_whole_librarys_undo_is_not_quadratic() {
+        let n = 100_000;
+        let mut s = state(n);
+        s.resume(None, None);
+        let began = Instant::now();
+        for id in 1..=n {
+            s.restored(id, &Mark::Rating(3), Direction::Undo);
+        }
+        assert!(began.elapsed() < Duration::from_secs(10), "{:?}", began.elapsed());
+        assert_eq!(s.shown().unwrap().0, 3);
     }
 
     #[test]
     fn steps_stop_at_the_ends() {
         let mut s = state(3);
-        s.resume(None);
+        s.resume(None, None);
         assert!(!s.step(-1));
         assert!(s.step(1) && s.step(1));
         assert!(!s.step(1), "no wrap");
@@ -756,7 +1010,7 @@ mod tests {
     #[test]
     fn decisions_advance_overlay_the_row_and_count() {
         let mut s = state(4);
-        s.resume(None);
+        s.resume(None, None);
         assert_eq!(s.decide(&Mark::Rating(3)), Some((1, 1)));
         assert_eq!(s.at(), Some(1));
         s.step(-1);
@@ -774,7 +1028,7 @@ mod tests {
     #[test]
     fn a_failed_write_takes_the_decision_back_unless_a_newer_one_followed() {
         let mut s = state(3);
-        s.resume(None);
+        s.resume(None, None);
         let (id, seq) = s.decide(&Mark::Rating(4)).unwrap();
         s.rollback(id, seq, "disk full");
         assert!(s.decision(id).is_none());

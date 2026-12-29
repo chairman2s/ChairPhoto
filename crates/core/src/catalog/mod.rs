@@ -12,6 +12,7 @@ pub use autotags::{AutoTagRefusal, BlockedAutoTagRule, TagBatchOutcome};
 mod batches;
 mod busy;
 pub mod culling;
+mod dates;
 mod edits;
 pub use edits::{NewVersion, HISTORY_BASELINE_LABEL, HISTORY_CAP};
 mod facets;
@@ -19,6 +20,7 @@ mod groups;
 mod identity;
 mod iptc_owed;
 mod lifecycle;
+mod marks;
 mod merge;
 mod merged;
 mod reconcile;
@@ -28,6 +30,7 @@ mod models;
 mod publications;
 mod query;
 mod schema;
+mod search;
 mod smart_albums;
 mod stats;
 mod tag_path;
@@ -40,6 +43,7 @@ pub(crate) mod working_files;
 #[cfg(test)]
 mod performance_harness;
 
+pub use dates::normalize_date;
 pub use facets::{Facet, SOFT_THRESHOLD_DEFAULT, SOFT_THRESHOLD_KEY};
 pub use identity::{
     bind_sidecar_identity, canonical_photo_identity, is_photo_identity, legacy_photo_identity,
@@ -64,6 +68,7 @@ pub(crate) use lifecycle::verify_and_delete_locals_until;
 #[cfg(test)]
 pub(crate) use lifecycle::offload_hook;
 pub use publications::platform_name;
+pub use marks::{CullingMark, MarkChange, RestoredMarks};
 pub use merge::{MergeOutcome, MergeSummary, IMPORTED_EDIT_VERSION};
 pub use models::{
     Album, BurstInput, CoverPin, ExportKeywords, HistoryStep, ImportBatch, IptcFields, LocationRole, MetadataEntry,

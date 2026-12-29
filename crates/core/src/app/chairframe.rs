@@ -437,7 +437,7 @@ fn item_of(c: &Catalog, photo_id: i64, version: Option<i64>, path: &str) -> crat
             return Ok(Err("this version no longer exists".into()));
         }
     }
-    let resolved = crate::export::resolve_originals(c, &[photo_id], &[], version);
+    let resolved = crate::export::resolve_originals(c, &[photo_id], &[], crate::export::Versions::ShownBut(photo_id, version));
     Ok(resolved.items.into_iter().next().ok_or_else(|| "the original is offline".into()))
 }
 

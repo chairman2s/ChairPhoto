@@ -740,10 +740,29 @@ impl DarkroomView {
 
     // --- the right rail ---------------------------------------------------------------------------
 
-    /// `HistoryPanel`: the steps newest first; a click makes one current.
-    pub(super) fn render_history(&self, open: &OpenPhoto, colors: Colors, cx: &Context<Self>) -> AnyElement {
-        let mut panel = Self::group("History", colors)
-            .child(div().text_size(TEXT_META).text_color(colors.mute).child("Ctrl+Z · Ctrl+Shift+Z"));
+    /// `HistoryPanel`: the steps newest first; a click makes one current. It stands under the
+    /// controls at one height, whatever it holds: a list growing above them moved every slider
+    /// down with each edit, away from under the pointer.
+    pub(super) fn render_history(&self, open: &OpenPhoto, colors: Colors) -> AnyElement {
+        let panel = div()
+            .id("dk-history-panel")
+            .flex()
+            .flex_col()
+            .flex_none()
+            .gap(px(4.))
+            .h(px(150.))
+            .px(px(12.))
+            .py(px(8.))
+            .border_t_1()
+            .border_color(colors.line)
+            .child(
+                div()
+                    .flex()
+                    .justify_between()
+                    .child(crate::shell::style::heading("History", colors))
+                    .child(div().text_size(TEXT_META).text_color(colors.mute).child("Ctrl+Z · Ctrl+Shift+Z")),
+            )
+            .test_support();
         let steps = open.history.as_ref().map(|h| h.steps.as_slice()).unwrap_or_default();
         let head = open.history.as_ref().and_then(|h| h.head);
         if steps.is_empty() {
@@ -752,7 +771,7 @@ impl DarkroomView {
                 .into_any_element();
         }
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_millis() as f64);
-        let mut list = div().id("dk-history").flex().flex_col().max_h(px(180.)).overflow_y_scroll();
+        let mut list = div().id("dk-history").flex().flex_col().flex_1().min_h_0().overflow_y_scroll();
         for st in steps.iter().rev() {
             let state = step_state(st.seq, head);
             let when = when_label(st.created_at as f64, now).text(|s| crate::inspector::publication_date(s as i64));
@@ -782,9 +801,7 @@ impl DarkroomView {
                     .test_support(),
             );
         }
-        let _ = cx;
-        panel = panel.child(list);
-        panel.into_any_element()
+        panel.child(list).into_any_element()
     }
 
     /// `PresetBrowser`: by category, each card this photo with that preset; user presets can

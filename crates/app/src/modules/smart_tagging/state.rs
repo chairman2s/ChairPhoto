@@ -629,6 +629,7 @@ impl SmarttagsState {
         self.photo_write(cx, move |c, photo| core_st::accept_suggestion(c, photo, &p), move |s, photo, from, _, cx| {
             s.drop_path(photo, from, &path);
             s.status(format!("Tagged: {path}"), cx);
+            s.shell.update(cx, |s, _| s.note_other_action(crate::shell::mark_history::OtherAction::Tags, from));
             s.changed(cx);
         });
     }

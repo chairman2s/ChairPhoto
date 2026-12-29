@@ -181,6 +181,7 @@ user-supplied model; blank or absent falls back to the pinned default under
 
 1. Load the query photo's embedding.
 2. Brute-force cosine scan over all rows — comfortable to roughly 50 k photos.
+   Find by pointing reads the same vectors and holds them in memory: `docs/find-by-pointing.md`.
 3. Keep the top 20 neighbours scoring at least 0.60.
 4. Score each candidate tag as the sum of similarities across neighbours carrying it.
 5. Normalize to [0, 1] and blend with that tag's classifier where one exists.

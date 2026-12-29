@@ -1,5 +1,5 @@
 //! `SendToDevicePanel` (SendToDevicePanel.tsx): sends the selection (or the active photo) to a
-//! LocalSend device — the version picker (the active photo's; default its active version),
+//! LocalSend device — the version picker (the active photo's; the others go as the Library shows them),
 //! the discovered devices (scanned once when the form opens, then on Refresh) with alias,
 //! model and IP, a manual IP + port (53317), an optional PIN, the Snapchat pre-flight warning,
 //! "Sending d/t…", Send, Cancel, the status, and "Sent N to X, M skipped." on the status line.
@@ -17,12 +17,13 @@ use crate::shell::style::TEXT_BODY;
 use super::{LocalSendBackend, SendMode};
 use crate::model::AppModelEvent;
 use crate::modules::dialog::{self, DialogHost};
-use crate::modules::publishing::{PublishSubject, VersionPicker, NO_ROWS};
+use crate::modules::publishing::{PublishSubject, VersionPicker, NO_ROWS, NO_VERSIONS};
 use crate::shell::style::Colors;
 use crate::storage::{ui, Runner};
 use chairphoto_core::app::localsend::{claim_send, Device, LocalSendJob, SendOutcome, SEND_CANCELLED};
 use chairphoto_core::app::publications::record_publications_as;
 use chairphoto_core::app::CoreEvent;
+use chairphoto_core::export::Versions;
 use chairphoto_model::publishing::{device_label, manual_port, progress_line, sent_line, snapchat_preflight, stopped_line, DEFAULT_PORT};
 use gpui_kit::component::button::Button;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -117,10 +118,7 @@ impl SendToDevicePanel {
             attempt: 0,
             _subscriptions: subscriptions,
         };
-        VersionPicker::load(&panel.host.app, &panel.subject, cx, |p: &mut Self, versions, cx| {
-            p.versions.versions = versions;
-            cx.notify();
-        });
+        VersionPicker::load(&panel.host.app, &panel.subject, cx, |p: &mut Self| &mut p.versions);
         // Scan once when the form opens (an empty list reads as "discovery is broken");
         // Refresh scans again.
         if !panel.subject.targets.is_empty() {
@@ -218,18 +216,24 @@ impl SendToDevicePanel {
             cx.notify();
             return;
         };
+        if !self.versions.ready() {
+            self.status = NO_VERSIONS.into();
+            cx.notify();
+            return;
+        }
         self.attempt += 1;
         let attempt = self.attempt;
         self.running = Some(Running::default());
         self.busy = true;
         self.progress = Some((0, self.subject.targets.len()));
         self.status = "Sending…".into();
-        let (app, ids, version) = (self.host.app.clone(), self.subject.targets.clone(), self.versions.chosen);
+        let (app, ids) = (self.host.app.clone(), self.subject.targets.clone());
+        // The version chosen is the active photo's; the others go as the Library shows them.
+        let versions = self.subject.active.map_or(Versions::Shown, |a| Versions::ShownBut(a.id, self.versions.chosen));
         let requested = ids.len();
         let pin = Some(self.pin.read(cx).value().trim().to_string()).filter(|p| !p.is_empty());
-        let active = self.subject.active.map(|a| a.id);
         let (backend, mode, host) = (self.backend.clone(), self.mode.clone(), self.host.clone());
-        let claim = Runner::get(cx).run(move || claim_send(&app, Some(catalog), &ids, version));
+        let claim = Runner::get(cx).run(move || claim_send(&app, Some(catalog), &ids, versions));
         let alias = device.alias.clone();
         cx.spawn(async move |this, cx| {
             let job: LocalSendJob = match claim.await.unwrap_or_else(|_| Err(STOPPED.into())) {
@@ -252,6 +256,7 @@ impl SendToDevicePanel {
                 Go::Superseded => return,
             }
             let (app, to) = (host.app.clone(), alias.clone());
+            let sent_as = job.sent_versions();
             let run = cx.update(|cx| {
                 Runner::get(cx).run(move || {
                     let result = (backend.send)(job, &device, pin.as_deref());
@@ -263,9 +268,9 @@ impl SendToDevicePanel {
                     let recorded = match &mode {
                         SendMode::Snapchat { marker } if !sent.is_empty() => {
                             // Recorded for the photos that reached the device, each with the
-                            // version it was sent as (the chosen one applies to the active photo).
+                            // version it was sent as.
                             let published: Vec<(i64, Option<i64>)> =
-                                sent.iter().map(|&id| (id, if Some(id) == active { version } else { None })).collect();
+                                sent_as.into_iter().filter(|(id, _)| sent.contains(id)).collect();
                             record_publications_as(&app, catalog, &published, marker, None)
                         }
                         _ => Ok(()),
@@ -357,7 +362,7 @@ impl Render for SendToDevicePanel {
             return body.child(ui::empty("send-empty", "Select a photo", colors)).test_support();
         }
         let this = cx.entity().downgrade();
-        let versions = self.versions.menu("send-version", this.clone(), |p: &mut Self, v, _| p.versions.chosen = v);
+        let versions = self.versions.menu("send-version", this.clone(), |p: &mut Self, v, _| p.versions.pick(v));
         let chosen = self.selected.as_ref().and_then(|fp| self.devices.iter().find(|d| &d.fingerprint == fp));
         let label: SharedString = match chosen {
             Some(d) => device_label(&d.alias, d.device_model.as_deref(), &d.ip).into(),

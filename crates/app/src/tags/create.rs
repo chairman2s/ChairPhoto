@@ -12,7 +12,7 @@ use chairphoto_model::tag_paste::parse_tag_paste;
 use chairphoto_model::tag_tree::depth;
 use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
 use gpui_kit::prelude::*;
-use gpui_kit::{div, px, Context, Entity, EventEmitter, Focusable as _, Subscription, TestSupportExt as _, Window};
+use gpui_kit::{div, px, Context, Entity, EventEmitter, Subscription, TestSupportExt as _, Window};
 
 /// How many preview rows show.
 pub const PREVIEW_CAP: usize = 30;
@@ -54,8 +54,6 @@ impl TagCreate {
                 cx.notify();
             }
         });
-        let focus = text.read(cx).focus_handle(cx);
-        window.focus(&focus, cx);
         let (guard, bound) = bind_dialog(&tags, cx);
         TagCreate { tags, guard, parent, text, error: None, busy: false, _subscriptions: vec![changes, bound] }
     }

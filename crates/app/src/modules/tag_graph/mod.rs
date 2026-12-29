@@ -80,6 +80,7 @@ impl ModuleInstance for TagGraphInstance {
                 id: VIEW_ID.into(),
                 label: "Graph".into(),
                 icon: Some(Icon::new(IconName::Network)),
+                alone: false,
                 view: view_factory(move |window, cx| {
                     let source = catalog_source(host.model().read(cx).state().clone());
                     view::TagGraphView::new(

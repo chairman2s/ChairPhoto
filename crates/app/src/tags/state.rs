@@ -88,6 +88,11 @@ pub enum TagDialog {
     Groups(WeakEntity<super::groups::TagGroupsManager>),
 }
 
+/// A tag write landed in this catalog.
+pub struct TagsWritten(pub CatalogIdentity);
+
+impl gpui_kit::EventEmitter<TagsWritten> for TagsState {}
+
 pub struct TagsState {
     app: AppState,
     model: Entity<AppModel>,
@@ -413,7 +418,12 @@ fn run_on<V: 'static, R: Send + 'static>(
         let wrote = mutates && result.is_ok();
         this.update(cx, |view, cx| then(view, result, cx)).ok();
         if wrote {
-            tags.update(cx, |t, cx| t.changed(cx));
+            tags.update(cx, |t, cx| {
+                if let Some(from) = guard.identity {
+                    cx.emit(TagsWritten(from));
+                }
+                t.changed(cx)
+            });
         }
     })
     .detach();

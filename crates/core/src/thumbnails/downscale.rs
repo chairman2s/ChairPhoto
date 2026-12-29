@@ -62,24 +62,26 @@ fn shrink<P: Pixel<Subpixel = u8>>(src: &ImageBuffer<P, Vec<u8>>, nw: u32, nh: u
     let mut out = vec![0u8; nw as usize * nh as usize * c];
     // One output row at a time: its source rows summed column-wise first (a straight,
     // vectorisable pass over the bytes), then each block's columns. Integer sums in another
-    // order are the same sums.
-    let mut acc = vec![0u32; stride];
-    for (oy, &(top, bottom)) in rows.iter().enumerate() {
-        acc.fill(0);
-        for y in top..bottom {
-            for (a, &v) in acc.iter_mut().zip(&data[y * stride..(y + 1) * stride]) {
-                *a += u32::from(v);
+    // order are the same sums, and each output row is its own work: they are shared out.
+    use rayon::prelude::*;
+    out.par_chunks_mut(nw as usize * c).zip(rows.par_iter()).for_each_init(
+        || vec![0u32; stride],
+        |acc, (line, &(top, bottom))| {
+            acc.fill(0);
+            for y in top..bottom {
+                for (a, &v) in acc.iter_mut().zip(&data[y * stride..(y + 1) * stride]) {
+                    *a += u32::from(v);
+                }
             }
-        }
-        let line = &mut out[oy * nw as usize * c..(oy + 1) * nw as usize * c];
-        let rows = (bottom - top) as u32;
-        match c {
-            1 => blocks::<1>(&acc, &cols, rows, line),
-            2 => blocks::<2>(&acc, &cols, rows, line),
-            3 => blocks::<3>(&acc, &cols, rows, line),
-            _ => blocks::<4>(&acc, &cols, rows, line),
-        }
-    }
+            let rows = (bottom - top) as u32;
+            match c {
+                1 => blocks::<1>(acc, &cols, rows, line),
+                2 => blocks::<2>(acc, &cols, rows, line),
+                3 => blocks::<3>(acc, &cols, rows, line),
+                _ => blocks::<4>(acc, &cols, rows, line),
+            }
+        },
+    );
     ImageBuffer::from_raw(nw, nh, out).expect("the buffer is nw × nh × channels")
 }
 

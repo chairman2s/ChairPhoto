@@ -27,6 +27,7 @@
 //! (trash, remove) on GPUI's background executor.
 
 use super::grid_menu::PhotoCommand;
+use crate::shell::mark_history::OtherAction;
 use crate::storage::{ui, Runner};
 use crate::view::RootView;
 use chairphoto_core::app::{with_catalog_as, CatalogIdentity};
@@ -149,6 +150,7 @@ impl RootView {
             let result = run.await;
             this.update(cx, |this, cx| match result {
                 Ok(s) => {
+                    this.shell.update(cx, |sh, _| sh.note_other_action(OtherAction::Trash, from));
                     // Gone from the library: unselected now, before the refresh lands, so the
                     // next rating or flag key cannot reach them — but only while the rows shown
                     // are still the catalog this trash was bound to. A delivered switch since
@@ -314,6 +316,7 @@ impl RootView {
             let result = run.await;
             this.update(cx, |this, cx| match result {
                 Ok(()) => {
+                    this.shell.update(cx, |sh, _| sh.note_other_action(OtherAction::Remove, from));
                     // As trash's unselect (#193): only while the rows shown are still the
                     // catalog this remove was bound to, so `id` names the photo actually
                     // removed, not another catalog's colliding one.

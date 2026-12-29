@@ -70,6 +70,7 @@ impl ModuleInstance for StatisticsInstance {
                 id: STATISTICS_VIEW_ID.into(),
                 label: "Stats".into(),
                 icon: Some(Icon::new(gpui_kit::assets::IconName::ChartNoAxesColumn)),
+                alone: false,
                 view: view_factory(move |_, cx| view::StatisticsView::new(state.clone(), cx)),
             }],
             ..Default::default()

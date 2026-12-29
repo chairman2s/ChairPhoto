@@ -110,6 +110,17 @@ fn albums_are_created_renamed_filled_filtered_and_deleted_from_the_section(cx: &
     })
     .unwrap();
 
+    // The field has the focus: a name typed at once goes into it, and Enter makes the album.
+    click(&app, "album-new", cx);
+    for key in ["t", "r", "i", "p"] {
+        crate::tests::press(&app, key, cx);
+    }
+    assert_eq!(prompt(&app, cx).read_with(cx, |p, cx| p.input.read(cx).value().to_string()), "trip");
+    crate::tests::press(&app, "escape", cx);
+    if has_dialog(&app, cx) {
+        crate::tests::press(&app, "escape", cx);
+    }
+
     name_prompt(&app, "album-new", "  Trip  ", cx);
     assert!(!has_dialog(&app, cx), "OK closes the prompt");
     assert_eq!(albums(&app, cx), [("Trip".to_string(), 0)]);
@@ -390,6 +401,12 @@ fn the_smart_album_editor_refuses_a_date_that_is_not_yyyy_mm_dd(cx: &mut TestApp
     set_input(&app, &ed.read_with(cx, |e, _| e.name.clone()), "Recent", cx);
     let input = ed.read_with(cx, |e, _| e.rows[0].inputs[0].clone());
     type_into(&app, &input, "5.1.2026", cx);
+    cx.update_window(app.window(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("sa-wrong").is_some(), "said while typing");
+        assert!(window.try_find("sa-count").is_none(), "no count that leaves the row out");
+    })
+    .unwrap();
     click(&app, "sa-save", cx);
     assert_eq!(ed.read_with(cx, |e, _| e.error.clone()).as_deref(), Some(crate::albums::rule::DATE_FORMAT_ERROR));
     assert!(has_dialog(&app, cx), "the editor stays open");
@@ -509,6 +526,85 @@ fn export_options_become_a_job_that_writes_copies_into_the_destination(cx: &mut 
     assert_eq!(std::fs::read(dir.0.join("photos/IMG_0.CR3")).unwrap(), b"raw 0", "the original is untouched");
 }
 
+/// The dialog says what goes out, and each photo goes out as the Library shows it, though no
+/// version is active; the originals are the other choice.
+#[gpui_kit::test]
+fn a_selection_exports_with_its_edits_unless_the_originals_are_chosen(cx: &mut TestAppContext) {
+    let dir = TempDir::new("export-edits");
+    let app = start(cx);
+    let root = dir.0.join("photos");
+    std::fs::create_dir_all(&root).unwrap();
+    let catalog = Catalog::open(&dir.0.join("jpegs.chairphoto"), &root).unwrap();
+    let ids: Vec<i64> = (0..3)
+        .map(|i| {
+            let path = root.join(format!("IMG_{i}.jpg"));
+            image::RgbImage::from_pixel(60, 40, image::Rgb([90, 90, 90])).save(&path).unwrap();
+            catalog.upsert_photo(&path, None, 0, 5).unwrap().id
+        })
+        .collect();
+    core_switch(&app, catalog);
+    deliver_switch(&app, cx);
+    with_catalog(&app, |c| c.create_version_with(ids[1], "Half", r#"{"crop":{"x":0,"y":0,"w":0.5,"h":1}}"#, chairphoto_core::catalog::NewVersion::Change).unwrap());
+    select_all(&app, cx);
+    let panel = open_export(&app, cx);
+    work(cx);
+    assert_eq!(panel.read_with(cx, |p, _| p.what()), "3 photos", "originals are copied: no word of edits");
+    click(&app, "export-showoff", cx);
+    assert_eq!(panel.read_with(cx, |p, _| p.what()), "3 photos, 1 with your edits");
+    click(&app, "export-originals", cx);
+    assert_eq!(panel.read_with(cx, |p, _| p.what()), "3 photos, without your edits");
+    let asked = |cx: &mut TestAppContext| panel.read_with(cx, |p, _| p.versions());
+    assert_eq!(asked(cx), chairphoto_core::export::Versions::Originals);
+    click(&app, "export-shown", cx);
+    assert_eq!(asked(cx), chairphoto_core::export::Versions::Shown);
+    let out = dir.0.join("out");
+    set_input(&app, &panel.read_with(cx, |p, _| p.dest.clone()), &out.to_string_lossy(), cx);
+    click(&app, "export-run", cx);
+    work(cx);
+    assert_eq!(files(&out).iter().filter(|f| f.ends_with(".jpg")).collect::<Vec<_>>(), ["IMG_0.jpg", "IMG_1 - Half.jpg", "IMG_2.jpg"]);
+}
+
+/// The size, quality and location reach the job, and a wrong number stops it with a word. They
+/// are there again the next time, with the preset and the folder; the originals are not.
+#[gpui_kit::test]
+fn the_export_choices_are_checked_and_remembered(cx: &mut TestAppContext) {
+    let dir = TempDir::new("export-choices");
+    let app = start(cx);
+    let ids = open_catalog_with_files(&app, &dir, 1, cx);
+    with_catalog(&app, |c| c.create_version_with(ids[0], "V", r#"{"crop":{"x":0,"y":0,"w":0.5,"h":1}}"#, chairphoto_core::catalog::NewVersion::Change).unwrap());
+    select_all(&app, cx);
+    let panel = open_export(&app, cx);
+    work(cx);
+    click(&app, "export-showoff", cx);
+    panel.read_with(cx, |p, cx| assert_eq!(p.jpeg(cx), Ok(Default::default()), "full size, no location"));
+    click(&app, "export-edge", cx);
+    let (edge, quality, dest) = panel.read_with(cx, |p, _| (p.long_edge.clone(), p.quality.clone(), p.dest.clone()));
+    for (input, wrong, right, said) in [(&edge, "big", "1600", "long edge"), (&quality, "101", "80", "1 to 100")] {
+        set_input(&app, input, wrong, cx);
+        click(&app, "export-run", cx);
+        let error = panel.read_with(cx, |p, _| p.error.clone()).unwrap();
+        assert!(error.contains(said), "{error}");
+        assert!(app.wired.exports.read_with(cx, |e, _| e.photos.is_none()));
+        set_input(&app, input, right, cx);
+    }
+    click(&app, "export-location", cx);
+    click(&app, "export-originals", cx);
+    let out = dir.0.join("out").to_string_lossy().into_owned();
+    set_input(&app, &dest, &out, cx);
+    let chosen = chairphoto_core::export::JpegOptions { long_edge: Some(1600), quality: 80, location: true };
+    panel.read_with(cx, |p, cx| assert_eq!(p.jpeg(cx), Ok(chosen)));
+    click(&app, "export-run", cx);
+    work(cx);
+
+    cx.update_window(app.window(), |_, window, cx| gpui_kit::component::WindowExt::close_dialog(window, cx)).unwrap();
+    cx.run_until_parked();
+    let again = open_export(&app, cx);
+    again.read_with(cx, |p, cx| {
+        assert_eq!((p.preset, p.jpeg(cx), p.originals), (ExportPreset::ShowOff, Ok(chosen), false));
+        assert_eq!(p.dest.read(cx).value().to_string(), out);
+    });
+}
+
 /// An empty destination is refused before any job starts.
 #[gpui_kit::test]
 fn export_refuses_an_empty_destination(cx: &mut TestAppContext) {
@@ -592,7 +688,8 @@ fn a_newer_export_supersedes_the_older(cx: &mut TestAppContext) {
         dest_dir: dir.0.join(dest),
         hashtag_group_id: None,
         hashtag_limit: None,
-        version_id: None,
+        versions: chairphoto_core::export::Versions::Shown,
+        jpeg: Default::default(),
     };
     app.wired.exports.update(cx, |e, cx| e.start_photos(request("one"), from, cx));
     app.wired.exports.update(cx, |e, cx| e.start_photos(request("two"), from, cx));

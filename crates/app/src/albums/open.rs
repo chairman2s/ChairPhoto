@@ -41,7 +41,10 @@ impl RootView {
             });
         }));
         self.albums.update(cx, |a, _| a.last_dialog = Some(AlbumDialog::Prompt(view.downgrade())));
+        let input = view.read(cx).input.clone();
         self.show_view_dialog(title, 420., view, window, cx);
+        // After the dialog, which takes the focus as it opens.
+        input.update(cx, |i, cx| i.focus(window, cx));
     }
 
     pub(crate) fn open_new_album(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -62,11 +65,16 @@ impl RootView {
             self.model.update(cx, |m, cx| m.set_status("The albums are still loading; try again.", cx));
             return;
         };
+        let new = album.is_none();
         let title = if album.is_some() { "Edit smart album" } else { "New smart album" };
         let albums = self.albums.clone();
         let view = cx.new(|cx| SmartAlbumEditor::new(albums, from, album, window, cx));
         self.albums.update(cx, |a, _| a.last_dialog = Some(AlbumDialog::SmartEditor(view.downgrade())));
+        let name = view.read(cx).name.clone();
         self.show_view_dialog(title, 720., view, window, cx);
+        if new {
+            name.update(cx, |i, cx| i.focus(window, cx));
+        }
     }
 
     pub(crate) fn confirm_delete_album(&mut self, album: &Album, window: &mut Window, cx: &mut Context<Self>) {

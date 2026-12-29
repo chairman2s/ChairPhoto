@@ -97,7 +97,7 @@ pub fn claim_slideshow(
         return Err(CATALOG_CHANGED.into());
     }
     // The export resolver: an unmounted NAS / offline original is skipped, not fatal.
-    let resolved = crate::export::resolve_originals(catalog, photo_ids, &[], None);
+    let resolved = crate::export::resolve_originals(catalog, photo_ids, &[], crate::export::Versions::Shown);
     if resolved.items.is_empty() {
         return Err("None of the selected photos are reachable (their volumes may be offline)".into());
     }

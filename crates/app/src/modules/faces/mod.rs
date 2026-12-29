@@ -91,6 +91,7 @@ impl ModuleInstance for FacesInstance {
                 id: people::PEOPLE_VIEW_ID.into(),
                 label: "People".into(),
                 icon: Some(Icon::new(gpui_kit::assets::IconName::UserGroup)),
+                alone: false,
                 view: people_view,
             }],
             settings: vec![SettingsPanel { id: "faces-settings".into(), view: settings }],

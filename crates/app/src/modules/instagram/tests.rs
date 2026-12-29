@@ -144,7 +144,7 @@ fn no_skip_records_nothing(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn a_confirmed_post_records_at_once_and_needs_login_records_nothing(cx: &mut TestAppContext) {
     let dir = TempDir::new("instagram-posted");
-    let (app, ids, _) = setup(&dir, cx);
+    let (app, ids, version) = setup(&dir, cx);
     let chrome = FakeChrome::answering(PostOutcome::NeedsLogin);
     let view = panel(&app, chrome.clone(), cx);
     cx.update_window(app.window(), |_, window, cx| view.update(cx, |p, cx| p.caption.update(cx, |t, cx| t.set_value("Mine #only", window, cx)))).unwrap();
@@ -165,7 +165,7 @@ fn a_confirmed_post_records_at_once_and_needs_login_records_nothing(cx: &mut Tes
     assert!(!path.exists(), "a posted render was kept");
     view.read_with(cx, |p, _| assert_eq!(p.status, POSTED));
     let pubs = publications(&app, ids[0]);
-    assert_eq!((pubs.len(), pubs[0].platform.as_str(), pubs[0].version_id), (1, "instagram", None));
+    assert_eq!((pubs.len(), pubs[0].platform.as_str(), pubs[0].version_id), (1, "instagram", Some(version)), "the version the grid shows");
 }
 
 /// Cancel while rendering: Chrome is never handed anything. No Cancel once it has the render.

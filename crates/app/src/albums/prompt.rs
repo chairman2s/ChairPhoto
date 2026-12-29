@@ -8,7 +8,7 @@ use crate::storage::{ui, CloseDialog};
 use chairphoto_core::app::CatalogIdentity;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::*;
-use gpui_kit::{Context, Entity, EventEmitter, Focusable as _, Subscription, Window};
+use gpui_kit::{Context, Entity, EventEmitter, Subscription, Window};
 
 /// What the prompt was opened for; the root view runs it on submit.
 #[derive(Debug, Clone, PartialEq)]
@@ -48,8 +48,6 @@ impl NamePrompt {
                 this.submit(cx);
             }
         });
-        let focus = input.read(cx).focus_handle(cx);
-        window.focus(&focus, cx);
         let mut subs = bind_dialog(albums, from, |s| s.lists_from(), cx);
         subs.push(enter);
         NamePrompt { what, input, initial, _subscriptions: subs }

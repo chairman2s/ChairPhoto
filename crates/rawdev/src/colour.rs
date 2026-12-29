@@ -283,8 +283,9 @@ fn encode(x: f32) -> f32 {
     }
 }
 
-/// Area-average an interleaved RGB picture to `ow`×`oh` (never larger than the input).
-fn shrink(rgb: &[f32], w: usize, h: usize, ow: usize, oh: usize) -> Vec<f32> {
+/// Area-average an interleaved RGB picture, its values read through `value`, to `ow`×`oh`
+/// (never larger than the input).
+fn shrink_of<T: Sync>(rgb: &[T], value: impl Fn(&T) -> f32 + Sync, w: usize, h: usize, ow: usize, oh: usize) -> Vec<f32> {
     let spans = |n_out: usize, n_in: usize| -> Vec<(usize, Vec<f32>)> {
         let r = n_in as f64 / n_out as f64;
         (0..n_out)
@@ -305,7 +306,7 @@ fn shrink(rgb: &[f32], w: usize, h: usize, ow: usize, oh: usize) -> Vec<f32> {
             for (px, (x0, wx)) in row.chunks_exact_mut(3).zip(&xs) {
                 for (dx, vx) in wx.iter().enumerate() {
                     for c in 0..3 {
-                        px[c] += src[(x0 + dx) * 3 + c] * vx * vy;
+                        px[c] += value(&src[(x0 + dx) * 3 + c]) * vx * vy;
                     }
                 }
             }
@@ -316,9 +317,46 @@ fn shrink(rgb: &[f32], w: usize, h: usize, ow: usize, oh: usize) -> Vec<f32> {
 
 /// Small version of a picture, at most `edge` long.
 fn small(rgb: &[f32], w: usize, h: usize, edge: usize) -> (Vec<f32>, usize, usize) {
+    small_of(rgb, |v| *v, w, h, edge)
+}
+
+/// [`small`] of a picture whose values are read through `value`.
+fn small_of<T: Sync>(rgb: &[T], value: impl Fn(&T) -> f32 + Sync, w: usize, h: usize, edge: usize) -> (Vec<f32>, usize, usize) {
     let s = (edge as f64 / w.max(h) as f64).min(1.0);
     let (ow, oh) = (((w as f64 * s).round() as usize).max(1), ((h as f64 * s).round() as usize).max(1));
-    (shrink(rgb, w, h, ow, oh), ow, oh)
+    (shrink_of(rgb, value, w, h, ow, oh), ow, oh)
+}
+
+/// An 8-bit RGB picture made small, at most `edge` long: each pixel the mean of the values it
+/// covers, as they are (no light is computed), rounded. A picture that fits comes back as it
+/// is. For a camera's full-size JPEG on its way to [`match_photo_rgb8`], which looks at a
+/// picture of 512.
+pub fn shrink_rgb8(rgb: &[u8], width: usize, height: usize, edge: usize) -> (Vec<u8>, usize, usize) {
+    if width.max(height) <= edge || width == 0 || height == 0 || rgb.len() != width * height * 3 {
+        return (rgb.to_vec(), width, height);
+    }
+    let (small, w, h) = small_of(rgb, |v| *v as f32, width, height, edge);
+    (small.iter().map(|v| (v + 0.5).clamp(0.0, 255.0) as u8).collect(), w, h)
+}
+
+/// An 8-bit picture in Adobe RGB (1998) turned into sRGB in place: Adobe's gamma undone, the
+/// primaries changed as light, the sRGB curve put on. What cannot be shown in sRGB is cut off.
+pub fn adobe_rgb8_to_srgb(rgb: &mut [u8]) {
+    const ADOBE_GAMMA: f32 = 2.199_218_8; // 2 + 51/256
+    let light: [f32; 256] = std::array::from_fn(|i| (i as f32 / 255.0).powf(ADOBE_GAMMA));
+    let srgb = |c: f32| -> u8 {
+        let c = c.clamp(0.0, 1.0);
+        let e = if c <= 0.003_130_8 { 12.92 * c } else { 1.055 * c.powf(1.0 / 2.4) - 0.055 };
+        (e * 255.0).round() as u8
+    };
+    rgb.par_chunks_mut(3 * 4096).for_each(|part| {
+        for px in part.chunks_exact_mut(3) {
+            let (r, g, b) = (light[px[0] as usize], light[px[1] as usize], light[px[2] as usize]);
+            px[0] = srgb(1.398_25 * r - 0.398_25 * g);
+            px[1] = srgb(g);
+            px[2] = srgb(-0.042_93 * g + 1.042_93 * b);
+        }
+    });
 }
 
 /// Where the JPEG's picture lies on the plain decode: the camera corrects distortion and trims
@@ -395,9 +433,25 @@ impl Warp {
     /// zoom covers a JPEG of another shape: it is a crop.
     #[inline]
     fn jpeg_pixel(&self, x: f64, y: f64, from: (usize, usize), to: (usize, usize)) -> (f64, f64) {
-        let half = 0.5 * from.0.max(from.1) as f64;
-        let u = (x + 0.5 - 0.5 * from.0 as f64) / half - self.dx;
-        let v = (y + 0.5 - 0.5 * from.1 as f64) / half - self.dy;
+        self.jpeg_pixel_at(self.across(x, from), self.down(y, from), to)
+    }
+
+    /// Column `x` of the decode, from the JPEG's centre in half long edges.
+    #[inline]
+    fn across(&self, x: f64, from: (usize, usize)) -> f64 {
+        (x + 0.5 - 0.5 * from.0 as f64) / (0.5 * from.0.max(from.1) as f64) - self.dx
+    }
+
+    /// Row `y`, likewise.
+    #[inline]
+    fn down(&self, y: f64, from: (usize, usize)) -> f64 {
+        (y + 0.5 - 0.5 * from.1 as f64) / (0.5 * from.0.max(from.1) as f64) - self.dy
+    }
+
+    /// [`jpeg_pixel`](Self::jpeg_pixel) of a point given by [`across`](Self::across) and
+    /// [`down`](Self::down).
+    #[inline]
+    fn jpeg_pixel_at(&self, u: f64, v: f64, to: (usize, usize)) -> (f64, f64) {
         let k = self.zoom * (1.0 + self.barrel * (u * u + v * v)) * 0.5 * to.0.max(to.1) as f64;
         (u * k + 0.5 * to.0 as f64 - 0.5, v * k + 0.5 * to.1 as f64 - 0.5)
     }
@@ -406,22 +460,38 @@ impl Warp {
 fn align(a: &[f32], from: (usize, usize), b: &[f32], to: (usize, usize)) -> (Warp, f64) {
     // Mean product of the two detail pictures over the overlap, normalized; a warp that
     // leaves little overlap cannot win.
+    // Row by row, the rows' sums added in their order: the same answer on any number of threads.
     let score = |p: &Warp, step: usize| -> f64 {
-        let (mut ab, mut aa, mut bb, mut n, mut all) = (0f64, 1e-9, 1e-9, 0usize, 0usize);
-        for y in (step / 2..from.1).step_by(step) {
-            for x in (step / 2..from.0).step_by(step) {
-                all += 1;
-                let (jx, jy) = p.jpeg_pixel(x as f64, y as f64, from, to);
-                if let Some(v) = sample(b, to.0, to.1, 1, 0, jx, jy) {
-                    let (s, v) = (a[y * from.0 + x] as f64, v as f64);
-                    ab += s * v;
-                    aa += s * s;
-                    bb += v * v;
-                    n += 1;
+        let rows: Vec<usize> = (step / 2..from.1).step_by(step).collect();
+        // Where each column lies is the same in every row.
+        let columns: Vec<(usize, f64)> = (step / 2..from.0).step_by(step).map(|x| (x, p.across(x as f64, from))).collect();
+        let across = columns.len();
+        let sums: Vec<([f64; 3], usize)> = rows
+            .par_iter()
+            .map(|&y| {
+                let (mut ab, mut aa, mut bb, mut n) = (0f64, 0f64, 0f64, 0usize);
+                let v = p.down(y as f64, from);
+                for &(x, u) in &columns {
+                    let (jx, jy) = p.jpeg_pixel_at(u, v, to);
+                    if let Some(v) = sample(b, to.0, to.1, 1, 0, jx, jy) {
+                        let (s, v) = (a[y * from.0 + x] as f64, v as f64);
+                        ab += s * v;
+                        aa += s * s;
+                        bb += v * v;
+                        n += 1;
+                    }
                 }
-            }
+                ([ab, aa, bb], n)
+            })
+            .collect();
+        let (mut ab, mut aa, mut bb, mut n) = (0f64, 1e-9, 1e-9, 0usize);
+        for (row, seen) in &sums {
+            ab += row[0];
+            aa += row[1];
+            bb += row[2];
+            n += seen;
         }
-        if n * 2 < all {
+        if n * 2 < rows.len() * across {
             return -1.0;
         }
         ab / (aa * bb).sqrt()
@@ -490,18 +560,30 @@ pub fn match_photo(linear: &Linear, jpeg: &Display) -> Result<Matched, String> {
     match_photo_at(linear, jpeg, EDGE)
 }
 
+/// [`match_photo`] with the JPEG as its decoder gives it, 8 bits a channel: the same answer as
+/// for those values divided by 255, without the two full-size pictures in between.
+pub fn match_photo_rgb8(linear: &Linear, width: usize, height: usize, jpeg: &[u8]) -> Result<Matched, String> {
+    let light: [f32; 256] = std::array::from_fn(|i| decode(i as f32 / 255.0));
+    matched(linear, (width, height, jpeg.len()), EDGE, |edge| small_of(jpeg, |v| light[*v as usize], width, height, edge))
+}
+
 /// [`match_photo`] on a grid of another size, for pictures to look at.
 pub fn match_photo_at(linear: &Linear, jpeg: &Display, edge: usize) -> Result<Matched, String> {
-    for (what, w, h, n) in [("picture", linear.width, linear.height, linear.rgb.len()), ("JPEG", jpeg.width, jpeg.height, jpeg.rgb.len())] {
+    // Averaged as light, like the picture it is compared with.
+    let light = |e: &f32| if e.is_finite() { decode(e.clamp(0.0, 1.0)) } else { 0.0 };
+    matched(linear, (jpeg.width, jpeg.height, jpeg.rgb.len()), edge, |edge| small_of(&jpeg.rgb, light, jpeg.width, jpeg.height, edge))
+}
+
+/// [`match_photo_at`], `fine(edge)` giving the JPEG of size `jpeg` as light, at most `edge` long.
+fn matched(linear: &Linear, jpeg: (usize, usize, usize), edge: usize, fine: impl FnOnce(usize) -> (Vec<f32>, usize, usize)) -> Result<Matched, String> {
+    for (what, w, h, n) in [("picture", linear.width, linear.height, linear.rgb.len()), ("JPEG", jpeg.0, jpeg.1, jpeg.2)] {
         if w < 32 || h < 32 || n != w * h * 3 {
             return Err(format!("unusable {what} ({w}x{h}, {n} values)"));
         }
     }
-    let clean = |v: &[f32]| -> Vec<f32> { v.iter().map(|x| if x.is_finite() { *x } else { 0.0 }).collect() };
-    let (lin, w, h) = small(&clean(&linear.rgb), linear.width, linear.height, edge.max(32));
-    // Averaged as light, like the picture it is compared with.
-    let light: Vec<f32> = jpeg.rgb.iter().map(|e| if e.is_finite() { decode(e.clamp(0.0, 1.0)) } else { 0.0 }).collect();
-    let (fine, fw, fh) = small(&light, jpeg.width, jpeg.height, 2 * edge.max(32));
+    let clean = |x: &f32| if x.is_finite() { *x } else { 0.0 };
+    let (lin, w, h) = small_of(&linear.rgb, clean, linear.width, linear.height, edge.max(32));
+    let (fine, fw, fh) = fine(2 * edge.max(32));
     let (jpg, jw, jh) = small(&fine, fw, fh, edge.max(32));
     let r = (w.max(h) / 24).max(2);
     // The decode's exposure is unknown, so lift its median to a mid grey before the log-like
@@ -515,7 +597,7 @@ pub fn match_photo_at(linear: &Linear, jpeg: &Display, edge: usize) -> Result<Ma
     let b = detail(&luma_of(&jpg, encode), jw, jh, r);
     let (warp, agreement) = align(&a, (w, h), &b, (jw, jh));
     let mut out = vec![f32::NAN; w * h * 3];
-    for y in 0..h {
+    out.par_chunks_mut(w * 3).enumerate().for_each(|(y, out)| {
         for x in 0..w {
             // Four points of the twice finer picture: as sharp as the decode beside it, where
             // one point of the small one would be softer.
@@ -531,10 +613,10 @@ pub fn match_photo_at(linear: &Linear, jpeg: &Display, edge: usize) -> Result<Ma
                 }
             }
             if n == 12 {
-                (0..3).for_each(|c| out[(y * w + x) * 3 + c] = encode(sum[c] / 4.0));
+                (0..3).for_each(|c| out[x * 3 + c] = encode(sum[c] / 4.0));
             }
         }
-    }
+    });
     Ok(Matched { width: w, height: h, linear: lin, jpeg: out, warp, light: f32::NAN, agreement })
 }
 
@@ -675,31 +757,47 @@ fn trust(e: f64, scale: f64) -> f64 {
     1.0 / (1.0 + (e / scale) * (e / scale))
 }
 
-/// Solve A·x = b for each column of `b` (A symmetric positive definite, row-major).
-fn solve<const K: usize>(a: &mut [f64], n: usize, b: &mut [[f64; K]]) -> bool {
-    for j in 0..n {
-        let (done, rest) = a.split_at_mut(j * n);
-        let _ = &done;
-        let mut d = rest[j];
-        for k in 0..j {
-            d -= rest[k] * rest[k];
+/// `Σ a[k]·b[k]`, in four sums that are added at the end: the same on every machine and any
+/// number of threads, and several times as fast as one sum.
+#[inline]
+fn dot(a: &[f64], b: &[f64]) -> f64 {
+    let mut s = [0f64; 4];
+    let (a4, b4) = (a.chunks_exact(4), b.chunks_exact(4));
+    let (ra, rb) = (a4.remainder(), b4.remainder());
+    for (a, b) in a4.zip(b4) {
+        for i in 0..4 {
+            s[i] += a[i] * b[i];
         }
+    }
+    let mut rest = 0.0;
+    for (a, b) in ra.iter().zip(rb) {
+        rest += a * b;
+    }
+    (s[0] + s[1]) + (s[2] + s[3]) + rest
+}
+
+/// Solve A·x = b for each column of `b` (A symmetric positive definite, row-major, its lower
+/// half given). The factor is zero wherever a row of A starts with zeros, so those are skipped:
+/// the lattice's systems are two thirds empty that way.
+fn solve<const K: usize>(a: &mut [f64], n: usize, b: &mut [[f64; K]]) -> bool {
+    // Where each row begins.
+    let first: Vec<usize> = (0..n).map(|i| a[i * n..i * n + i].iter().position(|v| *v != 0.0).unwrap_or(i)).collect();
+    for i in 0..n {
+        let (done, rest) = a.split_at_mut(i * n);
+        let row = &mut rest[..n];
+        for j in first[i]..i {
+            let from = first[i].max(first[j]);
+            let pivot = &done[j * n..j * n + j + 1];
+            row[j] = (row[j] - dot(&row[from..j], &pivot[from..j])) / pivot[j];
+        }
+        let d = row[i] - dot(&row[first[i]..i], &row[first[i]..i]);
         if !(d > 1e-14) {
             return false;
         }
-        let d = d.sqrt();
-        rest[j] = d;
-        let (pivot, below) = rest.split_at_mut(n);
-        below.par_chunks_mut(n).for_each(|row| {
-            let mut v = row[j];
-            for k in 0..j {
-                v -= row[k] * pivot[k];
-            }
-            row[j] = v / d;
-        });
+        row[i] = d.sqrt();
     }
     for i in 0..n {
-        for k in 0..i {
+        for k in first[i]..i {
             let l = a[i * n + k];
             for c in 0..K {
                 b[i][c] -= l * b[k][c];
@@ -708,13 +806,14 @@ fn solve<const K: usize>(a: &mut [f64], n: usize, b: &mut [[f64; K]]) -> bool {
         (0..K).for_each(|c| b[i][c] /= a[i * n + i]);
     }
     for i in (0..n).rev() {
-        for k in i + 1..n {
-            let l = a[k * n + i];
+        (0..K).for_each(|c| b[i][c] /= a[i * n + i]);
+        let x = b[i];
+        for k in first[i]..i {
+            let l = a[i * n + k];
             for c in 0..K {
-                b[i][c] -= l * b[k][c];
+                b[k][c] -= l * x[c];
             }
         }
-        (0..K).for_each(|c| b[i][c] /= a[i * n + i]);
     }
     true
 }
@@ -989,11 +1088,15 @@ fn step_shift(model: &mut Model, prior: &Model, photos: &[Photo], o: &FitOptions
                 return (Vec::new(), Vec::new());
             }
             let model = &model.under(ph.light);
+            // A photo fitted alone has the threads to itself: its samples are summed in a
+            // fixed number of parts, added in their order.
+            let parts = if photos.len() == 1 { 4 } else { 1 };
+            let sums: Vec<(Vec<f64>, Vec<[f64; 3]>)> = ph.s.par_chunks(ph.s.len().div_ceil(parts).max(1)).map(|some| {
             let mut a = vec![0f64; NODES * NODES];
             let mut b = vec![[0f64; 3]; NODES];
             let mut row = vec![0f64; NODES];
             let mut used: Vec<usize> = Vec::with_capacity(54);
-            for s in &ph.s {
+            for s in some {
                 let e = model.base(ph.own.light(s));
                 let d = model.shift_at(e);
                 let err = [0, 1, 2].map(|c| miss((e[c] + d[c]).clamp(0.0, 1.0), s.y[c]));
@@ -1007,17 +1110,24 @@ fn step_shift(model: &mut Model, prior: &Model, photos: &[Photo], o: &FitOptions
                 });
                 // Where the camera clipped and the look agrees, ask for no change.
                 let want = [0, 1, 2].map(|c| d[c] - err[c]);
-                for &i in &used {
-                    for &j in &used {
-                        if j <= i {
-                            a[i * NODES + j] += w * row[i] * row[j];
-                        }
+                used.sort_unstable();
+                for (at, &i) in used.iter().enumerate() {
+                    for &j in &used[..=at] {
+                        a[i * NODES + j] += w * row[i] * row[j];
                     }
                     for c in 0..3 {
                         b[i][c] += w * row[i] * want[c];
                     }
                 }
                 used.iter().for_each(|&i| row[i] = 0.0);
+            }
+            (a, b)
+            }).collect();
+            let mut sums = sums.into_iter();
+            let (mut a, mut b) = sums.next().unwrap_or_else(|| (vec![0f64; NODES * NODES], vec![[0f64; 3]; NODES]));
+            for (pa, pb) in sums {
+                a.iter_mut().zip(&pa).for_each(|(a, p)| *a += p);
+                b.iter_mut().zip(&pb).for_each(|(b, p)| (0..3).for_each(|c| b[c] += p[c]));
             }
             (a, b)
         })
@@ -1390,6 +1500,26 @@ mod tests {
         (Linear { width: w, height: h, rgb: lin }, Display { width: w, height: h, rgb: jpg })
     }
 
+    /// A flat picture stays flat, a fitting one is untouched, and a checkerboard of two
+    /// values comes out as their mean.
+    #[test]
+    fn an_eight_bit_picture_is_made_small_by_averaging() {
+        let flat = vec![200u8; 90 * 60 * 3];
+        assert_eq!(shrink_rgb8(&flat, 90, 60, 30), (vec![200u8; 30 * 20 * 3], 30, 20));
+        assert_eq!(shrink_rgb8(&flat, 90, 60, 90), (flat.clone(), 90, 60));
+        let board: Vec<u8> = (0..64 * 64).flat_map(|i| [if (i % 64 + i / 64) % 2 == 0 { 10u8 } else { 21 }; 3]).collect();
+        assert_eq!(shrink_rgb8(&board, 64, 64, 32), (vec![16u8; 32 * 32 * 3], 32, 32));
+    }
+
+    /// Grey stays grey, and a red of Adobe RGB needs a larger number in sRGB.
+    #[test]
+    fn adobe_rgb_becomes_srgb() {
+        let mut px = [128u8, 128, 128, 200, 100, 100, 0, 0, 0, 255, 255, 255];
+        adobe_rgb8_to_srgb(&mut px);
+        assert!(px[0] == px[1] && px[1] == px[2] && px[0].abs_diff(128) <= 4, "{px:?}");
+        assert!(px[3] > 200 && px[6..] == [0, 0, 0, 255, 255, 255], "{px:?}");
+    }
+
     fn matched(seed: u32, ev: f32) -> Matched {
         let (l, d) = scene(seed, ev);
         match_photo(&l, &d).unwrap()
@@ -1589,5 +1719,48 @@ mod tests {
         for x in [[f32::NAN, 1.0, 1.0], [f32::INFINITY; 3], [-5.0, 1e9, 0.0]] {
             assert!(p.pixel(x).iter().all(|v| (0.0..=1.0).contains(v)));
         }
+    }
+
+    /// One photo fitted alone, as when its look is measured: the same on any number of
+    /// threads, and the same from the JPEG's bytes as from their values as fractions.
+    #[test]
+    fn a_photos_own_look_does_not_depend_on_threads_or_on_how_its_jpeg_is_given() {
+        let (l, d) = scene(5, 0.3);
+        let bytes: Vec<u8> = d.rgb.iter().map(|v| (v * 255.0).round() as u8).collect();
+        let as_fractions = Display { width: d.width, height: d.height, rgb: bytes.iter().map(|v| *v as f32 / 255.0).collect() };
+        let run = |n: usize, rgb8: bool| {
+            rayon::ThreadPoolBuilder::new().num_threads(n).build().unwrap().install(|| {
+                let m = if rgb8 { match_photo_rgb8(&l, d.width, d.height, &bytes) } else { match_photo(&l, &as_fractions) }.unwrap();
+                let look = photo_look(&CameraLook::general(), &m).expect("the same picture");
+                (m.warp, m.agreement.to_bits(), m.jpeg.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), look)
+            })
+        };
+        let one = run(1, true);
+        assert!(one == run(3, true) && one == run(2, false));
+        assert!(match_photo_rgb8(&l, d.width, d.height, &bytes[..30]).is_err());
+    }
+
+    /// The solver skips where a row starts with zeros; the answer is that of the whole system.
+    #[test]
+    fn a_system_that_is_mostly_empty_is_solved_like_a_full_one() {
+        let n = 40;
+        // Banded, with one row that reaches far back and one that stands alone.
+        let mut a = vec![0f64; n * n];
+        for i in 0..n {
+            a[i * n + i] = 4.0 + i as f64 * 0.1;
+            for k in i.saturating_sub(3)..i {
+                a[i * n + k] = 0.3 / (1 + i - k) as f64;
+            }
+        }
+        a[30 * n + 2] = 0.5;
+        (0..17).for_each(|k| a[17 * n + k] = 0.0);
+        let full: Vec<f64> = (0..n * n).map(|i| if i % n <= i / n { a[i] } else { a[(i % n) * n + i / n] }).collect();
+        let x: Vec<[f64; 2]> = (0..n).map(|i| [(i as f64 * 0.7).sin(), 1.0 + i as f64]).collect();
+        let mut b: Vec<[f64; 2]> = (0..n).map(|i| [0, 1].map(|c| (0..n).map(|k| full[i * n + k] * x[k][c]).sum())).collect();
+        assert!(solve(&mut a, n, &mut b));
+        assert!(b.iter().zip(&x).all(|(b, x)| (b[0] - x[0]).abs() < 1e-10 && (b[1] - x[1]).abs() < 1e-9), "{b:?}");
+        // Not positive definite: refused.
+        let mut bad = vec![1.0, 0.0, 2.0, 1.0];
+        assert!(!solve(&mut bad, 2, &mut [[1.0], [1.0]]));
     }
 }

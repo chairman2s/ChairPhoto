@@ -182,14 +182,38 @@ impl Details {
         let person = |f: &(Fact, usize)| matches!(f.0, Fact::Tag(t) if self.tags[t as usize].person);
         // Stable: equally good ones keep the catalog's order.
         facts.sort_by_key(|f| (!person(f), (2 * f.1).abs_diff(all)));
+        let facts = self.apart(facts, possible, 2 * most, |f| f.0);
         // Half the places at most go to people, so that a library full of faces still asks
         // about places and things.
         let people = facts.iter().filter(|f| person(f)).count();
         let others = (facts.len() - people).min(most / 2);
         let keep = people.min(most - others);
-        facts.drain(keep..people);
-        facts.truncate(most);
-        facts
+        facts.into_iter().enumerate().filter(|&(i, _)| i < keep || i >= people).map(|f| f.1).take(most).collect()
+    }
+
+    /// The first `most` of `facts` that are not the same thing said twice: one whose photos are
+    /// mostly those of an earlier one ("road", "route", "highway") is left out. Judged on some
+    /// thousand of `rows`.
+    fn apart<T>(&self, facts: Vec<T>, rows: &[u32], most: usize, fact: impl Fn(&T) -> Fact) -> Vec<T> {
+        const LOOKED_AT: usize = 2000;
+        const TRIED: usize = 60;
+        let rows: Vec<usize> = rows.iter().step_by(rows.len().div_ceil(LOOKED_AT).max(1)).map(|&r| r as usize).collect();
+        let mut kept: Vec<(T, Vec<bool>)> = Vec::new();
+        for f in facts.into_iter().take(TRIED) {
+            let on: Vec<bool> = rows.iter().map(|&r| self.holds(&fact(&f), r) == Some(true)).collect();
+            let same = |other: &[bool]| {
+                let count = |both: fn(bool, bool) -> bool| on.iter().zip(other).filter(|&(&a, &b)| both(a, b)).count();
+                let (and, or) = (count(|a, b| a && b), count(|a, b| a || b));
+                or > 0 && and * 5 >= or * 3
+            };
+            if !kept.iter().any(|(_, other)| same(other)) {
+                kept.push((f, on));
+            }
+            if kept.len() == most {
+                break;
+            }
+        }
+        kept.into_iter().map(|k| k.0).collect()
     }
 
     /// Rare enough in the library to tell something: one pass over it per fact.
@@ -221,7 +245,8 @@ impl Details {
             .collect();
         let person = |tag: u32| self.tags[tag as usize].person;
         news.sort_by(|a, b| person(b.1).cmp(&person(a.1)).then(b.2.cmp(&a.2)).then(b.0.total_cmp(&a.0)).then(a.1.cmp(&b.1)));
-        news.truncate(TAG_FACTS);
+        let everywhere: Vec<u32> = (0..self.photos.len() as u32).collect();
+        let news = self.apart(news, &everywhere, TAG_FACTS, |n| Fact::Tag(n.1));
         news.into_iter().map(|(_, tag, with)| Shared { fact: Fact::Tag(tag), with, of: taps.len() }).collect()
     }
 

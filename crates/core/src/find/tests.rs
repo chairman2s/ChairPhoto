@@ -330,6 +330,20 @@ fn it_asks_about_people_and_about_what_splits_the_rest() {
 }
 
 #[test]
+fn the_same_thing_is_not_asked_twice() {
+    let mut details = catalog();
+    // "Outside" is on the photos of "Outdoors" but two.
+    details.tags.push(TagName { id: 7, name: "Outside".into(), person: false });
+    for i in 4..100 {
+        if details.photos[i].tags.contains(&1) {
+            details.photos[i].tags.push(3);
+        }
+    }
+    let all: Vec<u32> = (0..details.photos.len() as u32).collect();
+    assert_eq!(details.telling_facts(&all, 6), [(Fact::Tag(0), 3), (Fact::Tag(1), 51)]);
+}
+
+#[test]
 fn months_run_around_new_year() {
     let mut details = catalog();
     for (i, taken) in ["2018-12-20T10:00:00", "2019-01-03T10:00:00", "2020-02-01T10:00:00"].iter().enumerate() {

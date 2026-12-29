@@ -1,15 +1,17 @@
 //! Colour fringes at the edges of the frame. A lens draws red, green and blue at slightly
 //! different sizes, so away from the centre an edge falls on other photosites in red and in blue
 //! than in green: up to two or three pixels in the corners of a kit zoom, seen as a red or blue
-//! seam along every branch and roof. This moves red onto green; blue is measured and, for now,
-//! left where it is (see [`align`]).
+//! seam along every branch and roof. This moves red onto green, and blue half of what is read
+//! for it where red is moved (see [`align`]).
 //!
 //! Nothing but the frame is asked. **How far** is read from it: on small planes of the frame,
 //! each colour beside the green at its own photosites, every tile says by how much its detail
 //! sits further out than green's. A lens does this in rings round the centre, so the tiles are
-//! made to agree on one law of the radius (`a·r + b·r³`), and where they do not agree to a
-//! quarter of a pixel nothing is done: tiles out of focus show colours side by side for
-//! another reason, and their answers scatter. **Moving** is done before the demosaic, on the
+//! made to agree on one law of the radius (`a·r + b·r³`). Where they agree to a quarter of a
+//! pixel the colour is moved by all of it, by less as they scatter more, and from 0.4 px not
+//! at all: tiles out of focus show colours side by side for another reason, and their answers
+//! scatter. A noisy frame is moved by less too ([`calm`]), and a law that moves nothing by
+//! 0.6 px is not worth the risk. **Moving** is done before the demosaic, on the
 //! colour's difference to green: that is smooth where the colour itself has detail, so reading it
 //! between photosites loses little.
 //!
@@ -31,11 +33,19 @@ const TEXTURE: f64 = 2e-5;
 /// say nothing of the corners.
 const TILES: usize = 100;
 const OUTER: usize = 20;
-/// The tiles' scatter round the law (px) up to which it is believed.
+/// The tiles' scatter round the law (px) up to which it is believed in full, and from which
+/// not at all; between the two the colour is moved by a falling share of the law, so that two
+/// frames of one series do not come out one moved and one not.
 const SPREAD: f64 = 0.25;
-/// A law that moves nothing this far (px) is left out; one that moves anything further than
-/// [`MOST`] is no lens's.
-const LEAST: f64 = 0.15;
+const DOUBT: f64 = 0.40;
+/// How alike (correlation) the colour's and green's detail, and their slopes, must be in a
+/// tile for it to count.
+const ALIKE: f64 = 0.5;
+/// A law that moves nothing this far (px) is left out: below it there is little to see, and
+/// what the frame reads can be twice what is there where the colour's outline is softer than
+/// green's (a phone's lens read 0.5 px for 0.25, and moving by that left thin cyan edges). One
+/// that moves anything further than [`MOST`] is no lens's.
+const LEAST: f64 = 0.6;
 const MOST: f64 = 4.0;
 
 /// How far apart a colour and green are drawn: at `r` of the way from the centre to a corner the
@@ -147,7 +157,10 @@ fn tiles(m: &Mosaic, (px, py): (usize, usize)) -> Vec<Tile> {
         .into_par_iter()
         .filter_map(|t| {
             let (x0, y0) = (t % tw * TILE, t / tw * TILE);
-            let (mut gg, mut gd, mut count) = (0f64, 0f64, 0usize);
+            // Sums over the tile: the colour's slope squared, both slopes multiplied, the colour's
+            // slope times what the colour shows more than green, and the two details themselves.
+            let (mut cc, mut cg, mut gg, mut cd, mut count) = (0f64, 0f64, 0f64, 0f64, 0usize);
+            let (mut vc, mut vg, mut vcg) = (0f64, 0f64, 0f64);
             for y in y0.max(1)..(y0 + TILE).min(qh - 1) {
                 let ry = (4 * y + py + 1) as f64 - cy;
                 for x in x0.max(1)..(x0 + TILE).min(qw - 1) {
@@ -156,23 +169,43 @@ fn tiles(m: &Mosaic, (px, py): (usize, usize)) -> Vec<Tile> {
                     }
                     let i = y * qw + x;
                     let rx = (4 * x + px + 1) as f64 - cx;
-                    // The colour's own slope along the radius, per photosite.
-                    let (sx, sy) = ((dc[i + 1] - dc[i - 1]) as f64 / 8.0, (dc[i + qw] - dc[i - qw]) as f64 / 8.0);
-                    let slope = (sx * rx + sy * ry) / rx.hypot(ry).max(1e-6);
-                    gg += slope * slope;
-                    gd += slope * (dc[i] - dg[i]) as f64;
+                    // Each plane's slope along the radius, per photosite.
+                    let along = |d: &[f32]| ((d[i + 1] - d[i - 1]) as f64 * rx + (d[i + qw] - d[i - qw]) as f64 * ry) / (8.0 * rx.hypot(ry).max(1e-6));
+                    let (sc, sg, c, g) = (along(&dc), along(&dg), dc[i] as f64, dg[i] as f64);
+                    cc += sc * sc;
+                    cg += sc * sg;
+                    gg += sg * sg;
+                    cd += sc * (c - g);
+                    vc += c * c;
+                    vg += g * g;
+                    vcg += c * g;
                     count += 1;
                 }
             }
             let r = ((4 * (y0 + TILE / 2) + py + 1) as f64 - cy).hypot((4 * (x0 + TILE / 2) + px + 1) as f64 - cx) / half;
-            (2 * count >= TILE * TILE && gg > 1e-9).then(|| Tile { r, shift: gd / gg, detail: gg / count as f64 })
+            // The colour shows `k · green(x - s)`: its contrast is its own (a red roof has much
+            // of it, a leaf little), so the shift is what it shows more than green over the two
+            // slopes multiplied, not over its own squared, which would read `s / k`. Noise of
+            // the two planes is not shared and so does not shorten this either. A tile where
+            // the two do not show the same thing (red flowers on leaves) says nothing.
+            let alike = vcg > ALIKE * (vc * vg).sqrt() && cg > ALIKE * (cc * gg).sqrt();
+            (2 * count >= TILE * TILE && cc > 1e-9 && alike).then(|| Tile { r, shift: cd / cg, detail: cc.min(gg) / count as f64 })
         })
         .collect()
 }
 
 /// The law most tiles agree on, `None` where they are too few or too scattered, or it is too
 /// small to matter.
-fn law(tiles: &[Tile]) -> Option<Law> {
+fn law(tiles: &[Tile], calm: f64) -> Option<Part> {
+    let (law, spread, _) = fit(tiles)?;
+    let most = (3..=10).map(|i| law.at(i as f64 / 10.0).abs()).fold(0.0, f64::max);
+    let share = calm * ((DOUBT - spread) / (DOUBT - SPREAD)).min(1.0);
+    (share > 0.0 && (LEAST..=MOST).contains(&(share * most))).then_some(Part { law: Law { a: share * law.a, b: share * law.b }, share })
+}
+
+/// The law the tiles with detail give, their scatter round it (px) and their number; `None`
+/// where they are too few.
+fn fit(tiles: &[Tile]) -> Option<(Law, f64, usize)> {
     let t: Vec<&Tile> = tiles.iter().filter(|t| t.detail > TEXTURE).collect();
     if t.len() < TILES || t.iter().filter(|t| t.r > 0.7).count() < OUTER {
         return None;
@@ -205,16 +238,22 @@ fn law(tiles: &[Tile]) -> Option<Law> {
             *k = if *e < 1.5 * spread { 1.0 } else { 1.5 * spread / e };
         }
     }
-    let most = (3..=10).map(|i| law.at(i as f64 / 10.0).abs()).fold(0.0, f64::max);
-    (law.a.is_finite() && law.b.is_finite() && spread <= SPREAD && (LEAST..=MOST).contains(&most)).then_some(law)
+    (law.a.is_finite() && law.b.is_finite()).then_some((law, spread, t.len()))
+}
+
+/// For study: each colour's law as the tiles give it before any threshold, the tiles' scatter
+/// round it (px) and their number.
+pub fn study(m: &Mosaic) -> [Option<(Law, f64, usize)>; 2] {
+    let Some(at) = places(m) else { return [None, None] };
+    at.map(|place| fit(&tiles(m, place)))
 }
 
 /// How far red and blue lie outside green in this frame, each `None` where the frame does not
 /// say so clearly.
 pub fn measure(m: &Mosaic) -> [Option<Law>; 2] {
     let Some([red, blue]) = places(m) else { return [None, None] };
-    let (r, b) = rayon::join(|| law(&tiles(m, red)), || law(&tiles(m, blue)));
-    [r, b]
+    let (r, b) = rayon::join(|| law(&tiles(m, red), 1.0), || law(&tiles(m, blue), 1.0));
+    [r.map(|p| p.law), b.map(|p| p.law)]
 }
 
 /// Green at every photosite: where the filter is red or blue, from the two neighbours along
@@ -317,8 +356,9 @@ fn shift(m: &mut Mosaic, green: &[f32], (px, py): (usize, usize), law: Law) {
             let c = &data[(py + 2 * j0) * w + px + 2 * i0..];
             let four = [c[0], c[2], c[2 * w], c[2 * w + 2]];
             let (low, high) = four.iter().fold((old, old), |(l, h), v| (l.min(*v), h.max(*v)));
-            // Beside anything clipped the colour says nothing of the green there.
-            if high > BRIGHT {
+            // Beside anything clipped the colour says nothing of the green there; nor does a
+            // value that is no number.
+            if high > BRIGHT || !(low <= high) || four.iter().any(|v| !v.is_finite()) {
                 return old;
             }
             let (kx, ky) = (cubic(fx), cubic(fy));
@@ -334,7 +374,8 @@ fn shift(m: &mut Mosaic, green: &[f32], (px, py): (usize, usize), law: Law) {
             }
             // Never beyond what the colour itself read there: green's detail may shape the
             // value between them, not invent a new one.
-            (green[y * w + x] + more).clamp(low, high)
+            let new = green[y * w + x] + more;
+            if new.is_finite() { new.clamp(low, high) } else { old }
         })
         .collect();
     m.data.par_chunks_mut(w).enumerate().filter(|(y, _)| y % 2 == py && y / 2 < ph).for_each(|(y, row)| {
@@ -343,18 +384,59 @@ fn shift(m: &mut Mosaic, green: &[f32], (px, py): (usize, usize), law: Law) {
     });
 }
 
-/// Move red onto green where the frame says clearly that it lies apart. Returns what was found.
+/// One colour as [`align`] moved it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Part {
+    /// The law it was moved by.
+    pub law: Law,
+    /// The share of its distance from green this is taken to have removed: 1, less where the
+    /// tiles scattered or the frame was noisy and the colour was moved by less to be safe.
+    pub share: f64,
+}
+
+/// What [`align`] moved; `None` = the colour was left where it was.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Moved {
+    pub red: Option<Part>,
+    pub blue: Option<Part>,
+}
+
+/// Blue is moved by this share of what the frame reads for it. On photos the measure was not
+/// tuned on the reading for blue was one to four times what the developed picture showed,
+/// about twice in the middle (blue is the colour a lens focuses least well, and its soft
+/// outline is not a mere displacement), so half of it is the full distance on most and never
+/// leaves more than there was.
+const BLUE: f64 = 0.5;
+
+/// Noise (standard deviation of green at a tenth of white, before the denoiser) up to which a
+/// frame is moved in full, and from which not at all. The denoiser draws the colours of a
+/// noisy frame towards each other where it finds detail and not elsewhere: the same scene read
+/// 0.94 px at ISO 100, 0.79 at ISO 3200 (0.0065) and 0.42 at ISO 25600 (0.018), and what is
+/// left is no longer one law of the radius.
+const QUIET: f64 = 0.004;
+const LOUD: f64 = 0.008;
+
+/// How much of a shift to make in a frame with this noise, 1 to 0.
+pub fn calm(noise: &crate::noise::NoiseModel) -> f64 {
+    let sigma = f64::from(noise.variance(1, 0.1).max(0.0)).sqrt();
+    ((LOUD - sigma) / (LOUD - QUIET)).clamp(0.0, 1.0)
+}
+
+/// Move red, and with it blue, onto green where the frame says clearly that they lie apart;
+/// `calm` (1 = a clean frame, see [`calm`]) scales what is done. Returns what was moved.
 ///
-/// Blue is measured ([`measure`]) and left where it is. On photos this was not tuned on, the
-/// blue the frame reads was about twice what an independent measure of the developed picture
-/// found (Sony a6300 and Canon 80D), so moving it by the frame's own reading left a fringe as
-/// large on the other side. Red read true on every one of them.
-pub fn align(m: &mut Mosaic) -> Option<Law> {
-    let [red, _] = places(m)?;
-    let law = law(&tiles(m, red))?;
+/// Blue is moved only where red is, and by [`BLUE`] of its reading: where red is moved alone
+/// and both lay outside green, a soft purple seam turns into a harder blue one.
+pub fn align(m: &mut Mosaic, calm: f64) -> Moved {
+    let Some([red_at, blue_at]) = places(m) else { return Moved::default() };
+    let Some(red) = law(&tiles(m, red_at), calm) else { return Moved::default() };
+    let blue = law(&tiles(m, blue_at), calm).map(|p| Part { law: Law { a: BLUE * p.law.a, b: BLUE * p.law.b }, ..p });
     let green = green_everywhere(m);
-    shift(m, &green, red, law);
-    Some(law)
+    shift(m, &green, red_at, red.law);
+    if let Some(blue) = blue {
+        shift(m, &green, blue_at, blue.law);
+    }
+    Moved { red: Some(red), blue }
 }
 
 #[cfg(test)]
@@ -365,6 +447,11 @@ mod tests {
 
     /// Soft blobs of many colours, red drawn `red` times and blue `blue` times the size of green.
     fn scene(w: usize, h: usize, cfa: Cfa, red: f32, blue: f32) -> Mosaic {
+        scene_of(w, h, cfa, red, blue, &|_, v| v)
+    }
+
+    /// As [`scene`], each colour's light passed through `through(colour, light)`.
+    fn scene_of(w: usize, h: usize, cfa: Cfa, red: f32, blue: f32, through: &dyn Fn(usize, f32) -> f32) -> Mosaic {
         let (cx, cy) = ((w as f32 - 1.0) / 2.0, (h as f32 - 1.0) / 2.0);
         let wb = [2.0, 1.0, 1.5];
         let light = |x: f32, y: f32, c: usize| -> f32 {
@@ -380,14 +467,14 @@ mod tests {
                 let (x, y) = (i % w, i / w);
                 let c = cfa.at(x, y);
                 let size = [1.0 / red, 1.0, 1.0 / blue][c];
-                light(cx + (x as f32 - cx) * size, cy + (y as f32 - cy) * size, c) / wb[c]
+                through(c, light(cx + (x as f32 - cx) * size, cy + (y as f32 - cy) * size, c)) / wb[c]
             })
             .collect();
         Mosaic { width: w, height: h, data, cfa, wb, cam_to_srgb: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], iso: None, camera: String::new() }
     }
 
     /// Red drawn 0.15 % larger and blue 0.1 % smaller than green are found to a fifth of a pixel in
-    /// the corners, in every Bayer pattern; red is moved onto green and blue stays as it is.
+    /// the corners, in every Bayer pattern; red is moved onto green, blue half of its way.
     #[test]
     fn colours_a_lens_spread_are_found_and_moved_back() {
         let (w, h) = (1440, 1312);
@@ -398,17 +485,74 @@ mod tests {
             assert!((red.at(1.0) + 0.0015 * half).abs() < 0.2, "{pattern:?}: red {red:?}");
             assert!((blue.at(1.0) - 0.001 * half).abs() < 0.2, "{pattern:?}: blue {blue:?}");
             let green: Vec<f32> = (0..w * h).filter(|i| m.cfa.at(i % w, i / w) == 1).map(|i| m.data[i]).collect();
-            let blues: Vec<f32> = (0..w * h).filter(|i| m.cfa.at(i % w, i / w) == 2).map(|i| m.data[i]).collect();
-            assert_eq!(align(&mut m), Some(red));
-            assert!(blues.iter().eq((0..w * h).filter(|i| m.cfa.at(i % w, i / w) == 2).map(|i| &m.data[i])), "blue is not moved");
+            let halved = Law { a: BLUE * blue.a, b: BLUE * blue.b };
+            assert_eq!(align(&mut m, 1.0), Moved { red: Some(Part { law: red, share: 1.0 }), blue: Some(Part { law: halved, share: 1.0 }) });
             assert!(green.iter().eq((0..w * h).filter(|i| m.cfa.at(i % w, i / w) == 1).map(|i| &m.data[i])), "green is the measure and stays");
             // What is left, read without the thresholds.
-            let [red_at, _] = places(&m).unwrap();
-            let t = tiles(&m, red_at);
-            let outer: Vec<f64> = t.iter().filter(|t| t.r > 0.6 && t.detail > TEXTURE).map(|t| t.shift).collect();
-            let mean = outer.iter().sum::<f64>() / outer.len() as f64;
-            assert!(outer.len() > 20 && mean.abs() < 0.2, "{pattern:?}: red still {mean} px out in {} tiles", outer.len());
+            let [red_at, blue_at] = places(&m).unwrap();
+            for (name, place, left) in [("red", red_at, 0.0), ("blue", blue_at, 1.0 - BLUE)] {
+                let t = tiles(&m, place);
+                let outer: Vec<(f64, f64)> = t.iter().filter(|t| t.r > 0.6 && t.detail > TEXTURE).map(|t| (t.shift, left * 0.001 * half * t.r)).collect();
+                let off = outer.iter().map(|(shift, due)| shift - due).sum::<f64>() / outer.len() as f64;
+                assert!(outer.len() > 20 && off.abs() < 0.2, "{pattern:?}: {name} {off} px from where it should be now, in {} tiles", outer.len());
+            }
         }
+    }
+
+    /// A subject with more contrast in red than in green (green lifted by a level share of
+    /// light, which halves its detail against its surroundings) is read as far out as it is.
+    #[test]
+    fn more_contrast_in_red_than_in_green_reads_the_same_shift() {
+        let (w, h) = (1440, 1312);
+        let half = 0.5 * (w as f64).hypot(h as f64);
+        let m = scene_of(w, h, BAYER, 1.0015, 1.0, &|c, v| if c == 1 { v + 0.25 } else { v });
+        let [red, _] = measure(&m);
+        let red = red.expect("a clear shift");
+        assert!((red.at(1.0) + 0.0015 * half).abs() < 0.25, "red {red:?}, {} expected", -0.0015 * half);
+    }
+
+    /// Where red shows another thing than green (bright where green is dark), a shift is not
+    /// read out of it.
+    #[test]
+    fn red_that_shows_another_thing_than_green_is_left() {
+        let mut m = scene_of(1440, 1312, BAYER, 1.0015, 1.0, &|c, v| if c == 0 { 0.7 - v } else { v });
+        let before = m.data.clone();
+        assert_eq!(align(&mut m, 1.0), Moved::default());
+        assert!(before == m.data);
+    }
+
+    /// Values that are no numbers stop nothing and spread nowhere.
+    #[test]
+    fn values_that_are_no_numbers_are_stepped_over() {
+        let (w, h) = (1440, 1312);
+        let mut m = scene(w, h, BAYER, 1.002, 1.0);
+        for i in [5 * w + 7, 700 * w + 100, 701 * w + 101, 1300 * w + 1400] {
+            m.data[i] = f32::NAN;
+        }
+        m.data[900 * w + 300] = f32::INFINITY;
+        let odd = m.data.iter().filter(|v| !v.is_finite()).count();
+        align(&mut m, 1.0);
+        assert_eq!(m.data.iter().filter(|v| !v.is_finite()).count(), odd);
+    }
+
+    /// A noisy frame is moved by less, and a very noisy one not at all; blue never without red.
+    #[test]
+    fn noise_and_a_red_that_stays_hold_the_rest_back() {
+        let (w, h) = (1440, 1312);
+        let clean = scene(w, h, BAYER, 1.0015, 0.999);
+        let (mut whole, mut part, mut none) = (clean.clone(), clean.clone(), clean.clone());
+        let (all, some) = (align(&mut whole, 1.0).red.unwrap(), align(&mut part, 0.5).red.unwrap());
+        assert!((some.law.at(1.0) - 0.5 * all.law.at(1.0)).abs() < 1e-9 && (some.share, all.share) == (0.5, 1.0));
+        assert_eq!(align(&mut none, 0.0), Moved::default());
+        assert!(none.data == clean.data);
+        let model = |gain: f32| crate::noise::NoiseModel { gain: [gain; 3], ..crate::noise::NoiseModel::none() };
+        assert_eq!((calm(&model(1e-5)), calm(&model(1e-2))), (1.0, 0.0));
+        assert!((0.2..0.8).contains(&calm(&model(3.6e-4))), "{}", calm(&model(3.6e-4)));
+        // Blue alone lies apart: nothing is touched.
+        let mut blue = scene(w, h, BAYER, 1.0, 0.998);
+        let before = blue.data.clone();
+        assert_eq!(align(&mut blue, 1.0), Moved::default());
+        assert!(before == blue.data);
     }
 
     /// Colours that lie on each other, a frame with nothing in it, an X-Trans frame and a small
@@ -420,7 +564,7 @@ mod tests {
         flat.data.iter_mut().for_each(|v| *v = 0.2);
         for mut m in [scene(1440, 1312, BAYER, 1.0, 1.0), flat, scene(1440, 1312, xtrans, 1.002, 0.998), scene(480, 400, BAYER, 1.002, 0.998)] {
             let before = m.data.clone();
-            assert_eq!(align(&mut m), None);
+            assert_eq!(align(&mut m, 1.0), Moved::default());
             assert!(before == m.data);
         }
     }
@@ -437,7 +581,7 @@ mod tests {
             }
         }
         let before = m.clone();
-        assert!(align(&mut m).is_some());
+        assert!(align(&mut m, 1.0).red.is_some());
         let (low, high) = before.data.iter().fold((f32::MAX, f32::MIN), |(l, h), v| (l.min(*v), h.max(*v)));
         for (i, (a, b)) in before.data.iter().zip(&m.data).enumerate() {
             assert!(*a < BRIGHT || a == b, "clipped value at {}, {} moved", i % w, i / w);
@@ -452,7 +596,7 @@ mod tests {
         let run = |n| {
             rayon::ThreadPoolBuilder::new().num_threads(n).build().unwrap().install(|| {
                 let mut m = scene(1440, 1312, BAYER, 1.0015, 0.999);
-                (align(&mut m), m.data)
+                (align(&mut m, 1.0), m.data)
             })
         };
         assert!(run(1) == run(3));

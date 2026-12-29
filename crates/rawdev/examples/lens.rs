@@ -19,12 +19,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let t = std::time::Instant::now();
     let laws = fringe::measure(&frame);
     let took = t.elapsed().as_secs_f64();
-    for (name, law) in ["red", "blue (not moved)"].iter().zip(laws) {
+    for (name, law) in ["red", "blue"].iter().zip(laws) {
         match law {
             Some(l) => print!("; {name} {:+.2} {:+.2} px", l.at(0.5), l.at(0.9)),
             None => print!("; {name} not clear"),
         }
     }
-    println!("; measured in {took:.3} s");
+    print!("; noise at a tenth of white {:.4}; measured in {took:.3} s; before thresholds:", (model.gain[1] * 0.1 + model.read[1]).max(0.0).sqrt());
+    for found in fringe::study(&frame) {
+        match found {
+            Some((l, spread, n)) => print!(" {:+.2} {:+.2} spread {spread:.2} n {n}", l.at(0.5), l.at(0.9)),
+            None => print!(" too few tiles"),
+        }
+    }
+    println!();
     Ok(())
 }

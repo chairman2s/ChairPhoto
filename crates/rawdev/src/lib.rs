@@ -43,8 +43,8 @@ pub use types::{Cfa, Linear, Mosaic};
 /// removal. 7: a burst counts every steady frame in full and leaves fewer dots. 8: texture in
 /// the lights no longer bends the noise read in the shadows. 9: a larger network in the dark.
 /// 10: a network for X-Trans sensors as well. 11, Bayer frames only: the two greens are made to
-/// read alike ([`green`]), and red is moved onto green where the lens spread the colours
-/// towards the corners ([`fringe`]; single frames, not bursts; blue is not moved).
+/// read alike ([`green`]), and red, with blue by half, is moved onto green where the lens
+/// spread the colours towards the corners ([`fringe`]; single frames, not bursts).
 ///
 /// This is the newest; [`Options::revision`] says which one a develop draws.
 pub const REVISION: u32 = 11;
@@ -117,6 +117,21 @@ pub fn develop_measured(
     optics: Option<sharpen::Optics>,
     stop: Stop,
 ) -> Result<(Linear, sharpen::Capture), String> {
+    develop_told(frame, options, optics, stop).map(|t| (t.picture, t.capture))
+}
+
+/// What [`develop_told`] gives.
+pub struct Told {
+    pub picture: Linear,
+    pub capture: sharpen::Capture,
+    /// The colours the develop moved onto green ([`fringe`]). Whoever corrects the lens's
+    /// colour fringes afterwards (the camera's own table) must leave these colours out, or
+    /// they are corrected twice.
+    pub moved: fringe::Moved,
+}
+
+/// [`develop_measured`], and which colours the develop itself moved onto green.
+pub fn develop_told(frame: &Mosaic, options: &Options, optics: Option<sharpen::Optics>, stop: Stop) -> Result<Told, String> {
     frame.check()?;
     options.check()?;
     let mut frame = copy(frame);
@@ -124,9 +139,10 @@ pub fn develop_measured(
     let model = noise::NoiseModel::measure(&frame);
     let ceilings = highlights::ceilings(&frame);
     let noise = (options.denoise > 0.0).then(|| denoise::Noise::frame(model));
-    let picture = finish(&mut frame, noise, options, ALONE, stop)?.to_linear(&frame.cam_to_srgb);
-    let about = sharpen::Capture::with(&frame, &model, ceilings, sharpen::left(options.denoise), &picture, optics);
-    Ok((picture, about))
+    let (planes, moved) = finish_told(&mut frame, noise, options, ALONE, stop)?;
+    let picture = planes.to_linear(&frame.cam_to_srgb);
+    let capture = sharpen::Capture::with(&frame, &model, ceilings, sharpen::left(options.denoise), &picture, optics);
+    Ok(Told { picture, capture, moved })
 }
 
 /// The frame to work on: a copy, made by all threads together.
@@ -227,21 +243,36 @@ pub(crate) const MERGED: bool = false;
 
 /// The stages a single frame and a merged burst share: highlights, denoise, demosaic.
 pub(crate) fn finish(frame: &mut Mosaic, noise: Option<denoise::Noise>, options: &Options, alone: bool, stop: Stop) -> Result<demosaic::Planes, String> {
+    finish_told(frame, noise, options, alone, stop).map(|(planes, _)| planes)
+}
+
+/// [`finish`], and which colours were moved onto green on the way.
+fn finish_told(
+    frame: &mut Mosaic,
+    noise: Option<denoise::Noise>,
+    options: &Options,
+    alone: bool,
+    stop: Stop,
+) -> Result<(demosaic::Planes, fringe::Moved), String> {
     // Before the denoiser: it finds each filter's ceiling by the pile of values at it, which
     // smoothing would spread.
     highlights::rebuild(frame);
+    // The denoiser is what a noisy frame's colours cannot be trusted after; without it they
+    // are as the lens drew them.
+    let calm = noise.as_ref().map_or(1.0, |n| fringe::calm(&n.model));
     if let Some(n) = noise {
         *frame = denoise::run_unless(frame, &n, options.denoise, Default::default(), stop).ok_or(STOPPED)?;
     }
     if stop() {
         return Err(STOPPED.into());
     }
+    let mut moved = fringe::Moved::default();
     if alone && options.revision >= 11 {
         // After the denoiser, which takes each photosite's noise as the sensor made it, and
         // before the demosaic, which expects the three colours to show an edge in one place.
-        fringe::align(frame);
+        moved = fringe::align(frame, calm);
     }
-    Ok(demosaic::interpolate(frame))
+    Ok((demosaic::interpolate(frame), moved))
 }
 
 #[cfg(test)]

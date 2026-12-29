@@ -57,11 +57,8 @@ fn run(files: &[String], revision: u32, pick: Pick, wide: bool) -> Result<(), St
     println!("Graphics card: {}", name_of(pick).ok_or("Vulkan names no graphics card. On NVIDIA the driver's Vulkan part must be installed (try `vulkaninfo --summary`).")?);
     let t = Instant::now();
     let gpu = Gpu::open(pick)?;
-    let xtrans = Cfa::XTrans([[1, 1, 0, 1, 1, 2], [1, 1, 2, 1, 1, 0], [2, 0, 1, 0, 2, 1], [1, 1, 2, 1, 1, 0], [1, 1, 0, 1, 1, 2], [0, 2, 1, 2, 0, 1]]);
-    for (name, cfa) in [("Bayer", Cfa::Bayer([0, 1, 1, 2])), ("X-Trans", xtrans)] {
-        gpu.prove(&cfa, revision).ok_or_else(|| format!("the small test photo ({name}) failed: {}", gpu.fault().unwrap_or_default()))?;
-    }
-    println!("Ready after {:.0} ms, two test photos included (the first time ever takes longest).", ms(t.elapsed()));
+    gpu.prove(&Cfa::Bayer([0, 1, 1, 2]), revision).ok_or_else(|| format!("the small test photo failed: {}", gpu.fault().unwrap_or_default()))?;
+    println!("Ready after {:.0} ms, a test photo included (the first time ever takes longest).", ms(t.elapsed()));
     println!("RAW engine revision {revision}.");
     println!("Processor: {} threads.", std::thread::available_parallelism().map_or(1, |n| n.get()));
     if files.is_empty() {
@@ -72,6 +69,10 @@ fn run(files: &[String], revision: u32, pick: Pick, wide: bool) -> Result<(), St
     }
     for file in files {
         let raw = decode_mosaic(Path::new(file), &AtomicBool::new(false), revision).map_err(|e| format!("{file} cannot be read: {e}"))?;
+        if matches!(raw.mosaic.cfa, Cfa::XTrans(_)) {
+            println!("\n{file}: Fuji X-Trans photos are always developed on the processor; left out.");
+            continue;
+        }
         // A program that plays a card would take minutes for all of it.
         let frame = if gpu.is_software() { middle(&raw.mosaic, wide) } else { raw.mosaic };
         try_one(&gpu, file, &frame, raw.optics, revision)?;

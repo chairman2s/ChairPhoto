@@ -686,9 +686,12 @@ version looks like**; a card only gets to it sooner.
   In the decode cache a card's picture has a key of its own (`|card` and `gpu::REVISION`); a
   screen that finds both takes the processor's. The *look* that a new edit starts with is written into
   its record, so both pictures are rendered by the same one.
-- **Trust** (`Gpu::prove`). Before a card is used it develops small made-up photos, Bayer and
-  X-Trans by each revision, and after every picture the one that fits it again. More than 1 level
-  of 255 off anywhere, or 0.01 in the mean, is a fault.
+- **Trust** (`Gpu::prove`). Before a card is used it develops a small made-up photo by
+  each revision, and after every picture that revision's again. More than 1 level of 255 off
+  anywhere, or 0.01 in the mean, is a fault.
+- **Bayer only.** X-Trans frames stay on the processor (`card::develop`). The first real card asked,
+  an RTX 3080, drew the Bayer test photo right by both revisions but the X-Trans one up to 5 levels
+  off (0.092 in the mean); why is not known, and lavapipe does not show it.
 - **Faults.** Any error, a lost device, too little memory, no answer in 20 seconds, a value that is
   no number, a failed proof: the photo at hand is developed on the processor from the start, and
   only the log says so. After the first fault the card is opened anew, after the second it

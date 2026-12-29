@@ -3,9 +3,10 @@
 //!
 //! It is looked for at the first develop, on a thread of its own: the first programs a driver
 //! compiles can take seconds, and then the processor makes that one picture. Before it is used
-//! it develops small known photos as the processor does, one for each kind of filter and each
-//! revision of the engine, and the one that fits again after every picture. Whatever goes wrong, the picture at hand is made on the processor and nobody hears
-//! of it but the log; after the second time the card is left alone until the app starts again.
+//! it develops a small known photo as the processor does, by each revision of the engine, and
+//! again after every picture. Whatever goes wrong, the picture at hand is made on the processor
+//! and nobody hears of it but the log; after the second time the card is left alone until the app
+//! starts again. Bayer frames only: see [`develop`].
 //!
 //! A driver can also take the whole app down. Everything here runs under a crash marker whose
 //! subject names the card, its driver and our programs, so a new driver earns a new chance.
@@ -97,14 +98,11 @@ mod with {
         blocked(&subject(&name))?;
         let _marker = crash_marker::enter(KIND, &subject(&name), &name);
         let gpu = Gpu::open(pick)?;
-        let xtrans = Cfa::XTrans([[1, 1, 0, 1, 1, 2], [1, 1, 2, 1, 1, 0], [2, 0, 1, 0, 2, 1], [1, 1, 2, 1, 1, 0], [1, 1, 0, 1, 1, 2], [0, 2, 1, 2, 0, 1]]);
-        for cfa in [Cfa::Bayer([0, 1, 1, 2]), xtrans] {
-            for revision in OLDEST..=REVISION {
-                if gpu.prove(&cfa, revision).is_none() {
-                    let why = gpu.fault().unwrap_or_default();
-                    let_go(Arc::new(gpu));
-                    return Err(format!("{name}, revision {revision}: {why}"));
-                }
+        for revision in OLDEST..=REVISION {
+            if gpu.prove(&Cfa::Bayer([0, 1, 1, 2]), revision).is_none() {
+                let why = gpu.fault().unwrap_or_default();
+                let_go(Arc::new(gpu));
+                return Err(format!("{name}, revision {revision}: {why}"));
             }
         }
         Ok(gpu)
@@ -156,11 +154,13 @@ mod with {
         }
     }
 
-    /// A develop for the screen on the card, any other on the processor.
+    /// A develop for the screen on the card, any other on the processor. X-Trans frames never go
+    /// to the card: the first real one asked (an RTX 3080) drew Bayer's test photos right and
+    /// X-Trans's up to 5 levels off, and one fault would turn it off for every photo.
     pub fn develop(what: For, m: &Mosaic, options: &Options, optics: Option<sharpen::Optics>, stop: Stop) -> Result<Told, String> {
-        let gpu = match what {
-            For::Screen => ready(),
-            For::File => None,
+        let gpu = match (what, &m.cfa) {
+            (For::Screen, Cfa::Bayer(_)) => ready(),
+            _ => None,
         };
         let Some(gpu) = gpu else { return develop_told(m, options, optics, stop) };
         let made = {
@@ -228,6 +228,30 @@ mod with {
         /// Give the card a fault that the next develop meets.
         pub(in crate::develop) fn break_it() {
             opened().expect("still in use").lose();
+        }
+
+        /// An X-Trans frame for the screen is the processor's, and no fault of the card.
+        #[test]
+        fn an_x_trans_frame_never_goes_to_the_card() {
+            let bayer = Mosaic {
+                width: 96,
+                height: 96,
+                data: (0..96 * 96).map(|i| 0.1 + 0.3 * (i % 96) as f32 / 96.0).collect(),
+                cfa: Cfa::Bayer([0, 1, 1, 2]),
+                wb: [2.0, 1.0, 1.5],
+                cam_to_srgb: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+                iso: None,
+                camera: "test".into(),
+            };
+            let cfa = Cfa::XTrans([[1, 1, 0, 1, 1, 2], [1, 1, 2, 1, 1, 0], [2, 0, 1, 0, 2, 1], [1, 1, 2, 1, 1, 0], [1, 1, 0, 1, 1, 2], [0, 2, 1, 2, 0, 1]]);
+            let xtrans = Mosaic { cfa, data: bayer.data.clone(), camera: "test".into(), ..bayer };
+            with_a_card("an_x_trans_frame_never_goes_to_the_card", || {
+                let drawn = |m: &Mosaic| develop(For::Screen, m, &Options::default(), None, &|| false).unwrap();
+                assert!(drawn(&bayer).on_card);
+                let there = drawn(&xtrans);
+                assert!(!there.on_card && there.picture == develop_told(&xtrans, &Options::default(), None, &|| false).unwrap().picture);
+                assert_eq!(faults(), (false, 0));
+            });
         }
 
         /// The state after a fault: the next develop asks again, after another none does.

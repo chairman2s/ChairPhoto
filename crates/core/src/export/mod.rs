@@ -1834,13 +1834,11 @@ mod user_rotation_tests {
     }
 }
 
-/// Overlapping photo exports into one folder (#115, Codex gate).
 /// What goes out: which version, how big, and with what about the place.
 #[cfg(test)]
 mod what_goes_out_tests {
     use super::*;
     use crate::test_support::TestTmpDir;
-    use image::GenericImageView as _;
 
     const CROP: &str = r#"{"crop":{"x":0,"y":0,"w":0.5,"h":1}}"#;
 
@@ -2033,6 +2031,7 @@ mod what_goes_out_tests {
             let took = t.elapsed();
             assert_eq!((r.exported, r.from_preview), (1, 0), "{name}");
             let made = image::open(out.join(&*name).with_extension("jpg")).unwrap();
+            use image::GenericImageView as _;
             let (w, h) = made.dimensions();
             assert!(w.max(h) as f64 >= full as f64 * FULL_SIZE_SHARE, "{name}: {w}x{h} of {full}");
             let small = |i: &image::DynamicImage| i.resize_exact(300, 200, image::imageops::FilterType::Triangle).to_rgb8();
@@ -2044,6 +2043,7 @@ mod what_goes_out_tests {
     }
 }
 
+/// Overlapping photo exports into one folder (#115, Codex gate).
 #[cfg(test)]
 mod overlap_tests {
     use super::*;

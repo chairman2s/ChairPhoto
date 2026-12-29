@@ -104,6 +104,10 @@ review = ["dep:libc"]
 # clang/libclang (bindgen) at build time; no system LibRaw. `git submodule update --init`
 # after cloning. Build without it: `--no-default-features --features ai,edit`.
 raw = ["dep:base64", "dep:chairphoto-rawdev"]
+# Engine 3's slow stages on the graphics card, through Vulkan (docs/editing.md "On the graphics
+# card"). Off by default until it was measured on real cards; brings wgpu, which the front end's
+# interface library already has. Without a card it can trust, everything stays on the processor.
+raw-gpu = ["raw", "chairphoto-rawdev/gpu"]
 # Test-only, a pure compile gate (no extra deps): exposes the slideshow module's frame-root
 # override (`app::slideshow::test_hooks::set_test_frame_root`) outside `#[cfg(test)]`, so a
 # *consumer*

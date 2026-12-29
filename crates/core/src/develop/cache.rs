@@ -109,6 +109,8 @@ pub struct FloatDecode {
     /// What sharpening it needs to know. None from a file that does not say: one written before
     /// there was any, or measured by a method this build does not have.
     pub capture: Option<Capture>,
+    /// A graphics card drew it. Kept beside the processor's picture, never in its place.
+    pub on_card: bool,
 }
 
 /// What a cached decode is keyed on.
@@ -139,10 +141,12 @@ impl CacheKey {
         })
     }
 
-    /// The same file developed by engine 3 with `settings`, however sharpened.
-    fn developed_with(&self, settings: &RawSettings) -> CacheKey {
+    /// The same file developed by engine 3 with `settings`, however sharpened, on the processor
+    /// or on a graphics card.
+    fn developed_with(&self, settings: &RawSettings, on_card: bool) -> CacheKey {
         let settings = serde_json::to_string(&settings.unsharpened()).unwrap_or_default();
-        CacheKey { key: format!("{}|{settings}", self.key), decoder: self.decoder.clone() }
+        let card = if on_card { format!("|card{}", chairphoto_rawdev::gpu::REVISION) } else { String::new() };
+        CacheKey { key: format!("{}|{settings}{card}", self.key), decoder: self.decoder.clone() }
     }
 
     /// The same file's draft for a develop with `settings`, at `long_side` pixels or a little
@@ -212,9 +216,10 @@ pub(crate) fn read_in(root: &Path, key: &CacheKey) -> Option<LinearDecode> {
 }
 
 /// Engine 3's cached picture of `file` with `settings` — not sharpened yet — or `None` as for
-/// [`read`]. A file that cannot be sharpened as `settings` ask is a miss.
-pub(crate) fn read_float_in(root: &Path, file: &CacheKey, settings: &RawSettings) -> Option<FloatDecode> {
-    let key = file.developed_with(settings);
+/// [`read`]. A file that cannot be sharpened as `settings` ask is a miss. `on_card`: the one a
+/// graphics card drew, which is another file.
+pub(crate) fn read_float_in(root: &Path, file: &CacheKey, settings: &RawSettings, on_card: bool) -> Option<FloatDecode> {
+    let key = file.developed_with(settings, on_card);
     let path = file_in(&float_dir_for(root, &key.decoder), &key);
     let magics: &[_] = if settings.sharpen.is_some() { &[FLOAT_MAGIC] } else { &[FLOAT_MAGIC, FLOAT_MAGIC_1] };
     let Body { info, samples: half, tail: mut clipped, .. } = read_file(&path, magics, &key)?;
@@ -223,12 +228,12 @@ pub(crate) fn read_float_in(root: &Path, file: &CacheKey, settings: &RawSettings
     if settings.sharpen.is_some() && capture.is_none() {
         return None;
     }
-    Some(FloatDecode { info, half, clipped, capture })
+    Some(FloatDecode { info, half, clipped, capture, on_card })
 }
 
 /// Whether [`read_float_in`] has a file to read; it may still turn out damaged.
-pub(crate) fn has_float_in(root: &Path, file: &CacheKey, settings: &RawSettings) -> bool {
-    let key = file.developed_with(settings);
+pub(crate) fn has_float_in(root: &Path, file: &CacheKey, settings: &RawSettings, on_card: bool) -> bool {
+    let key = file.developed_with(settings, on_card);
     let Ok(mut f) = std::fs::File::open(file_in(&float_dir_for(root, &key.decoder), &key)) else { return false };
     let mut magic = [0u8; 8];
     settings.sharpen.is_none() || f.read_exact(&mut magic).is_ok() && &magic == FLOAT_MAGIC
@@ -476,7 +481,7 @@ pub(crate) fn write_in(root: &Path, key: &CacheKey, d: &LinearDecode) -> Result<
 
 /// Write engine 3's picture of `file` with `settings`, as it is before sharpening.
 pub(crate) fn write_float_in(root: &Path, file: &CacheKey, settings: &RawSettings, d: &FloatDecode) -> Result<(), String> {
-    let key = file.developed_with(settings);
+    let key = file.developed_with(settings, d.on_card);
     let path = file_in(&float_dir_for(root, &key.decoder), &key);
     let Some(capture) = &d.capture else {
         return write_file(&path, FLOAT_MAGIC_1, &key, &d.info, None, &d.half, &d.clipped);
@@ -804,6 +809,7 @@ mod tests {
             half: chairphoto_rawdev::half::pack(&(0..w * h * 3).map(|i| i as f32 * 0.03 - 0.5).collect::<Vec<_>>()),
             clipped: (0..(w * h).div_ceil(8)).map(|i| i as u8).collect(),
             capture: Some(measured()),
+            on_card: false,
         }
     }
 
@@ -822,20 +828,21 @@ mod tests {
         let made = crate::develop::engine3::new_settings();
         write_float_in(&r, &k, &made, &d).unwrap();
         assert!(read_in(&r, &k).is_none(), "never read as engine 2's");
-        assert!(has_float_in(&r, &k, &made) && !has_float_in(&r, &k, &RawSettings { denoise: 0.5, ..made.clone() }));
+        assert!(!has_float_in(&r, &k, &made, true) && read_float_in(&r, &k, &made, true).is_none(), "a graphics card's is another file");
+        assert!(has_float_in(&r, &k, &made, false) && !has_float_in(&r, &k, &RawSettings { denoise: 0.5, ..made.clone() }, false));
         write_in(&r, &k, &decode(13, 7, 1)).unwrap();
-        let back = read_float_in(&r, &k, &made).expect("a hit");
+        let back = read_float_in(&r, &k, &made, false).expect("a hit");
         assert_eq!((back.info, back.half, back.clipped), (d.info.clone(), d.half.clone(), d.clipped.clone()));
         assert_eq!(back.capture, d.capture);
         assert_eq!(read_in(&r, &k).unwrap().rgb16, decode(13, 7, 1).rgb16);
         for other in [RawSettings { rev: made.rev + 1, ..made.clone() }, RawSettings { denoise: 0.5, ..made.clone() }] {
-            assert!(read_float_in(&r, &k, &other).is_none(), "{other:?} is another picture");
+            assert!(read_float_in(&r, &k, &other, false).is_none(), "{other:?} is another picture");
         }
         // A file cut short by a byte is a miss.
-        let path = file_in(&float_dir_for(&r, "dec"), &k.developed_with(&made));
+        let path = file_in(&float_dir_for(&r, "dec"), &k.developed_with(&made, false));
         let bytes = std::fs::read(&path).unwrap();
         std::fs::write(&path, &bytes[..bytes.len() - 1]).unwrap();
-        assert!(read_float_in(&r, &k, &made).is_none());
+        assert!(read_float_in(&r, &k, &made, false).is_none());
         std::fs::remove_dir_all(&r).ok();
     }
 
@@ -847,8 +854,8 @@ mod tests {
         let with = |percent| RawSettings { sharpen: Sharpen::of(percent), ..crate::develop::engine3::new_settings() };
         write_float_in(&r, &k, &with(100), &d).unwrap();
         for percent in [0, 1, 40, 100] {
-            assert!(has_float_in(&r, &k, &with(percent)), "{percent}");
-            let back = read_float_in(&r, &k, &with(percent)).expect("a hit");
+            assert!(has_float_in(&r, &k, &with(percent), false), "{percent}");
+            let back = read_float_in(&r, &k, &with(percent), false).expect("a hit");
             assert_eq!((back.half, back.capture), (d.half.clone(), d.capture), "{percent}");
         }
         assert_eq!(std::fs::read_dir(float_dir_for(&r, "dec")).unwrap().count(), 1);
@@ -870,21 +877,21 @@ mod tests {
         let path = r.join("rawfe1-dec").join(name);
         let bytes = std::fs::read(&path).unwrap();
         assert!(bytes.starts_with(b"CPRAWFE1") && bytes.ends_with(&d.clipped));
-        let back = read_float_in(&r, &k, &old).expect("a hit");
+        let back = read_float_in(&r, &k, &old, false).expect("a hit");
         assert_eq!((back.half, back.clipped, back.capture), (d.half.clone(), d.clipped.clone(), None));
-        assert!(has_float_in(&r, &k, &old) && !has_float_in(&r, &k, &new));
-        assert!(read_float_in(&r, &k, &new).is_none());
+        assert!(has_float_in(&r, &k, &old, false) && !has_float_in(&r, &k, &new, false));
+        assert!(read_float_in(&r, &k, &new, false).is_none());
 
         write_float_in(&r, &k, &new, &d).unwrap();
-        assert!(path.is_file() && read_float_in(&r, &k, &new).is_some());
-        assert_eq!(read_float_in(&r, &k, &old).unwrap().half, d.half);
+        assert!(path.is_file() && read_float_in(&r, &k, &new, false).is_some());
+        assert_eq!(read_float_in(&r, &k, &old, false).unwrap().half, d.half);
 
         let mut bytes = std::fs::read(&path).unwrap();
         let at = bytes.len() - CAPTURE_BYTES;
         bytes[at..at + 4].copy_from_slice(&(Sharpen::METHOD + 1).to_le_bytes());
         std::fs::write(&path, &bytes).unwrap();
-        assert!(read_float_in(&r, &k, &new).is_none(), "another method's measurement");
-        assert!(read_float_in(&r, &k, &old).is_some());
+        assert!(read_float_in(&r, &k, &new, false).is_none(), "another method's measurement");
+        assert!(read_float_in(&r, &k, &old, false).is_some());
         std::fs::remove_dir_all(&r).ok();
     }
 
@@ -902,9 +909,9 @@ mod tests {
         assert!(read_draft_in(&r, &k, &made, 1400).is_none());
         write_draft_in(&r, &k, &made, 1400, &info, &half, b"with it").unwrap();
         assert!(write_draft_in(&r, &k, &made, 2000, &info, &half, &vec![0; MAX_DRAFT_TAIL as usize + 1]).is_err());
-        assert!(!has_float_in(&r, &k, &made) && read_float_in(&r, &k, &made).is_none(), "a draft is no decode");
+        assert!(!has_float_in(&r, &k, &made, false) && read_float_in(&r, &k, &made, false).is_none(), "a draft is no decode");
         write_float_in(&r, &k, &made, &d).unwrap();
-        assert_eq!(read_float_in(&r, &k, &made).unwrap().half, d.half);
+        assert_eq!(read_float_in(&r, &k, &made, false).unwrap().half, d.half);
         assert_eq!(read_draft_in(&r, &k, &made, 1400), Some((info.clone(), half.clone(), b"with it".to_vec())));
         // Cut short within the half floats, it is a miss.
         let path = file_in(&float_dir_for(&r, "dec"), &k.drafted_with(&made, 1400));
@@ -934,7 +941,7 @@ mod tests {
         let mut files = Vec::new();
         for k in &keys {
             write_float_in(&r, k, &made, &floats(10, 10)).unwrap();
-            files.push(file_in(&float_dir_for(&r, "dec"), &k.developed_with(&made)));
+            files.push(file_in(&float_dir_for(&r, "dec"), &k.developed_with(&made, false)));
             write_in(&r, k, &decode(10, 10, 0)).unwrap();
             files.push(path_in(&r, k));
         }

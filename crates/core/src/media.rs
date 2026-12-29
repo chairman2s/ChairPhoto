@@ -418,7 +418,7 @@ fn render_edit(
         // The resident or kept decode it may reuse is matched by the job's catalog as well as
         // the photo id (#259), so it is this catalog's photo whatever a switch left behind;
         // a fresh load reads `path`, which is this catalog's too.
-        let (token, image) = crate::develop::offline::working_image_for(job.catalog, job.photo_id, &path, &want, budget)?;
+        let (token, image) = crate::develop::offline::working_image_for(crate::develop::For::Screen, job.catalog, job.photo_id, &path, &want, budget)?;
         #[cfg(test)]
         tests::after_working_image();
         // The load can take seconds. A switch that landed meanwhile closed the job's catalog:

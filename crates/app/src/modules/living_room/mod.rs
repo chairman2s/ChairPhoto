@@ -26,7 +26,7 @@ use crate::model::AppModelEvent;
 use crate::storage::Runner;
 use chairphoto_core::app::review::{self, CopyRenderer, Running, Start};
 use chairphoto_core::app::{CatalogIdentity, CoreEvent};
-use chairphoto_core::review::net::Lan;
+use chairphoto_core::review::net::Network;
 use chairphoto_core::review::qr::Qr;
 use chairphoto_core::review::server::Ended;
 use chairphoto_core::review::state::{Remote, Review};
@@ -48,7 +48,7 @@ const LOOK_EVERY: Duration = Duration::from_millis(500);
 pub struct Backend {
     pub render: CopyRenderer,
     /// The home networks this computer is on. Called on a worker.
-    pub networks: Arc<dyn Fn() -> Vec<Lan> + Send + Sync>,
+    pub networks: Arc<dyn Fn() -> Vec<Network> + Send + Sync>,
 }
 
 impl Default for Backend {
@@ -135,6 +135,8 @@ pub struct Open {
     pub qr: Option<Qr>,
     pub guest_address: String,
     pub tv_address: String,
+    /// The devices showing the TV's page when it was last looked at.
+    pub screens: Vec<std::net::IpAddr>,
     /// End was pressed: it closes once its record is complete.
     pub ending: bool,
 }
@@ -188,7 +190,7 @@ impl ReviewHost {
         let started = Runner::get(cx).run(move || {
             let started = review::start(&app, from, start, render)?;
             let seen = started.room.look();
-            let open = Open { qr: started.room.qr(), guest_address: started.room.guest_address(), tv_address: started.room.tv_address(), seen, ending: false, running: started };
+            let open = Open { qr: started.room.qr(), guest_address: started.room.guest_address(), tv_address: started.room.tv_address(), screens: Vec::new(), seen, ending: false, running: started };
             Ok::<Open, String>(open)
         });
         cx.spawn(async move |this, cx| {
@@ -249,6 +251,7 @@ impl ReviewHost {
                 if seen.version() != open.seen.version() || seen.settled() != open.seen.settled() {
                     open.seen = seen;
                 }
+                open.screens = room.screens();
                 // The time left changes without anything else changing.
                 cx.notify();
                 true
@@ -274,6 +277,17 @@ impl ReviewHost {
                 Ok(()) => open.seen = open.running.room.look(),
                 Err(why) => self.host.status(why.words(), cx),
             }
+            cx.notify();
+        }
+    }
+
+    /// Give the TV a new address: every screen showing the old one is told the review has
+    /// ended. For a screen that should not be showing it.
+    pub fn new_tv_address(&mut self, cx: &mut Context<Self>) {
+        if let Some(open) = self.open.as_mut() {
+            open.running.room.new_tv_code();
+            open.tv_address = open.running.room.tv_address();
+            open.screens = open.running.room.screens();
             cx.notify();
         }
     }

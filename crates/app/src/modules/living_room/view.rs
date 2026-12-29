@@ -28,7 +28,7 @@ use crate::tags::toggle;
 use chairphoto_core::app::review::{self, Offer, Past, Settled, Start};
 use chairphoto_core::app::CatalogIdentity;
 use chairphoto_core::image_pool::ImageKind;
-use chairphoto_core::review::net::Lan;
+use chairphoto_core::review::net::{Lan, Network};
 use chairphoto_core::review::qr::Qr;
 use chairphoto_core::review::state::{Remote, TvMode};
 use chairphoto_model::review::{
@@ -59,7 +59,7 @@ pub struct Console {
     pub form: StartForm,
     pub title: Entity<InputState>,
     /// The home networks; `None` until they are read.
-    pub networks: Option<Vec<Lan>>,
+    pub networks: Option<Vec<Network>>,
     /// The network chosen, of `networks`.
     pub network: usize,
     pub past: Vec<Past>,
@@ -148,7 +148,7 @@ impl Console {
     }
 
     fn lan(&self) -> Option<Lan> {
-        self.networks.as_ref()?.get(self.network).copied()
+        self.networks.as_ref()?.get(self.network).map(|n| n.lan)
     }
 
     /// Why Start is off, if it is.
@@ -297,7 +297,8 @@ impl Console {
         }))
     }
 
-    fn form_face(&mut self, colors: Colors, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    fn form_face(&mut self, colors: Colors, cx: &mut Context<Self>) -> Face {
+        let mut foot: Vec<AnyElement> = Vec::new();
         let chosen = self.snapshot.photos.len();
         let mut out: Vec<AnyElement> = vec![
             div().id("living-room-photos").child(ui::sub(self.form.photos_line(chosen), colors)).test_support().into_any_element(),
@@ -332,10 +333,6 @@ impl Console {
                 .child(ui::label("The TV shows", colors))
                 .child(self.chip("living-room-tv-owner", "The photo you choose", !follow, colors, cx, |c, _| c.form.tv_mode = TvMode::Owner))
                 .child(self.chip("living-room-tv-follow", "The photo most guests look at", follow, colors, cx, |c, _| c.form.tv_mode = TvMode::Follow))
-                .into_any_element(),
-        );
-        out.push(
-            ui::row()
                 .child(ui::label("It closes by itself after", colors))
                 .child(self.chip("living-room-minutes", self.form.minutes_label(), false, colors, cx, |c, _| c.form.next_minutes()))
                 .into_any_element(),
@@ -343,17 +340,20 @@ impl Console {
         match self.networks.clone() {
             None => out.push(ui::sub("Looking for your home network\u{2026}", colors).into_any_element()),
             Some(networks) => {
-                if networks.len() > 1 {
+                // Always named, also when there is one: "a private address" is true of a
+                // café's Wi-Fi and of a bridge for containers too, and only the owner knows
+                // which network is home. The one the computer is on comes first.
+                if !networks.is_empty() {
                     let mut row = ui::row().child(ui::label("Network", colors));
-                    for (i, lan) in networks.iter().enumerate() {
-                        row = row.child(self.chip(format!("living-room-network-{i}"), lan.label(), i == self.network, colors, cx, move |c, _| c.network = i));
+                    for (i, network) in networks.iter().enumerate() {
+                        row = row.child(self.chip(format!("living-room-network-{i}"), network.label(), i == self.network, colors, cx, move |c, _| c.network = i));
                     }
                     out.push(row.into_any_element());
                 }
-                if let Some(lan) = networks.get(self.network) {
+                if let Some(network) = networks.get(self.network) {
                     // What is not protected, said before Start and not after.
                     let mut notice = div().id("living-room-notice").flex().flex_col().gap(px(4.)).p(px(10.)).rounded(RADIUS_PANEL).bg(colors.well);
-                    for line in start_notice(&lan.label()) {
+                    for line in start_notice(&format!("{} ({})", network.lan.label(), network.interface)) {
                         notice = notice.child(ui::sub(line, colors));
                     }
                     out.push(notice.test_support().into_any_element());
@@ -363,16 +363,16 @@ impl Console {
         let starting = self.review.read(cx).starting;
         let blocked = self.blocked();
         let ready = blocked.is_none() && !starting && self.networks.is_some();
-        out.push(
+        foot.push(
             ui::row()
                 .child(ui::clickable(ui::primary("living-room-start", if starting { "Starting\u{2026}" } else { "Start review" }, ready, colors), ready, cx.listener(|c, _, _, cx| c.start(cx))))
                 .into_any_element(),
         );
         if let Some(why) = blocked.filter(|_| self.networks.is_some()) {
-            out.push(div().id("living-room-blocked").child(ui::sub(why, colors)).test_support().into_any_element());
+            foot.push(div().id("living-room-blocked").child(ui::sub(why, colors)).test_support().into_any_element());
         }
         if let Some(why) = self.review.read(cx).error.clone() {
-            out.push(ui::error("living-room-start-error", why, colors));
+            foot.push(ui::error("living-room-start-error", why, colors));
         }
         if !self.past.is_empty() {
             out.push(ui::label("Earlier reviews", colors).into_any_element());
@@ -397,14 +397,15 @@ impl Console {
                 );
             }
         }
-        out
+        Face { body: out, foot }
     }
 
-    fn room_face(&mut self, colors: Colors, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    fn room_face(&mut self, colors: Colors, cx: &mut Context<Self>) -> Face {
         let review = self.review.read(cx);
-        let Some(open) = review.open.as_ref() else { return Vec::new() };
+        let Some(open) = review.open.as_ref() else { return Face::default() };
         let told = room(&open.seen);
         let (guest_address, tv_address, qr, ending) = (open.guest_address.clone(), open.tv_address.clone(), open.qr.clone(), open.ending);
+        let screens = open.screens.clone();
         let left = open.running.room.seconds_left();
         let sent = open.running.room.sent_bytes();
         let network = open.running.room.lan().label();
@@ -423,7 +424,7 @@ impl Console {
                     .child(ui::clickable(ui::chip("living-room-open-tv", "Open it on this computer", true, colors), true, move |_, _, cx| cx.open_url(&tv_address))),
             )
             .child(ui::sub(
-                format!("Only on {network}. Open for {} more. {:.1} MB sent, all of it inside the house.", duration_words(left), sent as f64 / 1_000_000.0),
+                format!("Only on {network}. Open for {} more. {:.1} MB sent, all of it to devices on that network.", duration_words(left), sent as f64 / 1_000_000.0),
                 colors,
             ))
             .child(div().id("living-room-tv-line").child(ui::sub(told.tv.clone(), colors)).test_support());
@@ -449,7 +450,34 @@ impl Console {
                 .into_any_element(),
         );
 
+        // Who looks without having joined: the TV's address is a pass to look.
+        let showing = match screens.as_slice() {
+            [] => "No screen shows the TV's page.".to_string(),
+            [one] => format!("1 screen shows the TV's page: {one}."),
+            many => format!("{} screens show the TV's page: {}.", many.len(), many.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ")),
+        };
+        out.push(
+            ui::row()
+                .child(div().id("living-room-screens").child(ui::sub(showing, colors)).test_support())
+                .child(ui::clickable(
+                    ui::chip("living-room-new-tv-address", "New TV address", !ending, colors),
+                    !ending,
+                    cx.listener(|c, _, _, cx| c.review.update(cx, |r, cx| r.new_tv_address(cx))),
+                ))
+                .child(ui::sub("Turns every screen off; type the new address into yours.", colors))
+                .into_any_element(),
+        );
+
         out.push(ui::label("In the room", colors).into_any_element());
+        if !told.guests.is_empty() {
+            out.push(
+                div()
+                    .id("living-room-remove-note")
+                    .child(ui::sub("Remove deletes what the guest entered and keeps that device from joining again. From another device they still can: to shut someone out, end the review and start a new one.", colors))
+                    .test_support()
+                    .into_any_element(),
+            );
+        }
         if told.guests.is_empty() {
             out.push(ui::empty("living-room-nobody", "Nobody has joined yet.", colors));
         }
@@ -478,17 +506,15 @@ impl Console {
                 );
             }
         }
-        out.push(
-            ui::row()
-                .child(ui::clickable(
-                    ui::primary("living-room-end", if ending { "Ending\u{2026}" } else { "End review" }, !ending, colors),
-                    !ending,
-                    cx.listener(|c, _, _, cx| c.review.update(cx, |r, cx| r.end(cx))),
-                ))
-                .child(ui::sub("The address stops answering at once and the copies are deleted. Then you decide what to keep.", colors))
-                .into_any_element(),
-        );
-        out
+        let foot = vec![ui::row()
+            .child(ui::clickable(
+                ui::primary("living-room-end", if ending { "Ending\u{2026}" } else { "End review" }, !ending, colors),
+                !ending,
+                cx.listener(|c, _, _, cx| c.review.update(cx, |r, cx| r.end(cx))),
+            ))
+            .child(ui::sub("The address stops answering at once and the copies are deleted. Then you decide what to keep.", colors))
+            .into_any_element()];
+        Face { body: out, foot }
     }
 
     fn thumb(&self, photo: Option<i64>, key: (&'static str, usize), colors: Colors, cx: &mut Context<Self>) -> AnyElement {
@@ -519,8 +545,8 @@ impl Console {
             .into_any_element()
     }
 
-    fn sheet_face(&mut self, colors: Colors, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let Some(sheet) = self.sheet.as_ref() else { return Vec::new() };
+    fn sheet_face(&mut self, colors: Colors, cx: &mut Context<Self>) -> Face {
+        let Some(sheet) = self.sheet.as_ref() else { return Face::default() };
         let (offer, choices) = (sheet.offer.clone(), sheet.choices.clone());
         let guests = &offer.guests;
         let name_of = |place: usize| offer.photos.get(place).map(|p| p.name.clone()).unwrap_or_default();
@@ -549,7 +575,16 @@ impl Console {
         if !offer.proposals.tags.is_empty() {
             out.push(ui::label("Tags", colors).into_any_element());
         }
-        for (i, tag) in offer.proposals.tags.iter().enumerate() {
+        // A review can leave as many suggestions as its limits let every guest make. So many
+        // rows are drawn at a time; the rest come up once these are decided, and "the rest"
+        // below means all of them.
+        let mut held_back = 0;
+        let mut shown = |all: usize| {
+            held_back += all.saturating_sub(ROWS_AT_A_TIME);
+            all.min(ROWS_AT_A_TIME)
+        };
+        let (tags, names, ratings) = (shown(offer.proposals.tags.len()), shown(offer.proposals.names.len()), shown(offer.proposals.ratings.len()));
+        for (i, tag) in offer.proposals.tags.iter().enumerate().take(tags) {
             let chips = self.verdict_chips("tag", i, choices.tags[i], true, colors, cx, Choices::set_tag);
             let thumb = self.thumb(id_of(tag.photo), ("living-room-tag-thumb", i), colors, cx);
             out.push(row(("living-room-tag", i), thumb, format!("\u{201C}{}\u{201D}", tag.text), format!("{} \u{00B7} from {}", name_of(tag.photo), by_names(&tag.by, guests)), chips));
@@ -557,7 +592,7 @@ impl Console {
         if !offer.proposals.names.is_empty() {
             out.push(ui::label("People", colors).into_any_element());
         }
-        for (i, name) in offer.proposals.names.iter().enumerate() {
+        for (i, name) in offer.proposals.names.iter().enumerate().take(names) {
             let chips = self.verdict_chips("name", i, choices.names[i], true, colors, cx, Choices::set_name);
             let thumb = self.thumb(id_of(name.photo), ("living-room-name-thumb", i), colors, cx);
             let now = name.current.as_ref().map(|c| format!(" \u{00B7} now {c}")).unwrap_or_default();
@@ -566,7 +601,7 @@ impl Console {
         if !offer.proposals.ratings.is_empty() {
             out.push(ui::label("Stars", colors).into_any_element());
         }
-        for (i, rating) in offer.proposals.ratings.iter().enumerate() {
+        for (i, rating) in offer.proposals.ratings.iter().enumerate().take(ratings) {
             let (stars, verdict) = choices.ratings[i];
             let open = rating.open();
             let chips = ui::row()
@@ -591,6 +626,15 @@ impl Console {
                 out.push(ui::row().child(self.chip("living-room-album-least", format!("Picked by: {needs}"), false, colors, cx, |c, cx| c.decide(cx, Choices::next_at_least))).into_any_element());
             }
         }
+        if held_back > 0 {
+            out.push(
+                div()
+                    .id("living-room-more")
+                    .child(ui::sub(format!("And {} more: they come up when these are decided. \u{201C}Accept the rest\u{201D} and \u{201C}Drop the rest\u{201D} mean those too.", ui::plural(held_back, "suggestion", "suggestions")), colors))
+                    .test_support()
+                    .into_any_element(),
+            );
+        }
         if offer.proposals.is_empty() {
             out.push(ui::empty("living-room-sheet-empty", "Nothing is left to decide for this review.", colors));
         }
@@ -602,16 +646,25 @@ impl Console {
         }
         let label = choices.apply_label();
         let ready = label.is_some() && !self.busy;
-        out.push(
-            ui::row()
-                .child(ui::clickable(ui::primary("living-room-apply", label.unwrap_or_else(|| "Apply".into()), ready, colors), ready, cx.listener(|c, _, _, cx| c.apply(cx))))
-                .child(self.chip("living-room-accept-rest", "Accept the rest", false, colors, cx, |c, cx| c.decide(cx, Choices::accept_rest)))
-                .child(self.chip("living-room-drop-rest", "Drop the rest", false, colors, cx, |c, cx| c.decide(cx, Choices::drop_rest)))
-                .child(self.chip("living-room-back", "Back", false, colors, cx, |c, cx| c.back(cx)))
-                .into_any_element(),
-        );
-        out
+        let foot = vec![ui::row()
+            .child(ui::clickable(ui::primary("living-room-apply", label.unwrap_or_else(|| "Apply".into()), ready, colors), ready, cx.listener(|c, _, _, cx| c.apply(cx))))
+            .child(self.chip("living-room-accept-rest", "Accept the rest", false, colors, cx, |c, cx| c.decide(cx, Choices::accept_rest)))
+            .child(self.chip("living-room-drop-rest", "Drop the rest", false, colors, cx, |c, cx| c.decide(cx, Choices::drop_rest)))
+            .child(self.chip("living-room-back", "Back", false, colors, cx, |c, cx| c.back(cx)))
+            .into_any_element()];
+        Face { body: out, foot }
     }
+}
+
+/// Suggestions of one kind drawn at a time.
+const ROWS_AT_A_TIME: usize = 100;
+
+/// One face of the console: what scrolls, and the row of what it does, which stays in
+/// sight however long the rest is.
+#[derive(Default)]
+struct Face {
+    body: Vec<AnyElement>,
+    foot: Vec<AnyElement>,
 }
 
 /// "3 accepted, 1 dropped, 1 not done".
@@ -673,17 +726,18 @@ impl Render for Console {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = Colors::get(cx);
         let open = self.review.read(cx).open.is_some();
-        let (face, children) = if open {
+        let (id, face) = if open {
             ("living-room-room", self.room_face(colors, cx))
         } else if self.sheet.is_some() {
             ("living-room-suggestions", self.sheet_face(colors, cx))
         } else {
             ("living-room-form", self.form_face(colors, cx))
         };
-        let mut body = ui::body().id("living-room-console").child(div().id(face).flex().flex_col().gap(px(10.)).children(children).test_support());
+        let scrolls = div().id("living-room-scroll").flex().flex_col().gap(px(10.)).max_h(px(600.)).overflow_y_scroll().children(face.body);
+        let mut body = ui::body().id("living-room-console").child(div().id(id).flex().flex_col().gap(px(10.)).child(scrolls).children(face.foot).test_support());
         if let Some(why) = &self.error {
             body = body.child(ui::error("living-room-error", why.clone(), colors));
         }
-        body.max_h(px(640.)).overflow_y_scroll().test_support()
+        body.test_support()
     }
 }

@@ -13,7 +13,7 @@ use crate::storage::Runner;
 use crate::tests::{colliding_catalog, core_switch, deliver_switch, start, App, TempDir};
 use chairphoto_core::app::{CoreEvent, EventSink as _, CATALOG_CHANGED};
 use chairphoto_core::catalog::Catalog;
-use chairphoto_core::review::net::Lan;
+use chairphoto_core::review::net::{Lan, Network};
 use chairphoto_core::review::state::Remote;
 use chairphoto_model::review::Verdict;
 use gpui_kit::component::WindowExt as _;
@@ -65,7 +65,7 @@ fn work(cx: &mut TestAppContext) -> usize {
 fn backend() -> Backend {
     Backend {
         render: Arc::new(|_| Ok(image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(60, 40, image::Rgb([90, 90, 90]))))),
-        networks: Arc::new(|| vec![Lan::loopback()]),
+        networks: Arc::new(|| vec![Network { lan: Lan::loopback(), interface: "lo".into(), default_route: true, made_up: false }]),
     }
 }
 
@@ -254,6 +254,7 @@ fn the_form_says_what_is_open_before_start(cx: &mut TestAppContext) {
     rig.console.read_with(cx, |c, _| {
         assert_eq!(c.blocked(), None);
         assert_eq!(c.networks.as_ref().map(Vec::len), Some(1));
+        assert_eq!(c.networks.as_ref().unwrap()[0].label(), "lo \u{b7} 127.0.0.1 (this computer's network)");
         assert_eq!(c.form.photos_line(2), "2 photos will be shown.");
         assert!(c.form.allowed.favourite && c.form.allowed.stars && c.form.allowed.tags && c.form.allowed.people);
     });
@@ -315,6 +316,23 @@ fn start_opens_the_room_and_a_guest_who_joins_shows_in_it_and_can_be_removed(cx:
     click(&app, "living-room-remote-begin", cx);
     click(&app, "living-room-remote-next", cx);
     rig.review.read_with(cx, |r, _| assert_eq!(r.open.as_ref().unwrap().seen.tv_photo(), 1));
+
+    // A device that shows the TV's page is not a guest: the room says that it looks, and
+    // a new TV address ends it.
+    assert!(present(&app, "living-room-remove-note", cx));
+    let tv = rig.review.read_with(cx, |r, _| r.open.as_ref().unwrap().tv_address.clone());
+    assert!(rig.review.read_with(cx, |r, _| r.open.as_ref().unwrap().screens.is_empty()));
+    assert_eq!(http(&format!("{tv}/"), "GET", "state?since=0", "").map(|(status, _)| status), Some(200));
+    look(&rig, cx);
+    assert_eq!(rig.review.read_with(cx, |r, _| r.open.as_ref().unwrap().screens.len()), 1);
+    assert!(present(&app, "living-room-screens", cx));
+    click(&app, "living-room-new-tv-address", cx);
+    rig.review.read_with(cx, |r, _| {
+        let open = r.open.as_ref().unwrap();
+        assert!(open.screens.is_empty());
+        assert_ne!(open.tv_address, tv);
+    });
+    assert_eq!(http(&format!("{tv}/"), "GET", "state?since=0", "").map(|(status, _)| status), Some(404), "the old address shows nothing more");
 
     // Remove Tom: his row goes, his key gets nothing more, Anna's still does.
     click(&app, "living-room-remove-2", cx);

@@ -83,6 +83,19 @@ and compare:
 By default the harness reports thresholds without enforcing them. Set
 `CHAIRPHOTO_PERF_ENFORCE_THRESHOLDS=1` when you want a local run to fail on a clear regression.
 
+## Search
+
+What the grid's search, star and date filters cost (`catalog/search.rs`): a catalog of 168,000
+rows with titles, captions, places and 2,000 tags, and no files.
+
+```bash
+cargo test --release -p chairphoto-core catalog::search::tests::search_at_scale -- --ignored --nocapture
+```
+
+`CHAIRPHOTO_PERF_PHOTOS` sets the number of rows. Next to the elapsed time it prints the
+thread's own processor time, which is what to compare on a busy machine. The last measurements
+are in `docs/marking-and-finding.md`, "Finding photos".
+
 ## Edit render bench
 
 `crates/core/src/plugins/edit/bench.rs` is a second ignored test, added for the Darkroom's

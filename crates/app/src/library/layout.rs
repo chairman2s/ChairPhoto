@@ -2,8 +2,7 @@
 //! tall a row is, which rows to load, and what each badge and empty state says. Ports of
 //! `CatalogGrid.tsx`'s `computeCols`, its tile overlay and `Thumbnail.tsx`'s failure labels.
 
-use chairphoto_core::catalog::{CullingFilter, StorageStatus, StorageTier};
-use chairphoto_model::library::session::LibraryScope;
+use chairphoto_core::catalog::StorageStatus;
 use std::ops::Range;
 
 /// Pixels between tiles, both ways (`.grid-row` gap).
@@ -61,27 +60,6 @@ pub fn wanted_span(visible: Range<usize>, row_count: usize, overscan: usize) -> 
     start.saturating_sub(overscan)..(end + overscan).min(row_count)
 }
 
-/// The grid's empty-state text, worded by what is filtering it (App.tsx).
-pub fn empty_message(scope: &LibraryScope) -> &'static str {
-    if scope.storage_tier == StorageTier::Nas {
-        return "No NAS-only photos yet. Older photos move here when offloaded — set a day count in \
-                Preferences → Storage → Local / NAS tiering, or click “Offload older now”.";
-    }
-    let filtered = scope.storage_tier == StorageTier::Local
-        || scope.filter != CullingFilter::All
-        || scope.tag_id.is_some()
-        || scope.album_id.is_some()
-        || scope.batch_id.is_some()
-        || scope.smart_album_id.is_some()
-        || !scope.facets.is_empty()
-        || !scope.labels.is_empty();
-    if filtered {
-        "No photos match the current filters."
-    } else {
-        "No photos. Scan a folder to begin."
-    }
-}
-
 /// Which storage icons a tile shows (`storageIcons`): a local copy (▣), and a NAS copy
 /// (☁) that is reachable (`Some(true)`) or offline (`Some(false)`).
 pub fn storage_icons(status: Option<StorageStatus>) -> (bool, Option<bool>) {
@@ -117,7 +95,6 @@ pub fn page_target(len: usize, from: Option<usize>, delta: isize) -> Option<usiz
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chairphoto_model::library::session::default_scope;
 
     #[test]
     fn columns_follow_reacts_compute_cols() {
@@ -152,24 +129,6 @@ mod tests {
         assert_eq!(wanted_rows(0..0, 0, 3), Vec::<usize>::new());
         assert_eq!(wanted_span(10..13, 100, 2), 8..15);
         assert_eq!(wanted_span(1..3, 4, 3), 0..4);
-    }
-
-    #[test]
-    fn the_empty_state_says_what_is_filtering() {
-        let mut scope = default_scope();
-        assert_eq!(empty_message(&scope), "No photos. Scan a folder to begin.");
-        scope.labels = vec!["Red".into()];
-        assert_eq!(empty_message(&scope), "No photos match the current filters.");
-        scope = default_scope();
-        scope.filter = CullingFilter::Pick;
-        assert_eq!(empty_message(&scope), "No photos match the current filters.");
-        scope = default_scope();
-        scope.storage_tier = StorageTier::Nas;
-        assert!(empty_message(&scope).starts_with("No NAS-only photos yet."));
-        // The sort is not a filter.
-        scope = default_scope();
-        scope.sort = chairphoto_core::catalog::PhotoSort::SharpnessAsc;
-        assert_eq!(empty_message(&scope), "No photos. Scan a folder to begin.");
     }
 
     #[test]

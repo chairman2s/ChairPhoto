@@ -30,6 +30,7 @@ mod models;
 mod publications;
 mod query;
 mod schema;
+mod search;
 mod smart_albums;
 mod stats;
 mod tag_path;

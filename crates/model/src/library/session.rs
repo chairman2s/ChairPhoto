@@ -107,6 +107,12 @@ pub struct LibraryScope {
     pub lens: Option<String>,
     /// Colour labels, OR-combined (`""` = the No-label dot). Empty = no label filter.
     pub labels: Vec<String>,
+    /// The words in the search box, trimmed. Empty = no search.
+    pub search: String,
+    /// At least this many stars. 0 = no star filter.
+    pub min_rating: i64,
+    /// The first and last day taken (`YYYY-MM-DD`), both included; either may be open.
+    pub dates: (Option<String>, Option<String>),
     pub sort: PhotoSort,
 }
 
@@ -124,6 +130,9 @@ pub fn default_scope() -> LibraryScope {
         camera: None,
         lens: None,
         labels: Vec::new(),
+        search: String::new(),
+        min_rating: 0,
+        dates: (None, None),
         sort: PhotoSort::Date,
     }
 }
@@ -162,6 +171,9 @@ impl PartialEq for LibraryScope {
             && self.camera == other.camera
             && self.lens == other.lens
             && self.labels == other.labels
+            && self.search == other.search
+            && self.min_rating == other.min_rating
+            && self.dates == other.dates
             && self.sort == other.sort
     }
 }
@@ -181,6 +193,10 @@ impl LibraryScope {
             camera: self.camera.clone(),
             lens: self.lens.clone(),
             labels: self.labels.clone(),
+            search: self.search.clone(),
+            min_rating: self.min_rating,
+            date_from: self.dates.0.clone(),
+            date_to: self.dates.1.clone(),
             sort: self.sort,
             window: None,
         }
@@ -502,6 +518,21 @@ impl LibrarySession {
 
     pub fn set_lens(&mut self, lens: Option<String>) {
         self.update_scope(false, |s| s.lens = lens);
+    }
+
+    /// Search for `text` (the words are the core's to split); blank ends the search.
+    pub fn set_search(&mut self, text: &str) {
+        self.update_scope(false, |s| s.search = text.trim().to_string());
+    }
+
+    /// Keep photos with at least `stars` stars; 0 keeps all.
+    pub fn set_min_rating(&mut self, stars: i64) {
+        self.update_scope(false, |s| s.min_rating = stars);
+    }
+
+    /// Keep photos taken from one day to another, both included (`YYYY-MM-DD`).
+    pub fn set_dates(&mut self, from: Option<String>, to: Option<String>) {
+        self.update_scope(false, |s| s.dates = (from, to));
     }
 
     /// Add or remove one derived facet (appended at the end when added).
@@ -892,6 +923,9 @@ mod tests {
             s.set_sort(PhotoSort::SharpnessDesc);
             s.toggle_facet("has-gps");
             s.toggle_label("Blue");
+            s.set_search(" red owl ");
+            s.set_min_rating(3);
+            s.set_dates(Some("2025-07-18".into()), None);
             assert_eq!(
                 s.query(),
                 PhotoQuery {
@@ -905,6 +939,10 @@ mod tests {
                     camera: None,
                     lens: None,
                     labels: vec!["Blue".into()],
+                    search: "red owl".into(),
+                    min_rating: 3,
+                    date_from: Some("2025-07-18".into()),
+                    date_to: None,
                     sort: PhotoSort::SharpnessDesc,
                     window: None,
                 }

@@ -99,6 +99,8 @@ pub struct RootView {
     pub(crate) dialog_close: Option<Subscription>,
     pub(crate) focus: FocusHandle,
     pub(crate) thumb_slider: Entity<SliderState>,
+    /// The search box over the grid.
+    pub(crate) find: crate::shell::find::FindBox,
     pub(crate) library: Entity<LibraryView>,
     /// The Photo inspector's tab bodies (#108), drawn inside the inspector column.
     pub(crate) inspector: Entity<PhotoInspector>,
@@ -152,6 +154,7 @@ impl RootView {
         // in [`contexts::ROOT`] still reach the root, the grid's ancestor.
         library.read(cx).focus_handle().clone().focus(window, cx);
         let thumb_slider = crate::shell::command_pill::thumb_slider(&shell, window, cx);
+        let find = crate::shell::find::FindBox::new(&shell, window, cx);
         let inspector = cx.new(|cx| PhotoInspector::new(model.clone(), shell.clone(), images.clone(), window, cx));
         let tag_panel = cx.new(|cx| TagPanel::new(tags.clone(), shell.clone(), modules.clone(), window, cx));
         let target = tag_target(shell.read(cx));
@@ -203,6 +206,7 @@ impl RootView {
                     if let Some(confirm) = this.remove_confirm.take() {
                         confirm.close(window, cx);
                     }
+                    this.show_search(window, cx);
                     // The cull session's list is the old catalog's photos too.
                     let cull = this.cull.take().is_some();
                     if this.stacks.take().is_some() || cull {
@@ -292,6 +296,7 @@ impl RootView {
             dialog_close: None,
             focus,
             thumb_slider,
+            find,
             library,
             inspector,
             stacks: None,
@@ -719,6 +724,7 @@ impl Render for RootView {
             // Albums and export (#115).
             .on_action(cx.listener(|this, _: &ExportSelection, window, cx| this.open_export(window, cx)))
             .on_action(cx.listener(|this, _: &CancelExport, _, cx| this.exports.update(cx, |e, cx| e.cancel(cx))))
+            .on_action(cx.listener(|this, _: &FindPhotos, window, cx| this.find_photos(window, cx)))
             .on_action(cx.listener(|this, _: &ToggleLoupe, window, cx| this.toggle_loupe(window, cx)))
             .on_action(cx.listener(|this, _: &OpenCompare, window, cx| this.toggle_compare(window, cx)))
             .on_action(cx.listener(|this, _: &StartCullSession, window, cx| this.start_cull(window, cx)))

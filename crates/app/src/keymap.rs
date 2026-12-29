@@ -11,7 +11,7 @@
 //! add one row to [`bindings`] with its context, and handle it with `.on_action` on the view
 //! that sets that context (or `cx.on_action` for app-global ones such as [`Quit`]).
 
-use crate::shell::actions::{PanelKeyLeft, PanelKeyRight};
+use crate::shell::actions::{FindPhotos, PanelKeyLeft, PanelKeyRight};
 use gpui_kit::{actions, KeyBinding, NoAction};
 
 /// Key-context names, one per surface that owns keys. Ported surfaces use these names so
@@ -90,6 +90,7 @@ pub fn bindings() -> Vec<KeyBinding> {
     let mut bindings = vec![
         KeyBinding::new("ctrl-q", Quit, Some(contexts::ROOT)),
         KeyBinding::new("ctrl-shift-r", ReloadTheme, Some(contexts::ROOT)),
+        KeyBinding::new("ctrl-f", FindPhotos, Some(contexts::ROOT)),
         KeyBinding::new("[", PanelKeyLeft, Some(contexts::ROOT)),
         KeyBinding::new("]", PanelKeyRight, Some(contexts::ROOT)),
     ];

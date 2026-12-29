@@ -628,7 +628,10 @@ impl Render for LibraryView {
         let n = shell.library.photos().len();
         let tile_min = shell.layout.thumb_size;
         let rows_loaded = shell.rows_loaded;
-        let message = layout::empty_message(shell.library.scope());
+        let message: SharedString = match n {
+            0 => crate::shell::find::empty_message(shell.library.scope(), &shell.scope_info, &shell.lists).into(),
+            _ => SharedString::default(),
+        };
         let active = shell.library.selection().active_id;
         let width = self.measured().map(|(w, _)| w).unwrap_or_else(|| self.estimate_width(window, shell));
         let cols = layout::columns(width, tile_min);
@@ -712,7 +715,7 @@ impl Render for LibraryView {
                             .text_size(TEXT_BODY)
                             .text_color(colors.mute)
                             .text_center()
-                            .child(message)
+                            .child(message.clone())
                             .aria_label(message)
                             .test_support(),
                     )

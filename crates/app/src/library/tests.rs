@@ -96,7 +96,7 @@ fn an_empty_view_says_what_is_filtering_it(cx: &mut TestAppContext) {
     click(&app, "filter-Picks", cx);
     render(&app, cx);
     cx.update_window(app.window(), |_, window, _| {
-        assert_eq!(window.find("grid-empty").label(), Some("No photos match the current filters."));
+        assert_eq!(window.find("grid-empty").label(), Some("No photos match Picks."));
     })
     .unwrap();
 }

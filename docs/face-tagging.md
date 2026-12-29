@@ -125,7 +125,7 @@ cancelling one does not stop the other.
 Parallelism follows the `indexing.speed` preference:
 
 - **`background`** (default) — at most 2 concurrent detect/embed workers with 2 intra-op threads
-  each, so a re-index leaves the desktop responsive.
+  each (one on a machine with two or three cores), so a re-index leaves the desktop responsive.
 - **`full`** — scales to roughly N/2 intra-op threads per worker and finishes as fast as the
   hardware allows, at the cost of responsiveness during the run. Measured about 1.5× faster than
   `background` on a 24-thread Ryzen 9 3900X.

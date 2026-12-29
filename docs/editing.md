@@ -697,6 +697,11 @@ with the white balance, the lens data and the look the picture will have.
   the RAW cache (`cache::write_draft_in`, about 9 MB a photo, `CPRAWFD1`, under the same
   budget), so the next open, a cache hit and a photo prepared as a neighbour show it without
   unpacking or measuring anything. A missing or damaged file is a miss and is written again.
+  A look is kept only when it was measured against the camera's JPEG: with none to read (no
+  `exiv2` or `exiftool`, a file without one) the draft is shown with the camera's look as it
+  is and kept without a look, so the next open measures. What the drafts add to the cache is
+  trimmed to the budget after a first picture that wrote one and once after a pass of drafts
+  made ahead (`session::trim`).
 - **Nobody's image**: a draft is a `MadeBy::Draft` under a `SourceToken::Draft` (`d:…`), and a
   token and an image of different kinds are refused by the resident set. `Want::fits` is never
   true of it. Only the stage's own stand-in render draws it (`media::render_edit` →
@@ -713,20 +718,35 @@ with the white balance, the lens data and the look the picture will have.
   is still on its way keeps drawing as the picture's stand-in (`OpenPhoto::standin`), and when
   the RAW is asked for again under the draft (the engine of new edits changed, a version made
   by another develop was picked) the stage is held on the draft's frame until the answer
-  (`OpenPhoto::parked`). Leaving meanwhile
+  (`OpenPhoto::parked`); if that open fails, the failure is taken as one and the stage is
+  drawn again. Before a stage has any frame it shows the photo's thumbnail from the filmstrip
+  in the frame's place (`dk-placeholder`). Leaving meanwhile
   saves a changed record stamped for the picture (its engine, settings and look are decided by
-  then); the record holds nothing of the draft.
+  then); the record holds nothing of the draft. A draft serves every record of its develop
+  whatever their sharpening, so a new edit started on one is stamped with the automatic
+  amount, not with the amount of the version the draft was made for (`OpenPhoto::stamp`); a
+  record that names its RAW settings keeps them.
+- **Ahead of what is running** (`ImagePool::submit_ahead`, `DarkroomStage::request`): a frame
+  of an image in memory, the draft or the picture, does not wait for a pool worker. The
+  stage's first two frames are of the camera's preview, and on a photo without a cached
+  preview both workers make it from the file for seconds; nobody can interrupt them. A batch
+  submitted ahead that finds no worker free gets one more, which ends when nothing is left
+  waiting (two at most). Frames of the camera's preview take their turn as before.
 - **Ownership**: the draft is made and published under the open's claim like the image
   (`preload_insert`: a tripped claim publishes nothing), is announced as a `DevelopSource::Raw`
-  with `draft: true` and the open's ticket, and is taken back when no image follows. The
+  with `draft: true`, the open's ticket and the settings the open asks for
+  (`session::draft_source`), and is taken back when no image follows: a develop that fails,
+  or a picture over the memory budget. The
   Darkroom drops a draft that arrives after its picture, and an open's own "preparing" that
   arrives after its draft. Drafts stay resident until the next claim, so a frame in flight
   still finds its source.
 - **Ahead of time**: once the open photo's picture is there, the worker makes the two
-  neighbours' drafts (`preload_drafts`, resident under the same claim), then the draft and
-  look of the next seven photos in the direction the person is stepping and of one more behind
-  (`session::drafts_ahead`; the Darkroom names them, `filmstrip::around`), and only then the
-  neighbours' images. The further ones only fill the RAW cache, under its budget: nothing is
+  neighbours' drafts (`preload_drafts`, resident under the same claim), then their pictures,
+  one that is in the RAW cache before one that must be developed (`cached_first`), and only
+  then the draft and look of the next seven photos in the direction the person is stepping
+  and of one more behind (`session::drafts_ahead`; the Darkroom names them,
+  `filmstrip::around`). The further ones only fill the RAW cache, under its budget (with a
+  cache of 0 GB no photo is read): nothing is
   resident or announced, and the worker gives up at the claim's trip, so a step is never kept
   waiting. Stepping through a shoot then finds each first picture in the cache. Nothing is
   made beside the open photo's develop: one neighbour's draft made meanwhile cost that
@@ -770,8 +790,22 @@ buffer in memory. `normalize` takes 51 ms for 24 MP on one thread and 19 ms on t
 
 In the app (a dev build drawing with a software GPU) the first frame of a stage costs more
 than the draft: a cold Sony's draft is on screen 1.4 s after the click and its picture after
-6.4 s; a cold Canon 6D's draft is resident after 2.0 s and on screen after 5.5 s, its picture
-after 11.6 s, while the image pool makes the photo's preview and zoom tiers beside it.
+6.4 s. A cold Canon 6D's draft was resident after 2.0 s and on screen only after 5.5 s:
+timestamps in the pool showed its two frames waiting 3.2 s for the two workers, each of
+which was making the photo's 2048 px preview for a frame of the camera's preview asked for
+at the click. With `submit_ahead` the draft is on screen 0.8 to 1.5 s after it is resident
+(screenshots 0.65 s apart, on a machine at load 12 from other work, where the draft itself
+took 3.7 to 4.3 s; the same with the core optimized, which does not change the unpack), and
+the thumbnail stands on the stage from the first screenshot, 0.6 to 0.8 s after the click.
+
+Making a preview: one caller makes a file's tier at a time and a second waits for it
+(`thumbnails::making`); the shrink shares its rows out over the cores and Adobe RGB is
+converted by `rawdev`'s function under the `raw` feature, both to the same bytes as before.
+The 512 px tier is still shrunk from the decode and not from the 2048 px tier, which would
+take 0.2 s for 0.9 s in a dev build: it is another picture (3.1 and 0.5 levels of 255 off on
+average on two Canon JPEGs, up to 51 and 39 in fine texture), because `image`'s block bounds
+for a 5472 px frame at 2048 px are not whole blocks, and thumbnails made before would stay
+as they are beside new ones.
 
 The look is measured on the draft as it is (`look::of_photo`, `colour::match_photo_rgb8`): on
 a quiet core 83 to 100 ms for the match and 97 to 122 ms for the fit, half of what they took,

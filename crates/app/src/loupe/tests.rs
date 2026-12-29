@@ -955,10 +955,12 @@ fn start_cull(app: &App, cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn a_cull_session_resumes_decides_saves_and_summarises(cx: &mut TestAppContext) {
     let (app, pool, _dir, ids) = app_with(5, "cull", cx);
-    {
-        let guard = app.state.catalog.lock().unwrap();
-        guard.as_ref().unwrap().set_setting(CURSOR_KEY, &ids[2].to_string()).unwrap();
+    // A first session over the whole view stops at photo 3.
+    start_cull(&app, cx);
+    for key in ["right", "right", "escape", "enter"] {
+        press(&app, key, cx);
     }
+    app.wired.shell.update(cx, |s, cx| s.clear_selection(cx));
     start_cull(&app, cx);
     let view = cull(&app, cx).expect("the session opened");
     assert_eq!(view.read_with(cx, |v, _| v.state.at()), Some(2));
@@ -979,16 +981,21 @@ fn a_cull_session_resumes_decides_saves_and_summarises(cx: &mut TestAppContext) 
 
     // The debounced save: on photo 4 (not the seeded photo 3), only once the pause is over.
     press(&app, "right", cx);
-    let saved = || app.state.catalog.lock().unwrap().as_ref().unwrap().get_setting(CURSOR_KEY).unwrap();
-    assert_eq!(saved(), Some(ids[2].to_string()), "not before the pause");
+    let saved = || {
+        let all = app.state.catalog.lock().unwrap().as_ref().unwrap().get_setting(CURSOR_KEY).unwrap().unwrap();
+        let all: Vec<(String, i64)> = serde_json::from_str(&all).unwrap();
+        assert_eq!(all.len(), 1, "one set so far");
+        all[0].1
+    };
+    assert_eq!(saved(), ids[2], "not before the pause");
     cx.executor().advance_clock(CURSOR_DEBOUNCE);
     cx.run_until_parked();
-    assert_eq!(saved(), Some(ids[3].to_string()), "saved after the pause");
+    assert_eq!(saved(), ids[3], "saved after the pause");
 
     // The finish save: back to photo 3 and end at once — the end saves it, not the debounce.
     press(&app, "left", cx);
     press(&app, "escape", cx);
-    assert_eq!(saved(), Some(ids[2].to_string()), "saved at the end, without the pause");
+    assert_eq!(saved(), ids[2], "saved at the end, without the pause");
     assert!(view.read_with(cx, |v, _| v.state.summary.is_some()));
     assert_eq!(label_of(&app, "cull-summary-lead", cx).as_deref(), Some("2 of 5 photos reviewed · 3 still to go"));
     press(&app, "enter", cx);
@@ -1000,6 +1007,43 @@ fn a_cull_session_resumes_decides_saves_and_summarises(cx: &mut TestAppContext) 
         })
         .unwrap();
     assert!(grid_focused, "the grid has the keys again");
+}
+
+/// The fault: one photo is selected almost always, and the session was that photo alone, "1 / 1".
+/// It is where the whole view starts; several selected are the session; and each set keeps its
+/// own place.
+#[gpui_kit::test]
+fn a_cull_session_starts_at_the_one_selected_photo_and_keeps_a_place_per_set(cx: &mut TestAppContext) {
+    let (app, _pool, _dir, ids) = app_with(6, "cull-start", cx);
+    let session = |cx: &mut TestAppContext| {
+        start_cull(&app, cx);
+        cull(&app, cx).unwrap().read_with(cx, |v, _| {
+            (v.state.photos().iter().map(|p| p.id).collect::<Vec<_>>(), v.state.at().unwrap())
+        })
+    };
+    let leave = |steps: usize, cx: &mut TestAppContext| {
+        for _ in 0..steps {
+            press(&app, "right", cx);
+        }
+        press(&app, "escape", cx);
+        press(&app, "enter", cx);
+    };
+    select(&app, ids[2], cx);
+    assert_eq!(session(cx), (ids.clone(), 2), "the whole view, from the selected photo");
+    leave(2, cx);
+    assert_eq!(active(&app, cx), Some(ids[4]), "the grid shows where the session stopped");
+    assert_eq!(session(cx), (ids.clone(), 4), "so the next one goes on from there");
+    leave(0, cx);
+
+    select_set(&app, &ids[..3], cx);
+    assert_eq!(session(cx), (ids[..3].to_vec(), 0), "several: those, and not the view's place");
+    leave(1, cx);
+    assert_eq!(app.wired.shell.read_with(cx, |s, _| s.library.selection().ids.len()), 3, "still selected");
+    assert_eq!(session(cx), (ids[..3].to_vec(), 1), "that set's own place");
+    leave(1, cx);
+
+    app.wired.shell.update(cx, |s, cx| s.clear_selection(cx));
+    assert_eq!(session(cx), (ids.clone(), 4), "and the view still has its own");
 }
 
 /// The session occludes the shell: a click on the cull photo, over a grid tile, neither focuses

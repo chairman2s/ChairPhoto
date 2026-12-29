@@ -34,7 +34,7 @@ use crate::library::grid_menu::PhotoCommand;
 use crate::library::stacks::{Closed, MergeGroup, StackDialog};
 use crate::loupe::compare::{CompareMode, MODE_PREF};
 use crate::loupe::compare_view::CompareView;
-use crate::loupe::cull::{CullEnded, CullView};
+use crate::loupe::cull::{CullEnded, CullSet, CullView};
 use crate::loupe::view::{Follow, LoupeView};
 use crate::machine_prefs::MachinePrefs;
 use crate::model::AppModel;
@@ -365,16 +365,25 @@ impl RootView {
         self.focus_stage(window, cx);
     }
 
-    /// More ⋯ → Start cull session / the bench's Cull: over the selection (in grid order),
-    /// else the whole view, frozen now (App.tsx's `startCullSession`).
+    /// More ⋯ → Start cull session / the bench's Cull: over the selection (in grid order) when
+    /// it holds two or more photos, else the whole view, frozen now. One photo is selected
+    /// almost always, so it says where to start rather than being the whole session; and the
+    /// photo a session over the view ended on is the one selected afterwards.
     fn start_cull(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let shell = self.shell.read(cx);
-        let selected: std::collections::HashSet<i64> = shell.library.selection().ids.iter().copied().collect();
+        let ids = shell.library.selection().ids;
+        let several = ids.len() > 1;
+        let selected: std::collections::HashSet<i64> = ids.iter().copied().collect();
+        let set = if several {
+            CullSet::picked(ids)
+        } else {
+            CullSet::view(&shell.library.query(), ids.first().copied())
+        };
         let rows: Vec<chairphoto_core::catalog::Photo> = shell
             .library
             .photos()
             .iter()
-            .filter(|p| selected.is_empty() || selected.contains(&p.id))
+            .filter(|p| !several || selected.contains(&p.id))
             .cloned()
             .collect();
         let Some(from) = shell.rows_from().filter(|_| !rows.is_empty()) else {
@@ -383,13 +392,19 @@ impl RootView {
         };
         let app = self.model.read(cx).state().clone();
         let (shell, images) = (self.shell.clone(), self.images.clone());
-        let view = cx.new(|cx| CullView::new(app, shell, images, rows, from, cx));
-        let ended = cx.subscribe_in(&view, window, |this, _, ended: &CullEnded, window, cx| {
+        let view = cx.new(|cx| CullView::new(app, shell, images, rows, set, from, cx));
+        let ended = cx.subscribe_in(&view, window, move |this, _, ended: &CullEnded, window, cx| {
             this.cull = None;
-            let line = ended.0.status_line();
+            let line = ended.stats.status_line();
             this.model.update(cx, |m, cx| m.set_status(line, cx));
             // The session wrote without re-reading; the grid catches up once.
-            this.shell.update(cx, |s, cx| s.refresh_rows(cx));
+            let last = ended.last.filter(|_| !several);
+            this.shell.update(cx, |s, cx| {
+                if let Some(last) = last {
+                    s.select_with(cx, |l| l.select_single(last));
+                }
+                s.refresh_rows(cx)
+            });
             this.focus_stage(window, cx);
             cx.notify();
         });

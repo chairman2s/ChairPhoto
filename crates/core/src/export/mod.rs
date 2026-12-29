@@ -1149,6 +1149,9 @@ fn replace_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     result
 }
 
+#[cfg(all(test, feature = "edit", feature = "raw"))]
+mod lens_once;
+
 #[cfg(test)]
 mod tests {
     use super::downscale_to_long_edge;

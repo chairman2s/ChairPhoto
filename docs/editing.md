@@ -589,6 +589,10 @@ same pixels give the same picture
     switch does not correct the same fringe a second time. The tables go where the picture
     goes: the decode cache, the stage and an export. A draft and a merged burst are not
     moved and keep the camera's tables as they are.
+    `export::lens_once` takes a real RAW named in `CHAIRPHOTO_LENS_RAW` through the export's
+    own path in revisions 10 and 11 with the switch off and on, and reads red against green
+    in each picture (an A7C frame at 200 mm: 4.91 left alone, 0.94 by the camera's table,
+    -0.28 by the engine, -0.63 with both; corrected twice it would read near -4).
   No lens or camera table is used by the engine, and nothing is read from maker notes.
 - **Not clipped.** Colours outside sRGB have negative channels and rebuilt highlights are above
   1; exposure, white balance and geometry keep them, and the display transform brings them into

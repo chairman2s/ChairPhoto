@@ -25,7 +25,7 @@ use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu};
 use gpui_kit::component::{IconName, Sizable as _};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    div, px, relative, Action, Anchor, AnyElement, Context, FocusHandle, FontWeight, ObjectFit, SharedString,
+    div, px, relative, Action, Anchor, AnyElement, Context, FocusHandle, FontWeight, Hsla, ObjectFit, SharedString,
     TestSupportExt as _,
 };
 
@@ -346,9 +346,11 @@ impl RootView {
         // The photo the inspector shows ([`ShellState::loupe_target`], React's `shellPhoto`):
         // in Compare the focused pane, which is also the one `apply_mark` writes, so the
         // toggles below are resolved against the photo they mark.
-        if let Some(active) = shell.loupe_target() {
-            let filename = active.path.rsplit('/').next().unwrap_or(&active.path).to_string();
-            let rating = active.rating;
+        // With several selected they are all marked, and say so: a control is on only where all
+        // of them agree, so switching it off is never a guess from one photo.
+        if let Some(marking) = shell.marking() {
+            let filename = marking.name;
+            let rating = marking.rating.unwrap_or(0);
             let mut stars = div().flex().gap(px(3.));
             for n in 1..=5i64 {
                 let on = n <= rating as i64;
@@ -367,7 +369,7 @@ impl RootView {
                         .test_support(),
                 );
             }
-            let pick = |id: &'static str, label: &'static str, on: bool| {
+            let pick = |id: &'static str, label: &'static str, on: bool, color: Hsla| {
                 div()
                     .id(id)
                     .flex()
@@ -379,12 +381,12 @@ impl RootView {
                     .text_size(TEXT_BODY)
                     .cursor_pointer()
                     .child(label)
-                    .when(on, |b| b.bg(colors.sel).border_color(colors.ok).text_color(colors.ok))
+                    .when(on, |b| b.bg(colors.sel).border_color(color).text_color(color))
                     .when(!on, |b| b.border_color(colors.border).text_color(colors.dim).hover(|s| s.text_color(colors.txt)))
             };
             let mut dots = div().flex().items_center().gap(px(5.));
             for label in COLOR_LABELS {
-                let on = active.label.eq_ignore_ascii_case(label.name);
+                let on = marking.label.as_deref().is_some_and(|l| l.eq_ignore_ascii_case(label.name));
                 let mark = Mark::Label(if on { String::new() } else { label.name.to_string() });
                 dots = dots.child(
                     crate::shell::command_pill::label_dot(
@@ -397,7 +399,7 @@ impl RootView {
                     .test_support(),
                 );
             }
-            let has_label = !active.label.is_empty();
+            let has_label = marking.label.as_deref() != Some("");
             dots = dots.child(
                 crate::shell::command_pill::label_dot("bench-label-none".into(), None, false, colors).on_click(
                     cx.listener(move |this, _, _, cx| {
@@ -407,8 +409,8 @@ impl RootView {
                     }),
                 ).test_support(),
             );
-            let picked = active.pick_state == PickState::Pick;
-            let rejected = active.pick_state == PickState::Reject;
+            let picked = marking.pick == Some(PickState::Pick);
+            let rejected = marking.pick == Some(PickState::Reject);
             bench = bench.child(div().flex_none().w(px(1.)).h(px(38.)).bg(colors.border)).child(
                 div()
                     .id("bench-mark")
@@ -453,12 +455,12 @@ impl RootView {
                                     .gap(px(14.))
                                     .child(stars)
                                     .child(
-                                        pick("bench-pick", "Pick", picked).on_click(cx.listener(move |this, _, _, cx| {
+                                        pick("bench-pick", "Pick", picked, colors.ok).on_click(cx.listener(move |this, _, _, cx| {
                                             this.mark(Mark::Pick(if picked { PickState::None } else { PickState::Pick }), cx)
                                         })).test_support(),
                                     )
                                     .child(
-                                        pick("bench-reject", "Reject", rejected).on_click(cx.listener(move |this, _, _, cx| {
+                                        pick("bench-reject", "Reject", rejected, colors.danger).on_click(cx.listener(move |this, _, _, cx| {
                                             this.mark(Mark::Pick(if rejected { PickState::None } else { PickState::Reject }), cx)
                                         })).test_support(),
                                     ),
@@ -536,6 +538,7 @@ impl RootView {
     /// is drawn; a thumbnail not there yet is an empty well.
     fn render_pile_strip(&self, shell: &ShellState, photos: &[&Photo], colors: Colors, cx: &Context<Self>) -> AnyElement {
         let shown = shell.loupe_target().map(|p| p.id);
+        let all = shell.marking().is_some_and(|m| m.count > 1);
         let store = self.images.read(cx);
         let mut strip = div().id("bench-strip").flex().flex_none().gap(px(THUMB_GAP));
         for (photo, hl) in pile_thumbs(photos, shown) {
@@ -544,7 +547,7 @@ impl RootView {
                 _ => div().size_full().bg(colors.well).into_any_element(),
             };
             let name = photo.path.rsplit('/').next().unwrap_or(&photo.path);
-            let label = if hl { format!("{name} (marking)") } else { name.to_string() };
+            let label = if hl || all { format!("{name} (marking)") } else { name.to_string() };
             strip = strip.child(
                 div()
                     .id(("bench-thumb", photo.id as u64))

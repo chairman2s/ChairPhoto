@@ -110,6 +110,17 @@ fn albums_are_created_renamed_filled_filtered_and_deleted_from_the_section(cx: &
     })
     .unwrap();
 
+    // The field has the focus: a name typed at once goes into it, and Enter makes the album.
+    click(&app, "album-new", cx);
+    for key in ["t", "r", "i", "p"] {
+        crate::tests::press(&app, key, cx);
+    }
+    assert_eq!(prompt(&app, cx).read_with(cx, |p, cx| p.input.read(cx).value().to_string()), "trip");
+    crate::tests::press(&app, "escape", cx);
+    if has_dialog(&app, cx) {
+        crate::tests::press(&app, "escape", cx);
+    }
+
     name_prompt(&app, "album-new", "  Trip  ", cx);
     assert!(!has_dialog(&app, cx), "OK closes the prompt");
     assert_eq!(albums(&app, cx), [("Trip".to_string(), 0)]);
@@ -390,6 +401,12 @@ fn the_smart_album_editor_refuses_a_date_that_is_not_yyyy_mm_dd(cx: &mut TestApp
     set_input(&app, &ed.read_with(cx, |e, _| e.name.clone()), "Recent", cx);
     let input = ed.read_with(cx, |e, _| e.rows[0].inputs[0].clone());
     type_into(&app, &input, "5.1.2026", cx);
+    cx.update_window(app.window(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("sa-wrong").is_some(), "said while typing");
+        assert!(window.try_find("sa-count").is_none(), "no count that leaves the row out");
+    })
+    .unwrap();
     click(&app, "sa-save", cx);
     assert_eq!(ed.read_with(cx, |e, _| e.error.clone()).as_deref(), Some(crate::albums::rule::DATE_FORMAT_ERROR));
     assert!(has_dialog(&app, cx), "the editor stays open");

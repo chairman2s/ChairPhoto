@@ -211,6 +211,53 @@ fn what_is_in_play_goes_to_the_grid_and_a_chip_takes_it_away(cx: &mut TestAppCon
     assert_eq!(rows(cx), ids[row / 10 * 10..row / 10 * 10 + 10]);
 }
 
+/// The list of found photos is a filter among the others: the search box narrows it, marks are
+/// set and undone on it, and each chip takes its own off.
+#[gpui_kit::test]
+fn the_list_of_found_photos_goes_with_search_and_undo(cx: &mut TestAppContext) {
+    let dir = TempDir::new("find-combined");
+    let (app, ids) = app(&dir, 300, 300, cx);
+    let rows = |cx: &mut TestAppContext| app.wired.shell.read_with(cx, |s, _| s.library.photos().iter().map(|p| p.id).collect::<Vec<_>>());
+    let search = |cx: &mut TestAppContext| app.wired.shell.read_with(cx, |s, _| s.library.scope().search.clone());
+    let write = |text: &str, cx: &mut TestAppContext| {
+        press(&app, "ctrl-f", cx);
+        text.chars().for_each(|c| press(&app, &c.to_string(), cx));
+        cx.executor().advance_clock(crate::shell::find::SEARCH_DEBOUNCE);
+        settle(cx);
+    };
+    // A slash is a slash in the search box.
+    write("p1/2", cx);
+    assert_eq!((search(cx).as_str(), surface(&app, cx)), ("p1/2", Surface::Library));
+
+    // The list is handed over whole: what was searched for before goes.
+    key(&app, "enter", cx);
+    open(&app, cx);
+    click(&app, "find-year-2010", cx);
+    settle(cx);
+    click(&app, "find-show-all", cx);
+    settle(cx);
+    assert_eq!(rows(cx), ids[..30]);
+    let typed = app.wired.root.clone().unwrap().read_with(cx, |r, cx| r.find.input.read(cx).value().to_string());
+    assert_eq!((search(cx), typed), (String::new(), String::new()));
+
+    // Searching within it, and marking what that finds.
+    write("p12.", cx);
+    assert_eq!(rows(cx), [ids[12]]);
+    key(&app, "enter", cx);
+    key(&app, "home", cx);
+    key(&app, "3", cx);
+    let rating = |id: i64| app.state.catalog.lock().unwrap().as_ref().unwrap().get_photo(id).unwrap().rating;
+    assert_eq!(rating(ids[12]), 3);
+    key(&app, "ctrl-z", cx);
+    assert_eq!((rating(ids[12]), rows(cx)), (0, vec![ids[12]]), "undone, and the list and the search stay");
+    click(&app, "chip-search", cx);
+    settle(cx);
+    assert_eq!(rows(cx), ids[..30], "the list is still there");
+    click(&app, "chip-only", cx);
+    settle(cx);
+    assert_eq!(rows(cx).len(), 300);
+}
+
 // --- nothing to search ---------------------------------------------------------------------------
 
 #[gpui_kit::test]

@@ -115,7 +115,7 @@ impl ModuleInstance for FindInstance {
         Contributions {
             main_views: vec![MainView {
                 id: FIND_VIEW_ID.into(),
-                label: "Find".into(),
+                label: "Find by pointing".into(),
                 icon: Some(Icon::new(IconName::Search)),
                 alone: true,
                 view: view_factory(move |_, cx| view::FindView::new(finder.clone(), cx)),

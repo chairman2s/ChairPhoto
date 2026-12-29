@@ -4,6 +4,7 @@
 //! v1). Pure: the editor view renders it, the core evaluates the JSON (`rule_to_sql`).
 
 use crate::shell::style::COLOR_LABELS;
+use chairphoto_core::catalog::normalize_date;
 use serde_json::{json, Value};
 
 /// How a field's value is entered: the value widget and the JSON type it becomes.
@@ -68,7 +69,8 @@ impl Op {
             Op::IsSet => "is set",
             Op::Contains => "contains",
             Op::Before => "before",
-            Op::After => "after",
+            // The day named is part of it, as it is of a "between".
+            Op::After => "on or after",
             Op::Under => "under (incl. children)",
         }
     }
@@ -240,31 +242,14 @@ fn coerce(kind: ValueKind, raw: &str) -> Option<Value> {
 /// What the editor says when a typed date is not one.
 pub const DATE_FORMAT_ERROR: &str = "Enter dates as YYYY-MM-DD, e.g. 2026-01-05.";
 
-/// A typed date as `YYYY-MM-DD` — what React's `<input type="date">` sends — or `None` when
-/// it is not a calendar date in that order. One-digit months and days are padded
-/// (`2026-1-5` → `2026-01-05`): `capture_time` is compared as ISO text, so an unpadded
-/// date would compare wrongly.
-pub fn normalize_date(raw: &str) -> Option<String> {
-    let mut parts = raw.trim().split('-');
-    let (y, m, d) = (parts.next()?, parts.next()?, parts.next()?);
-    let digits = |s: &str, len: std::ops::RangeInclusive<usize>| len.contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit());
-    if parts.next().is_some() || !digits(y, 4..=4) || !digits(m, 1..=2) || !digits(d, 1..=2) {
-        return None;
-    }
-    let (y, m, d): (u32, u32, u32) = (y.parse().ok()?, m.parse().ok()?, d.parse().ok()?);
-    let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
-    let days = match m {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 if leap => 29,
-        2 => 28,
-        _ => return None,
-    };
-    (1..=days).contains(&d).then(|| format!("{y:04}-{m:02}-{d:02}"))
-}
+/// What the editor says when the first date of a range is the later one: it matches nothing.
+pub const DATE_ORDER_ERROR: &str = "The first date is after the second.";
+/// What the editor says when a typed number is not one.
+pub const NUMBER_ERROR: &str = "Enter a number, e.g. 400.";
 
-/// Why the rows cannot be saved as typed, if they cannot: a date row with text that is not
-/// a `YYYY-MM-DD` date. (An *empty* value is only incomplete and is left out, as in React.)
+/// Why the rows cannot be counted or saved as typed, if they cannot: a value that is not the
+/// date or number its row needs. Left out of the rule without a word, such a row would match
+/// every photo. (An *empty* value is only incomplete and is left out, as in React.)
 pub fn rule_error(conditions: &[Condition]) -> Option<&'static str> {
     conditions.iter().find_map(|c| {
         let needs = match c.op {
@@ -272,9 +257,17 @@ pub fn rule_error(conditions: &[Condition]) -> Option<&'static str> {
             Op::Between => 2,
             _ => 1,
         };
-        let bad = c.def().kind == ValueKind::Date
-            && c.value[..needs].iter().any(|v| !v.trim().is_empty() && normalize_date(v).is_none());
-        bad.then_some(DATE_FORMAT_ERROR)
+        let kind = c.def().kind;
+        let error = match kind {
+            ValueKind::Date => DATE_FORMAT_ERROR,
+            ValueKind::Int | ValueKind::Real => NUMBER_ERROR,
+            _ => return None,
+        };
+        if c.value[..needs].iter().any(|v| !v.trim().is_empty() && coerce(kind, v).is_none()) {
+            return Some(error);
+        }
+        let dates = c.value[..needs].iter().map(|v| normalize_date(v)).collect::<Option<Vec<_>>>()?;
+        (dates.len() == 2 && dates[0] > dates[1]).then_some(DATE_ORDER_ERROR)
     })
 }
 
@@ -390,6 +383,10 @@ mod tests {
         assert_eq!(v, json!({ "match": "all", "conditions": [] }), "a non-date is never sent");
         assert_eq!(rule_error(&[row("capture_time", Op::Before, "5.1.2026", "")]), Some(DATE_FORMAT_ERROR));
         assert_eq!(rule_error(&[row("capture_time", Op::Between, "2026-01-05", "soon")]), Some(DATE_FORMAT_ERROR));
+        assert_eq!(rule_error(&[row("capture_time", Op::Between, "2026-02-01", "2026-1-5")]), Some(DATE_ORDER_ERROR));
+        assert_eq!(rule_error(&[row("capture_time", Op::Between, "2026-01-05", "2026-1-5")]), None);
+        assert_eq!(rule_error(&[row("iso", Op::Gte, "high", "")]), Some(NUMBER_ERROR));
+        assert_eq!(rule_error(&[row("aperture", Op::Between, "2.8", "1.4")]), None);
         assert_eq!(rule_error(&[row("capture_time", Op::After, "", "")]), None, "empty is only incomplete");
         assert_eq!(rule_error(&[row("lens", Op::Contains, "5.1.2026", "")]), None, "text fields take any text");
     }

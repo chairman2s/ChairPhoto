@@ -11,7 +11,7 @@
 //! add one row to [`bindings`] with its context, and handle it with `.on_action` on the view
 //! that sets that context (or `cx.on_action` for app-global ones such as [`Quit`]).
 
-use crate::shell::actions::{FindByPointing, PanelKeyLeft, PanelKeyRight};
+use crate::shell::actions::{FindByPointing, FindPhotos, PanelKeyLeft, PanelKeyRight};
 use gpui_kit::{actions, KeyBinding, NoAction};
 
 /// Key-context names, one per surface that owns keys. Ported surfaces use these names so
@@ -92,6 +92,7 @@ pub fn bindings() -> Vec<KeyBinding> {
     let mut bindings = vec![
         KeyBinding::new("ctrl-q", Quit, Some(contexts::ROOT)),
         KeyBinding::new("ctrl-shift-r", ReloadTheme, Some(contexts::ROOT)),
+        KeyBinding::new("ctrl-f", FindPhotos, Some(contexts::ROOT)),
         KeyBinding::new("[", PanelKeyLeft, Some(contexts::ROOT)),
         KeyBinding::new("]", PanelKeyRight, Some(contexts::ROOT)),
         KeyBinding::new("/", FindByPointing, Some(contexts::ROOT)),
@@ -132,6 +133,29 @@ mod tests {
             if plain && printable {
                 assert!(muted.contains(&stroke.key.as_str()), "{:?} is bound but types nothing in an input", stroke.key);
             }
+        }
+    }
+
+    /// No key does two things: bound once per context, and a key of the whole window is not
+    /// taken over by a view inside it, but where it is muted on purpose.
+    #[test]
+    fn no_key_is_bound_twice() {
+        use std::collections::HashMap;
+        let mut bound: HashMap<(String, String), String> = HashMap::new();
+        for binding in bindings() {
+            if binding.action().partial_eq(&NoAction) {
+                continue;
+            }
+            let keys: Vec<String> = binding.keystrokes().iter().map(|k| k.inner().unparse()).collect();
+            let context = binding.predicate().map_or("".into(), |p| p.to_string());
+            let action = binding.action().name().to_string();
+            if let Some(other) = bound.insert((keys.join(" "), context.clone()), action.clone()) {
+                panic!("{keys:?} in {context} is both {other} and {action}");
+            }
+        }
+        for ((keys, context), action) in &bound {
+            let whole = bound.get(&(keys.clone(), contexts::ROOT.to_string())).filter(|_| context != contexts::ROOT);
+            assert!(whole.is_none(), "{keys}: {whole:?} everywhere, but {action} in {context}");
         }
     }
 }

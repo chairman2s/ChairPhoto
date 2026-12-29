@@ -43,7 +43,8 @@ field it types a slash, and in a menu, a dialog or a cull session it does nothin
 - **Found it**: double-click it, or **F**. **Open in the loupe** (**Enter**) shows it in the
   Library, **Show that whole day** shows its day in the grid, photos without a vector included.
   A photo that has gone to the trash since, or whose file is missing, is refused with the reason. **Show all … in the grid** hands
-  over everything still in play; a chip in the filter bar takes that away again. The list is of
+  over everything still in play, in place of the filters that were on. The search box and the
+  other filters then narrow that list, and its own chip takes it away again. The list is of
   that moment, by photo id: should a photo on it be removed from the catalog while it is up, a
   later import can get its id and take its place.
 - **When there is nothing more to show**, the view says which it is: nothing agrees with all you

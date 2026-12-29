@@ -136,6 +136,9 @@ fn culling_keys(context: &'static str) -> Vec<KeyBinding> {
         KeyBinding::new("b", LabelBlue, c),
         KeyBinding::new("v", LabelPurple, c),
         KeyBinding::new("n", LabelNone, c),
+        KeyBinding::new("ctrl-z", UndoMarks, c),
+        KeyBinding::new("ctrl-shift-z", RedoMarks, c),
+        KeyBinding::new("ctrl-y", RedoMarks, c),
     ]
 }
 

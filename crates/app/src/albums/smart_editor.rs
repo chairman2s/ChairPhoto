@@ -307,6 +307,8 @@ impl SmartAlbumEditor {
     fn render_row(&self, i: usize, cond: &Condition, inputs: &[Entity<InputState>; 2], colors: Colors, cx: &mut Context<Self>) -> impl IntoElement {
         let this = cx.entity().downgrade();
         let def = cond.def();
+        // Room for a whole `YYYY-MM-DD` inside the field's padding.
+        let pair_w = px(if def.kind == ValueKind::Date { 124. } else { 90. });
         let field_menu = {
             let this = this.clone();
             Button::new(SharedString::from(format!("sa-field-{i}"))).outline().small().label(def.label).dropdown_menu(
@@ -342,9 +344,9 @@ impl SmartAlbumEditor {
             ui::sub("(any value)", colors).into_any_element()
         } else if cond.op == Op::Between {
             ui::row()
-                .child(div().w(px(90.)).child(Input::new(&inputs[0]).small()))
+                .child(div().w(pair_w).child(Input::new(&inputs[0]).small()))
                 .child(ui::sub("and", colors))
-                .child(div().w(px(90.)).child(Input::new(&inputs[1]).small()))
+                .child(div().w(pair_w).child(Input::new(&inputs[1]).small()))
                 .into_any_element()
         } else {
             match def.kind {
@@ -403,7 +405,11 @@ impl Render for SmartAlbumEditor {
         for (i, (cond, inputs)) in rows.iter().enumerate() {
             conditions = conditions.child(self.render_row(i, cond, inputs, colors, cx));
         }
-        let count = if self.counting {
+        // A count of the other conditions would read as this one's answer.
+        let wrong = rule_error(&self.conditions(cx));
+        let count = if wrong.is_some() {
+            String::new()
+        } else if self.counting {
             "Counting…".to_string()
         } else {
             match self.count {
@@ -429,7 +435,10 @@ impl Render for SmartAlbumEditor {
             )))
             .child(
                 ui::row()
-                    .child(div().id("sa-count").flex_1().child(ui::sub(count, colors)))
+                    .child(match wrong {
+                        Some(e) => div().flex_1().child(ui::error("sa-wrong", e, colors)).into_any_element(),
+                        None => div().id("sa-count").flex_1().child(ui::sub(count, colors)).into_any_element(),
+                    })
                     .child(ui::clickable(ui::primary("sa-save", label, !self.busy, colors), !self.busy, cx.listener(|s, _, _, cx| s.save(cx)))),
             )
             .children(self.error.clone().map(|e| ui::error("sa-error", e, colors)))

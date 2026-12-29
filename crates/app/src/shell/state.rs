@@ -21,11 +21,12 @@
 use crate::loupe::card::{LoupeCard, ShownCard};
 use crate::loupe::compare::{CompareMode, CompareSession, Verdict};
 use crate::model::{AppModel, AppModelEvent, DeepLinkTarget};
+use crate::shell::mark_history::{self, Direction, MarkHistory, MarkStep, MarksRestored};
 use chairphoto_core::app::{
     with_catalog, with_catalog_as, with_catalog_identified, AppState, CatalogIdentity, CoreEvent, ExportKind,
 };
 use chairphoto_core::catalog::{
-    Album, Catalog, Facet, ImportBatch, Photo, PhotoPage, PhotoQuery, PhotoVersion, PickState, SmartAlbum,
+    Album, Facet, ImportBatch, Photo, PhotoPage, PhotoQuery, PhotoVersion, PickState, SmartAlbum,
     SOFT_THRESHOLD_DEFAULT, SOFT_THRESHOLD_KEY,
 };
 use chairphoto_model::deep_link::DeepLinkView;
@@ -362,24 +363,19 @@ pub struct ScopeInfo {
 /// A culling mark — what the Library's keys (0–5, P/X/U, R/Y/G/B/V/N) and the bench's
 /// marking controls write. Both go through [`ShellState::apply_mark`], the one write path
 /// (App.tsx's `applyToSelection`), so the two surfaces cannot drift apart.
-#[derive(Debug, Clone, PartialEq)]
-pub enum Mark {
-    /// Stars, 0–5 (0 clears).
-    Rating(i64),
-    Pick(PickState),
-    /// A colour label's stored name; `""` clears it.
-    Label(String),
-}
+pub use chairphoto_core::catalog::CullingMark as Mark;
 
-impl Mark {
-    /// Write the mark on one photo (`Catalog::set_culling`).
-    fn write(&self, c: &Catalog, photo_id: i64) -> chairphoto_core::catalog::Result<Photo> {
-        match self {
-            Mark::Rating(r) => c.set_culling(photo_id, Some(*r), None, None),
-            Mark::Pick(p) => c.set_culling(photo_id, None, None, Some(*p)),
-            Mark::Label(l) => c.set_culling(photo_id, None, Some(l), None),
-        }
-    }
+/// What the bench's marking controls act on ([`ShellState::marking`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Marking {
+    /// How many photos a mark made now lands on.
+    pub count: usize,
+    /// The photo's file name, or "230 photos".
+    pub name: String,
+    /// The stars, pick state and label those photos share; `None` where they differ.
+    pub rating: Option<i64>,
+    pub pick: Option<PickState>,
+    pub label: Option<String>,
 }
 
 /// What a queued culling write does once it has run.
@@ -582,6 +578,11 @@ pub struct ShellState {
     /// The newest culling write: each write waits for the one before, so marks land in the
     /// order they were made.
     last_mark: Option<Task<()>>,
+    /// The marks that can be undone and redone (`shell::mark_history`).
+    marks: MarkHistory,
+    /// Undos and redos not finished yet: Compare decides nothing meanwhile, since the pair it
+    /// shows may be about to change.
+    restoring: usize,
     /// Bumped by every `catalog:switched`: a mark or burst analysis queued before it names
     /// photos of the catalog that closed and must not be written.
     catalog_generation: u64,
@@ -613,6 +614,8 @@ impl EventEmitter<ScopeChanged> for ShellState {}
 pub struct RowsLanded;
 
 impl EventEmitter<RowsLanded> for ShellState {}
+
+impl EventEmitter<MarksRestored> for ShellState {}
 
 impl ShellState {
     pub fn new(model: &Entity<AppModel>, cx: &mut Context<Self>) -> Self {
@@ -661,6 +664,8 @@ impl ShellState {
             loupe_proof_sheet: None,
             compare_mode: CompareMode::Duel,
             last_mark: None,
+            marks: MarkHistory::default(),
+            restoring: 0,
             catalog_generation: 0,
             burst_job: 0,
             model: model.clone(),
@@ -1055,6 +1060,9 @@ impl ShellState {
 
     /// ←/→ in a duel: the verdict for that side (loser rejected, last winner picked).
     pub fn compare_verdict(&mut self, side: DuelSide, cx: &mut Context<Self>) {
+        if self.restoring > 0 {
+            return;
+        }
         let Some((session, from)) = &mut self.compare else { return };
         let from = *from;
         if let Some(verdict) = session.verdict(side) {
@@ -1064,6 +1072,9 @@ impl ShellState {
 
     /// K / "Keep this" / "This one wins" on `keeper` (`None`: the focused pane).
     pub fn compare_keep(&mut self, keeper: Option<i64>, cx: &mut Context<Self>) {
+        if self.restoring > 0 {
+            return;
+        }
         let Some(keeper) = keeper.or_else(|| self.compare_focused()) else { return };
         let Some((session, from)) = &mut self.compare else { return };
         let from = *from;
@@ -1075,7 +1086,7 @@ impl ShellState {
     /// Queue the verdict's writes as one job, in order, stopping at the first that fails;
     /// the session moves on once they are all in ([`CompareSession::settle`]).
     fn write_verdict(&mut self, verdict: Verdict, from: CatalogIdentity, cx: &mut Context<Self>) {
-        let writes = verdict.writes.iter().map(|&(id, pick)| (Mark::Pick(pick), id)).collect();
+        let writes = verdict.writes.iter().map(|&(id, pick)| (id, Mark::Pick(pick))).collect();
         self.queue_writes(writes, from, AfterMark::Verdict(verdict), cx);
         cx.notify();
     }
@@ -1336,6 +1347,32 @@ impl ShellState {
         rx
     }
 
+    /// What a mark made from the bench lands on now, by the same rule as
+    /// [`Self::apply_mark`]: Compare's focused pane, else the selection, else the active photo.
+    pub fn marking(&self) -> Option<Marking> {
+        let shown = self.loupe_target()?;
+        let selection = self.library.selection();
+        let many = self.compare.is_none() && selection.targets.len() > 1;
+        if !many {
+            return Some(Marking {
+                count: 1,
+                name: shown.path.rsplit('/').next().unwrap_or(&shown.path).to_string(),
+                rating: Some(shown.rating),
+                pick: Some(shown.pick_state),
+                label: Some(shown.label.clone()),
+            });
+        }
+        let photos = &selection.photos;
+        let first = photos.first().copied().unwrap_or(shown);
+        Some(Marking {
+            count: selection.targets.len(),
+            name: mark_history::photos(selection.targets.len()),
+            rating: photos.iter().all(|p| p.rating == first.rating).then_some(first.rating),
+            pick: photos.iter().all(|p| p.pick_state == first.pick_state).then_some(first.pick_state),
+            label: photos.iter().all(|p| p.label.eq_ignore_ascii_case(&first.label)).then(|| first.label.clone()),
+        })
+    }
+
     fn queue_mark(
         &mut self,
         mark: Mark,
@@ -1344,15 +1381,15 @@ impl ShellState {
         after: AfterMark,
         cx: &mut Context<Self>,
     ) {
-        let writes = targets.into_iter().map(|id| (mark.clone(), id)).collect();
+        let writes = targets.into_iter().map(|id| (id, mark.clone())).collect();
         self.queue_writes(writes, from, after, cx);
     }
 
-    /// [`queue_mark`](Self::queue_mark) with a mark per photo: written in order, stopping at
-    /// the first failure.
+    /// [`queue_mark`](Self::queue_mark) with a mark per photo: one action, written whole or not
+    /// at all, and one step for [`Self::undo_marks`].
     fn queue_writes(
         &mut self,
-        writes: Vec<(Mark, i64)>,
+        writes: Vec<(i64, Mark)>,
         from: CatalogIdentity,
         after: AfterMark,
         cx: &mut Context<Self>,
@@ -1371,10 +1408,34 @@ impl ShellState {
                 }
                 return;
             }
-            let write = cx.background_executor().spawn(async move {
-                with_catalog_as(&state, from, |c| writes.iter().try_for_each(|(mark, id)| mark.write(c, *id).map(drop)))
-            });
+            let asked = writes.len();
+            let write =
+                cx.background_executor().spawn(async move { with_catalog_as(&state, from, |c| c.mark_photos(&writes)) });
             let result = write.await;
+            // Recorded before anyone hears of it, so that an undo asked for next finds it.
+            let mut line = None;
+            let result: Result<(), String> = result.map(|changes| {
+                let verdict = match &after {
+                    AfterMark::Verdict(verdict) => Some(verdict.clone()),
+                    _ => None,
+                };
+                if changes.is_empty() && verdict.is_none() {
+                    return;
+                }
+                if asked > 1 && verdict.is_none() {
+                    line = Some(format!(
+                        "Changed {} on {}. Ctrl+Z to undo.",
+                        mark_history::marks_named(changes.iter().map(|c| &c.after)),
+                        mark_history::photos(mark_history::photo_count(&changes)),
+                    ));
+                }
+                this.update(cx, |s, _| {
+                    if s.catalog_generation == generation {
+                        s.marks.record(MarkStep { from, changes, verdict });
+                    }
+                })
+                .ok();
+            });
             let (snapshot, verdict) = match after {
                 AfterMark::Report(tx) => {
                     let _ = tx.send(result);
@@ -1397,6 +1458,9 @@ impl ShellState {
                         if let Some(snapshot) = snapshot {
                             s.library.step_active_over(&snapshot, 1, false);
                         }
+                        if let Some(line) = line {
+                            s.model.update(cx, |m, cx| m.set_status(line, cx));
+                        }
                     }
                     Err(e) => {
                         eprintln!("library: mark failed: {e}");
@@ -1409,6 +1473,99 @@ impl ShellState {
             })
             .ok();
         }));
+    }
+
+    /// Ctrl+Z / Ctrl+Shift+Z where photos are culled: take the newest marking action back, or
+    /// make it again. Each photo gets its own earlier value; one whose value has changed since
+    /// keeps it. It waits in the marks' own queue and writes to the catalog the action was
+    /// made in, or nowhere. The status line and [`MarksRestored`] say what happened.
+    ///
+    /// `refresh` re-reads the rows, as a mark does; the cull session passes `false` and
+    /// re-reads once, at its end.
+    pub fn undo_marks(&mut self, direction: Direction, refresh: bool, cx: &mut Context<Self>) {
+        let previous = self.last_mark.take();
+        let generation = self.catalog_generation;
+        let state = self.app.clone();
+        self.restoring += 1;
+        self.last_mark = Some(cx.spawn(async move |this, cx| {
+            if let Some(previous) = previous {
+                previous.await;
+            }
+            let step = this.update(cx, |s, cx| {
+                // A switch cleared the history and `restoring` with it.
+                if s.catalog_generation != generation {
+                    return None;
+                }
+                let compare = s.compare.as_ref().map(|(session, _)| session);
+                let step = s.marks.take(direction, |v| compare.is_some_and(|c| c.decided(v)));
+                if step.is_none() {
+                    let line = if direction == Direction::Undo { "Nothing to undo." } else { "Nothing to redo." };
+                    s.finish_restore(direction, None, Vec::new(), line.into(), cx);
+                }
+                step
+            });
+            let Ok(Some(MarkStep { from, changes, verdict })) = step else { return };
+            let wanted = direction.oriented(changes.clone());
+            let write = cx
+                .background_executor()
+                .spawn(async move { with_catalog_as(&state, from, |c| c.restore_marks(&wanted)) });
+            let result = write.await;
+            this.update(cx, |s, cx| {
+                if s.catalog_generation != generation {
+                    return;
+                }
+                let (now, line) = match result {
+                    Ok(done) => {
+                        let moved = !done.restored.is_empty() || changes.is_empty();
+                        let now = done.restored.iter().rev().map(|c| (c.photo_id, c.before.clone())).collect();
+                        let restored = direction.oriented(done.restored);
+                        let name = restored.first().and_then(|c| s.library.photos().iter().find(|p| p.id == c.photo_id));
+                        let name = name.map(|p| p.path.rsplit('/').next().unwrap_or(&p.path).to_string());
+                        let line = mark_history::restored_line(direction, &restored, done.skipped, name);
+                        if moved {
+                            if let (Some(verdict), Some((session, _))) = (&verdict, &mut s.compare) {
+                                match direction {
+                                    Direction::Undo => session.unsettle(verdict),
+                                    Direction::Redo => session.settle(verdict, true),
+                                }
+                            }
+                            s.marks.push(direction.opposite(), MarkStep { from, changes: restored, verdict });
+                        }
+                        (now, line)
+                    }
+                    Err(e) => {
+                        eprintln!("library: marks not restored: {e}");
+                        if e == chairphoto_core::app::CATALOG_CHANGED {
+                            s.marks.clear();
+                        } else {
+                            s.marks.push(direction, MarkStep { from, changes, verdict });
+                        }
+                        let what = if direction == Direction::Undo { "undo" } else { "redo" };
+                        (Vec::new(), format!("Could not {what}: {e}"))
+                    }
+                };
+                s.finish_restore(direction, Some(from), now, line, cx);
+                if refresh {
+                    s.refresh_rows(cx);
+                    s.refresh_scope(cx);
+                }
+            })
+            .ok();
+        }));
+    }
+
+    fn finish_restore(
+        &mut self,
+        direction: Direction,
+        from: Option<CatalogIdentity>,
+        now: Vec<(i64, Mark)>,
+        line: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.restoring = self.restoring.saturating_sub(1);
+        self.model.update(cx, |m, cx| m.set_status(line.clone(), cx));
+        cx.emit(MarksRestored { from, direction, now, line: line.into() });
+        cx.notify();
     }
 
     /// Run burst-relative sharpness analysis over the selection, else the whole view
@@ -1581,6 +1738,8 @@ impl ShellState {
                     self.loupe_proof_sheet = None;
                 }
                 self.catalog_generation += 1;
+                self.marks.clear();
+                self.restoring = 0;
                 self.surface = Surface::Library;
                 self.counts = Counts::default();
                 self.scope_info = ScopeInfo::default();

@@ -1,12 +1,14 @@
 //! The command pill (`src/components/shell/CommandPill.tsx`): the filter toolbar docked
-//! above the stage — the culling segment, colour-label dots, removable scope chips, the
-//! ＋ Filter menu and the thumbnail-size slider.
+//! above the stage — the search box, the culling segment, colour-label dots, the ＋ Filter
+//! menu and the thumbnail-size slider, and under them the removable scope chips
+//! (`crate::shell::find`).
 //!
 //! It edits the Library session's scope directly ([`ShellState::update_scope`]); the match
 //! count and chip names follow through `ShellState`'s scope read, and the Library view
 //! (#106) re-runs its query on `ScopeChanged`. Shown only on the Library surface, the only
 //! one with a grid or loupe to filter, and hidden in Compare, as React hid it.
 
+use crate::shell::find::{scope_parts, stars_text};
 use crate::shell::style::{dot_ring, COLOR_LABELS, Colors, TEXT_BODY};
 use crate::shell::state::{snap_thumb, ShellState, THUMB_MAX, THUMB_MIN, THUMB_STEP};
 use crate::view::RootView;
@@ -81,10 +83,8 @@ impl RootView {
             .gap(px(4.))
             .h(px(44.))
             .px(px(12.))
-            .bg(colors.canvas)
-            .border_b_1()
-            .border_color(colors.line)
-            .overflow_x_scroll();
+            .overflow_x_scroll()
+            .child(self.render_search(colors, cx));
 
         for (filter, label) in FILTERS {
             let on = scope.filter == filter;
@@ -99,7 +99,7 @@ impl RootView {
         bar = bar.child(separator(colors));
 
         // Colour-label dots: multi-select (OR), plus "No label". The dots show the state.
-        let mut dots = div().flex().items_center().gap(px(5.)).px(px(7.));
+        let mut dots = div().flex().flex_none().items_center().gap(px(5.)).px(px(7.));
         for label in COLOR_LABELS {
             let on = scope.labels.iter().any(|l| l == label.name);
             dots = dots.child(
@@ -128,56 +128,11 @@ impl RootView {
         );
         bar = bar.child(dots).child(separator(colors));
 
-        // Removable scope chips.
-        let info = &shell.scope_info;
-        let name = |n: &Option<String>| n.clone().unwrap_or_else(|| "…".into());
-        if scope.tag_id.is_some() {
-            bar = bar.child(self.chip("chip-tag", format!("Tag: {}", name(&info.tag_name)), colors, cx, |l| l.select_tag(None)));
-        }
-        if scope.album_id.is_some() {
-            bar = bar.child(self.chip("chip-album", format!("Album: {}", name(&info.album_name)), colors, cx, |l| l.select_album(None)));
-        }
-        if scope.smart_album_id.is_some() {
-            bar = bar.child(self.chip(
-                "chip-smart-album",
-                format!("Smart album: {}", name(&info.smart_album_name)),
-                colors,
-                cx,
-                |l| l.select_smart_album(None),
-            ));
-        }
-        if let Some(batch) = &scope.batch {
-            bar = bar.child(self.chip(
-                "chip-batch",
-                format!("Batch: {}", crate::shell::title_bar::batch_label(batch)),
-                colors,
-                cx,
-                |l| l.select_batch(None),
-            ));
-        }
-        if let Some(ids) = &scope.only {
-            let text = if ids.len() == 1 { "Found: 1 photo".into() } else { format!("Found: {}", chairphoto_model::find::photos(ids.len())) };
-            bar = bar.child(self.chip("chip-only", text, colors, cx, |l| l.select_only(None)));
-        }
-        for key in &scope.facets {
-            let label = shell.lists.facets.iter().find(|f| &f.key == key).map_or(key.clone(), |f| f.label.clone());
-            let key2 = key.clone();
-            bar = bar.child(self.chip(format!("chip-facet-{key}"), label, colors, cx, move |l| l.toggle_facet(&key2)));
-        }
-        if let Some(camera) = &scope.camera {
-            bar = bar.child(self.chip("chip-camera", format!("Camera: {camera}"), colors, cx, |l| l.set_camera(None)));
-        }
-        if let Some(lens) = &scope.lens {
-            bar = bar.child(self.chip("chip-lens", format!("Lens: {lens}"), colors, cx, |l| l.set_lens(None)));
-        }
-        if let Some(label) = storage_chip_label(scope.storage_tier) {
-            bar = bar.child(self.chip("chip-storage", label.to_string(), colors, cx, |l| l.set_storage_tier(StorageTier::All)));
-        }
-
         bar = bar.child(self.filter_menu(shell, colors)).child(separator(colors)).child(
             div()
                 .id("thumb-size")
                 .flex()
+                .flex_none()
                 .items_center()
                 .gap(px(7.))
                 .pl(px(7.))
@@ -187,7 +142,27 @@ impl RootView {
                 .child(Icon::new(IconName::LayoutDashboard).size(px(12.)))
                 .child(div().w(px(70.)).child(Slider::new(&self.thumb_slider))),
         );
-        bar.into_any_element()
+
+        // The removable chips, on a row of their own: they must not push each other or the
+        // menu out of sight.
+        let parts = scope_parts(&scope, &shell.scope_info, &shell.lists);
+        let chips = (!parts.is_empty()).then(|| {
+            let row = div().id("scope-chips").flex().flex_none().flex_wrap().gap(px(5.)).px(px(12.)).pb(px(8.));
+            parts.into_iter().fold(row, |row, part| {
+                let clear = part.clear;
+                row.child(self.chip(part.id, part.text, colors, cx, move |l| clear(l)))
+            })
+        });
+        div()
+            .flex()
+            .flex_none()
+            .flex_col()
+            .bg(colors.canvas)
+            .border_b_1()
+            .border_color(colors.line)
+            .child(bar)
+            .children(chips)
+            .into_any_element()
     }
 
     /// `.ftchip`: one click clears that part of the scope.
@@ -216,7 +191,7 @@ impl RootView {
             .whitespace_nowrap()
             .cursor_pointer()
             .hover(|s| s.bg(colors.accent.opacity(0.22)))
-            .child(text)
+            .child(div().max_w(px(320.)).truncate().child(text))
             .child(div().text_color(colors.dim).child("✕"))
             .on_click(cx.listener(move |this, _, _, cx| this.shell.update(cx, |s, cx| s.update_scope(cx, |l| clear(l)))))
             .test_support()
@@ -226,6 +201,7 @@ impl RootView {
         let scope = shell.library.scope().clone();
         let lists = shell.lists.clone();
         let handle = self.shell.clone();
+        let root = self.this.clone();
         Button::new("filter-menu")
             .ghost()
             .small()
@@ -241,7 +217,20 @@ impl RootView {
                         handle.update(cx, |s, cx| s.update_scope(cx, |l| f(l)))
                     }
                 };
-                let mut menu = menu.min_w(px(200.)).label("Facets");
+                let (stars, stars_on) = (handle.clone(), scope.min_rating);
+                let root = root.clone();
+                let mut menu = menu
+                    .min_w(px(200.))
+                    .submenu("Stars", window, cx, move |sub, _, _| stars_submenu(sub, stars_on, stars.clone()))
+                    .item(
+                        PopupMenuItem::new("Date taken…")
+                            .checked(scope.dates != (None, None))
+                            .on_click(move |_, window, cx| {
+                                root.update(cx, |r, cx| r.open_date_filter(window, cx)).ok();
+                            }),
+                    )
+                    .separator()
+                    .label("Facets");
                 for facet in lists.facets.iter().filter(|f| published_on(f).is_none()) {
                     let key = facet.key.clone();
                     menu = menu.item(
@@ -286,6 +275,21 @@ impl RootView {
                 menu
             })
     }
+}
+
+/// The Stars submenu: any, or at least so many.
+fn stars_submenu(
+    sub: gpui_kit::component::menu::PopupMenu,
+    on: i64,
+    shell: Entity<ShellState>,
+) -> gpui_kit::component::menu::PopupMenu {
+    (0..=5).fold(sub, |sub, stars| {
+        let shell = shell.clone();
+        let label = if stars == 0 { "Any".to_string() } else { stars_text(stars) };
+        sub.item(PopupMenuItem::new(label).checked(on == stars).on_click(move |_, _, cx| {
+            shell.update(cx, |s, cx| s.update_scope(cx, |l| l.set_min_rating(stars)))
+        }))
+    })
 }
 
 /// The platform's name, for a "Published: …" facet.

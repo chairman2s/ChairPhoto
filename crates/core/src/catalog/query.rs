@@ -23,7 +23,7 @@
 //! compare equal and "rows 500..1000" names the same rows on every call. See
 //! [`Catalog::list_photos`].
 
-use super::{smart_albums, Catalog, Photo, Result};
+use super::{dates, search, smart_albums, Catalog, Photo, Result};
 use serde::{Deserialize, Serialize};
 
 /// Which photos the library view wants, in what order, and (optionally) which slice.
@@ -57,6 +57,16 @@ pub struct PhotoQuery {
     pub lens: Option<String>,
     /// Colour labels to keep, OR-combined. `""` is the No-label member. Empty = no filter.
     pub labels: Vec<String>,
+    /// Words to find in the file name, caption, title, place names and tags; every one must be
+    /// found (`catalog/search.rs`). Blank = no filter.
+    pub search: String,
+    /// Keep photos with at least this many stars. 0 = no filter.
+    pub min_rating: i64,
+    /// Keep photos taken from this day (`YYYY-MM-DD`) on. A photo with no capture time is on
+    /// no day.
+    pub date_from: Option<String>,
+    /// Keep photos taken up to the end of this day.
+    pub date_to: Option<String>,
     /// Sort order. Ignored when `album_id` is set (an album carries its own order).
     pub sort: PhotoSort,
     /// The slice to return. `None` = every matching row (what the grid asked for before
@@ -157,8 +167,11 @@ pub(crate) fn photo_columns(alias: &str) -> String {
          -- because a disk is unplugged is a worse lie than counting it — but trashed ones
          -- do not, because that is a decision the user made about this photo rather than
          -- a fact about a disk.
+         -- BETWEEN, not =: in a library without a single stack the statistics say that a
+         -- value of idx_photos_stack matches every row (they are all NULL), and for = SQLite
+         -- then reads all photos once per photo listed. For a range it seeks.
          (SELECT COUNT(*) FROM photos c
-          WHERE c.stack_parent_id = {alias}.id AND c.trashed_at IS NULL),
+          WHERE c.stack_parent_id BETWEEN {alias}.id AND {alias}.id AND c.trashed_at IS NULL),
          {alias}.stack_parent_id, {alias}.metadata_ready, {alias}.sharpness,
          {alias}.sharpness_method, {alias}.burst_flag,
          (SELECT COUNT(*) FROM photo_versions pv WHERE pv.photo_id = {alias}.id),
@@ -406,6 +419,19 @@ impl Catalog {
             }
         }
 
+        let (mut cheap, mut cheap_binds): (Vec<String>, Vec<Box<dyn rusqlite::ToSql>>) = Default::default();
+        if query.min_rating > 0 {
+            cheap.push("p.rating >= ?".to_string());
+            cheap_binds.push(Box::new(query.min_rating));
+        }
+        dates::capture_range(query.date_from.as_deref(), query.date_to.as_deref(), &mut cheap, &mut cheap_binds)?;
+        if search::is_search(&query.search) {
+            search::matching(&query.search, (cheap, cheap_binds), &mut wheres, &mut bind);
+        } else {
+            wheres.extend(cheap);
+            bind.extend(cheap_binds);
+        }
+
         Ok(QuerySql {
             from,
             wheres,
@@ -437,6 +463,12 @@ fn order_by(query: &PhotoQuery) -> &'static str {
         PhotoSort::SharpnessDesc => {
             " ORDER BY CASE WHEN p.sharpness IS NULL THEN 1 ELSE 0 END, \
              p.sharpness DESC, p.path COLLATE NOCASE, p.id"
+        }
+        // A search: the photos found, then sorted. The `+` keeps SQLite from walking the whole
+        // library in date order to pick them out.
+        PhotoSort::Date if search::is_search(&query.search) => {
+            " ORDER BY +COALESCE(CAST(strftime('%s', p.capture_time) AS INTEGER), \
+             p.mtime_ns / 1000000000), p.path COLLATE NOCASE, p.id"
         }
         PhotoSort::Date => {
             " ORDER BY COALESCE(CAST(strftime('%s', p.capture_time) AS INTEGER), \
@@ -550,6 +582,9 @@ mod tests {
             plan.contains("idx_photos_sort_date"),
             "expected the ordering to be served by idx_photos_sort_date. Plan was:\n{plan}"
         );
+        // These 5,000 photos hold no stack: without a hint the badge's count scanned them all
+        // for each row; listing 168,000 photos had not finished after nine minutes.
+        assert!(!plan.contains("SCAN c"), "the stack badge's count scans the table. Plan was:\n{plan}");
     }
 
     /// The index has to exist on catalogs that predate it, not only on freshly created

@@ -57,6 +57,8 @@ layer.
 | Feature | UI (`app/`) | Model (`model/`) | Service (`core/app/`) | Domain (`core/`) | Doc |
 |---|---|---|---|---|---|
 | Library grid, selection | `library/` (`grid.rs` `LibraryView`, `layout.rs`) | `library/session.rs` `LibrarySession`, `library/query.rs` `LibraryQuery` | `mod.rs` | `catalog/query.rs` | — |
+| Marks and their undo | `shell/state.rs` (`apply_mark`, `undo_marks`, `marking`), `shell/mark_history.rs` | — | — | `catalog/marks.rs` (`mark_photos`, `restore_marks`) | `marking-and-finding.md` |
+| Search box, stars and date filters, filter chips | `shell/find.rs`, `shell/command_pill.rs` | `library/session.rs` (`LibraryScope`) | — | `catalog/search.rs`, `catalog/dates.rs`, `catalog/query.rs` | `marking-and-finding.md` |
 | Shell chrome (title bar, command pill, bench, sidebar) | `shell/` | `shell_timing.rs` | — | — | `appearance.md` |
 | Inspector, culling signals | `inspector/`, `shell/inspector.rs` | — | `iptc.rs` | `photo_signals.rs`, `catalog/culling.rs` | — |
 | Loupe, compare, cull, duel, proof sheet | `loupe/` | `compare_duel.rs`, `darkroom/spreads.rs` | — | `media.rs` | — |

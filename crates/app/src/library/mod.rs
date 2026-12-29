@@ -34,14 +34,19 @@ use gpui_kit::{actions, KeyBinding};
 actions!(
     library,
     [
-        /// →/↓: the next photo (Shift extends the selection).
+        /// →: the next photo (Shift extends the selection). In the loupe and Compare, ↓ too.
         SelectNext,
-        /// ←/↑: the previous photo.
+        /// ←: the previous photo; ↑ too, as above.
         SelectPrevious,
-        /// Shift+→/↓.
+        /// Shift+→.
         ExtendNext,
-        /// Shift+←/↑.
+        /// Shift+←.
         ExtendPrevious,
+        /// ↓ / ↑ in the grid: the photo below, or above (Shift extends).
+        SelectBelow,
+        SelectAbove,
+        ExtendBelow,
+        ExtendAbove,
         /// Home: the first photo.
         SelectFirst,
         /// End: the last photo.
@@ -70,6 +75,10 @@ actions!(
         LabelBlue,
         LabelPurple,
         LabelNone,
+        /// Ctrl+Z: take the last marking action back (`ShellState::undo_marks`).
+        UndoMarks,
+        /// Ctrl+Shift+Z / Ctrl+Y: make it again.
+        RedoMarks,
         /// Enter: open the active photo in the loupe (`crate::loupe`).
         OpenActive,
         /// C: Compare, with two or more selected (`crate::loupe`).
@@ -90,13 +99,13 @@ pub fn bindings() -> Vec<KeyBinding> {
     let c = Some(contexts::LIBRARY);
     let mut b = vec![
         KeyBinding::new("right", SelectNext, c),
-        KeyBinding::new("down", SelectNext, c),
+        KeyBinding::new("down", SelectBelow, c),
         KeyBinding::new("left", SelectPrevious, c),
-        KeyBinding::new("up", SelectPrevious, c),
+        KeyBinding::new("up", SelectAbove, c),
         KeyBinding::new("shift-right", ExtendNext, c),
-        KeyBinding::new("shift-down", ExtendNext, c),
+        KeyBinding::new("shift-down", ExtendBelow, c),
         KeyBinding::new("shift-left", ExtendPrevious, c),
-        KeyBinding::new("shift-up", ExtendPrevious, c),
+        KeyBinding::new("shift-up", ExtendAbove, c),
         KeyBinding::new("home", SelectFirst, c),
         KeyBinding::new("end", SelectLast, c),
         KeyBinding::new("pagedown", PageDown, c),
@@ -117,6 +126,9 @@ pub fn bindings() -> Vec<KeyBinding> {
         KeyBinding::new("b", LabelBlue, c),
         KeyBinding::new("v", LabelPurple, c),
         KeyBinding::new("n", LabelNone, c),
+        KeyBinding::new("ctrl-z", UndoMarks, c),
+        KeyBinding::new("ctrl-shift-z", RedoMarks, c),
+        KeyBinding::new("ctrl-y", RedoMarks, c),
         KeyBinding::new("enter", OpenActive, c),
         KeyBinding::new("c", CompareSelection, c),
         KeyBinding::new("escape", CloseMenu, c),

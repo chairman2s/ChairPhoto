@@ -202,6 +202,8 @@ struct Tile {
     r: f64,
     shift: f64,
     detail: f64,
+    /// Which tile of the frame, counted along its rows.
+    at: usize,
 }
 
 /// What each tile of the frame says about the colour at `(px, py)`.
@@ -329,7 +331,7 @@ fn tiles(m: &Mosaic, (px, py): (usize, usize), room: &mut Room) -> Vec<Tile> {
             let k = (vc / vg).sqrt();
             let more = (sc_c / (k * k) - sc_g / k) + (sg_c / k - sg_g);
             let slope = 0.5 * (cc / (k * k) + 2.0 * cg / k + gg);
-            Some(Tile { r, shift: more / slope, detail: cc.min(gg) / count as f64 })
+            Some(Tile { r, shift: more / slope, detail: cc.min(gg) / count as f64, at: t })
         })
         .collect()
 }
@@ -337,7 +339,13 @@ fn tiles(m: &Mosaic, (px, py): (usize, usize), room: &mut Room) -> Vec<Tile> {
 /// The law most tiles agree on, `None` where they are too few or too scattered, or it is too
 /// small to matter.
 fn law(tiles: &[Tile], calm: f64, half: f64) -> Option<Part> {
+    scattered(tiles, calm, half).map(|(part, _)| part)
+}
+
+/// [`law`], with the tiles' scatter round it (px).
+fn scattered(tiles: &[Tile], calm: f64, half: f64) -> Option<(Part, f64)> {
     let (law, spread, n) = fit(tiles)?;
+    let scatter = spread;
     let most = (3..=10).map(|i| law.at(i as f64 / 10.0).abs()).fold(0.0, f64::max);
     // The shift of the tile in the middle, when they are put in order of their shifts.
     let mut sizes: Vec<f64> = tiles.iter().filter(|t| t.detail > TEXTURE).map(|t| law.at(t.r).abs()).collect();
@@ -347,7 +355,78 @@ fn law(tiles: &[Tile], calm: f64, half: f64) -> Option<Part> {
     let outer = tiles.iter().filter(|t| t.detail > TEXTURE && t.r > 0.7).count();
     let enough = |have: usize, least: usize| ((have as f64 - least as f64) / least as f64).clamp(0.0, 1.0);
     let share = calm * enough(n, TILES) * enough(outer, OUTER) * ((DOUBT - spread) / (DOUBT - SPREAD)).min(1.0);
-    (share > 0.0 && (LEAST..=FAR * half).contains(&(share * most))).then_some(Part { law: Law { a: share * law.a, b: share * law.b }, share })
+    (share > 0.0 && (LEAST..=FAR * half).contains(&(share * most))).then_some((Part { law: Law { a: share * law.a, b: share * law.b }, share }, scatter))
+}
+
+/// Of the scatter of the tiles round the law, how much a tile may read less than the law
+/// before the move is held back there.
+const SHORT: f64 = 0.5;
+
+/// How much of the law's move to make round each tile of the frame, 1 to 0, in rows of
+/// [`Caps::across`]. The law is one curve about the frame's centre, and a lens is not that
+/// regular (its axis off the centre, a corner of its own): where the detail of a place itself
+/// reads less than the law, moving by the law puts the colour on green's other side. Dense
+/// ripples that lay on each other came out teal and red that way, in a corner whose tiles
+/// read a third of the law. So no place is moved further than its own tile reads, but for
+/// [`SHORT`] of the tiles' scatter, and none at all where the tile reads the other way. A
+/// tile without detail enough to say holds nothing back.
+struct Caps {
+    share: Vec<f32>,
+    across: usize,
+    down: usize,
+}
+
+fn caps(m: &Mosaic, tiles: &[Tile], law: Law, scatter: f64) -> Caps {
+    let (across, down) = (m.width / 4 / TILE, m.height / 4 / TILE);
+    let mut share = vec![1f32; across * down];
+    for t in tiles.iter().filter(|t| t.detail > TEXTURE && t.shift.is_finite() && t.at < across * down) {
+        let by_law = law.at(t.r);
+        if by_law.abs() > 1e-6 {
+            share[t.at] = ((t.shift * by_law.signum() + SHORT * scatter) / by_law.abs()).clamp(0.0, 1.0) as f32;
+        }
+    }
+    Caps { share, across, down }
+}
+
+impl Caps {
+    /// Hold back the shifts `(sx, sy)` of row `y` of the frame, whose photosites lie at
+    /// `px`, `px + 2`, ...: each by the share of the tiles round it.
+    fn hold(&self, y: usize, px: usize, sx: &mut [f32], sy: &mut [f32]) {
+        if self.across == 0 || self.down == 0 {
+            return;
+        }
+        let v = ((y as f32 + 0.5) / (4 * TILE) as f32 - 0.5).clamp(0.0, self.down as f32 - 1.0);
+        let v0 = (v as usize).min(self.down - 1);
+        let (v1, fv) = ((v0 + 1).min(self.down - 1), v - v0 as f32);
+        let (upper, lower) = (&self.share[v0 * self.across..][..self.across], &self.share[v1 * self.across..][..self.across]);
+        if upper.iter().chain(lower).all(|s| *s >= 1.0) {
+            return;
+        }
+        // Between the middles of two tiles side by side the share runs evenly from the one's to
+        // the other's; before the first middle and after the last it is theirs.
+        let (side, across, n) = ((4 * TILE) as isize, self.across as isize, sx.len());
+        let at = |k: isize| {
+            let k = k.clamp(0, across - 1) as usize;
+            upper[k] * (1.0 - fv) + lower[k] * fv
+        };
+        // The first photosite of the row at or after column `x`.
+        let from = |x: isize| ((x.max(0) as usize + 1).saturating_sub(px) / 2).min(n);
+        for k in -1..across {
+            let (s0, s1) = (at(k), at(k + 1));
+            if s0 >= 1.0 && s1 >= 1.0 {
+                continue;
+            }
+            let x0 = side * k + side / 2;
+            let (first, last) = (from(x0), if k == across - 1 { n } else { from(x0 + side) });
+            let step = (s1 - s0) * 2.0 / side as f32;
+            let base = s0 + (s1 - s0) * ((px + 2 * first) as f32 - x0 as f32 + 0.5) / side as f32;
+            for (j, (sx, sy)) in sx[first..last].iter_mut().zip(&mut sy[first..last]).enumerate() {
+                let share = base + step * j as f32;
+                *sx *= share;
+                *sy *= share;
+            }
+        }
+    }
 }
 
 /// Half the frame's diagonal, in pixels.
@@ -647,7 +726,7 @@ mod runs {
 
 /// Move the colour at `(px, py)` by `law`, so that it lies on `green`. `room` is memory to
 /// work in, kept from one colour to the next.
-fn shift(m: &mut Mosaic, green: &[f32], (px, py): (usize, usize), law: Law, room: &mut [Vec<f32>; 2], runs: bool) {
+fn shift(m: &mut Mosaic, green: &[f32], (px, py): (usize, usize), law: Law, caps: &Caps, room: &mut [Vec<f32>; 2], runs: bool) {
     let (w, h) = (m.width, m.height);
     let (pw, ph) = ((w - px).div_ceil(2), (h - py).div_ceil(2));
     // Places are counted in 32 bits below; no sensor has two thousand million photosites.
@@ -659,7 +738,10 @@ fn shift(m: &mut Mosaic, green: &[f32], (px, py): (usize, usize), law: Law, room
     // The shifts of one row of the colour's photosites, in pixels along x and y; both nothing
     // where the shift is too small to make. A row at a time, here and below, so that what
     // can be is worked out many photosites at once.
-    let moved = |j: usize, sx: &mut [f32], sy: &mut [f32]| moved_row(sx, sy, [px as f32, cx, (py + 2 * j) as f32 - cy, a, b]);
+    let moved = |j: usize, sx: &mut [f32], sy: &mut [f32]| {
+        moved_row(sx, sy, [px as f32, cx, (py + 2 * j) as f32 - cy, a, b]);
+        caps.hold(py + 2 * j, px, sx, sy);
+    };
     let [over, new] = room;
     over.resize(pw * ph, 0.0);
     new.resize(pw * ph, 0.0);
@@ -839,15 +921,21 @@ pub fn calm(noise: &crate::noise::NoiseModel) -> f64 {
 pub fn align(m: &mut Mosaic, calm: f64) -> Moved {
     let Some([red_at, blue_at]) = places(m) else { return Moved::default() };
     let mut kept = Room::default();
-    let Some(red) = law(&tiles(m, red_at, &mut kept), calm, half(m)) else { return Moved::default() };
-    let blue = law(&tiles(m, blue_at, &mut kept), calm, half(m)).map(|p| Part { law: Law { a: BLUE * p.law.a, b: BLUE * p.law.b }, ..p });
+    let read = tiles(m, red_at, &mut kept);
+    let Some((red, scatter)) = scattered(&read, calm, half(m)) else { return Moved::default() };
+    let red_caps = caps(m, &read, red.law, scatter);
+    let read = tiles(m, blue_at, &mut kept);
+    let blue = scattered(&read, calm, half(m)).map(|(p, scatter)| {
+        let part = Part { law: Law { a: BLUE * p.law.a, b: BLUE * p.law.b }, ..p };
+        (part, caps(m, &read, part.law, scatter))
+    });
     let green = green_everywhere(m);
     let mut room = [Vec::new(), Vec::new()];
-    shift(m, &green, red_at, red.law, &mut room, has_runs());
-    if let Some(blue) = blue {
-        shift(m, &green, blue_at, blue.law, &mut room, has_runs());
+    shift(m, &green, red_at, red.law, &red_caps, &mut room, has_runs());
+    if let Some((blue, caps)) = &blue {
+        shift(m, &green, blue_at, blue.law, caps, &mut room, has_runs());
     }
-    Moved { red: Some(red), blue }
+    Moved { red: Some(red), blue: blue.map(|(part, _)| part) }
 }
 
 #[cfg(test)]
@@ -935,6 +1023,31 @@ pub(crate) mod tests {
         let (red, ..) = study(&m)[0].expect("tiles enough");
         let due = -0.001 * half;
         assert!((red.at(1.0) / due - 1.0).abs() < 0.1, "red read {:.2} px in the corners for {due:.2}", red.at(1.0));
+    }
+
+    /// A lens is not as regular as one law for the frame: in a corner where red lies on green
+    /// while the rest of the frame has it 0.15 % larger, red stays on green. (Moved by the law
+    /// it ended some 2 px on the other side.)
+    #[test]
+    fn a_corner_that_reads_nothing_is_not_moved_past_green() {
+        let (w, h) = (2400, 2000);
+        let (mut m, level) = (scene(w, h, BAYER, 1.0015, 1.0), scene(w, h, BAYER, 1.0, 1.0));
+        for y in 1408..h {
+            m.data[y * w..][..640].copy_from_slice(&level.data[y * w..][..640]);
+        }
+        let [red_at, _] = places(&m).unwrap();
+        // The tiles that lie wholly in that corner.
+        let across = w / 4 / TILE;
+        let mean = |m: &Mosaic| {
+            let read: Vec<f64> = tiles(m, red_at, &mut Room::default()).iter().filter(|t| t.detail > TEXTURE && t.at % across < 4 && t.at / across >= 12).map(|t| t.shift).collect();
+            assert!(read.len() >= 6, "{} tiles in the corner", read.len());
+            read.iter().sum::<f64>() / read.len() as f64
+        };
+        let before = mean(&m);
+        let moved = align(&mut m, 1.0).red.expect("the rest of the frame says so clearly");
+        assert!(moved.law.at(0.9).abs() > 1.5, "{moved:?}");
+        let after = mean(&m);
+        assert!(before.abs() < 0.1 && after.abs() < 0.2, "red lay {before:.2} px from green in the corner and ended {after:.2} px from it");
     }
 
     /// A subject with more contrast in red than in green (green lifted by a level share of
@@ -1041,7 +1154,7 @@ pub(crate) mod tests {
             let moved = |runs: bool| {
                 let (mut m, mut room) = (m.clone(), [Vec::new(), Vec::new()]);
                 for at in places(&m).unwrap() {
-                    shift(&mut m, &green, at, law, &mut room, runs);
+                    shift(&mut m, &green, at, law, &Caps { share: Vec::new(), across: 0, down: 0 }, &mut room, runs);
                 }
                 m.data.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
             };

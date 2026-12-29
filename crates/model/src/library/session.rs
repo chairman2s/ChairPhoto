@@ -386,6 +386,16 @@ impl LibrarySession {
             self.extra_photo = None;
             self.stack_origin = None;
         }
+        self.keep_active_selected();
+    }
+
+    /// With photos selected, the active one is among them: the bar, the loupe and the inspector
+    /// show the active photo while a mark lands on the selected ones, so an active photo outside
+    /// the selection would be named and not marked. The one selected last takes its place.
+    fn keep_active_selected(&mut self) {
+        if !self.ids.is_empty() && !self.active_id.is_some_and(|a| self.ids.contains(&a)) {
+            self.active_id = self.ids.last().copied();
+        }
     }
 
     /// The selection keeps only photos the rows still list. A photo a filter now hides, or
@@ -406,6 +416,7 @@ impl LibrarySession {
         if self.anchor.is_some_and(|a| !keep(&a)) {
             self.anchor = None;
         }
+        self.keep_active_selected();
     }
 
     /// Hand back a storage-status answer (see [`LibraryQuery::apply_statuses`]).
@@ -622,18 +633,25 @@ impl LibrarySession {
             if let Some(ids) = range {
                 self.ids = ids;
             }
+            self.active_id = Some(id);
         } else if mods.ctrl {
             if self.ids.contains(&id) {
+                // Let go: the photo that was active stays so, or one still selected becomes it.
                 self.ids.retain(|&x| x != id);
+                if self.ids.is_empty() {
+                    self.active_id = Some(id);
+                }
             } else {
                 self.ids.push(id);
+                self.active_id = Some(id);
             }
             self.anchor = Some(id); // subsequent Shift ranges from this toggle
         } else {
             self.ids = vec![id];
+            self.active_id = Some(id);
             self.anchor = Some(id);
         }
-        self.active_id = Some(id);
+        self.keep_active_selected();
         self.extra_photo = None; // a grid selection supersedes an off-grid stack-child view
         self.stack_origin = None;
     }
@@ -657,7 +675,8 @@ impl LibrarySession {
     pub fn select_all(&mut self) {
         let Some(first) = self.photos().first().map(|p| p.id) else { return };
         self.ids = self.photo_ids();
-        let active = self.active_id.unwrap_or(first);
+        // An off-grid stack child is no row, so it is not selected either.
+        let active = self.active_id.filter(|a| self.ids.contains(a)).unwrap_or(first);
         self.active_id = Some(active);
         self.anchor = Some(active);
     }
@@ -1027,7 +1046,7 @@ mod tests {
             assert_eq!(s.selection().ids, &[2, 4]);
             s.select(4, SelectMods::CTRL);
             assert_eq!(s.selection().ids, &[2]);
-            assert_eq!(s.selection().active_id, Some(4)); // still the one last clicked
+            assert_eq!(s.selection().active_id, Some(2), "the photo left is the active one, not the one let go");
 
             // The Ctrl-click pinned the anchor at 4, so the range spans 4↔1 — backwards, and
             // inclusive of both ends.
@@ -1037,6 +1056,33 @@ mod tests {
             // Extending again spans the same origin rather than walking the anchor along.
             s.select(5, SelectMods::SHIFT);
             assert_eq!(s.selection().ids, &[4, 5]);
+        }
+
+        /// Whatever the clicks, the active photo is one of those selected: the bar, the loupe and
+        /// the inspector name the active photo, and a mark lands on the selected ones.
+        #[test]
+        fn the_active_photo_is_always_a_selected_one() {
+            let ok = |s: &LibrarySession| {
+                let sel = s.selection();
+                assert!(sel.ids.is_empty() || sel.active_id.is_some_and(|a| sel.ids.contains(&a)), "{:?} {:?}", sel.active_id, sel.ids);
+            };
+            let mut s = session_with(&[1, 2, 3, 4]);
+            s.select(1, SelectMods::default());
+            s.select(2, SelectMods::CTRL);
+            s.select(3, SelectMods::CTRL);
+            s.select(1, SelectMods::CTRL);
+            assert_eq!(s.selection().active_id, Some(3), "letting another photo go leaves the active one");
+            ok(&s);
+            s.unselect(&[3]);
+            assert_eq!(s.selection().active_id, Some(2));
+            ok(&s);
+            s.view_photo(child(9, 2));
+            s.select_all();
+            ok(&s);
+            // A Shift range whose origin is no row changes nothing, the active photo included.
+            s.view_photo(child(9, 2));
+            s.select(3, SelectMods::SHIFT);
+            ok(&s);
         }
 
         #[test]
@@ -1225,7 +1271,7 @@ mod tests {
         let stale = s.refresh();
         refresh_with(&mut s, &[1, 4]);
         assert_eq!(s.selection().ids, &[1]);
-        assert_eq!(s.selection().active_id, None, "the active photo (3) is hidden");
+        assert_eq!(s.selection().active_id, Some(1), "the active photo (3) is hidden: the one left is active");
         assert_eq!(s.selection().targets, vec![1]);
         // A stale page changes nothing (it is dropped).
         s.select(4, SelectMods::CTRL);

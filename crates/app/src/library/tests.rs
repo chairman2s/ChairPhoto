@@ -939,7 +939,7 @@ fn the_bench_pile_shows_the_first_three_selected_thumbnails(cx: &mut TestAppCont
         click_tile(&app, ids[i], Modifiers::control(), cx);
     }
     render(&app, cx);
-    assert_eq!(thumbs(cx), ["p1.ARW", "p2.ARW", "p3.ARW (marking)"]);
+    assert_eq!(thumbs(cx), ["p1.ARW (marking)", "p2.ARW (marking)", "p3.ARW (marking)"]);
     assert_eq!(claimed(cx), vec![ids[1], ids[2], ids[3]]);
     assert!(submitted_thumb(&pool, ids[1]), "asked of the decode pool, not decoded here");
 

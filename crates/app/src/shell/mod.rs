@@ -11,6 +11,7 @@ pub mod bench;
 pub mod command_pill;
 pub mod inspector;
 pub mod layout_prefs;
+pub mod mark_history;
 mod overflow_row;
 pub mod sidebar;
 pub mod splash;
@@ -23,3 +24,5 @@ pub use state::ShellState;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod mark_tests;

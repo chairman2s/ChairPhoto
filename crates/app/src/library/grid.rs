@@ -31,6 +31,7 @@ use crate::loupe::zoom::fitted;
 use crate::library::*;
 use crate::shell::actions::{OpenCompare, ToggleLoupe};
 use crate::shell::sidebar::RAIL_W;
+use crate::shell::mark_history::Direction;
 use crate::shell::state::{Mark, ShellState};
 use chairphoto_core::catalog::{Photo, PickState, StorageStatus};
 use chairphoto_core::image_pool::ImageKind;
@@ -673,6 +674,12 @@ impl Render for LibraryView {
             .on_action(cx.listener(|this, _: &LabelBlue, _, cx| this.mark(Mark::Label("Blue".into()), cx)))
             .on_action(cx.listener(|this, _: &LabelPurple, _, cx| this.mark(Mark::Label("Purple".into()), cx)))
             .on_action(cx.listener(|this, _: &LabelNone, _, cx| this.mark(Mark::Label(String::new()), cx)))
+            .on_action(cx.listener(|this, _: &UndoMarks, _, cx| {
+                this.shell.update(cx, |s, cx| s.undo_marks(Direction::Undo, true, cx))
+            }))
+            .on_action(cx.listener(|this, _: &RedoMarks, _, cx| {
+                this.shell.update(cx, |s, cx| s.undo_marks(Direction::Redo, true, cx))
+            }))
             .on_action(cx.listener(|this, _: &OpenActive, window, cx| {
                 if this.has_active(cx) {
                     window.dispatch_action(Box::new(ToggleLoupe), cx);

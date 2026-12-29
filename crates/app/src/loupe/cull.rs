@@ -8,6 +8,8 @@
 //!   culling queue ([`ShellState::apply_mark_reported`]), bound to the session's catalog. A
 //!   write that fails takes the decision back off the photo and says so ("Not saved — …").
 //!   The grid's rows are re-read once, when the session ends — not per keystroke.
+//! - **Undo.** Ctrl+Z takes the last mark back through the shell's queue
+//!   ([`ShellState::undo_marks`]) and returns to its photo; Ctrl+Shift+Z makes it again.
 //! - **Resumable.** The cursor is saved as a photo id in the catalog's settings
 //!   (`cull.cursor.photo_id`, 400 ms after the last move, and at the end); the next session
 //!   over a list holding that photo resumes there.
@@ -23,6 +25,7 @@ use crate::library::*;
 use crate::loupe::view::file_name;
 use crate::loupe::zoom::fitted;
 use crate::loupe::*;
+use crate::shell::mark_history::{Direction, MarksRestored};
 use crate::shell::state::{Mark, ShellState};
 use crate::storage::ui;
 use chairphoto_core::app::{with_catalog_as, AppState, CatalogIdentity};
@@ -104,6 +107,8 @@ pub struct CullState {
     pub help: bool,
     pub resume_note: Option<String>,
     pub failure: Option<String>,
+    /// What the last undo or redo did; gone with the next move.
+    pub undone: Option<String>,
     pub summary: Option<CullStats>,
 }
 
@@ -119,6 +124,7 @@ impl CullState {
             help: false,
             resume_note: None,
             failure: None,
+            undone: None,
             summary: None,
         }
     }
@@ -159,6 +165,18 @@ impl CullState {
         if let Some(p) = self.photos.get(i) {
             self.visited.insert(p.id);
             self.at = Some(i);
+            self.undone = None;
+        }
+    }
+
+    /// Show `photo`, if it is in the set and not on screen already.
+    fn go_to(&mut self, photo: i64) -> bool {
+        match self.photos.iter().position(|p| p.id == photo) {
+            Some(i) if Some(i) != self.at => {
+                self.move_to(i);
+                true
+            }
+            _ => false,
         }
     }
 
@@ -195,6 +213,37 @@ impl CullState {
         }
         let name = self.photos.iter().find(|p| p.id == photo).map(|p| file_name(&p.path)).unwrap_or_default();
         self.failure = Some(format!("{name}: {error}"));
+    }
+
+    /// An undo or redo put `mark` on `photo`. A decision of this session goes back to what the
+    /// photo came in with, or to the decision before it; a mark from before the session is
+    /// put right on the frozen row.
+    pub fn restored(&mut self, photo: i64, mark: &Mark, direction: Direction) {
+        let Some(row) = self.photos.iter_mut().find(|p| p.id == photo) else { return };
+        let decision = self.decisions.entry(photo).or_default();
+        let (decided, as_it_came) = match mark {
+            Mark::Rating(r) => (decision.rating.is_some(), *r == row.rating),
+            Mark::Pick(p) => (decision.pick.is_some(), *p == row.pick_state),
+            Mark::Label(l) => (decision.label.is_some(), *l == row.label),
+        };
+        if as_it_came {
+            match mark {
+                Mark::Rating(_) => decision.rating = None,
+                Mark::Pick(_) => decision.pick = None,
+                Mark::Label(_) => decision.label = None,
+            }
+        } else if decided || direction == Direction::Redo {
+            decision.merge(mark);
+        } else {
+            match mark {
+                Mark::Rating(r) => row.rating = *r,
+                Mark::Pick(p) => row.pick_state = *p,
+                Mark::Label(l) => row.label = l.clone(),
+            }
+        }
+        if *decision == Decision::default() {
+            self.decisions.remove(&photo);
+        }
     }
 
     /// The current photo as it now stands: its frozen row overlaid with this session's
@@ -241,7 +290,7 @@ pub struct CullView {
     save: Option<Task<()>>,
     /// Set by `finish`: no more decisions; the summary shows once the cursor is saved.
     finishing: bool,
-    _observers: [Subscription; 1],
+    _observers: [Subscription; 2],
 }
 
 impl EventEmitter<CullEnded> for CullView {}
@@ -270,7 +319,10 @@ impl CullView {
             .ok();
         })
         .detach();
-        let _observers = [cx.observe(&images, |_, _, cx| cx.notify())];
+        let _observers = [
+            cx.observe(&images, |_, _, cx| cx.notify()),
+            cx.subscribe(&shell, |this, _, restored: &MarksRestored, cx| this.on_restored(restored, cx)),
+        ];
         CullView {
             app,
             shell,
@@ -341,6 +393,33 @@ impl CullView {
         })
         .detach();
         self.moved(true, cx);
+    }
+
+    /// Ctrl+Z / Ctrl+Shift+Z. The grid's rows are re-read when the session ends, as for a mark.
+    fn undo(&mut self, direction: Direction, cx: &mut Context<Self>) {
+        if !self.blocked() {
+            self.shell.update(cx, |s, cx| s.undo_marks(direction, false, cx));
+        }
+    }
+
+    /// An undo or redo ran: the photos show what they hold now, and one photo comes back on
+    /// screen.
+    fn on_restored(&mut self, restored: &MarksRestored, cx: &mut Context<Self>) {
+        if self.blocked() {
+            return;
+        }
+        if restored.from.is_none_or(|from| from == self.from) {
+            for (photo, mark) in &restored.now {
+                self.state.restored(*photo, mark, restored.direction);
+            }
+            if let [(photo, _)] = restored.now.as_slice() {
+                if self.state.go_to(*photo) {
+                    self.moved(true, cx);
+                }
+            }
+        }
+        self.state.undone = Some(restored.line.to_string());
+        cx.notify();
     }
 
     fn escape(&mut self, cx: &mut Context<Self>) {
@@ -500,6 +579,8 @@ impl Render for CullView {
             .on_action(cx.listener(|this, _: &LabelBlue, _, cx| this.decide(Mark::Label("Blue".into()), cx)))
             .on_action(cx.listener(|this, _: &LabelPurple, _, cx| this.decide(Mark::Label("Purple".into()), cx)))
             .on_action(cx.listener(|this, _: &LabelNone, _, cx| this.decide(Mark::Label(String::new()), cx)))
+            .on_action(cx.listener(|this, _: &UndoMarks, _, cx| this.undo(Direction::Undo, cx)))
+            .on_action(cx.listener(|this, _: &RedoMarks, _, cx| this.undo(Direction::Redo, cx)))
             .test_support();
 
         if let Some(stats) = self.state.summary.clone() {
@@ -574,6 +655,11 @@ impl Render for CullView {
         }
         if at + 1 == total {
             state = state.child(div().id("cull-end").text_color(colors.mute).child("End of set — Esc for the summary.").test_support());
+        }
+        if let Some(line) = self.state.undone.clone() {
+            state = state.child(
+                div().id("cull-undone").text_color(colors.dim).child(line.clone()).aria_label(line).test_support(),
+            );
         }
         if let Some(f) = self.state.failure.clone() {
             let line = format!("Not saved — {f}");
@@ -658,6 +744,8 @@ impl Render for CullView {
                             arrow_key("cull-help-back-key", "cull-help-back-arrow", IconName::ArrowLeft, "↑", "← ↑"),
                             "back",
                         ))
+                        .child(row("Ctrl+Z".into_any_element(), "undo the last mark"))
+                        .child(row("Ctrl+Shift+Z".into_any_element(), "make it again"))
                         .child(row("Esc".into_any_element(), "end the session"))
                         .child(
                             div()

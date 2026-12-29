@@ -70,6 +70,10 @@ actions!(
         LabelBlue,
         LabelPurple,
         LabelNone,
+        /// Ctrl+Z: take the last marking action back (`ShellState::undo_marks`).
+        UndoMarks,
+        /// Ctrl+Shift+Z / Ctrl+Y: make it again.
+        RedoMarks,
         /// Enter: open the active photo in the loupe (`crate::loupe`).
         OpenActive,
         /// C: Compare, with two or more selected (`crate::loupe`).
@@ -117,6 +121,9 @@ pub fn bindings() -> Vec<KeyBinding> {
         KeyBinding::new("b", LabelBlue, c),
         KeyBinding::new("v", LabelPurple, c),
         KeyBinding::new("n", LabelNone, c),
+        KeyBinding::new("ctrl-z", UndoMarks, c),
+        KeyBinding::new("ctrl-shift-z", RedoMarks, c),
+        KeyBinding::new("ctrl-y", RedoMarks, c),
         KeyBinding::new("enter", OpenActive, c),
         KeyBinding::new("c", CompareSelection, c),
         KeyBinding::new("escape", CloseMenu, c),

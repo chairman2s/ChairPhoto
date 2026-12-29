@@ -19,6 +19,7 @@ mod groups;
 mod identity;
 mod iptc_owed;
 mod lifecycle;
+mod marks;
 mod merge;
 mod merged;
 mod reconcile;
@@ -64,6 +65,7 @@ pub(crate) use lifecycle::verify_and_delete_locals_until;
 #[cfg(test)]
 pub(crate) use lifecycle::offload_hook;
 pub use publications::platform_name;
+pub use marks::{CullingMark, MarkChange, RestoredMarks};
 pub use merge::{MergeOutcome, MergeSummary, IMPORTED_EDIT_VERSION};
 pub use models::{
     Album, BurstInput, CoverPin, ExportKeywords, HistoryStep, ImportBatch, IptcFields, LocationRole, MetadataEntry,

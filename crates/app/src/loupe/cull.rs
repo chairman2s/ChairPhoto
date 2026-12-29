@@ -44,6 +44,9 @@ use std::time::{Duration, Instant};
 /// Where the cursors are kept: catalog settings, since a photo id means nothing outside its
 /// catalog. A JSON list of `[set, photo id]`, the newest first.
 pub const CURSOR_KEY: &str = "cull.cursors";
+/// Under the keys in the help. One text, which wraps inside the card.
+const HELP_NOTE: &str = "Every decision moves you on, as it does in the grid. Press the left arrow to go back and \
+                         change one. Where you stop is remembered, so the next session over these photos resumes there.";
 /// How many sets' cursors are kept.
 const CURSORS_KEPT: usize = 50;
 /// The cursor is saved this long after the last move.
@@ -807,23 +810,14 @@ impl Render for CullView {
                         .child(
                             div()
                                 .id("cull-help-note")
-                                .max_w(px(380.))
-                                .flex()
-                                .flex_wrap()
-                                .items_center()
-                                .gap(px(4.))
+                                .w(px(380.))
                                 .text_size(TEXT_BODY)
                                 .text_color(colors.mute)
-                                .child("Every decision moves you on, exactly as it does in the grid — press")
-                                .child(ui::sized_icon("cull-help-note-arrow", IconName::ArrowLeft))
-                                .child(
-                                    "to go back and change one. Where you stop is remembered, so the next session resumes here.",
-                                )
-                                .aria_label(
-                                    "Every decision moves you on, exactly as it does in the grid — press ← to go back and change one. Where you stop is remembered, so the next session resumes here.",
-                                )
+                                .child(HELP_NOTE)
+                                .aria_label(HELP_NOTE)
                                 .test_support(),
-                        ),
+                        )
+                        .test_support(),
                 )
                 .test_support()
         });

@@ -1112,7 +1112,7 @@ fn a_failed_cull_write_is_rolled_back_and_shown(cx: &mut TestAppContext) {
     assert!(cull(&app, cx).is_none());
 }
 
-/// #197: the cull help's → / ← rows and its note draw Lucide's arrow icons at the app's 13 px
+/// #197: the cull help's → / ← rows draw Lucide's arrow icons at the app's 13 px
 /// stroke-icon size, not the UI font's tiny fallback mark for U+2192/U+2190 — ↓ and ↑ stay
 /// plain text (the font has them).
 #[gpui_kit::test]
@@ -1122,11 +1122,15 @@ fn the_cull_help_draws_its_arrows_as_normal_sized_icons(cx: &mut TestAppContext)
     press(&app, "h", cx);
     cx.update_window(app.window(), |_, window, cx| {
         window.render_frame(cx);
-        for id in ["cull-help-next-arrow", "cull-help-back-arrow", "cull-help-note-arrow"] {
+        for id in ["cull-help-next-arrow", "cull-help-back-arrow"] {
             let size = window.find(id).bounds().size;
             assert_eq!(size.width, gpui_kit::px(13.), "{id} is the 13 px icon, not a tiny fallback glyph");
             assert_eq!(size.height, gpui_kit::px(13.), "{id}");
         }
+        // The note wraps inside the card; it ran out of it on one line.
+        let (note, card) = (window.find("cull-help-note").bounds(), window.find("cull-help-card").bounds());
+        assert!(note.right() <= card.right() && note.bottom() <= card.bottom(), "{note:?} in {card:?}");
+        assert!(note.size.height > gpui_kit::px(30.), "on several lines: {note:?}");
     })
     .unwrap();
 }

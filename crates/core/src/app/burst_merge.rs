@@ -18,7 +18,7 @@
 
 use super::{with_catalog_as, AppState, BurstMergeProgress, CatalogIdentity, CoreEvent, EventSink as _};
 use crate::catalog::{CatalogError, NewVersion, PathCandidate, Photo, ResolveMode};
-use crate::develop::{burst, cache, engine3, look};
+use crate::develop::{burst, cache, engine3, new_edit};
 use crate::develop_source::{new_edit_engine, BurstFrame, NEW_EDIT_ENGINE_KEY};
 use crate::raw::{RawIdentity, RawSupport};
 use chairphoto_rawdev::burst::Used;
@@ -174,18 +174,7 @@ fn merge_with(state: &AppState, claim: &MergeClaim, from: CatalogIdentity, photo
         engine3::remember(&cache::root(), &key, &settings, &decode, crate::develop::session::cache_budget_bytes(state));
     }
     let learned = with_catalog_as(state, from, |c| Ok(super::camera_looks::of_photo(c, reference.photo.id)))?;
-    let mut image = engine3::image_from(decode, &settings);
-    crate::develop::session::match_camera(&reference.path, &mut image, learned.as_deref());
-    // As the Darkroom stamps a new edit (`chairphoto_model::editing::RawStamp`).
-    let mut record = serde_json::json!({ "engine": 3, "raw": settings });
-    match &image.camera_look {
-        Some(l) if look::unpack(l).is_ok() => {
-            record["display"] = "camera.3".into();
-            record["cameraLook"] = l.clone().into();
-        }
-        _ => record["display"] = "camera.2".into(),
-    }
-    drop(image);
+    let record = new_edit::record(&reference.path, &engine3::image_from(decode, &settings), learned.as_deref());
     let version = with_catalog_as(state, from, |c| {
         if claim.go_on().is_err() {
             return Ok(None);
@@ -196,7 +185,7 @@ fn merge_with(state: &AppState, claim: &MergeClaim, from: CatalogIdentity, photo
                 return Err(CatalogError::Validation(format!("{} changed its identity while the burst was merged; merge it again", f.name)));
             }
         }
-        c.create_version_with(reference.photo.id, &used.version_name(), &record.to_string(), NewVersion::Change).map(Some)
+        c.create_version_with(reference.photo.id, &used.version_name(), &record, NewVersion::Change).map(Some)
     })?;
     let version = version.ok_or(MERGE_CANCELLED)?;
     Ok(MergedBurst { saved: Some((reference.photo.id, version)), sentence: used.sentence(&reference.name) })

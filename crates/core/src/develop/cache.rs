@@ -46,6 +46,15 @@
 //! version without sharpening; for one with it they are a miss, and the develop that follows
 //! replaces them.
 //!
+//! # Engine 3's drafts
+//!
+//! The draft of a file (`develop::draft`, the first picture of an open) lies beside engine 3's
+//! decodes with the magic `CPRAWFD1`: the same header with the draft's own size, half floats in
+//! sensor orientation, and after them whatever its writer keeps with it (the look measured on
+//! it, at most [`MAX_DRAFT_TAIL`] bytes). Its key ends in what a draft depends on
+//! ([`CacheKey::drafted_with`]). At screen size it is a tenth of a decode's bytes or less, and
+//! it is trimmed with them, least recently used first.
+//!
 //! Everything here is best-effort: a cache that cannot be read or written just means a
 //! decode. It never fails an open.
 
@@ -71,6 +80,13 @@ const FLOAT_FORMAT: &str = "e1";
 /// Without a [`Capture`]: what was written before there was sharpening.
 const FLOAT_MAGIC_1: &[u8; 8] = b"CPRAWFE1";
 const FLOAT_MAGIC: &[u8; 8] = b"CPRAWFE2";
+/// A draft: what follows the half floats is its writer's (`develop::draft`).
+const DRAFT_MAGIC: &[u8; 8] = b"CPRAWFD1";
+/// Far above a packed look (about 4 KB); a longer tail is a damaged file.
+const MAX_DRAFT_TAIL: u64 = 64 * 1024;
+/// Counted up when a draft of the same file, settings and size would have other pixels for a
+/// reason the key does not name (a change to `chairphoto_rawdev::draft`).
+const DRAFT_FORMAT: u32 = 1;
 /// The sharpening method and the [`Capture`].
 const CAPTURE_BYTES: usize = 4 + 13 * 4;
 /// Far above any real table set (a few KB of JSON); a larger length is a damaged file.
@@ -127,6 +143,14 @@ impl CacheKey {
     fn developed_with(&self, settings: &RawSettings) -> CacheKey {
         let settings = serde_json::to_string(&settings.unsharpened()).unwrap_or_default();
         CacheKey { key: format!("{}|{settings}", self.key), decoder: self.decoder.clone() }
+    }
+
+    /// The same file's draft for a develop with `settings`, at `long_side` pixels or a little
+    /// more. Of the settings only the noise reduction reaches a draft; the engine's revision is
+    /// named because a draft has to look like that revision's picture.
+    fn drafted_with(&self, settings: &RawSettings, long_side: usize) -> CacheKey {
+        let key = format!("{}|draft{DRAFT_FORMAT}|rev{}|denoise{}|{long_side}", self.key, settings.rev, settings.denoise);
+        CacheKey { key, decoder: self.decoder.clone() }
     }
 }
 
@@ -208,6 +232,32 @@ pub(crate) fn has_float_in(root: &Path, file: &CacheKey, settings: &RawSettings)
     let Ok(mut f) = std::fs::File::open(file_in(&float_dir_for(root, &key.decoder), &key)) else { return false };
     let mut magic = [0u8; 8];
     settings.sharpen.is_none() || f.read_exact(&mut magic).is_ok() && &magic == FLOAT_MAGIC
+}
+
+/// The cached draft of `file` for a develop with `settings`: its header (the draft's own width
+/// and height), half floats, and what its writer kept after them. `None` as for [`read`].
+pub(crate) fn read_draft_in(root: &Path, file: &CacheKey, settings: &RawSettings, long_side: usize) -> Option<(PictureInfo, Vec<u16>, Vec<u8>)> {
+    let key = file.drafted_with(settings, long_side);
+    let Body { info, samples, tail, .. } = read_file(&file_in(&float_dir_for(root, &key.decoder), &key), &[DRAFT_MAGIC], &key)?;
+    Some((info, samples, tail))
+}
+
+/// Keep a draft: `info` with the draft's width and height, `half` its half floats, `tail`
+/// whatever the writer wants back with them.
+pub(crate) fn write_draft_in(
+    root: &Path,
+    file: &CacheKey,
+    settings: &RawSettings,
+    long_side: usize,
+    info: &PictureInfo,
+    half: &[u16],
+    tail: &[u8],
+) -> Result<(), String> {
+    if tail.len() as u64 > MAX_DRAFT_TAIL {
+        return Err("too much to keep with a draft".into());
+    }
+    let key = file.drafted_with(settings, long_side);
+    write_file(&file_in(&float_dir_for(root, &key.decoder), &key), DRAFT_MAGIC, &key, info, None, half, tail)
 }
 
 fn capture_bytes(c: &Capture) -> Vec<u8> {
@@ -328,6 +378,11 @@ fn read_body(r: &mut impl Read, magics: &[&[u8; 8]], key: &CacheKey, file_len: u
     let (n, tail) = (pixels.checked_mul(3)?, tail_bytes(&magic, pixels));
     let placed = if frames.is_some() { 32 } else { 0 };
     let header = 8 + 4 + 4 + 1 + placed + 16 + 16 + 36 + 1 + 16 * wbct.len() as u64 + 4 + lens_len as u64 + 2 + decoder.len() as u64 + 4 + stored_key.len() as u64;
+    let tail = match &magic {
+        // As long as its writer made it, within reason.
+        DRAFT_MAGIC => file_len.checked_sub(header + n * 2).filter(|t| *t <= MAX_DRAFT_TAIL)?,
+        _ => tail,
+    };
     if header + n * 2 + tail != file_len {
         return None; // truncated or padded: not a file this writer produced
     }
@@ -518,6 +573,12 @@ fn cache_dirs(root: &Path) -> Vec<PathBuf> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// [`usage_in`] for the tests of what fills the cache.
+#[cfg(test)]
+pub(crate) fn usage_bytes_in(root: &Path) -> u64 {
+    usage_in(root)
 }
 
 fn usage_in(root: &Path) -> u64 {
@@ -824,6 +885,43 @@ mod tests {
         std::fs::write(&path, &bytes).unwrap();
         assert!(read_float_in(&r, &k, &new).is_none(), "another method's measurement");
         assert!(read_float_in(&r, &k, &old).is_some());
+        std::fs::remove_dir_all(&r).ok();
+    }
+
+    // --- drafts ---------------------------------------------------------------------------------
+
+    /// A draft lies beside the decode of the same file and is neither read as it nor in its
+    /// place; it is the draft of one noise reduction, revision and size, whatever the sharpening.
+    #[test]
+    fn a_draft_round_trips_beside_the_decode_and_is_never_read_as_one() {
+        let r = root("draft");
+        let (k, d) = (key("/photos/a.ARW|1|2", "dec"), floats(13, 7));
+        let made = crate::develop::engine3::new_settings();
+        let info = PictureInfo { width: 4, height: 2, ..d.info.clone() };
+        let half: Vec<u16> = (0..4 * 2 * 3).map(|i| 0x3c00 + i).collect();
+        assert!(read_draft_in(&r, &k, &made, 1400).is_none());
+        write_draft_in(&r, &k, &made, 1400, &info, &half, b"with it").unwrap();
+        assert!(write_draft_in(&r, &k, &made, 2000, &info, &half, &vec![0; MAX_DRAFT_TAIL as usize + 1]).is_err());
+        assert!(!has_float_in(&r, &k, &made) && read_float_in(&r, &k, &made).is_none(), "a draft is no decode");
+        write_float_in(&r, &k, &made, &d).unwrap();
+        assert_eq!(read_float_in(&r, &k, &made).unwrap().half, d.half);
+        assert_eq!(read_draft_in(&r, &k, &made, 1400), Some((info.clone(), half.clone(), b"with it".to_vec())));
+        // Cut short within the half floats, it is a miss.
+        let path = file_in(&float_dir_for(&r, "dec"), &k.drafted_with(&made, 1400));
+        let bytes = std::fs::read(&path).unwrap();
+        std::fs::write(&path, &bytes[..bytes.len() - 9]).unwrap();
+        assert!(read_draft_in(&r, &k, &made, 1400).is_none());
+        std::fs::write(&path, &bytes).unwrap();
+        let other_amount = RawSettings { sharpen: Sharpen::of(40), ..made.clone() };
+        assert!(read_draft_in(&r, &k, &other_amount, 1400).is_some(), "no draft is sharpened");
+        for other in [RawSettings { rev: made.rev + 1, ..made.clone() }, RawSettings { denoise: 0.5, ..made.clone() }] {
+            assert!(read_draft_in(&r, &k, &other, 1400).is_none(), "{other:?} is another picture");
+        }
+        assert!(read_draft_in(&r, &k, &made, 2000).is_none(), "another size");
+        assert!(read_draft_in(&r, &key("/photos/a.ARW|2|2", "dec"), &made, 1400).is_none(), "a changed file");
+        // Trimmed with the decodes.
+        assert!(trim_in(&r, "dec", 0) > 0);
+        assert!(read_draft_in(&r, &k, &made, 1400).is_none());
         std::fs::remove_dir_all(&r).ok();
     }
 

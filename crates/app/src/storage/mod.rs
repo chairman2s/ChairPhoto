@@ -18,6 +18,7 @@ pub mod catalog_switcher;
 pub mod identity_debt;
 pub mod import_panel;
 pub mod open;
+pub mod returned;
 pub mod runner;
 pub mod state;
 pub mod trash;

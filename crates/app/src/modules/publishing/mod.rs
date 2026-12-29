@@ -92,12 +92,46 @@ pub struct VersionPicker {
     pub versions: Vec<PhotoVersion>,
     /// `None` = Original.
     pub chosen: Option<i64>,
+    /// Nobody has said which version, and the one the grid shows has not been read yet: sending
+    /// now would send the original in its place.
+    waiting: bool,
 }
 
+/// What a form answers when its photo's versions have not been read.
+pub const NO_VERSIONS: &str = "The photo's versions have not been read yet; try again, or choose one.";
+
 impl VersionPicker {
-    /// Starts on the active version.
+    /// Starts on what the user is looking at: the active version, what the loupe shows, or — from
+    /// the grid — the photo as the grid shows it, once [`Self::load`] has read which version that
+    /// is.
     pub fn new(subject: &PublishSubject) -> Self {
-        VersionPicker { versions: Vec::new(), chosen: subject.active_version }
+        let looked_at = subject.in_loupe || subject.active_version.is_some();
+        let waiting = !looked_at && subject.active.is_some() && subject.catalog.is_some();
+        VersionPicker { versions: Vec::new(), chosen: subject.active_version, waiting }
+    }
+
+    /// A picker of these versions with `chosen` chosen.
+    pub fn of(versions: Vec<PhotoVersion>, chosen: Option<i64>) -> Self {
+        VersionPicker { versions, chosen, waiting: false }
+    }
+
+    /// The user chose this version.
+    pub fn pick(&mut self, version: Option<i64>) {
+        self.chosen = version;
+        self.waiting = false;
+    }
+
+    /// Whether what goes out is known.
+    pub fn ready(&self) -> bool {
+        !self.waiting
+    }
+
+    /// The versions were read, and `shown` is the one the grid shows.
+    fn land(&mut self, versions: Vec<PhotoVersion>, shown: Option<i64>) {
+        self.versions = versions;
+        if std::mem::take(&mut self.waiting) {
+            self.chosen = shown;
+        }
     }
 
     /// The chosen version, when it is one of the listed ones.
@@ -111,19 +145,25 @@ impl VersionPicker {
     }
 
     /// Read the active photo's versions on a worker, bound to the subject's catalog. Lands in
-    /// `set` on the view; a failure leaves the list empty (React's `.catch(() => [])`).
+    /// the picker `of` the view; a failure leaves the list empty.
     pub fn load<V: 'static>(
         app: &AppState,
         subject: &PublishSubject,
         cx: &mut Context<V>,
-        set: impl FnOnce(&mut V, Vec<PhotoVersion>, &mut Context<V>) + 'static,
+        of: impl FnOnce(&mut V) -> &mut VersionPicker + 'static,
     ) {
         let (Some(active), Some(catalog)) = (subject.active, subject.catalog) else { return };
         let app = app.clone();
-        let rx = Runner::get(cx).run(move || with_catalog_as(&app, catalog, |c| c.list_versions(active.id)));
+        let rx = Runner::get(cx).run(move || {
+            with_catalog_as(&app, catalog, |c| Ok((c.list_versions(active.id)?, c.cover_of(active.id)?.map(|(id, ..)| id))))
+        });
         cx.spawn(async move |this, cx| {
-            let versions = rx.await.ok().and_then(Result::ok).unwrap_or_default();
-            this.update(cx, |v, cx| set(v, versions, cx)).ok();
+            let Ok(Ok((versions, shown))) = rx.await else { return };
+            this.update(cx, |v, cx| {
+                of(v).land(versions, shown);
+                cx.notify();
+            })
+            .ok();
         })
         .detach();
     }

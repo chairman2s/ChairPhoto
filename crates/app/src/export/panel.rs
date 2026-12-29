@@ -1,22 +1,29 @@
 //! "Export N photo(s)" (`ExportPanel.tsx`): one-way export to a folder. Preset Hand-off (RAW
-//! + XMP) or Show off (JPEG; the hint names the version it renders); a destination (default
-//! `~/Pictures/Export`, typed, not persisted — React had no picker); "Reach hashtags": a tag
+//! + XMP) or Show off (JPEG); a destination (default `~/Pictures/Export`); "Reach hashtags": a tag
 //! group and an optional limit, a live preview, **Copy** to the OS clipboard, and
 //! `hashtags.txt` written with the export. "Export as bundle…" when an import batch is the
 //! scope. Export runs as an owned background job ([`ExportState::start_photos`]) whose result
 //! this dialog shows when it ends; Cancel stops it before its next photo.
+//!
+//! **What goes out** in a JPEG is each photo as the Library shows it ([`Versions::Shown`]), with
+//! the version active in the inspector for its own photo; the first line says how many of them
+//! have edits, and the originals are the other choice. The size, the quality and whether the
+//! location goes along are chosen here. The preset, the destination and those three are
+//! remembered on this computer ([`MachinePrefs`]) when an export starts; the choice of originals
+//! is not, so nobody sends unedited photos because of what they did last week.
 //!
 //! Bound to the catalog the photos were read from (the rows'): the tag groups, the preview and
 //! the export run under that identity, and the dialog closes on a switch.
 
 use super::state::{export_line, ExportEvent, ExportState};
 use crate::albums::state::{bind_dialog, run_bound, AlbumsState};
+use crate::machine_prefs::MachinePrefs;
 use crate::shell::style::Colors;
 use crate::storage::{ui, CloseDialog};
 use chairphoto_core::app::exports::ExportRequest;
 use chairphoto_core::app::{expand_home, CatalogIdentity, ExportKind};
 use chairphoto_core::catalog::{ImportBatch, TagGroup};
-use chairphoto_core::export::{ExportPreset, ExportResult};
+use chairphoto_core::export::{ExportPreset, ExportResult, JpegOptions, Versions, JPEG_QUALITY};
 use gpui_kit::component::button::Button;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
@@ -27,14 +34,26 @@ use gpui_kit::{div, px, ClipboardItem, Context, Entity, EventEmitter, Subscripti
 /// React's default destination.
 pub const DEFAULT_DEST: &str = "~/Pictures/Export";
 
+/// The long edge offered before anybody chose one, pixels.
+const DEFAULT_LONG_EDGE: u32 = 2048;
+
+// The choices remembered on this computer.
+const PRESET: &str = "export.preset";
+const DEST: &str = "export.destination";
+const FULL_SIZE: &str = "export.fullSize";
+const LONG_EDGE: &str = "export.longEdge";
+const QUALITY: &str = "export.quality";
+const LOCATION: &str = "export.location";
+
 /// The dialog asks its opener to open the bundle export for this batch.
 #[derive(Debug, Clone)]
 pub struct ExportBatch(pub ImportBatch);
 
-/// What the export renders for Show off: the version active in the inspector.
+/// The version active in the inspector: what Show off renders of its photo.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ActiveVersion {
     pub id: i64,
+    pub photo_id: i64,
     pub name: String,
 }
 
@@ -46,6 +65,14 @@ pub struct ExportPanel {
     pub version: Option<ActiveVersion>,
     pub batch: Option<ImportBatch>,
     pub preset: ExportPreset,
+    /// How many of the photos the Library shows with an edit, once read.
+    pub edited: Option<usize>,
+    /// Send the originals instead.
+    pub originals: bool,
+    pub full_size: bool,
+    pub long_edge: Entity<InputState>,
+    pub quality: Entity<InputState>,
+    pub location: bool,
     pub dest: Entity<InputState>,
     pub groups: Vec<TagGroup>,
     pub group: Option<i64>,
@@ -75,7 +102,15 @@ impl ExportPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let dest = cx.new(|cx| InputState::new(window, cx).placeholder(DEFAULT_DEST).default_value(DEFAULT_DEST));
+        let last = |key: &str| MachinePrefs::read(cx, key).filter(|v| !v.trim().is_empty());
+        let preset = if last(PRESET).as_deref() == Some("jpeg") { ExportPreset::ShowOff } else { ExportPreset::HandOff };
+        let last_dest = last(DEST).unwrap_or_else(|| DEFAULT_DEST.into());
+        let last_edge = last(LONG_EDGE).unwrap_or_else(|| DEFAULT_LONG_EDGE.to_string());
+        let last_quality = last(QUALITY).unwrap_or_else(|| JPEG_QUALITY.to_string());
+        let (full_size, location) = (last(FULL_SIZE).as_deref() != Some("0"), last(LOCATION).as_deref() == Some("1"));
+        let dest = cx.new(|cx| InputState::new(window, cx).placeholder(DEFAULT_DEST).default_value(last_dest));
+        let long_edge = cx.new(|cx| InputState::new(window, cx).default_value(last_edge));
+        let quality = cx.new(|cx| InputState::new(window, cx).default_value(last_quality));
         let limit = cx.new(|cx| InputState::new(window, cx).placeholder("limit"));
         let mut subs = bind_dialog(&albums, Some(from), |s| s.rows_from(), cx);
         subs.push(cx.subscribe(&limit, |this: &mut Self, _, event: &InputEvent, cx| {
@@ -101,6 +136,11 @@ impl ExportPanel {
                 cx.notify();
             }
         });
+        let (ids, shown) = (photo_ids.clone(), Self::shown(version.as_ref()));
+        run_bound(&albums, from, cx, false, move |c| Ok(shown.count_edited(c, &ids)), |s: &mut Self, r, cx| {
+            s.edited = r.ok();
+            cx.notify();
+        });
         ExportPanel {
             albums,
             exports,
@@ -108,7 +148,13 @@ impl ExportPanel {
             photo_ids,
             version,
             batch,
-            preset: ExportPreset::HandOff,
+            preset,
+            edited: None,
+            originals: false,
+            full_size,
+            long_edge,
+            quality,
+            location,
             dest,
             groups: Vec::new(),
             group: None,
@@ -126,6 +172,43 @@ impl ExportPanel {
     /// The limit field as a number; empty or unparsable is no limit (React's `limitNum`).
     pub fn limit_value(&self, cx: &gpui_kit::App) -> Option<usize> {
         self.limit.read(cx).value().trim().parse::<usize>().ok()
+    }
+
+    /// The version of each photo that goes out.
+    pub fn versions(&self) -> Versions {
+        if self.originals {
+            Versions::Originals
+        } else {
+            Self::shown(self.version.as_ref())
+        }
+    }
+
+    /// Every photo as the Library shows it, the open one in its active version.
+    fn shown(version: Option<&ActiveVersion>) -> Versions {
+        version.map_or(Versions::Shown, |v| Versions::ShownBut(v.photo_id, Some(v.id)))
+    }
+
+    /// The size, the quality and the location as chosen, or what is wrong with them.
+    pub fn jpeg(&self, cx: &gpui_kit::App) -> Result<JpegOptions, &'static str> {
+        let number = |input: &Entity<InputState>| input.read(cx).value().trim().parse::<u32>().ok();
+        let long_edge = match self.full_size {
+            true => None,
+            false => Some(number(&self.long_edge).filter(|&n| n > 0).ok_or("Type the long edge in pixels, for example 2048.")?),
+        };
+        let quality = number(&self.quality).filter(|q| (1..=100).contains(q)).ok_or("Type a quality from 1 to 100.")?;
+        Ok(JpegOptions { long_edge, quality: quality as u8, location: self.location })
+    }
+
+    /// What goes out, in one line: "12 photos, 5 with your edits".
+    pub fn what(&self) -> String {
+        let photos = ui::plural(self.photo_ids.len(), "photo", "photos");
+        match (self.preset, self.edited) {
+            (ExportPreset::HandOff, _) | (_, None) => photos,
+            (_, Some(0)) => format!("{photos}, without edits"),
+            (_, Some(_)) if self.originals => format!("{photos}, without your edits"),
+            (_, Some(n)) if n == self.photo_ids.len() => format!("{photos}, with your edits"),
+            (_, Some(n)) => format!("{photos}, {n} with your edits"),
+        }
     }
 
     pub fn set_preset(&mut self, preset: ExportPreset, cx: &mut Context<Self>) {
@@ -182,6 +265,27 @@ impl ExportPanel {
         if self.busy || self.photo_ids.is_empty() {
             return;
         }
+        let show_off = self.preset == ExportPreset::ShowOff;
+        let jpeg = match self.jpeg(cx) {
+            Ok(jpeg) => jpeg,
+            Err(wrong) if show_off => {
+                self.error = Some(wrong.into());
+                cx.notify();
+                return;
+            }
+            Err(_) => JpegOptions::default(), // not used, and not shown to be put right
+        };
+        let flag = |on: bool| if on { "1" } else { "0" };
+        MachinePrefs::set(cx, PRESET, if show_off { "jpeg" } else { "originals" });
+        MachinePrefs::set(cx, DEST, &dest);
+        if show_off {
+            MachinePrefs::set(cx, FULL_SIZE, flag(self.full_size));
+            if let Some(edge) = jpeg.long_edge {
+                MachinePrefs::set(cx, LONG_EDGE, &edge.to_string());
+            }
+            MachinePrefs::set(cx, QUALITY, &jpeg.quality.to_string());
+            MachinePrefs::set(cx, LOCATION, flag(jpeg.location));
+        }
         self.busy = true;
         let request = ExportRequest {
             photo_ids: self.photo_ids.clone(),
@@ -189,7 +293,8 @@ impl ExportPanel {
             dest_dir: expand_home(&dest),
             hashtag_group_id: self.group,
             hashtag_limit: self.limit_value(cx),
-            version_id: self.version.as_ref().map(|v| v.id),
+            versions: self.versions(),
+            jpeg,
         };
         let from = self.from;
         self.exports.update(cx, |e, cx| e.start_photos(request, from, cx));
@@ -198,6 +303,62 @@ impl ExportPanel {
 
     pub fn cancel(&mut self, cx: &mut Context<Self>) {
         self.exports.update(cx, |e, cx| e.cancel_kind(ExportKind::Photos, cx));
+    }
+}
+
+impl ExportPanel {
+    /// The choices of a JPEG: which pictures, how big, how good, and the location.
+    fn render_jpeg(&self, colors: Colors, cx: &mut Context<Self>) -> Vec<gpui_kit::AnyElement> {
+        let choice = |id, label, on: bool, set: fn(&mut Self), cx: &mut Context<Self>| {
+            ui::clickable(
+                radio(id, label, on, colors),
+                true,
+                cx.listener(move |s, _, _, cx| {
+                    set(s);
+                    cx.notify();
+                }),
+            )
+        };
+        let mut rows = Vec::new();
+        if self.edited.is_some_and(|n| n > 0) {
+            let shown = choice("export-shown", "With your edits", !self.originals, |s| s.originals = false, cx);
+            let originals = choice("export-originals", "Originals", self.originals, |s| s.originals = true, cx);
+            rows.push(ui::label("Pictures", colors).into_any_element());
+            rows.push(ui::row().child(shown).child(originals).into_any_element());
+            if let Some(v) = self.version.as_ref().filter(|_| !self.originals) {
+                let hint = format!("The open photo goes out as “{}”.", v.name);
+                rows.push(div().id("export-hint").child(ui::sub(hint, colors)).into_any_element());
+            }
+        }
+        let full = choice("export-full", "Full size", self.full_size, |s| s.full_size = true, cx);
+        let edge = choice("export-edge", "Long edge", !self.full_size, |s| s.full_size = false, cx);
+        let small = |input: &Entity<InputState>| div().w(px(80.)).child(Input::new(input).small());
+        rows.push(ui::label("Size and quality", colors).into_any_element());
+        rows.push(
+            ui::row()
+                .child(full)
+                .child(edge)
+                .when(!self.full_size, |r| r.child(small(&self.long_edge)).child(ui::sub("pixels", colors)))
+                .child(div().flex_1())
+                .child(ui::sub("JPEG quality", colors))
+                .child(small(&self.quality))
+                .into_any_element(),
+        );
+        let this = cx.entity().downgrade();
+        rows.push(
+            ui::checkbox("export-location", "Include where the photo was taken (GPS and place names)")
+                .checked(self.location)
+                .on_click(move |on, _, cx| {
+                    let on = *on;
+                    this.update(cx, |s, cx| {
+                        s.location = on;
+                        cx.notify();
+                    })
+                    .ok();
+                })
+                .into_any_element(),
+        );
+        rows
     }
 }
 
@@ -212,7 +373,7 @@ impl Render for ExportPanel {
         let n = self.photo_ids.len();
         let mut body = ui::body()
             .id("export-panel")
-            .child(div().id("export-title").child(ui::sub(format!("Export {n} photo(s)"), colors)))
+            .child(div().id("export-title").child(ui::sub(self.what(), colors)))
             .child(ui::label("Preset", colors))
             .child(
                 ui::row()
@@ -227,13 +388,13 @@ impl Render for ExportPanel {
                         cx.listener(|s, _, _, cx| s.set_preset(ExportPreset::ShowOff, cx)),
                     )),
             );
-        if self.preset == ExportPreset::ShowOff {
-            let hint = match &self.version {
-                Some(v) => format!("Renders the “{}” version at full resolution.", v.name),
-                None => "Renders the full-resolution original (no edit selected) at full resolution.".into(),
-            };
-            body = body.child(div().id("export-hint").child(ui::sub(hint, colors)));
-        }
+        body = match self.preset {
+            ExportPreset::ShowOff => body.children(self.render_jpeg(colors, cx)),
+            _ => body.child(div().id("export-hint").child(ui::sub(
+                "Copies the original files as they are: without your edits, and with their location if they have one.",
+                colors,
+            ))),
+        };
         let this = cx.entity().downgrade();
         let groups = self.groups.clone();
         let group_label = self

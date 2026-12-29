@@ -161,7 +161,7 @@ impl Darkroom {
                     if open.version_id != Some(vid) {
                         return;
                     }
-                    let before = (open.source_token().map(str::to_string), open.stage_json());
+                    let before = (open.stage_token().map(str::to_string), open.stage_json());
                     let record = parse_edit(Some(&json));
                     Self::adopt_committed(open, &record);
                     open.history = Some(history);
@@ -217,7 +217,7 @@ impl Darkroom {
             |this, result, cx| match result {
                 Ok((versions, v, history)) => {
                     let open = this.open.as_mut().expect("open");
-                    let before = (open.source_token().map(str::to_string), open.stage_json());
+                    let before = (open.stage_token().map(str::to_string), open.stage_json());
                     let record = parse_edit(v.as_ref().map(|v| v.edit_json.as_str()));
                     Self::adopt_committed(open, &record);
                     // The other version's record replaces the screen. No change was made on
@@ -298,7 +298,7 @@ impl Darkroom {
             move |this, result, cx| match result {
                 Ok((id, versions)) => {
                     let open = this.open.as_mut().expect("open");
-                    let before = (open.source_token().map(str::to_string), open.stage_json());
+                    let before = (open.stage_token().map(str::to_string), open.stage_json());
                     let created = versions.iter().find(|v| v.id == id).map(|v| PhotoVersion { edit_json: saved, ..v.clone() });
                     Self::forked(open, new_engine, &record, id, versions);
                     this.show_version(created, cx);
@@ -533,9 +533,9 @@ impl Darkroom {
 
     /// What a variant (proof, duel pane, preset card) renders from: the stage's photo,
     /// catalog, source and engine stamp. None while the RAW is made again with another amount
-    /// of sharpening: there is no image for it.
+    /// of sharpening, or while only its draft is there: there is no image for it.
     pub fn variant_source(&self) -> Option<VariantSource> {
-        let open = self.open.as_ref().filter(|o| !o.held())?;
+        let open = self.open.as_ref().filter(|o| !o.held() && !o.on_draft())?;
         let token = open.source_token().and_then(SourceToken::parse).unwrap_or(SourceToken::Preview);
         let mut source = VariantSource::new(open.photo.id, open.from, token);
         let stamp = open.stamp();
@@ -551,6 +551,9 @@ impl Darkroom {
         let Some(open) = self.open.as_mut() else { return };
         open.auto_seq += 1;
         open.auto_fragment = None;
+        if open.on_draft() {
+            return; // measured on the picture, when it lands (`restage`)
+        }
         let (seq, auto_seq, from, photo_id) = (open.seq, open.auto_seq, open.from, open.photo.id);
         let token = open.source_token().map(str::to_string);
         // On the RAW the fragment is measured on the working image as shot, on the frame of
@@ -733,7 +736,15 @@ impl Darkroom {
             return;
         }
         let Some(open) = self.open.as_ref().filter(|o| !o.held()) else { return };
-        let edit_json = if open.awaits_raw() { open.stage_json() } else { open.stamped(&open.working).to_json() };
+        // On the draft the print keeps to the camera's preview, as while the RAW is prepared
+        // without one: the record before its stamp, or for a version on the RAW the camera's
+        // picture. The loupe would otherwise develop the RAW a second time.
+        let edit_json = match (open.on_draft(), is_linear(&open.working)) {
+            (true, true) => VersionEdit::default().to_json(),
+            (true, false) => open.working.to_json(),
+            (false, _) if open.awaits_raw() => open.stage_json(),
+            (false, _) => open.stamped(&open.working).to_json(),
+        };
         let source = open.source_token().and_then(SourceToken::parse).unwrap_or(SourceToken::Preview);
         let same = self
             .shell

@@ -19,6 +19,15 @@
 //! (`session::publish`, `session::preload_insert`), so a tripped worker's decode never lands
 //! after the release that was meant to remove it (#259).
 //!
+//! # Drafts
+//!
+//! While a working image is made, the set may hold a **draft** of the same photo ([`draft`]):
+//! a stand-in at screen size under a token of its own kind (`SourceToken::Draft`), inserted,
+//! re-keyed and released by the same rules. It is never taken for a working image: no
+//! [`Want`] is met by one, [`ResidentSet::find_photo`] and the adoption of a new claim look at
+//! working images only, and the budget's promise that the open photo always fits does not
+//! count them.
+//!
 //! # Catalog
 //!
 //! Photo ids are per catalog, so each resident image also records the catalog its photo id
@@ -30,8 +39,10 @@
 
 pub mod burst;
 pub mod cache;
+pub mod draft;
 pub mod engine3;
 pub mod look;
+pub(crate) mod new_edit;
 pub mod offline;
 pub mod session;
 #[cfg(test)]
@@ -111,9 +122,25 @@ impl Want {
         }
     }
 
-    /// Whether `image` is what was asked for.
+    /// The settings of the draft that stands in while this image is made: engine 3's, of one
+    /// frame. A merged burst has none (its picture is not any one frame's), nor has engine 2.
+    pub(crate) fn drafted(&self) -> Option<RawSettings> {
+        self.engine3().filter(|s| s.burst.is_empty())
+    }
+
+    /// Whether `image` is the draft of what was asked for. The sharpening does not count: no
+    /// draft is sharpened.
+    pub fn drafted_as(&self, image: &WorkingImage) -> bool {
+        match (&image.made_by, self.drafted()) {
+            (MadeBy::Draft { settings }, Some(want)) => settings.unsharpened() == want.unsharpened(),
+            _ => false,
+        }
+    }
+
+    /// Whether `image` is what was asked for. A draft never is.
     pub fn fits(&self, image: &WorkingImage) -> bool {
         match (self, &image.made_by) {
+            (_, MadeBy::Draft { .. }) => false,
             (Want::Engine2 | Want::New { engine3: false }, made) => matches!(made, MadeBy::Engine2 { .. }),
             (Want::Engine3(want) | Want::Burst(want, _), MadeBy::Engine3 { settings, .. }) => want == settings,
             (Want::Engine3(_) | Want::Burst(..), MadeBy::Engine2 { .. }) => false,
@@ -174,9 +201,17 @@ impl ResidentSet {
     /// Make `image` resident under `token`, as `catalog`'s photo. `false` when the image would
     /// exceed the budget (unless the set is empty: the current photo always fits — a budget
     /// below one image would otherwise mean no Develop at all).
+    ///
+    /// Drafts do not make the set "not empty": a draft resident before its photo's image must
+    /// not be what the budget refuses that image for.
     pub fn insert(&mut self, catalog: CatalogIdentity, token: SourceToken, image: Arc<WorkingImage>) -> bool {
+        // A draft under a working image's token would be taken for one, and the other way round.
+        if token.is_draft() != image.is_draft() {
+            return false;
+        }
         let used: usize = self.images.iter().map(|r| r.image.bytes()).sum();
-        if !self.images.is_empty() && used + image.bytes() > self.budget_bytes {
+        let only_drafts = self.images.iter().all(|r| r.token.is_draft());
+        if !only_drafts && used + image.bytes() > self.budget_bytes {
             return false;
         }
         self.images.retain(|r| r.token != token);
@@ -196,11 +231,24 @@ impl ResidentSet {
         self.images.len() != before
     }
 
-    /// Drop `photo_id`'s images in `catalog` that are not what `want` asks for.
+    /// Drop `photo_id`'s images in `catalog` that are not what `want` asks for, and its drafts
+    /// that are not the draft of that.
     pub fn drop_unfit(&mut self, catalog: CatalogIdentity, photo_id: i64, want: &Want) {
         self.images.retain(|r| {
-            r.catalog != catalog || !matches!(r.token, SourceToken::Working { photo_id: p, .. } if p == photo_id) || want.fits(&r.image)
+            r.catalog != catalog || r.token.resident().is_none_or(|(p, _)| p != photo_id) || want.fits(&r.image) || want.drafted_as(&r.image)
         });
+    }
+
+    /// The resident draft of `photo_id` in `catalog` under the claim `generation`, with its token.
+    pub fn draft_of(&self, catalog: CatalogIdentity, photo_id: i64, generation: u64) -> Option<(SourceToken, Arc<WorkingImage>)> {
+        let token = SourceToken::Draft { photo_id, generation };
+        self.get_in(catalog, &token).filter(|i| i.is_draft()).map(|i| (token, i))
+    }
+
+    /// Any resident draft of `photo_id`, whichever catalog and claim.
+    #[cfg(test)]
+    pub(crate) fn draft_of_any(&self, photo_id: i64) -> Option<Arc<WorkingImage>> {
+        self.images.iter().find(|r| matches!(r.token, SourceToken::Draft { photo_id: p, .. } if p == photo_id)).map(|r| r.image.clone())
     }
 
     /// The ownership change of a new claim in `catalog`: keep that catalog's images of `keep`
@@ -208,15 +256,14 @@ impl ResidentSet {
     /// everything else — another catalog's image of a kept id included (#259). The old tokens
     /// name nothing afterwards — a URL minted under the previous claim 404s, exactly as if
     /// the image had been released — while the pixels survive the step, which is what makes
-    /// stepping to a preloaded neighbour instant. Returns the photo ids kept.
+    /// stepping to a preloaded neighbour instant. Their drafts are kept and re-keyed alike.
+    /// Returns the photo ids whose **working image** was kept: a draft is not one.
     pub fn retain_rekey(&mut self, catalog: CatalogIdentity, keep: &[i64], generation: u64) -> Vec<i64> {
-        self.images.retain(|r| {
-            r.catalog == catalog && matches!(r.token, SourceToken::Working { photo_id, .. } if keep.contains(&photo_id))
-        });
+        self.images.retain(|r| r.catalog == catalog && r.token.resident().is_some_and(|(photo_id, _)| keep.contains(&photo_id)));
         let mut kept = Vec::new();
         for r in self.images.iter_mut() {
+            r.token = r.token.rekeyed(generation);
             if let SourceToken::Working { photo_id, .. } = r.token {
-                r.token = SourceToken::Working { photo_id, generation };
                 kept.push(photo_id);
             }
         }

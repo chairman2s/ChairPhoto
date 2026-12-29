@@ -1,0 +1,412 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="referrer" content="no-referrer">
+<title>Review</title>
+<style>
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+html,body{margin:0;height:100%;background:#14120F;color:#EFE9E0;font:16px/1.35 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;-webkit-font-smoothing:antialiased;overflow:hidden;-webkit-user-select:none;user-select:none}
+button,input{font:inherit;color:inherit}
+button{background:none;border:0;padding:0;margin:0}
+[hidden]{display:none!important}
+.screen{position:absolute;left:0;top:0;right:0;bottom:0}
+.dim{color:#A8A093}.mute{color:#6F675C}
+/* join */
+#join,#over{padding:12vh 28px 28px;text-align:left}
+.eyebrow{font-size:12px;letter-spacing:.14em;text-transform:uppercase;color:#E0A458;font-weight:600}
+h1{font-size:30px;line-height:1.15;margin:10px 0 8px;font-weight:650;letter-spacing:-.01em}
+#join p,#over p{color:#A8A093;margin:0 0 26px}
+#name{display:block;width:100%;height:54px;padding:0 16px;border-radius:14px;border:1px solid #2E2A25;background:#0D0C0A;font-size:18px;outline:none;-webkit-user-select:text;user-select:text}
+#name:focus,#tagin:focus,#who:focus{border-color:#E0A458}
+.big{display:block;width:100%;height:54px;margin-top:12px;border-radius:14px;background:#E0A458;color:#241C10;font-weight:650;font-size:17px}
+.big:disabled{opacity:.45}
+.fine{margin-top:22px;font-size:13px;color:#6F675C}
+.fine b{color:#A8A093;font-weight:500}
+/* main */
+#main{display:-webkit-box;display:-webkit-flex;display:flex;-webkit-box-orient:vertical;-webkit-flex-direction:column;flex-direction:column}
+#top{-webkit-flex:none;flex:none;height:46px;padding:0 16px;display:-webkit-flex;display:flex;-webkit-align-items:center;align-items:center;border-bottom:1px solid #241F1B}
+#title{font-weight:600;-webkit-flex:1;flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#count{color:#A8A093;font-variant-numeric:tabular-nums;font-size:14px;margin-left:12px}
+#me{margin-left:12px;font-size:13px;padding:3px 10px 3px 8px;border:1px solid #2E2A25;border-radius:999px;color:#A8A093;white-space:nowrap;max-width:38%;overflow:hidden;text-overflow:ellipsis}
+#me i{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:6px}
+#stage{-webkit-flex:1 1 0;flex:1 1 0;min-height:120px;position:relative;background:#0D0C0A;overflow:hidden}
+#frame{position:absolute}
+#pic{display:block;width:100%;height:100%;-webkit-user-drag:none;pointer-events:none}
+#wait{position:absolute;left:0;right:0;top:44%;text-align:center;color:#6F675C;padding:0 30px}
+#ontv{position:absolute;left:12px;top:12px;padding:4px 10px;border-radius:999px;background:rgba(20,18,15,.82);border:1px solid #E0A458;color:#E0A458;font-size:12px;font-weight:600}
+.face{position:absolute;border:2px solid #E0A458;border-radius:10px;box-shadow:0 0 0 1px rgba(0,0,0,.5)}
+.face span{position:absolute;left:50%;top:100%;margin-top:5px;-webkit-transform:translateX(-50%);transform:translateX(-50%);white-space:nowrap;background:#E0A458;color:#241C10;font-size:12px;font-weight:650;padding:2px 8px;border-radius:999px}
+.face.q span{background:rgba(20,18,15,.85);color:#EFE9E0;border:1px solid #E0A458;font-weight:500}
+#panel{-webkit-flex:none;flex:none;background:#1B1815;border-top:1px solid #241F1B;padding:12px 14px calc(12px + env(safe-area-inset-bottom));max-height:52%;overflow-y:auto;-webkit-overflow-scrolling:touch}
+.bar{display:-webkit-flex;display:flex;-webkit-align-items:center;align-items:center;-webkit-justify-content:space-between;justify-content:space-between}
+.nav{width:46px;height:46px;border-radius:50%;border:1px solid #2E2A25;font-size:24px;line-height:42px;color:#A8A093}
+.nav:disabled{opacity:.3}
+#heart{width:64px;height:64px;border-radius:50%;border:1.5px solid #E0A458;color:#E0A458;font-size:30px;line-height:64px}
+#heart.on{background:#E0A458;color:#241C10}
+#stars{text-align:center;margin-top:10px;white-space:nowrap}
+#stars button{font-size:32px;line-height:1;width:46px;height:42px;color:#3A352E}
+#stars button.on{color:#FFD700}
+.sec{margin-top:12px;padding-top:10px;border-top:1px solid #241F1B}
+.lab{font-size:12px;letter-spacing:.08em;text-transform:uppercase;color:#6F675C;margin-bottom:8px}
+.chip{display:inline-block;height:32px;line-height:30px;padding:0 13px;margin:0 6px 6px 0;border-radius:999px;border:1px solid #2E2A25;color:#EFE9E0;font-size:14px;max-width:100%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;vertical-align:top}
+.chip.has{border-style:dashed;color:#6F675C}
+.chip.mine{background:#E0A458;border-color:#E0A458;color:#241C10;font-weight:600}
+.addrow{display:-webkit-flex;display:flex;margin-top:2px}
+#tagin{-webkit-flex:1;flex:1;min-width:0;height:40px;padding:0 14px;border-radius:999px;border:1px solid #2E2A25;background:#0D0C0A;font-size:15px;outline:none;-webkit-user-select:text;user-select:text}
+#tagadd{width:40px;height:40px;margin-left:8px;border-radius:50%;background:#E0A458;color:#241C10;font-size:22px;font-weight:600;line-height:40px}
+#whobtn,#totv{display:block;width:100%;height:42px;border-radius:12px;border:1px solid #2E2A25;color:#EFE9E0;font-size:15px}
+#whobtn.on{border-color:#E0A458;color:#E0A458}
+#totv{margin-top:12px;border-color:#E0A458;color:#E0A458}
+/* results */
+.res{display:-webkit-flex;display:flex;-webkit-align-items:center;align-items:center;padding:8px 0;border-bottom:1px solid #241F1B}
+.res b{width:28px;color:#E0A458;font-size:18px}
+.res img{width:84px;height:56px;object-fit:cover;border-radius:6px;background:#0D0C0A;margin-right:12px}
+.res span{color:#A8A093;font-size:14px}
+/* namer */
+#sheet{position:absolute;left:0;right:0;bottom:0;background:#23201C;border-top:1px solid #2E2A25;border-radius:18px 18px 0 0;padding:16px 16px calc(16px + env(safe-area-inset-bottom));box-shadow:0 -12px 40px rgba(0,0,0,.5)}
+#sheet h2{margin:0 0 10px;font-size:17px;font-weight:600}
+#who{display:block;width:100%;height:46px;padding:0 14px;border-radius:12px;border:1px solid #2E2A25;background:#0D0C0A;font-size:16px;outline:none;-webkit-user-select:text;user-select:text;margin-bottom:10px}
+.sheetrow{display:-webkit-flex;display:flex;margin-top:6px}
+.sheetrow button{-webkit-flex:1;flex:1;height:44px;border-radius:12px;border:1px solid #2E2A25;margin-right:8px;font-size:15px}
+.sheetrow button:last-child{margin-right:0;background:#E0A458;border-color:#E0A458;color:#241C10;font-weight:650}
+#toast{position:absolute;left:16px;right:16px;top:58px;padding:10px 14px;border-radius:12px;background:#23201C;border:1px solid #F87171;color:#EFE9E0;font-size:14px;text-align:center}
+</style>
+</head>
+<body>
+<div id="join" class="screen" hidden>
+  <div class="eyebrow">Living-room review</div>
+  <h1 id="jtitle">Pick your favourites</h1>
+  <p>Look through the photos on your phone. Your picks show up on the TV.</p>
+  <input id="name" type="text" maxlength="24" placeholder="Your name" autocomplete="off" autocapitalize="words" spellcheck="false" aria-label="Your name">
+  <button id="go" class="big">Join</button>
+  <div class="fine"><b>Only on this Wi-Fi.</b> Nothing is installed and nothing goes to the internet. The host sees your name and what you choose.</div>
+</div>
+
+<div id="main" class="screen" hidden>
+  <div id="top"><span id="title"></span><span id="me"></span><span id="count"></span></div>
+  <div id="stage">
+    <div id="frame"><img id="pic" alt=""><div id="faces"></div></div>
+    <div id="wait" hidden></div>
+    <div id="ontv" hidden>On the TV now</div>
+  </div>
+  <div id="panel">
+    <div id="one">
+      <div class="bar">
+        <button id="prev" class="nav" aria-label="Previous photo">&#8249;</button>
+        <button id="heart" aria-label="Favourite">&#9829;</button>
+        <button id="next" class="nav" aria-label="Next photo">&#8250;</button>
+      </div>
+      <div id="stars"></div>
+      <div id="tagsec" class="sec">
+        <div class="lab">Tags</div>
+        <div id="chips"></div>
+        <div class="addrow"><input id="tagin" type="text" maxlength="40" placeholder="Add a tag" autocomplete="off" spellcheck="false" aria-label="Add a tag"><button id="tagadd" aria-label="Add">+</button></div>
+      </div>
+      <div id="peoplesec" class="sec"><button id="whobtn">Who is in this photo?</button></div>
+      <button id="totv">Go to the photo on the TV</button>
+    </div>
+    <div id="results" hidden>
+      <div class="lab">The results &middot; most chosen first</div>
+      <div id="reslist"></div>
+    </div>
+  </div>
+  <div id="sheet" hidden>
+    <h2>Who is this?</h2>
+    <input id="who" type="text" maxlength="40" placeholder="Name" autocomplete="off" autocapitalize="words" spellcheck="false" aria-label="Name">
+    <div id="known"></div>
+    <div class="sheetrow"><button id="whocancel">Cancel</button><button id="whoclear">Not sure</button><button id="whosave">Save</button></div>
+  </div>
+  <div id="toast" hidden></div>
+</div>
+
+<div id="over" class="screen" hidden>
+  <div class="eyebrow">Living-room review</div>
+  <h1 id="overhead"></h1>
+  <p id="overtext"></p>
+</div>
+
+<script>
+(function () {
+  'use strict';
+  // Everything a guest typed, here or on another phone, is put on the page as text
+  // (textContent), never as markup.
+  var COLOURS = ['#E8825A', '#5AA9E8', '#B58AE0', '#6FCF7C', '#F2C94C', '#E86A9A', '#4FD1C5', '#C0A16B'];
+  var base = location.pathname.replace(/\/?$/, '/');
+  var store = 'chairphoto-review:' + base;
+  var key = null;
+  try { key = window.localStorage.getItem(store); } catch (e) {}
+  var S = { shared: 0, photos: [], mine: {}, chips: [], allowed: {}, tv: null, phase: 'lobby', total: 0, settled: 0, results: [], title: '', you: '', number: 0 };
+  var at = 0;            // place in the list of photos that have a copy
+  var naming = false;    // face boxes are shown
+  var face = null;       // the face being named
+  var fails = 0;
+  var over = false;
+
+  function $(id) { return document.getElementById(id); }
+  function show(id, on) { $(id).hidden = !on; }
+  function el(tag, cls, text) { var e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; }
+  function clear(node) { while (node.firstChild) node.removeChild(node.firstChild); }
+
+  function send(method, path, body, done) {
+    var x = new XMLHttpRequest();
+    x.open(method, base + path, true);
+    x.timeout = 40000;
+    x.onreadystatechange = function () {
+      if (x.readyState !== 4) return;
+      var data = null;
+      try { data = JSON.parse(x.responseText); } catch (e) {}
+      done(x.status, data);
+    };
+    if (body) { x.setRequestHeader('Content-Type', 'application/json'); x.send(JSON.stringify(body)); } else { x.send(); }
+  }
+
+  function seen() { return S.photos.filter(function (p) { return p.state === 1; }); }
+  function current() { return seen()[at] || null; }
+  function mine(i) { return S.mine[i] || { pick: false, stars: 0, tags: [], names: [] }; }
+  function same(a, b) { return a.toLowerCase() === b.toLowerCase(); }
+
+  function end(head, text) {
+    over = true;
+    show('join', false); show('main', false); show('over', true);
+    $('overhead').textContent = head; $('overtext').textContent = text;
+  }
+
+  function refused(status, data) {
+    var words = data && data.error ? data.error : '';
+    if (status === 410) { end('The review has ended', 'Thank you for choosing. The host decides what happens with the picks.'); return true; }
+    if (status === 403 && /removed/.test(words)) { end('You were removed', 'The host removed you from this review.'); return true; }
+    if (status === 403 && /Join/.test(words)) { key = null; try { window.localStorage.removeItem(store); } catch (e) {} show('main', false); show('join', true); return true; }
+    return false;
+  }
+
+  function toast(text) {
+    var t = $('toast'); t.textContent = text; t.hidden = false;
+    clearTimeout(toast.timer); toast.timer = setTimeout(function () { t.hidden = true; }, 2600);
+  }
+
+  function take(view) {
+    var i;
+    if (view.shared >= S.shared) {
+      S.shared = view.shared; S.chips = view.chips; S.tv = view.tv; S.phase = view.phase; S.results = view.results;
+      S.total = view.total; S.settled = view.settled; S.allowed = view.allowed; S.title = view.title; S.you = view.you; S.number = view.number;
+    }
+    for (i = 0; i < view.photos.length; i++) { if (view.photos[i].i === S.photos.length) S.photos.push(view.photos[i]); }
+    S.mine = {};
+    for (i = 0; i < view.mine.length; i++) S.mine[view.mine[i].i] = view.mine[i];
+    draw();
+  }
+
+  function poll() {
+    if (over || !key) return;
+    send('GET', 'state?key=' + key + '&since=' + S.shared + '&have=' + S.photos.length, null, function (status, data) {
+      if (over) return;
+      if (status === 200 && data) { fails = 0; show('join', false); show('over', false); show('main', true); take(data); poll(); return; }
+      if (refused(status, data)) return;
+      fails++;
+      if (fails > 4 && $('main').hidden === false) toast('Lost the connection. Is your phone still on the home Wi-Fi?');
+      if (fails > 30) { end('The connection is gone', 'The review has ended, or your phone left the home Wi-Fi.'); return; }
+      setTimeout(poll, status === 429 ? 5000 : 1500);
+    });
+  }
+
+  function act(body) {
+    body.key = key; body.have = S.photos.length;
+    send('POST', 'act', body, function (status, data) {
+      if (status === 200 && data) { take(data); return; }
+      if (refused(status, data)) return;
+      if (data && data.error) toast(data.error);
+      draw();
+    });
+  }
+
+  function go(to) {
+    var list = seen();
+    if (!list.length) return;
+    at = Math.max(0, Math.min(list.length - 1, to));
+    naming = false; face = null; show('sheet', false);
+    draw();
+    act({ 'do': 'look', photo: list[at].i });
+  }
+
+  function layout() {
+    var p = current(), stage = $('stage'), frame = $('frame');
+    if (!p) { frame.style.display = 'none'; return; }
+    var sw = stage.clientWidth, sh = stage.clientHeight;
+    var scale = Math.min(sw / p.w, sh / p.h);
+    var w = Math.round(p.w * scale), h = Math.round(p.h * scale);
+    frame.style.display = 'block';
+    frame.style.width = w + 'px'; frame.style.height = h + 'px';
+    frame.style.left = Math.round((sw - w) / 2) + 'px'; frame.style.top = Math.round((sh - h) / 2) + 'px';
+  }
+
+  function chip(text, cls, tap) {
+    var c = el('button', 'chip' + (cls ? ' ' + cls : ''), text);
+    if (tap) c.onclick = tap; else c.disabled = true;
+    return c;
+  }
+
+  function draw() {
+    var list = seen(), p = current(), m, i, n;
+    $('title').textContent = S.title;
+    clear($('me'));
+    var dot = el('i'); dot.style.background = COLOURS[(S.number - 1) % COLOURS.length];
+    $('me').appendChild(dot); $('me').appendChild(document.createTextNode(S.you));
+    if (at >= list.length) at = Math.max(0, list.length - 1);
+    var results = S.phase === 'results';
+    show('one', !results); show('results', results);
+    if (results) drawResults();
+    if (!p) {
+      show('wait', true); show('ontv', false); $('frame').style.display = 'none';
+      $('wait').textContent = S.settled < S.total ? 'The photos are being prepared\u2026' : 'There are no photos to show.';
+      $('count').textContent = '';
+      show('one', false);
+      return;
+    }
+    show('wait', false);
+    m = mine(p.i);
+    $('count').textContent = (at + 1) + ' of ' + list.length + (S.settled < S.total ? '\u2026' : '');
+    var src = base + 'photo/' + p.i + '?key=' + key;
+    if ($('pic').getAttribute('data-i') !== String(p.i)) { $('pic').setAttribute('data-i', String(p.i)); $('pic').src = src; }
+    if (list[at + 1]) { (new Image()).src = base + 'photo/' + list[at + 1].i + '?key=' + key; }
+    layout();
+    show('ontv', S.tv === p.i);
+    show('totv', S.tv != null && S.tv !== p.i && !!S.photos[S.tv] && S.photos[S.tv].state === 1);
+    $('prev').disabled = at === 0; $('next').disabled = at >= list.length - 1;
+    // heart and stars
+    show('heart', !!S.allowed.favourite); $('heart').className = m.pick ? 'on' : '';
+    $('heart').setAttribute('aria-pressed', m.pick ? 'true' : 'false');
+    var stars = $('stars'); clear(stars); show('stars', !!S.allowed.stars);
+    for (n = 1; n <= 5; n++) (function (n) {
+      var b = el('button', n <= m.stars ? 'on' : '', '\u2605');
+      b.setAttribute('aria-label', n + (n === 1 ? ' star' : ' stars'));
+      b.onclick = function () { act({ 'do': 'stars', photo: p.i, stars: m.stars === n ? 0 : n }); };
+      stars.appendChild(b);
+    })(n);
+    // tags
+    show('tagsec', !!S.allowed.tags);
+    var chips = $('chips'); clear(chips);
+    for (i = 0; i < p.tags.length; i++) chips.appendChild(chip(p.tags[i], 'has', null));
+    for (i = 0; i < m.tags.length; i++) (function (text) {
+      chips.appendChild(chip(text + ' \u00D7', 'mine', function () { act({ 'do': 'tag', photo: p.i, text: text, on: false }); }));
+    })(m.tags[i]);
+    var offered = 0;
+    for (i = 0; i < S.chips.length && offered < 12; i++) (function (text) {
+      var taken = p.tags.concat(m.tags).some(function (t) { return same(t, text); });
+      if (taken) return;
+      offered++;
+      chips.appendChild(chip(text, '', function () { act({ 'do': 'tag', photo: p.i, text: text, on: true }); }));
+    })(S.chips[i]);
+    // people
+    show('peoplesec', !!S.allowed.people && p.faces.length > 0);
+    $('whobtn').className = naming ? 'on' : '';
+    $('whobtn').textContent = naming ? 'Tap a face on the photo' : 'Who is in this photo?';
+    var faces = $('faces'); clear(faces);
+    if (naming && S.allowed.people) for (i = 0; i < p.faces.length; i++) (function (f) {
+      var given = null, k;
+      for (k = 0; k < m.names.length; k++) if (m.names[k][0] === f.id) given = m.names[k][1];
+      var box = el('button', 'face' + (given ? '' : ' q'));
+      box.style.left = (f.rect[0] * 100) + '%'; box.style.top = (f.rect[1] * 100) + '%';
+      box.style.width = (f.rect[2] * 100) + '%'; box.style.height = (f.rect[3] * 100) + '%';
+      box.appendChild(el('span', '', given || f.name || '?'));
+      box.setAttribute('aria-label', 'Name this face');
+      box.onclick = function () { openSheet(p, f, given); };
+      faces.appendChild(box);
+    })(p.faces[i]);
+  }
+
+  function drawResults() {
+    var list = $('reslist'); clear(list);
+    for (var r = 0; r < S.results.length && r < 10; r++) {
+      var row = S.results[r], line = el('div', 'res');
+      line.appendChild(el('b', '', String(r + 1)));
+      var img = el('img'); img.alt = ''; img.src = base + 'photo/' + row.i + '?key=' + key; line.appendChild(img);
+      var words = row.by.length === 1 ? '1 pick' : row.by.length + ' picks';
+      if (row.average != null) words += ' \u00B7 ' + row.average.toFixed(1) + ' \u2605';
+      line.appendChild(el('span', '', words));
+      list.appendChild(line);
+    }
+    if (!S.results.length) list.appendChild(el('div', 'dim', 'Nothing was chosen.'));
+  }
+
+  function openSheet(p, f, given) {
+    face = { photo: p.i, id: f.id };
+    $('who').value = given || f.name || '';
+    var known = $('known'), names = [], i, k;
+    clear(known);
+    function add(n) { if (n && !names.some(function (x) { return same(x, n); })) names.push(n); }
+    for (i = 0; i < S.photos.length; i++) for (k = 0; k < S.photos[i].faces.length; k++) add(S.photos[i].faces[k].name);
+    for (i in S.mine) if (S.mine.hasOwnProperty(i)) for (k = 0; k < S.mine[i].names.length; k++) add(S.mine[i].names[k][1]);
+    names.sort(function (a, b) { return a.toLowerCase() < b.toLowerCase() ? -1 : 1; });
+    for (i = 0; i < names.length && i < 12; i++) (function (n) {
+      known.appendChild(chip(n, '', function () { name(n); }));
+    })(names[i]);
+    show('sheet', true);
+  }
+
+  function name(text) {
+    if (!face) return;
+    act({ 'do': 'name', photo: face.photo, face: face.id, name: text });
+    face = null; show('sheet', false); $('who').blur();
+  }
+
+  function addTag() {
+    var p = current(), text = $('tagin').value.replace(/^\s+|\s+$/g, '');
+    if (!p || !text) return;
+    $('tagin').value = '';
+    act({ 'do': 'tag', photo: p.i, text: text, on: true });
+  }
+
+  // ── wiring ──
+  $('go').onclick = function () {
+    var n = $('name').value.replace(/^\s+|\s+$/g, '');
+    if (!n) { $('name').focus(); return; }
+    $('go').disabled = true;
+    send('POST', 'join', { name: n }, function (status, data) {
+      $('go').disabled = false;
+      if (status === 200 && data && data.key) {
+        key = data.key;
+        try { window.localStorage.setItem(store, key); } catch (e) {}
+        $('name').blur(); S.shared = 0; fails = 0; poll();
+        return;
+      }
+      if (status === 410 || status === 0) { end('The review has ended', 'Ask the host to start a new one.'); return; }
+      $('jtitle').textContent = data && data.error ? data.error : 'That did not work. Try again.';
+    });
+  };
+  $('name').onkeydown = function (e) { if (e.keyCode === 13) $('go').onclick(); };
+  $('prev').onclick = function () { go(at - 1); };
+  $('next').onclick = function () { go(at + 1); };
+  $('heart').onclick = function () { var p = current(); if (p) act({ 'do': 'pick', photo: p.i, on: !mine(p.i).pick }); };
+  $('tagadd').onclick = addTag;
+  $('tagin').onkeydown = function (e) { if (e.keyCode === 13) addTag(); };
+  $('whobtn').onclick = function () { naming = !naming; draw(); };
+  $('whosave').onclick = function () { name($('who').value); };
+  $('whoclear').onclick = function () { name(''); };
+  $('whocancel').onclick = function () { face = null; show('sheet', false); };
+  $('who').onkeydown = function (e) { if (e.keyCode === 13) name($('who').value); };
+  $('totv').onclick = function () {
+    var list = seen();
+    for (var i = 0; i < list.length; i++) if (list[i].i === S.tv) { go(i); return; }
+  };
+  var x0 = null, y0 = null;
+  $('stage').addEventListener('touchstart', function (e) { if (naming) return; x0 = e.touches[0].clientX; y0 = e.touches[0].clientY; }, false);
+  $('stage').addEventListener('touchend', function (e) {
+    if (x0 === null) return;
+    var dx = e.changedTouches[0].clientX - x0, dy = e.changedTouches[0].clientY - y0;
+    x0 = null;
+    if (Math.abs(dx) > 40 && Math.abs(dx) > Math.abs(dy) * 1.5) go(at + (dx < 0 ? 1 : -1));
+  }, false);
+  window.addEventListener('resize', layout, false);
+  document.addEventListener('keydown', function (e) {
+    if (e.target && /INPUT/.test(e.target.tagName)) return;
+    if (e.keyCode === 37) go(at - 1);
+    if (e.keyCode === 39) go(at + 1);
+  }, false);
+
+  if (key) poll(); else show('join', true);
+})();
+</script>
+</body>
+</html>

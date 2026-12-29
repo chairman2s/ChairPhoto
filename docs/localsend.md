@@ -37,7 +37,8 @@ helper. The two are siblings built from the same `export` primitives (`resolve_o
 `upload_file_name`, `JobTempDir`, `write_item_jpeg`), not one calling the other, so they share
 behaviour by construction rather than by delegation:
 
-- **Shared.** Version-picking (the selected version where it matches), and EXIF/GPS carried
+- **Shared.** Version-picking (the version chosen in the form for the active photo, every other
+  photo as the Library shows it; docs/editing.md "Which version goes out"), and EXIF/GPS carried
   into the render — `write_item_jpeg` re-encodes, which strips metadata, then copies EXIF+GPS
   and embeds keywords/rating/IPTC back via exiftool. Best-effort: without `exiftool` the
   pixels still send and the metadata copy is logged and skipped.

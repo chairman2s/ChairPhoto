@@ -19,7 +19,7 @@
 
 use super::{AppState, CatalogIdentity, CoreEvent, EventSink, ExportKind, ExportProgress, CATALOG_CHANGED};
 use crate::bundle::writer::BundleWriteResult;
-use crate::export::{ExportPreset, ExportResult};
+use crate::export::{ExportPreset, ExportResult, JpegOptions, Versions};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -75,8 +75,10 @@ pub struct ExportRequest {
     /// A tag group written as `hashtags.txt` beside the export.
     pub hashtag_group_id: Option<i64>,
     pub hashtag_limit: Option<usize>,
-    /// The version active in the UI: Show-off renders it for its photo.
-    pub version_id: Option<i64>,
+    /// The version of each photo Show-off renders.
+    pub versions: Versions,
+    /// The size, quality and location of a Show-off JPEG.
+    pub jpeg: JpegOptions,
 }
 
 /// Export photos under a fresh claim, against whatever catalog is open.
@@ -122,7 +124,7 @@ fn export_photos_claimed_with(
         // whichever catalog is open once the copies are written.
         let read_from = CatalogIdentity(catalog.instance_id());
         // Languages for keyword assembly: canonical + neutral synonyms for now.
-        let resolved = crate::export::resolve_originals(catalog, &request.photo_ids, &[], request.version_id);
+        let resolved = crate::export::resolve_originals(catalog, &request.photo_ids, &[], request.versions);
         let hashtags = match request.hashtag_group_id {
             Some(g) => catalog.assemble_hashtag_bundle(g, request.hashtag_limit).map_err(|e| e.to_string())?,
             None => Vec::new(),
@@ -137,6 +139,7 @@ fn export_photos_claimed_with(
         crate::export::write_exports_with(
             &resolved,
             request.preset,
+            request.jpeg,
             &request.dest_dir,
             &hashtags,
             &claim.abort,
@@ -349,7 +352,8 @@ mod tests {
             dest_dir: dest.to_path_buf(),
             hashtag_group_id: None,
             hashtag_limit: None,
-            version_id: None,
+            versions: Versions::Shown,
+            jpeg: JpegOptions::default(),
         }
     }
 
@@ -367,7 +371,7 @@ mod tests {
         let dest = f.dir.join("out");
         let claim = claim_export(&f.state).unwrap();
         let r = export_photos_claimed(&f.state, &claim, None, &request(&f, &dest)).unwrap();
-        assert_eq!(r, ExportResult { exported: 2, skipped_offline: 0, errors: 0 });
+        assert_eq!(r, ExportResult { exported: 2, ..ExportResult::default() });
         assert_eq!(files(&dest), ["IMG_0000.CR3", "IMG_0000.CR3.xmp", "IMG_0001.CR3", "IMG_0001.CR3.xmp"]);
         assert_eq!(std::fs::read(f.dir.join("photos/IMG_0000.CR3")).unwrap(), b"raw bytes 0");
         let p = f.progress.0.lock().unwrap();

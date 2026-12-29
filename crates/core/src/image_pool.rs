@@ -198,24 +198,33 @@ struct PoolInner<T> {
     /// All pending or in-flight jobs, keyed by `JobKey`.
     /// A key is present here from first submit until *after* the runner finishes.
     jobs: HashMap<JobKey, Vec<Respond<T>>>,
+    /// Workers waiting for a job.
+    idle: usize,
+    /// Workers started by [`ImagePool::submit_ahead`] that have not ended yet.
+    ahead: usize,
 }
+
+/// The most workers [`ImagePool::submit_ahead`] has running beside the pool's own.
+const AHEAD_MOST: usize = 2;
 
 /// Bounded image-render pool. Create with [`ImagePool::start_with_runner`] and
 /// submit work with [`ImagePool::submit`].
 pub struct ImagePool<T> {
     inner: Mutex<PoolInner<T>>,
     cond: Condvar,
+    runner: Runner<T>,
+    /// The pool itself, for the workers [`submit_ahead`](Self::submit_ahead) starts.
+    me: std::sync::Weak<ImagePool<T>>,
 }
 
 impl<T: Clone + Send + 'static> ImagePool<T> {
     /// Spawn `n_threads` worker threads backed by `runner` and return the pool.
     pub fn start_with_runner(n_threads: usize, runner: Runner<T>) -> Arc<Self> {
-        let pool = Arc::new(ImagePool {
-            inner: Mutex::new(PoolInner {
-                stack: Vec::new(),
-                jobs: HashMap::new(),
-            }),
+        let pool = Arc::new_cyclic(|me| ImagePool {
+            inner: Mutex::new(PoolInner { stack: Vec::new(), jobs: HashMap::new(), idle: 0, ahead: 0 }),
             cond: Condvar::new(),
+            runner: Arc::clone(&runner),
+            me: me.clone(),
         });
 
         for _ in 0..n_threads {
@@ -257,8 +266,21 @@ impl<T: Clone + Send + 'static> ImagePool<T> {
     /// attached — except that a key still **queued** moves to the top in batch order rather
     /// than keeping its old, lower place: a preload queued earlier becomes the current photo.
     pub fn submit_batch(&self, batch: Vec<(JobKey, Respond<T>)>) {
+        self.submit_batch_ahead(batch, false);
+    }
+
+    /// [`submit_batch`](Self::submit_batch) for what the person is looking at and cannot wait
+    /// behind a render already running, which no one can interrupt and which may take seconds
+    /// (a tier made from a file for the first time): when no worker is free, one more is
+    /// started for it, and ends when nothing is left waiting. At most [`AHEAD_MOST`] of those
+    /// run at a time; beyond that the batch waits on top of the stack like any other.
+    pub fn submit_ahead(&self, batch: Vec<(JobKey, Respond<T>)>) {
+        self.submit_batch_ahead(batch, true);
+    }
+
+    fn submit_batch_ahead(&self, batch: Vec<(JobKey, Respond<T>)>, ahead: bool) {
         let mut guard = self.inner.lock().expect("image pool lock poisoned");
-        let mut new_jobs = 0;
+        let mut new_jobs = 0usize;
         // Least urgent first, so the most urgent ends on top.
         for (key, respond) in batch.into_iter().rev() {
             if let Some(responders) = guard.jobs.get_mut(&key) {
@@ -273,9 +295,62 @@ impl<T: Clone + Send + 'static> ImagePool<T> {
                 new_jobs += 1;
             }
         }
+        // Counted under the lock, like the stack: a worker that is not waiting is rendering.
+        let more = if ahead { new_jobs.saturating_sub(guard.idle).min(AHEAD_MOST.saturating_sub(guard.ahead)) } else { 0 };
+        guard.ahead += more;
         drop(guard);
         for _ in 0..new_jobs {
             self.cond.notify_one();
+        }
+        for _ in 0..more {
+            let started = self.me.upgrade().and_then(|pool| std::thread::Builder::new().name("image-pool-ahead".into()).spawn(move || pool.ahead_loop()).ok());
+            if started.is_none() {
+                // Without the thread the batch waits its turn, as it would have.
+                self.inner.lock().expect("image pool lock poisoned").ahead -= 1;
+            }
+        }
+    }
+
+    /// A worker started for an urgent batch: renders what is waiting, newest first, and ends
+    /// when nothing is.
+    fn ahead_loop(self: Arc<Self>) {
+        loop {
+            let key = {
+                let mut guard = self.inner.lock().expect("image pool lock poisoned");
+                match guard.stack.pop() {
+                    Some(key) => key,
+                    None => {
+                        guard.ahead -= 1;
+                        return;
+                    }
+                }
+            };
+            self.serve(&self.runner, key);
+        }
+    }
+
+    /// Render `key` and answer everyone who asked for it.
+    fn serve(&self, runner: &Runner<T>, key: JobKey) {
+        // Run the renderer outside the lock.  Catch panics so the thread lives.
+        let result: Result<T, String> = panic::catch_unwind(AssertUnwindSafe(|| runner(key.clone()))).unwrap_or_else(|_| Err("render panicked".into()));
+
+        // Collect all responders for this key, removing the job entry *after*
+        // render so that any attach arriving mid-render still sees the key.
+        let responders: Vec<Respond<T>> = {
+            let mut guard = self.inner.lock().expect("image pool lock poisoned");
+            guard.jobs.remove(&key).unwrap_or_default()
+        };
+
+        // Call every responder with its own clone (or move for the last one).
+        let n = responders.len();
+        for (i, respond) in responders.into_iter().enumerate() {
+            if i + 1 < n {
+                // Clone the result for every responder except the last.
+                respond(result.clone());
+            } else {
+                respond(result);
+                break;
+            }
         }
     }
 
@@ -341,36 +416,13 @@ impl<T: Clone + Send + 'static> ImagePool<T> {
                     if let Some(k) = guard.stack.pop() {
                         break k;
                     }
-                    guard = self
-                        .cond
-                        .wait(guard)
-                        .expect("image pool condvar poisoned");
+                    guard.idle += 1;
+                    guard = self.cond.wait(guard).expect("image pool condvar poisoned");
+                    guard.idle -= 1;
                 }
             }; // lock released here
 
-            // Run the renderer outside the lock.  Catch panics so the thread lives.
-            let result: Result<T, String> =
-                panic::catch_unwind(AssertUnwindSafe(|| runner(key.clone())))
-                    .unwrap_or_else(|_| Err("render panicked".into()));
-
-            // Collect all responders for this key, removing the job entry *after*
-            // render so that any attach arriving mid-render still sees the key.
-            let responders: Vec<Respond<T>> = {
-                let mut guard = self.inner.lock().expect("image pool lock poisoned");
-                guard.jobs.remove(&key).unwrap_or_default()
-            };
-
-            // Call every responder with its own clone (or move for the last one).
-            let n = responders.len();
-            for (i, respond) in responders.into_iter().enumerate() {
-                if i + 1 < n {
-                    // Clone the result for every responder except the last.
-                    respond(result.clone());
-                } else {
-                    respond(result);
-                    break;
-                }
-            }
+            self.serve(&runner, key);
         }
     }
 }
@@ -546,6 +598,54 @@ mod tests {
         assert_eq!(first,  1, "A should complete first");
         assert_eq!(second, 3, "C should be second (LIFO)");
         assert_eq!(third,  2, "B should be last");
+    }
+
+    // -----------------------------------------------------------------------
+    // 2b. An urgent batch does not wait for a render that is running: with the one worker
+    //     held in job A, B submitted plainly waits, C submitted ahead is rendered at once —
+    //     and B with it, since the extra worker serves what is waiting until nothing is.
+    // -----------------------------------------------------------------------
+    #[test]
+    fn an_urgent_batch_is_rendered_beside_a_running_job() {
+        let (a_entered_tx, a_entered_rx) = std::sync::mpsc::channel::<()>();
+        let gate = Arc::new(Barrier::new(2));
+        let gate2 = Arc::clone(&gate);
+        let key = |id| JobKey::photo(id, ImageKind::Thumb);
+        let runner: Runner<Vec<u8>> = Arc::new(move |k| {
+            if k.photo_id() == 1 {
+                let _ = a_entered_tx.send(());
+                gate2.wait();
+            }
+            Ok(vec![k.photo_id() as u8])
+        });
+        let pool = ImagePool::start_with_runner(1, runner);
+        let (tx, rx) = std::sync::mpsc::channel::<i64>();
+        let answer = |tx: &std::sync::mpsc::Sender<i64>| -> Respond<Vec<u8>> {
+            let tx = tx.clone();
+            Box::new(move |r| {
+                let _ = tx.send(r.map_or(-1, |b| b[0] as i64));
+            })
+        };
+        pool.submit(key(1), answer(&tx));
+        a_entered_rx.recv().unwrap();
+        pool.submit(key(2), answer(&tx));
+        assert!(rx.recv_timeout(std::time::Duration::from_millis(200)).is_err(), "B ran with the only worker busy");
+        pool.submit_ahead(vec![(key(3), answer(&tx))]);
+        let wait = std::time::Duration::from_secs(20);
+        assert_eq!(rx.recv_timeout(wait), Ok(3), "the urgent job waited for A");
+        assert_eq!(rx.recv_timeout(wait), Ok(2));
+        // The extra worker has ended; with a worker free, none is started.
+        gate.wait();
+        assert_eq!(rx.recv_timeout(wait), Ok(1));
+        for _ in 0..200 {
+            if pool.inner.lock().unwrap().ahead == 0 && pool.inner.lock().unwrap().idle == 1 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        pool.submit_ahead(vec![(key(4), answer(&tx))]);
+        assert_eq!(rx.recv_timeout(wait), Ok(4));
+        assert_eq!(pool.inner.lock().unwrap().ahead, 0);
     }
 
     // -----------------------------------------------------------------------

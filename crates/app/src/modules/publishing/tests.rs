@@ -205,7 +205,7 @@ fn publish_records_a_publication_with_its_url(cx: &mut TestAppContext) {
     let view = open_panel(&app, &host, service.clone(), cx);
     view.read_with(cx, |p, cx| {
         assert_eq!(p.versions.versions.len(), 1, "the active photo's versions");
-        assert_eq!(p.versions.chosen, None, "Original by default (no active version)");
+        assert_eq!(p.versions.chosen, Some(version), "as the grid shows it");
         assert_eq!(p.tags.read(cx).value().to_string(), format!("photo{} \"northern lights\"", ids[0]), "prefilled");
         assert!(!p.tags_touched, "the prefill is not an edit");
         assert_eq!(p.album, "/a/1", "the first album");

@@ -31,7 +31,7 @@
 //! **catalog → abort generations → status slots**, and within each of the last two groups
 //! the declaration order of [`JobRegistry`]: scan, face indexing, face matching, sharpness,
 //! pHash, trash, import, reconcile, Smart Tagging, identity repair, identity conflict
-//! resolution, burst analysis, export, bundle export, slideshow, LocalSend send, ChairFrame send, the Flickr,
+//! resolution, burst analysis, export, bundle export, slideshow, LocalSend send, ChairFrame send, the living-room review, the Flickr,
 //! SmugMug and Instagram uploads, the cache warm-up, the import dialog's card scan, develop, the cameras' looks.
 //!
 //! Every nested acquisition in the backend obeys it:
@@ -52,6 +52,7 @@
 //! | `localsend::claim_send` (a LocalSend send start) | catalog → the LocalSend abort |
 //! | `chairframe::claim_send` (a ChairFrame send start) | catalog → the ChairFrame abort, joined ([`AbortGeneration::join_numbered`]), never tripped |
 //! | a ChairFrame send (`chairframe::SendJob::run`), removal, forget or move (`chairframe::remove`, `forget`, `server_moved`) | the one-send-at-a-time turn ([`JobRegistry::chairframe_turn`]) → catalog, per read or record: the turn is taken with no lock held, and nothing takes it while holding another |
+//! | `review::start` (a living-room review's start) | catalog → the review abort ([`AbortGeneration::install_fresh_numbered`]: a newer review ends the one before). The review's own mutexes (`review::server`) are leaves: none is held across the catalog lock, the recorder or a socket |
 //! | `uploads::claim_upload` (a Flickr/SmugMug upload or an Instagram post start) | catalog → that service's upload abort, joined ([`AbortGeneration::join_numbered`]), never tripped |
 //! | [`AbortGeneration::install_fresh_if_owner`] (a card import committing to index) | the scan abort → the import abort |
 //! | [`AbortGeneration::install_fresh_if_newer`] (a burst-analysis worker's claim) | one abort, released before the catalog is read |
@@ -583,6 +584,13 @@ pub struct JobRegistry {
     /// removal takes the turn too, or is refused.
     #[cfg(feature = "chairframe")]
     pub chairframe_turn: Mutex<()>,
+    /// A living-room review (`app::review`): its server on the home network and the making
+    /// of its copies. Claimed under the catalog lock (`review::start`); a newer review or a
+    /// catalog switch trips it, and the server then answers nothing more and closes
+    /// (`review::server`), within 100 ms. No status slot: the owner's handle
+    /// (`review::server::Room`) is the review, and says how it ended.
+    #[cfg(feature = "review")]
+    pub review: AbortGeneration,
     /// Publishing photos to Flickr (`app::uploads`, `app::flickr`): the render and the
     /// upload. Unlike the families above, publishes run side by side: each claim joins the
     /// installed generation under the catalog lock ([`AbortGeneration::join_numbered`],
@@ -677,6 +685,8 @@ impl JobRegistry {
             chairframe: _,
             #[cfg(feature = "chairframe")]
             chairframe_turn: _,
+            #[cfg(feature = "review")]
+            review: _,
             upload_flickr: _,
             upload_smugmug: _,
             upload_instagram: _,
@@ -739,6 +749,8 @@ impl JobRegistry {
             chairframe,
             #[cfg(feature = "chairframe")]
             chairframe_turn: _,
+            #[cfg(feature = "review")]
+            review,
             upload_flickr,
             upload_smugmug,
             upload_instagram,
@@ -776,6 +788,8 @@ impl JobRegistry {
             localsend: localsend.lock()?,
             #[cfg(feature = "chairframe")]
             chairframe: chairframe.lock()?,
+            #[cfg(feature = "review")]
+            review: review.lock()?,
             upload_flickr: upload_flickr.lock()?,
             upload_smugmug: upload_smugmug.lock()?,
             upload_instagram: upload_instagram.lock()?,
@@ -816,6 +830,8 @@ pub struct AbortGuards<'a> {
     localsend: MutexGuard<'a, Arc<AtomicBool>>,
     #[cfg(feature = "chairframe")]
     chairframe: MutexGuard<'a, Arc<AtomicBool>>,
+    #[cfg(feature = "review")]
+    review: MutexGuard<'a, Arc<AtomicBool>>,
     upload_flickr: MutexGuard<'a, Arc<AtomicBool>>,
     upload_smugmug: MutexGuard<'a, Arc<AtomicBool>>,
     upload_instagram: MutexGuard<'a, Arc<AtomicBool>>,
@@ -856,6 +872,8 @@ impl AbortGuards<'_> {
             localsend,
             #[cfg(feature = "chairframe")]
             chairframe,
+            #[cfg(feature = "review")]
+            review,
             upload_flickr,
             upload_smugmug,
             upload_instagram,
@@ -891,6 +909,9 @@ impl AbortGuards<'_> {
         localsend.store(true, Ordering::Relaxed);
         #[cfg(feature = "chairframe")]
         chairframe.store(true, Ordering::Relaxed);
+        // SeqCst like the server's reads of it: the next request after this is not answered.
+        #[cfg(feature = "review")]
+        review.store(true, Ordering::SeqCst);
         upload_flickr.store(true, Ordering::Relaxed);
         upload_smugmug.store(true, Ordering::Relaxed);
         upload_instagram.store(true, Ordering::Relaxed);
@@ -948,6 +969,8 @@ impl AbortGuards<'_> {
                 ref mut localsend,
             #[cfg(feature = "chairframe")]
                 ref mut chairframe,
+            #[cfg(feature = "review")]
+                ref mut review,
             ref mut upload_flickr,
             ref mut upload_smugmug,
             ref mut upload_instagram,
@@ -992,6 +1015,10 @@ impl AbortGuards<'_> {
         #[cfg(feature = "chairframe")]
         {
             **chairframe = Arc::new(AtomicBool::new(false));
+        }
+        #[cfg(feature = "review")]
+        {
+            **review = Arc::new(AtomicBool::new(false));
         }
         **upload_flickr = Arc::new(AtomicBool::new(false));
         **upload_smugmug = Arc::new(AtomicBool::new(false));
@@ -1413,6 +1440,8 @@ mod tests {
         let (localsend, _) = registry.localsend.install_fresh_numbered().unwrap();
         #[cfg(feature = "chairframe")]
         let (chairframe, _) = registry.chairframe.join_numbered().unwrap();
+        #[cfg(feature = "review")]
+        let (review, _) = registry.review.install_fresh_numbered().unwrap();
         let uploads = [&registry.upload_flickr, &registry.upload_smugmug, &registry.upload_instagram]
             .map(|g| g.join_numbered().unwrap().0);
         let (cache, _) = registry.cache.install_fresh_numbered().unwrap();
@@ -1442,6 +1471,8 @@ mod tests {
         assert!(localsend.load(Ordering::Relaxed), "and a LocalSend send");
         #[cfg(feature = "chairframe")]
         assert!(chairframe.load(Ordering::Relaxed), "and a ChairFrame send");
+        #[cfg(feature = "review")]
+        assert!(review.load(Ordering::Relaxed), "and a living-room review");
         assert!(uploads.iter().all(|u| u.load(Ordering::Relaxed)), "and every publish upload");
         assert!(identity.abort.load(Ordering::Relaxed), "and the identity repair pass");
         assert!(

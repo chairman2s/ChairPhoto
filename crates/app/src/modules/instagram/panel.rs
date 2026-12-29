@@ -8,7 +8,7 @@
 //! post, whose answer then goes to the status line.
 
 use crate::modules::dialog::{self, DialogHost};
-use crate::modules::publishing::{PublishSubject, VersionPicker, NO_ROWS};
+use crate::modules::publishing::{PublishSubject, VersionPicker, NO_ROWS, NO_VERSIONS};
 use crate::shell::style::Colors;
 use crate::storage::{ui, Runner};
 use chairphoto_core::app::instagram::{self as core_instagram, InstagramDriver, PostOutcome};
@@ -123,10 +123,7 @@ impl InstagramPanel {
             status: String::new(),
             _subscriptions: subscriptions,
         };
-        VersionPicker::load(&panel.host.app, &panel.subject, cx, |p: &mut Self, versions, cx| {
-            p.versions.versions = versions;
-            cx.notify();
-        });
+        VersionPicker::load(&panel.host.app, &panel.subject, cx, |p: &mut Self| &mut p.versions);
         panel.prefill_caption(window, cx);
         panel
     }
@@ -165,6 +162,11 @@ impl InstagramPanel {
             return;
         };
         if self.busy || self.pending.is_some() {
+            return;
+        }
+        if !self.versions.ready() {
+            self.status = NO_VERSIONS.into();
+            cx.notify();
             return;
         }
         self.attempt += 1;
@@ -345,7 +347,7 @@ impl Render for InstagramPanel {
         let this = cx.entity().downgrade();
         let mut body = body
             .child(ui::label("Version", colors))
-            .child(div().child(self.versions.menu("instagram-version", this, |p: &mut Self, v, _| p.versions.chosen = v)))
+            .child(div().child(self.versions.menu("instagram-version", this, |p: &mut Self, v, _| p.versions.pick(v))))
             .child(ui::label("Caption", colors))
             .child(div().id("instagram-caption").child(Textarea::new(&self.caption)).test_support())
             .child(

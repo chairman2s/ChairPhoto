@@ -46,6 +46,8 @@ pub mod oauth;
 pub mod publications;
 #[cfg(feature = "localsend")]
 pub mod localsend;
+#[cfg(feature = "review")]
+pub mod review;
 pub mod scans;
 pub mod sharpness;
 #[cfg(feature = "smarttags")]
@@ -412,6 +414,21 @@ pub fn photo_storage_statuses(
     let reachable = state.volume_health.refresh(&pairs);
     // 3. Back under the lock: derive the statuses from that reachability.
     with_catalog(state, |c| c.photo_storage_statuses(photo_ids, &reachable))
+}
+
+/// Whether a file of any of `photo_ids` can be found now: how the app sees that storage it lost
+/// is back. A volume that does not answer is asked for once (and remembered for a while,
+/// `VolumeHealth`), and no file on it is looked for.
+///
+/// **Blocking**, and on a hung mount for long: run it on a worker, one at a time.
+pub fn any_copy_back(state: &AppState, photo_ids: &[i64]) -> Result<bool, String> {
+    let (volumes, photos) = with_catalog(state, |c| {
+        let photos = photo_ids.iter().map(|&id| c.photo_path_candidates(id)).collect::<crate::catalog::Result<Vec<_>>>()?;
+        Ok((c.volume_base_paths()?, photos))
+    })?;
+    state.volume_health.refresh(&volumes);
+    let fast = crate::catalog::ResolveMode::FastDisplay;
+    Ok(photos.iter().any(|copies| crate::volume_health::pick_existing(copies, &state.volume_health, fast).is_some()))
 }
 
 // ── Shared test helpers (env-var serialization) ───────────────────────────────

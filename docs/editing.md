@@ -101,7 +101,8 @@ moving within four seconds amends its step rather than adding one, so a keyboard
 second drag is one step. Step 0, "Before", holds what the version had when its history
 began, so the first change is always undoable.
 
-The History panel (top of the rail) lists the steps newest first; clicking one — or Ctrl+Z /
+The History panel (under the rail's controls, at a fixed height, so that a new step never moves
+the sliders) lists the steps newest first; clicking one — or Ctrl+Z /
 Ctrl+Shift+Z / Ctrl+Y — makes it current and saves its settings back into the version. The
 steps after it stay until the next change, which **replaces** them (a list, not a tree). At
 most 200 steps per version are kept. Pending changes are saved before a step, a version
@@ -362,7 +363,13 @@ implemented — the crop fixes shape, resize would fix pixels.
   an engine-2 version is the RAW through its pipeline at 2560 px, full size to zoom — from
   the Darkroom's own working image while it prints there, else from an offline load — and
   an engine-1 version renders as it always has; otherwise the unedited preview.
-- **Edited export.** "Show off" (JPEG) renders each chosen version at full resolution: an
+- **Which version goes out.** Each photo as the Library shows it: its cover, else its latest
+  edit, else the original (`export::Versions::Shown`, on `Catalog::cover_of`, the rule the
+  thumbnails follow). A version active in the inspector goes out for its own photo. The Export
+  dialog says how many photos have edits and offers the originals instead. LocalSend and
+  slideshows follow the same rule, and the version pickers of the publish forms start on it
+  when they are opened from the grid.
+- **Edited export.** "Show off" (JPEG) renders each version at full resolution: an
   engine-2 version from its working image (below — it *is* the view); an engine-1 version
   from a LibRaw decode tone-matched to the camera preview it was judged on, or from the
   original for JPEG-only photos. Per-version filenames (`<stem> - <version>.jpg`),
@@ -371,6 +378,12 @@ implemented — the crop fixes shape, resize would fix pixels.
   unedited tiers): the edit renders on the EXIF-oriented frame, then the user's rotation
   (`photos.user_rotation`, clockwise) turns the pixels (`export::render_export_image`). The
   loupe's own edit renders do not apply the user rotation yet.
+- **Unedited RAW export.** The camera's embedded picture when it is as big as the size asked for
+  (or as the RAW, to 2 %). Many cameras embed a small one (1616×1080 in a Sony A7C); then the RAW
+  is developed at full size as a new edit of it would start: the same engine, and the camera's
+  look or exposure match (`develop/new_edit.rs`). Only when that fails does the small picture go
+  out, and the result says so (`ExportResult::from_preview`). ChairFrame's pictures are still
+  made from the embedded one.
 - **Hand-off export (RAW + XMP) stays unedited** — you're giving the RAW to another editor;
   crop/exposure are not written into the sidecar (merge-safe invariant).
 
@@ -682,7 +695,9 @@ leaves greys alone) and the fit.
   and the maths that paint from it; changing either needs a new prefix with the old code kept.
 - **Where it comes from**: the camera's learned look, or `CameraLook::general()` for a body not
   learned yet, refined by this photo's own JPEG (`look::of_photo`), which also settles the
-  exposure. Measured when the working image is prepared.
+  exposure. Measured once per photo, on its draft ("The first picture" below), and used
+  unchanged for the picture; a merged burst and a frame too small for a draft are measured on
+  the picture itself, as before.
 - **Learning** (`app::camera_looks`): a background job at catalog open and when engine 3 is
   chosen, only while new edits use engine 3. For each body with at least 4 RAWs it reads up to 36
   that match their JPEG, spread over the body's dates, compares them at a small size without a
@@ -703,6 +718,138 @@ leaves greys alone) and the fit.
   light beyond white fades to white by a smooth law (`colour_kept`), so it has no hard edge.
 - Not learned per picture style: photos in another style than most lose their weight in the
   fit, and the refinement by the photo's own JPEG takes in what differs.
+
+#### The first picture
+
+Developing a RAW takes seconds. So that the Darkroom shows the RAW itself at once, the develop
+session first makes its **draft** (`develop::draft`, `rawdev/draft.rs`): the same sensor data
+developed at screen size (at most 1400 px on the long side, an eighth to a half of the frame),
+with the white balance, the lens data and the look the picture will have.
+
+- **Where it comes from** (`session::first_picture`): the sensor data is unpacked once, outside
+  the develop's turn, and serves the draft and then the develop. The camera's JPEG the look is
+  measured against is decoded meanwhile. The draft and its look are kept beside the decode in
+  the RAW cache (`cache::write_draft_in`, about 9 MB a photo, `CPRAWFD1`, under the same
+  budget), so the next open, a cache hit and a photo prepared as a neighbour show it without
+  unpacking or measuring anything. A missing or damaged file is a miss and is written again.
+  A look is kept only when it was measured against the camera's JPEG: with none to read (no
+  `exiv2` or `exiftool`, a file without one) the draft is shown with the camera's look as it
+  is and kept without a look, so the next open measures. What the drafts add to the cache is
+  trimmed to the budget after a first picture that wrote one and once after a pass of drafts
+  made ahead (`session::trim`).
+- **Nobody's image**: a draft is a `MadeBy::Draft` under a `SourceToken::Draft` (`d:…`), and a
+  token and an image of different kinds are refused by the resident set. `Want::fits` is never
+  true of it. Only the stage's own stand-in render draws it (`media::render_edit` →
+  `render_proxy`); the export, the full render, the clipping layer, thumbnails, covers and
+  library renders answer `DRAFT_REFUSED`. Nothing is stamped or saved as made from it.
+- **In the Darkroom** (`darkroom/session.rs`, "The first picture"): the stage draws the draft
+  under the record as it will be stamped, so tone, white balance and colour are live and mean
+  what they will mean on the picture. The badge reads "RAW · first look · preparing full
+  quality"; the autosave, the Sharpening slider of a new edit, the clipping display, the
+  settled masses, auto tone, proofs, duels and the loupe print wait for the picture. When it
+  lands the stage moves to it starting from the draft's frame, and the record, zoom, pan and
+  overlays stay. Zoomed beyond its size the draft is enlarged until then. The stage is never
+  empty in between and never back on the camera's preview: a draft's stage whose first frame
+  is still on its way keeps drawing as the picture's stand-in (`OpenPhoto::standin`), and when
+  the RAW is asked for again under the draft (the engine of new edits changed, a version made
+  by another develop was picked) the stage is held on the draft's frame until the answer
+  (`OpenPhoto::parked`); if that open fails, the failure is taken as one and the stage is
+  drawn again. Before a stage has any frame it shows the photo's thumbnail from the filmstrip
+  in the frame's place (`dk-placeholder`). Leaving meanwhile
+  saves a changed record stamped for the picture (its engine, settings and look are decided by
+  then); the record holds nothing of the draft. A draft serves every record of its develop
+  whatever their sharpening, so a new edit started on one is stamped with the automatic
+  amount, not with the amount of the version the draft was made for (`OpenPhoto::stamp`); a
+  record that names its RAW settings keeps them.
+- **Ahead of what is running** (`ImagePool::submit_ahead`, `DarkroomStage::request`): a frame
+  of an image in memory, the draft or the picture, does not wait for a pool worker. The
+  stage's first two frames are of the camera's preview, and on a photo without a cached
+  preview both workers make it from the file for seconds; nobody can interrupt them. A batch
+  submitted ahead that finds no worker free gets one more, which ends when nothing is left
+  waiting (two at most). Frames of the camera's preview take their turn as before.
+- **Ownership**: the draft is made and published under the open's claim like the image
+  (`preload_insert`: a tripped claim publishes nothing), is announced as a `DevelopSource::Raw`
+  with `draft: true`, the open's ticket and the settings the open asks for
+  (`session::draft_source`), and is taken back when no image follows: a develop that fails,
+  or a picture over the memory budget. The
+  Darkroom drops a draft that arrives after its picture, and an open's own "preparing" that
+  arrives after its draft. Drafts stay resident until the next claim, so a frame in flight
+  still finds its source.
+- **Ahead of time**: once the open photo's picture is there, the worker makes the two
+  neighbours' drafts (`preload_drafts`, resident under the same claim), then their pictures,
+  one that is in the RAW cache before one that must be developed (`cached_first`), and only
+  then the draft and look of the next seven photos in the direction the person is stepping
+  and of one more behind (`session::drafts_ahead`; the Darkroom names them,
+  `filmstrip::around`). The further ones only fill the RAW cache, under its budget (with a
+  cache of 0 GB no photo is read): nothing is
+  resident or announced, and the worker gives up at the claim's trip, so a step is never kept
+  waiting. Stepping through a shoot then finds each first picture in the cache. Nothing is
+  made beside the open photo's develop: one neighbour's draft made meanwhile cost that
+  develop 8 % (9.6 s to 10.4 s, three runs each way, 24 MP on three threads).
+- **What it does not do**: no sharpening and nothing measured at full size. A merged burst has
+  no draft (its picture is no single frame's), nor has an engine-1 or engine-2 version, nor a
+  frame so small that it develops as quickly (`rawdev::draft::LEAST`): for those the camera's
+  preview stands in as before. When the develop fails after a draft was shown, the draft is
+  taken back and the open ends as it did before there were drafts.
+
+Measured on three threads with the unoptimized core (December 2026, `develop:` log lines;
+load 2 to 3, no preview cached):
+
+| | draft resident after | of which | the picture |
+|---|---|---|---|
+| 24 MP Sony, first open | 0.32 to 0.36 s | unpack 0.08 s, draft 0.07 to 0.12 s, look 0.15 to 0.17 s | 4.3 s |
+| 18 MP Canon 7D, first open | 0.80 to 0.96 s | unpack 0.51 to 0.55 s, draft 0.13 to 0.18 s, look 0.15 to 0.23 s | 10.4 s |
+| 20 MP Canon 6D, first open | 0.73 to 0.96 s | unpack 0.52 to 0.58 s, draft 0.08 to 0.22 s, look 0.12 to 0.16 s | 5.6 s |
+| cache hit, or made ahead | 4 to 17 ms | read 2.5 to 3.6 ms, draft 1.7 to 14 ms, look kept 0.1 ms | 0.27 to 0.45 s from the cache |
+
+The camera's JPEG the look is measured against is read beside the unpack and no longer
+decides the wait (`thumbnails::camera_picture`, 0.03 to 0.04 s for the Sony, 0.26 to 0.51 s
+for the Canons, whose embedded JPEG is the full frame). It is the cached 2048 px preview when
+there is one. When there is none the preview is not made on the way, as it was: in a dev
+build that took 1.8 s for a Canon (0.9 s shrinking the 18 MP JPEG, 0.3 s converting and
+encoding, 0.4 s shrinking the full frame again for the 512 px tier) and 0.36 s for a Sony
+(most of it the Adobe RGB conversion of its 1616 px JPEG), all of it core's own per-pixel
+loops, which a dev build does not optimize. The embedded JPEG is instead decoded, made as
+small as the preview by the same averaging and converted the same way in `rawdev`, and
+nothing is written. A look measured so paints within 0.09 to 0.50 levels of 255 on average
+(3 at most) of the one measured against the cached preview, with the exposure 0 to 0.008 EV
+apart, on six test photos; a photo that has its preview gets the same look as before.
+
+The unpack alone, on a quiet core and one thread: Sony ARW 24 MP 0.11 s (LibRaw
+0.05 s), Canon 7D 0.39 to 0.43 s (LibRaw 0.35 s), Canon 6D 0.42 to 0.45 s (LibRaw 0.39 to
+0.42 s), Nikon Z 6 0.34 s in LibRaw. The Canons and the Nikon are Huffman coded,
+which LibRaw decodes at about 20 ms a megapixel on one thread whatever the compiler flags
+(`-march=native` and `x86-64-v3` measured: no faster) and whether it reads the file or a
+buffer in memory. `normalize` takes 51 ms for 24 MP on one thread and 19 ms on three
+(`rawdev`'s `ingest_speed` example).
+
+In the app (a dev build drawing with a software GPU) the first frame of a stage costs more
+than the draft: a cold Sony's draft is on screen 1.4 s after the click and its picture after
+6.4 s. A cold Canon 6D's draft was resident after 2.0 s and on screen only after 5.5 s:
+timestamps in the pool showed its two frames waiting 3.2 s for the two workers, each of
+which was making the photo's 2048 px preview for a frame of the camera's preview asked for
+at the click. With `submit_ahead` the draft is on screen 0.8 to 1.5 s after it is resident
+(screenshots 0.65 s apart, on a machine at load 12 from other work, where the draft itself
+took 3.7 to 4.3 s; the same with the core optimized, which does not change the unpack), and
+the thumbnail stands on the stage from the first screenshot, 0.6 to 0.8 s after the click.
+
+Making a preview: one caller makes a file's tier at a time and a second waits for it
+(`thumbnails::making`); the shrink shares its rows out over the cores and Adobe RGB is
+converted by `rawdev`'s function under the `raw` feature, both to the same bytes as before.
+The 512 px tier is still shrunk from the decode and not from the 2048 px tier, which would
+take 0.2 s for 0.9 s in a dev build: it is another picture (3.1 and 0.5 levels of 255 off on
+average on two Canon JPEGs, up to 51 and 39 in fine texture), because `image`'s block bounds
+for a 5472 px frame at 2048 px are not whole blocks, and thumbnails made before would stay
+as they are beside new ones.
+
+The look is measured on the draft as it is (`look::of_photo`, `colour::match_photo_rgb8`): on
+a quiet core 83 to 100 ms for the match and 97 to 122 ms for the fit, half of what they took,
+with the same look to the byte from the same input on five test photos. Handing the fit the
+draft instead of a 1024 px copy of it moves the painted look by 0.008 to 0.104 levels of 255
+on average (99 % of pixels by at most 1, the worst by 2) and its exposure by less than
+0.0001 EV. Against the look measured on the whole picture the draft's paints within 2 levels
+(mean 0.12), and the picture from the cache is ready about 0.6 s sooner because it no longer
+measures one.
 
 `crates/core/tests/engine_golden.rs` holds hashes of engine-1 and engine-2 renders written by
 the code before engine 3 existed; it must keep passing without regenerating them.

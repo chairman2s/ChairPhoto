@@ -369,6 +369,7 @@ pub fn render_image_opts(
             let framed = frame_image(working_base(&image, &edit, BaseFor::Render, &mut t)?, &edit, max_edge, &mut t);
             finish_linear(framed.into_rgb32f(), &edit, &image, opts, &mut t)?
         }
+        (_, RenderSource::Draft { .. }) => return Err(DRAFT_REFUSED.into()),
         (1, RenderSource::Working { .. }) => {
             return Err("an engine-1 record renders from the camera preview, not the working image".into())
         }
@@ -424,6 +425,13 @@ pub fn render_proxy(
             let base = framed_linear(&token, &image, &edit, geometry, max_edge, BaseFor::Render, &mut t)?;
             finish_linear(base, &edit, &image, opts, &mut t)?
         }
+        // The stage's stand-in while the image is made: the one render a draft is drawn by.
+        (3, RenderSource::Draft { token, image }) => {
+            check_draft_for(&image, &edit)?;
+            let base = framed_linear(&token, &image, &edit, geometry, max_edge, BaseFor::Render, &mut t)?;
+            finish_linear(base, &edit, &image, opts, &mut t)?
+        }
+        (_, RenderSource::Draft { .. }) => return Err("a draft is drawn only for an engine-3 record".into()),
         (1, _) => return Err("engine 1 renders from the camera preview".into()),
         (n @ (2 | 3), _) => return Err(format!("an engine-{n} record needs the RAW working image; none is resident")),
         (n, _) => return Err(format!("unknown edit engine {n}")),
@@ -435,6 +443,9 @@ pub fn render_proxy(
 /// Refuse a working image another engine made, or engine 3 with other settings: the record
 /// says what its pixels are, and these are not they.
 fn check_made_for(image: &WorkingImage, edit: &EditRecord) -> Result<(), String> {
+    if image.is_draft() {
+        return Err(DRAFT_REFUSED.into());
+    }
     // First, whether this build has any image for it: then that is the reason, not that the
     // photo opened on another one.
     #[cfg(feature = "raw")]
@@ -448,6 +459,24 @@ fn check_made_for(image: &WorkingImage, edit: &EditRecord) -> Result<(), String>
         if *settings != RawSettings::from_record(edit.raw.as_ref())? {
             return Err("the working image was developed with other RAW settings than this version's".into());
         }
+    }
+    Ok(())
+}
+
+/// What every render but the stage's stand-in answers when it is handed a draft.
+pub const DRAFT_REFUSED: &str = "the picture is still being prepared: a draft is not this version's picture";
+
+/// Whether the stage may show `image`, a draft, under `edit` until the record's own image is
+/// there: the draft of the develop that record names. Sharpening does not count, as in the
+/// decode cache: no draft is sharpened, and the image it stands in for serves every amount.
+fn check_draft_for(image: &WorkingImage, edit: &EditRecord) -> Result<(), String> {
+    let MadeBy::Draft { settings } = &image.made_by else {
+        return Err("not a draft".into());
+    };
+    #[cfg(feature = "raw")]
+    crate::develop::engine3::check(&RawSettings::from_record(edit.raw.as_ref())?)?;
+    if settings.unsharpened() != RawSettings::from_record(edit.raw.as_ref())?.unsharpened() {
+        return Err("the draft was made with other RAW settings than this version's".into());
     }
     Ok(())
 }
@@ -1407,6 +1436,44 @@ mod tests {
         for bad in [record("", "").replace(r#""cameraLook""#, r#""other""#), record("2.abc", "")] {
             assert!(export(&bad).unwrap_err().contains("camera look"), "no other rendering in its place");
         }
+    }
+
+    // --- the draft (develop::draft) -----------------------------------------------------------
+
+    /// A draft is drawn by the stage's stand-in render and by nothing else: not the export's
+    /// render, not a working-image render under either token kind, not the clipping overlay.
+    /// And the stand-in is the record's develop but for the sharpening.
+    #[test]
+    #[cfg(feature = "raw")]
+    fn only_the_stages_stand_in_render_draws_a_draft() {
+        use chairphoto_rawdev::REVISION;
+        let settings = crate::develop::engine3::new_settings();
+        let mut image = (*synthetic_working(1.2)).clone_for_test();
+        image.made_by = MadeBy::Draft { settings: settings.clone() };
+        let draft = std::sync::Arc::new(image);
+        let token = SourceToken::Draft { photo_id: 57, generation: 1 };
+        let record = |raw: &str| format!(r#"{{"engine": 3, "raw": {{"rev": {REVISION}{raw}}}, "display": "camera.2", "tone": {{"ev": 0.5}}}}"#);
+        let own = record(r#", "sharpen": {"amount": 100, "method": 1}"#);
+        let stand_in = |json: &str| render_proxy(RenderSource::Draft { token: token.clone(), image: draft.clone() }, json, 48, RenderOpts::default()).map(|i| i.to_rgb8());
+        // The same picture as the image would give, where the pixels are the same.
+        let three = by_engine3(synthetic_working(1.2), |_, _| false);
+        let real = render_proxy(RenderSource::Working { token: SourceToken::Working { photo_id: 57, generation: 2 }, image: three }, &record(""), 48, RenderOpts::default()).unwrap().to_rgb8();
+        assert_eq!(stand_in(&own).unwrap(), real);
+        assert_eq!(stand_in(&record(r#", "sharpen": {"amount": 40, "method": 1}"#)).unwrap(), real, "whatever the sharpening");
+        assert!(stand_in(&record(r#", "denoise": 0.5"#)).unwrap_err().contains("other RAW settings"));
+        assert!(stand_in(r#"{"engine": 2}"#).is_err() && stand_in("{}").is_err());
+
+        for as_token in [token.clone(), SourceToken::Working { photo_id: 57, generation: 1 }] {
+            let working = || RenderSource::Working { token: as_token.clone(), image: draft.clone() };
+            assert_eq!(render_proxy(working(), &own, 48, RenderOpts::default()).unwrap_err(), DRAFT_REFUSED);
+            assert_eq!(render_image_opts(working(), &own, 0, RenderOpts::default()).unwrap_err(), DRAFT_REFUSED, "the export's render");
+            assert_eq!(clip_overlay_png(as_token.clone(), draft.clone(), &own, 48).unwrap_err(), DRAFT_REFUSED);
+        }
+        let export = render_image_opts(RenderSource::Draft { token: token.clone(), image: draft.clone() }, &own, 0, RenderOpts::default());
+        assert_eq!(export.unwrap_err(), DRAFT_REFUSED);
+        // A real image handed in as a draft is not one.
+        let three = by_engine3(synthetic_working(1.2), |_, _| false);
+        assert!(render_proxy(RenderSource::Draft { token, image: three }, &own, 48, RenderOpts::default()).is_err());
     }
 
     #[test]

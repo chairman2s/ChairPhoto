@@ -639,6 +639,12 @@ fn cached(path: &Path, size: Size) -> Result<Vec<u8>, String> {
     // every smaller tier, so derive and cache those too — a lone thumb request stays a
     // thumb decode (no over-decode), but a preview/zoom decode also fills the smaller
     // tiers so the next grid request is a free cache hit.
+    // One making of a file's tier at a time: a second caller (the stage asks for two sizes of
+    // frame at once, each of which needs the preview) waits and reads what the first wrote.
+    let _making = making(&cache_path);
+    if let Ok(bytes) = std::fs::read(&cache_path) {
+        return Ok(bytes);
+    }
     let probe = probe_colour_space_beside(path);
     let img = extract_and_decode(path, size.max)?;
     if let Some(probe) = probe {
@@ -646,6 +652,9 @@ fn cached(path: &Path, size: Size) -> Result<Vec<u8>, String> {
     }
     run_analyzers(&img, path, size.max);
     let bytes = generate_from_decode(path, &img, size)?;
+    // Each smaller tier is shrunk from the decode again, not from the tier above: that would
+    // be quicker (0.2 s for 0.9 s in a dev build on an 18 MP frame) but is another picture,
+    // off by 3 levels on average and up to 51 in fine texture, beside thumbnails made before.
     for smaller in smaller_sizes(size.max) {
         let cp = cache_path_for(path, smaller)?;
         if !cp.exists() {
@@ -654,6 +663,41 @@ fn cached(path: &Path, size: Size) -> Result<Vec<u8>, String> {
         }
     }
     Ok(bytes)
+}
+
+/// The cache files being made now, and the wait for one of them to be done.
+static MAKING: (Mutex<Vec<PathBuf>>, std::sync::Condvar) = (Mutex::new(Vec::new()), std::sync::Condvar::new());
+
+/// Holds the making of the cache file at `cache_path`: another caller for the same file waits
+/// here until this one is dropped.
+fn making(cache_path: &Path) -> Making {
+    let (all, done) = &MAKING;
+    let mut now = all.lock().unwrap_or_else(|e| e.into_inner());
+    while now.iter().any(|p| p == cache_path) {
+        now = done.wait(now).unwrap_or_else(|e| e.into_inner());
+    }
+    now.push(cache_path.to_path_buf());
+    Making(cache_path.to_path_buf())
+}
+
+struct Making(PathBuf);
+
+impl Drop for Making {
+    fn drop(&mut self) {
+        let (all, done) = &MAKING;
+        all.lock().unwrap_or_else(|e| e.into_inner()).retain(|p| *p != self.0);
+        done.notify_all();
+    }
+}
+
+/// `img` as small as tier `size` holds it: the picture the tier is encoded from. One that
+/// already fits is itself.
+fn shrink_to(img: &DynamicImage, size: Size) -> std::borrow::Cow<'_, DynamicImage> {
+    if img.width() <= size.max && img.height() <= size.max {
+        std::borrow::Cow::Borrowed(img)
+    } else {
+        std::borrow::Cow::Owned(downscale::thumbnail(img, size.max))
+    }
 }
 
 /// The cache sizes strictly smaller than `max`, largest first — the tiers a decode for
@@ -757,8 +801,7 @@ fn encode_size(path: &Path, img: &DynamicImage, size: Size) -> Result<Vec<u8>, S
     // blow a 6000 px decode up to 10 000 px — a 67 MP JPEG that took seconds to encode and a
     // 267 MB texture, for no more detail, #168.) `downscale::thumbnail` is image's
     // `thumbnail`, byte for byte, without its per-pixel overhead.
-    let fits = img.width() <= size.max && img.height() <= size.max;
-    let resized = if fits { std::borrow::Cow::Borrowed(img) } else { std::borrow::Cow::Owned(downscale::thumbnail(img, size.max)) };
+    let resized = shrink_to(img, size);
     let mut out = Cursor::new(Vec::new());
     // The webview shows untagged JPEGs as sRGB. Sony shoots Adobe RGB (wider gamut), so
     // an Adobe RGB preview displayed as-is looks dull/desaturated. Convert it to sRGB for
@@ -889,7 +932,16 @@ fn detect_adobe_rgb_exiftool(path: &Path) -> bool {
 
 /// Convert an Adobe RGB (1998) image to sRGB in place. Linearize with Adobe's gamma,
 /// apply the Adobe-RGB→sRGB linear matrix, then re-apply the sRGB transfer curve.
+#[cfg(feature = "raw")]
 fn adobe_rgb_to_srgb(img: &mut RgbImage) {
+    // The same arithmetic with the gamma from a table, on every core: byte for byte what the
+    // loop below gives (`the_engines_adobe_conversion_is_the_previews`).
+    chairphoto_rawdev::colour::adobe_rgb8_to_srgb(img);
+}
+
+#[cfg(any(not(feature = "raw"), test))]
+#[cfg_attr(feature = "raw", allow(dead_code))]
+fn adobe_rgb_to_srgb_plain(img: &mut RgbImage) {
     const ADOBE_GAMMA: f32 = 2.199_218_8; // 2 + 51/256
     let srgb_encode = |c: f32| -> f32 {
         let c = c.clamp(0.0, 1.0);
@@ -911,6 +963,11 @@ fn adobe_rgb_to_srgb(img: &mut RgbImage) {
         px[1] = (srgb_encode(sg) * 255.0).round() as u8;
         px[2] = (srgb_encode(sb) * 255.0).round() as u8;
     }
+}
+
+#[cfg(not(feature = "raw"))]
+fn adobe_rgb_to_srgb(img: &mut RgbImage) {
+    adobe_rgb_to_srgb_plain(img)
 }
 
 /// Extract an embedded preview JPEG from a RAW file.
@@ -1407,6 +1464,10 @@ fn fnv1a(s: &str) -> u64 {
 }
 
 mod downscale;
+#[cfg(feature = "raw")]
+mod teacher;
+#[cfg(feature = "raw")]
+pub use teacher::camera_picture;
 
 #[cfg(test)]
 mod bench;
@@ -1436,6 +1497,44 @@ pub(crate) mod tests {
         adobe_rgb_to_srgb(&mut img);
         let p = img.get_pixel(0, 0).0;
         assert!(p[0] > 200, "red channel should increase, got {}", p[0]);
+    }
+
+    // --- one shrink, one conversion, one making --------------------------------
+
+    /// The engine's conversion from Adobe RGB, which the tiers use, gives the bytes the plain
+    /// loop gives: no cached tier differs for it.
+    #[cfg(feature = "raw")]
+    #[test]
+    fn the_engines_adobe_conversion_is_the_previews() {
+        let steps: Vec<u8> = (0..=255u8).step_by(5).chain([1, 2, 3, 254]).collect();
+        let bytes: Vec<u8> = steps.iter().flat_map(|r| steps.iter().flat_map(|g| steps.iter().flat_map(|b| [*r, *g, *b]))).collect();
+        let n = (bytes.len() / 3) as u32;
+        let (mut plain, mut engine) = (RgbImage::from_raw(n, 1, bytes.clone()).unwrap(), RgbImage::from_raw(n, 1, bytes).unwrap());
+        adobe_rgb_to_srgb_plain(&mut plain);
+        adobe_rgb_to_srgb(&mut engine);
+        assert!(plain == engine);
+    }
+
+    /// **Forced.** Two callers for one cache file: the second waits for the first and goes on
+    /// when it is done; a caller for another file does not wait.
+    #[test]
+    fn one_making_of_a_cache_file_at_a_time() {
+        let (a, b) = (PathBuf::from("/nowhere/making/a.jpg"), PathBuf::from("/nowhere/making/b.jpg"));
+        let first = making(&a);
+        drop(making(&b)); // would hang here if files waited for each other
+        let (tx, rx) = std::sync::mpsc::channel();
+        let second = std::thread::spawn({
+            let a = a.clone();
+            move || {
+                let _held = making(&a);
+                tx.send(()).unwrap();
+            }
+        });
+        assert!(rx.recv_timeout(std::time::Duration::from_millis(300)).is_err(), "the second caller did not wait");
+        drop(first);
+        rx.recv_timeout(std::time::Duration::from_secs(20)).expect("the second caller goes on");
+        second.join().unwrap();
+        assert!(MAKING.0.lock().unwrap().iter().all(|p| *p != a && *p != b), "nothing is left held");
     }
 
     // --- tiers never upscale (#168) ------------------------------------------
@@ -1753,6 +1852,14 @@ pub(crate) mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    /// Put `picture` where the 2048 px preview of the file at `path` is cached, as if it had
+    /// been made: for tests of what reads the preview of a file no decoder can open.
+    pub(crate) fn plant_preview(path: &Path, picture: &RgbImage) {
+        let cached = cache_path_for(path, PREVIEW).unwrap();
+        std::fs::create_dir_all(cached.parent().unwrap()).unwrap();
+        picture.save_with_format(&cached, image::ImageFormat::Jpeg).unwrap();
     }
 
     pub(crate) fn test_lock() -> std::sync::MutexGuard<'static, ()> {

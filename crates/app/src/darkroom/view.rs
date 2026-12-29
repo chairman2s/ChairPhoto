@@ -354,6 +354,12 @@ impl DarkroomView {
         &self.sliders.iter().find(|(c, _)| *c == control).expect("every control has a slider").1
     }
 
+    /// The wheel's zoom, without a window to scroll in.
+    #[cfg(all(test, feature = "raw"))]
+    pub fn zoom_in_for_test(&mut self) {
+        self.view = self.view.zoomed(true, 40.0, 60.0);
+    }
+
     pub fn stage_view(&self) -> StageView {
         self.view
     }
@@ -710,8 +716,26 @@ impl DarkroomView {
                 stage = stage.children(self.frame_overlays(d, (x, y, w, h), shown, colors, cx));
             }
             None if s.failure().is_none() => {
+                // Until the first frame: the photo's thumbnail, which the filmstrip has, at the
+                // size the frame will have. Never an empty stage.
+                let from = open.from;
+                if let ImageState::Ready(thumb) = d.images().read(cx).peek_in(open.photo.id, ImageKind::Thumb, Some(from)) {
+                    let size = thumb.image.size(0);
+                    let (x, y, w, h) = self.view.image_rect(sw, sh, size.width.0 as f64, size.height.0 as f64);
+                    stage = stage.child(
+                        div()
+                            .id("dk-placeholder")
+                            .absolute()
+                            .left(px(x as f32))
+                            .top(px(y as f32))
+                            .w(px(w as f32))
+                            .h(px(h as f32))
+                            .child(img(thumb.image.clone()).size_full().object_fit(ObjectFit::Contain))
+                            .test_support(),
+                    );
+                }
                 stage = stage.items_center().justify_center().flex().child(
-                    div().text_size(TEXT_BODY).text_color(colors.mute).child("Rendering…"),
+                    div().absolute().bottom(px(12.)).text_size(TEXT_BODY).text_color(colors.mute).child("Rendering…"),
                 );
             }
             None => {}

@@ -4,6 +4,10 @@
 //! record's engine id and refuses a mismatch instead of substituting: an engine-2 record
 //! never renders from a JPEG, an engine-1 record never from the working image, and an
 //! engine-3 record only from a working image engine 3 made with that record's settings.
+//!
+//! A **draft** (`develop::draft`) is none of these: a screen-size stand-in the Darkroom's stage
+//! shows while the working image is made. It has a token kind, a `MadeBy` and a `RenderSource`
+//! of its own, so that only a render that asks for a stand-in by name can draw from one.
 
 use crate::develop_source::RawSettings;
 use crate::framing::{Frames, Framing, Rect};
@@ -14,20 +18,24 @@ use std::sync::Arc;
 /// Names the pixels a URL renders from. `Preview` is the camera JPEG (the path that always
 /// existed); `Working` is the RAW working image, valid only while its generation is the
 /// develop claim's current one — a stale token renders nothing rather than something else.
+/// `Draft` is the stand-in for a working image that is still being made, under the same claim:
+/// it never names a working image, and a working image's token never names a draft.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub enum SourceToken {
     Preview,
     Working { photo_id: i64, generation: u64 },
+    Draft { photo_id: i64, generation: u64 },
 }
 
 impl SourceToken {
-    /// The URL form: `p`, or `w:<photo>:<generation>`.
+    /// The URL form: `p`, `w:<photo>:<generation>`, or `d:<photo>:<generation>` for a draft.
     pub fn parse(s: &str) -> Option<Self> {
         if s.is_empty() || s == "p" {
             return Some(SourceToken::Preview);
         }
         let mut parts = s.split(':');
-        if parts.next()? != "w" {
+        let kind = parts.next()?;
+        if kind != "w" && kind != "d" {
             return None;
         }
         let photo_id = parts.next()?.parse().ok()?;
@@ -35,14 +43,40 @@ impl SourceToken {
         if parts.next().is_some() {
             return None;
         }
-        Some(SourceToken::Working { photo_id, generation })
+        Some(match kind {
+            "w" => SourceToken::Working { photo_id, generation },
+            _ => SourceToken::Draft { photo_id, generation },
+        })
     }
 
     pub fn to_query(&self) -> String {
         match self {
             SourceToken::Preview => "p".to_string(),
             SourceToken::Working { photo_id, generation } => format!("w:{photo_id}:{generation}"),
+            SourceToken::Draft { photo_id, generation } => format!("d:{photo_id}:{generation}"),
         }
+    }
+
+    /// The photo and the develop claim a resident image's token belongs to; none for the preview.
+    pub fn resident(&self) -> Option<(i64, u64)> {
+        match *self {
+            SourceToken::Preview => None,
+            SourceToken::Working { photo_id, generation } | SourceToken::Draft { photo_id, generation } => Some((photo_id, generation)),
+        }
+    }
+
+    /// This token under another claim.
+    #[cfg(feature = "raw")]
+    pub(crate) fn rekeyed(&self, generation: u64) -> SourceToken {
+        match *self {
+            SourceToken::Preview => SourceToken::Preview,
+            SourceToken::Working { photo_id, .. } => SourceToken::Working { photo_id, generation },
+            SourceToken::Draft { photo_id, .. } => SourceToken::Draft { photo_id, generation },
+        }
+    }
+
+    pub fn is_draft(&self) -> bool {
+        matches!(self, SourceToken::Draft { .. })
     }
 }
 
@@ -62,6 +96,14 @@ pub enum MadeBy {
         clipped: Arc<ClipMap>,
         /// This photo is one the engine does not sharpen, whatever the settings say.
         no_sharpening: bool,
+    },
+    /// Engine 3's draft (`develop::draft`): the sensor data binned to screen size, shown while
+    /// the image itself is made. **No record's image**: nothing but the Darkroom's stage draws
+    /// from it ([`RenderSource::Draft`]), and no [`Want`](crate::develop::Want) is met by it.
+    Draft {
+        /// What the image it stands in for is developed with. Its noise reduction is the
+        /// draft's too; nothing in a draft is sharpened.
+        settings: RawSettings,
     },
 }
 
@@ -155,7 +197,11 @@ impl WorkingImage {
     /// Where the sensor clipped, on `framing`'s frame, as a picture that is white (1.0) there:
     /// engine 2's own, which is clipped where the sensor is, or engine 3's map.
     pub fn clip_picture(&self, framing: Framing) -> Cow<'_, Rgb32FImage> {
-        let MadeBy::Engine3 { clipped, .. } = &self.made_by else { return self.picture(framing) };
+        let clipped = match &self.made_by {
+            MadeBy::Engine3 { clipped, .. } => clipped,
+            // A draft's is not kept: its overlay is refused before this (`check_made_for`).
+            MadeBy::Engine2 { .. } | MadeBy::Draft { .. } => return self.picture(framing),
+        };
         let (w, h) = self.area.dimensions();
         let (map, r) = (clipped.as_picture(w, h), self.frames.of(framing));
         Cow::Owned(if r == Rect::whole(w, h) { map } else { cut(&map, r) })
@@ -170,7 +216,7 @@ impl WorkingImage {
     pub fn bytes(&self) -> usize {
         let clipped = match &self.made_by {
             MadeBy::Engine3 { clipped, .. } => clipped.bits.len(),
-            MadeBy::Engine2 { .. } => 0,
+            MadeBy::Engine2 { .. } | MadeBy::Draft { .. } => 0,
         };
         self.area.as_raw().len() * std::mem::size_of::<f32>() + clipped
     }
@@ -179,7 +225,7 @@ impl WorkingImage {
     pub fn as_shot_record(&self) -> String {
         match &self.made_by {
             MadeBy::Engine2 { .. } => r#"{"engine":2}"#.into(),
-            MadeBy::Engine3 { settings, .. } => serde_json::json!({ "engine": 3, "raw": settings }).to_string(),
+            MadeBy::Engine3 { settings, .. } | MadeBy::Draft { settings } => serde_json::json!({ "engine": 3, "raw": settings }).to_string(),
         }
     }
 
@@ -187,8 +233,13 @@ impl WorkingImage {
     pub fn engine(&self) -> u32 {
         match self.made_by {
             MadeBy::Engine2 { .. } => 2,
-            MadeBy::Engine3 { .. } => 3,
+            MadeBy::Engine3 { .. } | MadeBy::Draft { .. } => 3,
         }
+    }
+
+    /// A stand-in for the image that is being made, not a record's own.
+    pub fn is_draft(&self) -> bool {
+        matches!(self.made_by, MadeBy::Draft { .. })
     }
 }
 
@@ -200,6 +251,9 @@ pub enum RenderSource<'a> {
     Decoded(DynamicImage),
     /// The resident working image, named by its token.
     Working { token: SourceToken, image: Arc<WorkingImage> },
+    /// A resident draft, for the Darkroom's stage alone ([`render_proxy`](super::render_proxy)):
+    /// every other render refuses it.
+    Draft { token: SourceToken, image: Arc<WorkingImage> },
 }
 
 impl RenderSource<'_> {
@@ -214,16 +268,17 @@ mod tests {
 
     #[test]
     fn source_token_parses_and_prints_roundtrip() {
-        for t in [SourceToken::Preview, SourceToken::Working { photo_id: 5, generation: 3 }] {
+        for t in [SourceToken::Preview, SourceToken::Working { photo_id: 5, generation: 3 }, SourceToken::Draft { photo_id: 5, generation: 3 }] {
             assert_eq!(SourceToken::parse(&t.to_query()), Some(t.clone()));
         }
         assert_eq!(SourceToken::parse(""), Some(SourceToken::Preview));
         assert_eq!(SourceToken::parse("w:5:3").unwrap().to_query(), "w:5:3");
+        assert_eq!(SourceToken::parse("d:5:3"), Some(SourceToken::Draft { photo_id: 5, generation: 3 }), "a draft's token is not a working image's");
     }
 
     #[test]
     fn source_token_rejects_garbage() {
-        for bad in ["x", "w:", "w:5", "w:a:3", "w:5:3:1", "p:1"] {
+        for bad in ["x", "w:", "w:5", "w:a:3", "w:5:3:1", "p:1", "d:", "d:5", "dw:5:3"] {
             assert!(SourceToken::parse(bad).is_none(), "{bad:?} must not parse");
         }
     }

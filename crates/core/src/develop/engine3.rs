@@ -115,7 +115,8 @@ fn quick(took: Duration) -> bool {
 }
 
 /// The working image of the file at `path` with `settings`, from the cache or developed now — a
-/// merged burst from `frames`.
+/// merged burst from `frames`. `read` unpacks a file (`raw::decode_mosaic`, or a caller that
+/// already has this file's sensor data: the session, which made its draft from it).
 pub(super) fn load(
     root: &Path,
     path: &Path,
@@ -123,6 +124,7 @@ pub(super) fn load(
     frames: &[FrameAt],
     abort: &AtomicBool,
     cache_budget_bytes: u64,
+    read: &super::burst::Read,
 ) -> Result<(WorkingImage, &'static str), MosaicError> {
     check(settings).map_err(MosaicError::Unsupported)?;
     let key = CacheKey::for_file(path);
@@ -144,11 +146,11 @@ pub(super) fn load(
     }
     let t = std::time::Instant::now();
     let d = if settings.burst.is_empty() {
-        let d = develop(path, settings, abort, &crate::raw::decode_mosaic)?;
+        let d = develop(path, settings, abort, read)?;
         LAST_TOOK.store(t.elapsed().as_millis().max(1) as u64, Ordering::Relaxed);
         d
     } else {
-        super::burst::again(path, settings, frames, abort, &crate::raw::decode_mosaic)?
+        super::burst::again(path, settings, frames, abort, read)?
     };
     // Even when nobody waits for it any more: the work is done, and whoever asked instead may
     // want this picture with another amount of sharpening.
@@ -350,7 +352,7 @@ pub(super) mod tests {
             let settings = with(percent);
             let made = image_from(fresh.clone(), &settings);
             // The file is no RAW: a develop would fail.
-            let (kept, from) = load(&dir, &file, &settings, &[], &idle, 1 << 30).unwrap_or_else(|e| panic!("{percent}: {e}"));
+            let (kept, from) = load(&dir, &file, &settings, &[], &idle, 1 << 30, &crate::raw::decode_mosaic).unwrap_or_else(|e| panic!("{percent}: {e}"));
             assert_eq!(from, "cache");
             assert!(kept.area == made.area, "{percent}: the cache gives other pixels");
             for image in [&kept, &made] {
@@ -368,10 +370,10 @@ pub(super) mod tests {
         // As that build cached it: still served to a version without sharpening, while one with
         // it is developed again (which fails here).
         remember(&dir, &key, &with(0), &before, 1 << 30);
-        let (kept, from) = load(&dir, &file, &with(0), &[], &idle, 1 << 30).unwrap_or_else(|e| panic!("{e}"));
+        let (kept, from) = load(&dir, &file, &with(0), &[], &idle, 1 << 30, &crate::raw::decode_mosaic).unwrap_or_else(|e| panic!("{e}"));
         assert!(from == "cache" && kept.area == seen[0]);
         assert!(!cached(&dir, &file, &with(40)));
-        assert!(load(&dir, &file, &with(40), &[], &idle, 1 << 30).is_err());
+        assert!(load(&dir, &file, &with(40), &[], &idle, 1 << 30, &crate::raw::decode_mosaic).is_err());
     }
 
     #[test]

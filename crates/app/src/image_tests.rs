@@ -23,10 +23,17 @@ pub struct FakePool {
     /// Each batch's keys, in the order given.
     pub batches: Mutex<Vec<Vec<JobKey>>>,
     pub cancelled: Mutex<Vec<JobKey>>,
+    /// The keys submitted ahead of running renders (`Submit::submit_ahead`).
+    pub ahead: Mutex<Vec<JobKey>>,
     running: Mutex<HashSet<JobKey>>,
 }
 
 impl Submit for FakePool {
+    fn submit_ahead(&self, batch: Vec<(JobKey, Respond<Loaded>)>) {
+        self.ahead.lock().unwrap().extend(batch.iter().map(|(k, _)| k.clone()));
+        self.submit_batch(batch)
+    }
+
     fn submit_batch(&self, batch: Vec<(JobKey, Respond<Loaded>)>) {
         self.batches.lock().unwrap().push(batch.iter().map(|(k, _)| k.clone()).collect());
         self.responders.lock().unwrap().extend(batch.into_iter().map(Some));

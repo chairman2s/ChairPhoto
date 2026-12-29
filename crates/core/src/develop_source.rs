@@ -177,6 +177,11 @@ pub enum DevelopSource {
         /// not a Bayer one (Fujifilm's X-Trans), or no blur could be measured.
         #[serde(rename = "noSharpening", skip_serializing_if = "std::ops::Not::not")]
         no_sharpening: bool,
+        /// `token` names a draft (`develop::draft`), a stand-in at screen size while the image
+        /// is developed: the engine, its settings, the look and the white balance are those
+        /// the image will have, so an edit can start; the picture is still being prepared.
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        draft: bool,
         /// Why this RAW is on engine 2 although new edits are set to use engine 3.
         #[serde(rename = "engineNote", skip_serializing_if = "Option::is_none")]
         engine_note: Option<String>,
@@ -224,6 +229,7 @@ pub fn probe_source(path: &std::path::Path) -> DevelopSource {
             engine: 2,
             raw_settings: None,
             no_sharpening: false,
+            draft: false,
             engine_note: None,
             lens: None,
         },

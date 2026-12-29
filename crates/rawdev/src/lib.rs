@@ -15,6 +15,7 @@ pub mod colour;
 mod conv;
 pub mod demosaic;
 pub mod denoise;
+pub mod draft;
 pub mod dump;
 pub mod half;
 pub mod highlights;

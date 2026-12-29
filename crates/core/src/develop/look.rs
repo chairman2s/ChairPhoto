@@ -84,12 +84,16 @@ pub fn teacher(jpeg: &RgbImage) -> Display {
 /// The look a new edit of this photo starts with: `camera`'s, or the general one for a body
 /// not learned yet, refined by the photo's own JPEG — which also settles its exposure. Without
 /// a usable JPEG, the camera's look as it is.
+///
+/// The fit compares the two at 256 px. A draft goes to it as it is; a whole picture is made
+/// small here first, as it always was.
 pub fn of_photo(image: &WorkingImage, camera: Option<&CameraLook>, jpeg: Option<&RgbImage>) -> Option<String> {
     let base = camera.cloned().unwrap_or_else(CameraLook::general);
     let refined = jpeg.and_then(|jpeg| {
-        let small = crate::plugins::edit::linear::downscale_linear(&image.picture(crate::framing::Framing::Camera), 1024);
+        let whole = image.picture(crate::framing::Framing::Camera);
+        let small = if image.is_draft() { whole.into_owned() } else { crate::plugins::edit::linear::downscale_linear(&whole, 1024) };
         let linear = Linear { width: small.width() as usize, height: small.height() as usize, rgb: small.into_raw() };
-        let mut matched = colour::match_photo(&linear, &teacher(jpeg)).ok()?;
+        let mut matched = colour::match_photo_rgb8(&linear, jpeg.width() as usize, jpeg.height() as usize, jpeg.as_raw()).ok()?;
         matched.light = light_of(&image.cam_mul);
         colour::photo_look(&base, &matched)
     });

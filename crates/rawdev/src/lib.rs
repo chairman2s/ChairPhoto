@@ -22,7 +22,6 @@ pub mod highlights;
 pub mod ingest;
 mod level;
 pub mod noise;
-pub mod region;
 pub mod sharpen;
 #[cfg(test)]
 mod testing;

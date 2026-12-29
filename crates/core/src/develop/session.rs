@@ -217,7 +217,7 @@ pub fn open(
         Claimed::Decode(claim) => {
             // A draft made ahead, when this photo was a neighbour: the first picture is there.
             let draft = with_resident(|r| r.draft_of(catalog, photo_id, claim.job)).filter(|(_, image)| want.drafted_as(image));
-            let answer = draft.map_or(DevelopSource::Preview { preparing: true }, |(token, _)| with_token(probe.clone(), &token));
+            let answer = draft.map_or(DevelopSource::Preview { preparing: true }, |(token, _)| draft_source(probe.clone(), &token, &want));
             (claim, answer, false)
         }
     };
@@ -409,7 +409,7 @@ fn prepare(
             return fail();
         }
         if let Some(token) = &draft {
-            emit(with_token(probe.clone(), token));
+            emit(draft_source(probe.clone(), token, &want));
         }
         let unpacked = std::sync::Mutex::new(unpacked);
         // The develop takes the file this worker unpacked for the draft, once; any other (a
@@ -449,6 +449,10 @@ fn prepare(
         match publish(&claim, catalog, photo_id, &token, image) {
             Published::Resident => emit(with_token(probe, &token)),
             Published::OverBudget => {
+                if let Some(token) = &draft {
+                    // No image takes its place here either.
+                    with_resident(|r| r.remove(token));
+                }
                 fail();
                 emit(DevelopSource::Failed { reason: "working image exceeds the memory budget".into() });
                 return;
@@ -456,11 +460,10 @@ fn prepare(
             Published::Superseded => return,
         }
     }
-    // The neighbours' drafts, the drafts further along, and only then the neighbours' images:
-    // a draft costs a fraction of a second, an image seconds.
-    preload_drafts(&claim, catalog, &neighbours, &prep);
-    drafts_ahead(&claim, &super::cache::root(), &ahead, &prep);
+    // The neighbours first, N+1 then N−1 (their drafts, then their pictures, those in the
+    // cache before those to develop); the drafts further along the filmstrip come last.
     preload_neighbours(&claim, catalog, &neighbours, &prep);
+    drafts_ahead(&claim, &super::cache::root(), &ahead, &prep);
 }
 
 /// Each neighbour's first picture ([`first_picture`]) into the claim's budget, silently, where
@@ -501,7 +504,10 @@ pub(crate) fn preload_neighbours(
     // Every neighbour's first picture before any neighbour's image: a draft costs a fraction of
     // a second, an image seconds.
     preload_drafts(claim, catalog, neighbours, prep);
-    for ToPrepare { photo_id: nid, path: npath, record, look, .. } in neighbours {
+    let in_cache = |n: &ToPrepare| {
+        Want::for_open(n.record.as_deref(), prep.new_engine).engine3().is_some_and(|s| super::engine3::cached(&super::cache::root(), &n.path, &s))
+    };
+    for ToPrepare { photo_id: nid, path: npath, record, look, .. } in cached_first(neighbours, in_cache) {
         if abort.load(Ordering::Relaxed) {
             return;
         }
@@ -571,9 +577,12 @@ pub(crate) fn first_picture(
         return First { token: Some(token), unpacked: None };
     }
     let t = std::time::Instant::now();
-    let Some(Drafted { image, unpacked, how, took }) = drafted(root, path, &settings, look, abort, prep.cache_budget_bytes) else {
+    let Some(Drafted { image, unpacked, how, wrote, took }) = drafted(root, path, &settings, look, abort, prep.cache_budget_bytes) else {
         return First::default();
     };
+    if wrote {
+        trim(root, prep);
+    }
     let first = First { token: None, unpacked };
     let token = SourceToken::Draft { photo_id, generation: claim.job };
     let t_made = t.elapsed();
@@ -603,6 +612,8 @@ struct Drafted {
     unpacked: Option<crate::raw::RawMosaic>,
     /// Where the draft came from, and whether its look was kept with it or measured now.
     how: (&'static str, &'static str),
+    /// The cache got a file for it just now: its budget is due a check ([`trim`]).
+    wrote: bool,
     /// Reading (the cache; or unpacking, with the camera's JPEG read beside it), making the
     /// draft, the look; and of the reading, the unpack and the camera's JPEG, each alone.
     took: [std::time::Duration; 5],
@@ -652,6 +663,7 @@ fn drafted(
     let t_draft = t.elapsed();
     // The look: the one kept with the draft, or measured now and kept for the next time.
     let base = super::draft::look_base(look);
+    let mut wrote = false;
     let how = match kept.look_from(base) {
         Some(measured) => {
             image.camera_look = Some(measured);
@@ -663,12 +675,21 @@ fn drafted(
             if aborted() {
                 return None;
             }
-            let look = image.camera_look.clone().map(|text| super::draft::KeptLook { base, text });
-            super::draft::remember(root, path, settings, &super::draft::Kept { look, ..kept }, cache_budget_bytes);
-            "measured"
+            // Without the camera's JPEG (no tool to read it, none in the file) the look is the
+            // camera's as it is. The draft is shown with it; kept as this photo's it would be
+            // taken for a measured one for good, so the next open tries again.
+            let look = image.camera_look.clone().filter(|_| jpeg.is_some()).map(|text| super::draft::KeptLook { base, text });
+            if look.is_some() || unpacked.is_some() {
+                wrote = super::draft::remember(root, path, settings, &super::draft::Kept { look, ..kept }, cache_budget_bytes);
+            }
+            if jpeg.is_some() {
+                "measured"
+            } else {
+                "not measured, no camera JPEG:"
+            }
         }
     };
-    Some(Drafted { image, unpacked, how: (from, how), took: [t_read, t_draft - t_read, t.elapsed() - t_draft, t_unpack, t_jpeg] })
+    Some(Drafted { image, unpacked, how: (from, how), wrote, took: [t_read, t_draft - t_read, t.elapsed() - t_draft, t_unpack, t_jpeg] })
 }
 
 /// Photos further along the filmstrip than the neighbours, whose drafts are made ahead.
@@ -693,24 +714,67 @@ impl Ahead {
 /// here can only ever be that file's draft, whatever catalog or claim comes next.
 pub(crate) fn drafts_ahead(claim: &JobClaim<DevelopStatus>, root: &std::path::Path, ahead: &Ahead, prep: &Prep) -> usize {
     let abort = &claim.abort;
+    if prep.cache_budget_bytes == 0 {
+        return 0; // nothing made here would be kept
+    }
     let (t, mut made) = (std::time::Instant::now(), 0);
     for id in &ahead.ids {
         if abort.load(Ordering::Relaxed) {
-            return made;
+            break;
         }
         let Some(ToPrepare { path, record, look, .. }) = (ahead.resolve)(*id) else { continue };
         let Some(settings) = Want::for_open(record.as_deref(), prep.new_engine).drafted() else { continue };
         if abort.load(Ordering::Relaxed) {
-            return made;
+            break;
         }
-        if drafted(root, &path, &settings, look.as_deref(), abort, prep.cache_budget_bytes).is_some_and(|d| d.how != ("the cache", "kept")) {
+        if drafted(root, &path, &settings, look.as_deref(), abort, prep.cache_budget_bytes).is_some_and(|d| d.wrote) {
             made += 1;
         }
     }
     if made > 0 {
+        // Once for the pass: what was written counts against the budget like any decode.
+        trim(root, prep);
         eprintln!("develop: {made} drafts made ahead in {:.2?}", t.elapsed());
     }
     made
+}
+
+/// Bring the RAW cache in `root` back under its budget after drafts were written to it: the
+/// decodes are trimmed as they are written, a draft is not.
+fn trim(root: &std::path::Path, prep: &Prep) {
+    super::cache::trim_in(root, crate::raw::decoder_version(), prep.cache_budget_bytes);
+}
+
+/// `neighbours` with those whose picture `cached` says is in the cache first, each group in
+/// the order given (N+1 before N−1): a read from the cache is there in a fraction of a second.
+fn cached_first<'a>(neighbours: &'a [ToPrepare], cached: impl Fn(&ToPrepare) -> bool) -> Vec<&'a ToPrepare> {
+    let (there, to_make): (Vec<&ToPrepare>, Vec<&ToPrepare>) = neighbours.iter().partition(|n| cached(n));
+    there.into_iter().chain(to_make).collect()
+}
+
+/// [`with_token`] for a draft that stands in for `want`: with the settings `want` asks for.
+/// The draft itself may have been made for another record of the same develop but for its
+/// sharpening (`Want::drafted_as`); what is edited on it is stamped with what is announced.
+fn draft_source(probe: DevelopSource, token: &SourceToken, want: &Want) -> DevelopSource {
+    match with_token(probe, token) {
+        DevelopSource::Raw { camera, megapixels, bits, decoder, token, camera_ev, camera_look, as_shot_wb, engine, raw_settings, draft, no_sharpening, engine_note, lens } => DevelopSource::Raw {
+            raw_settings: if draft { want.drafted().or(raw_settings) } else { raw_settings },
+            camera,
+            megapixels,
+            bits,
+            decoder,
+            token,
+            camera_ev,
+            camera_look,
+            as_shot_wb,
+            engine,
+            draft,
+            no_sharpening,
+            engine_note,
+            lens,
+        },
+        other => other,
+    }
 }
 
 /// The look new edits of an engine-3 image start with: the one its draft was given, so that the
@@ -1346,6 +1410,9 @@ mod tests {
             kept_draft(&dir, &root, &format!("{id}.ARW"));
         }
         std::fs::write(dir.join("8.ARW"), b"not a raw").unwrap();
+        for id in [5, 9] {
+            camera_jpeg_of(&dir.join(format!("{id}.ARW")));
+        }
         let ahead = Ahead {
             ids: vec![5, 6, 7, 8, 9],
             resolve: Box::new({
@@ -1378,6 +1445,137 @@ mod tests {
         std::fs::remove_dir_all(&root).unwrap();
         assert_eq!(drafts_ahead(&a, &root, &ahead, &PREP), 0);
         assert!(asked.lock().unwrap().is_empty() && !root.exists());
+    }
+
+    /// The camera's JPEG of the file at `path`, for a look to be measured against: a preview in
+    /// the cache, since no decoder opens these files.
+    fn camera_jpeg_of(path: &std::path::Path) {
+        let picture = image::RgbImage::from_fn(300, 200, |x, y| image::Rgb([(x / 2) as u8, (y + 20) as u8, ((x + y) / 3) as u8]));
+        crate::thumbnails::tests::plant_preview(path, &picture);
+    }
+
+    fn ahead_of(dir: &std::path::Path, ids: &[i64], asked: &Arc<std::sync::Mutex<Vec<i64>>>, at: impl Fn(i64) + Send + 'static) -> Ahead {
+        let (dir, asked) = (dir.to_path_buf(), asked.clone());
+        Ahead {
+            ids: ids.to_vec(),
+            resolve: Box::new(move |id| {
+                asked.lock().unwrap().push(id);
+                at(id);
+                Some(ToPrepare { photo_id: id, path: dir.join(format!("{id}.ARW")), record: None, look: None, asked: std::time::Instant::now() })
+            }),
+        }
+    }
+
+    /// A look that could not be measured against the camera's JPEG (no tool to read it, a
+    /// file without one) is the camera's as it is: the draft is shown with it, and it is not
+    /// kept as this photo's. The next time the JPEG can be read, the look is measured and kept.
+    #[test]
+    fn a_look_measured_without_the_cameras_jpeg_is_not_kept() {
+        use crate::develop::draft;
+        let _serial = serial();
+        let _cache = crate::thumbnails::tests::test_lock();
+        let (state, dir) = state();
+        std::env::set_var("XDG_CACHE_HOME", dir.join("xdg"));
+        let root = dir.join("rawcache");
+        let settings = crate::develop::engine3::new_settings();
+        let file = kept_draft(&dir, &root, "5.ARW");
+        let asked = Arc::default();
+        let a = claim3(&state, 1, &[]);
+        for _ in 0..2 {
+            drafts_ahead(&a, &root, &ahead_of(&dir, &[5], &asked, |_| ()), &PREP);
+            assert!(draft::kept(&root, &file, &settings).expect("the draft stays").look.is_none(), "a look nobody measured was kept");
+        }
+        let shown = first(&a, &state, &root, 5, &file).token.and_then(|t| resident(&t)).expect("the draft");
+        assert!(shown.camera_look.is_some(), "the draft is shown with the camera's look");
+        assert!(draft::kept(&root, &file, &settings).unwrap().look.is_none());
+        camera_jpeg_of(&file);
+        assert_eq!(drafts_ahead(&a, &root, &ahead_of(&dir, &[5], &asked, |_| ()), &PREP), 1);
+        assert!(draft::kept(&root, &file, &settings).unwrap().look_from(draft::look_base(None)).is_some());
+    }
+
+    /// Drafts made ahead stay within the cache's budget, the oldest going first; with no cache
+    /// at all (0 GB) no photo is even read.
+    #[test]
+    fn drafts_made_ahead_keep_to_the_cache_budget() {
+        let _serial = serial();
+        let _cache = crate::thumbnails::tests::test_lock();
+        let (state, dir) = state();
+        std::env::set_var("XDG_CACHE_HOME", dir.join("xdg"));
+        let root = dir.join("rawcache");
+        for id in [5, 6, 7] {
+            camera_jpeg_of(&kept_draft(&dir, &root, &format!("{id}.ARW")));
+        }
+        let one = crate::develop::cache::usage_bytes_in(&root) / 3;
+        let asked: Arc<std::sync::Mutex<Vec<i64>>> = Arc::default();
+        let a = claim3(&state, 1, &[]);
+        let none = Prep { cache_budget_bytes: 0, ..PREP };
+        assert_eq!(drafts_ahead(&a, &root, &ahead_of(&dir, &[5, 6, 7], &asked, |_| ()), &none), 0);
+        assert!(asked.lock().unwrap().is_empty(), "photos were read for a cache that keeps nothing");
+        let small = Prep { cache_budget_bytes: one * 2 + one / 2, ..PREP };
+        assert_eq!(drafts_ahead(&a, &root, &ahead_of(&dir, &[5, 6, 7], &asked, |_| ()), &small), 3);
+        let used = crate::develop::cache::usage_bytes_in(&root);
+        assert!(used <= small.cache_budget_bytes && used >= one * 2, "{used} of {}", small.cache_budget_bytes);
+    }
+
+    /// **Forced.** The claim is tripped while the drafts ahead are being made: the photo being
+    /// read then is given up and no further one is read.
+    #[test]
+    fn drafts_ahead_stop_at_a_trip_in_the_middle() {
+        use crate::develop::draft;
+        let _serial = serial();
+        let _cache = crate::thumbnails::tests::test_lock();
+        let (state, dir) = state();
+        std::env::set_var("XDG_CACHE_HOME", dir.join("xdg"));
+        let root = dir.join("rawcache");
+        let settings = crate::develop::engine3::new_settings();
+        for id in [5, 6, 7] {
+            camera_jpeg_of(&kept_draft(&dir, &root, &format!("{id}.ARW")));
+        }
+        let asked: Arc<std::sync::Mutex<Vec<i64>>> = Arc::default();
+        let a = claim3(&state, 1, &[]);
+        let trip = {
+            let state = state.clone();
+            move |id| {
+                if id == 6 {
+                    close(&state, state.jobs.develop_order.ticket()).unwrap();
+                }
+            }
+        };
+        assert_eq!(drafts_ahead(&a, &root, &ahead_of(&dir, &[5, 6, 7], &asked, trip), &PREP), 1, "only the one before the trip");
+        assert_eq!(*asked.lock().unwrap(), [5, 6]);
+        let looks: Vec<bool> = [5, 6, 7].iter().map(|id| draft::kept(&root, &dir.join(format!("{id}.ARW")), &settings).unwrap().look.is_some()).collect();
+        assert_eq!(looks, [true, false, false]);
+    }
+
+    /// A draft that serves another record of the same develop but for its sharpening (no draft
+    /// is sharpened) is announced with the settings of the record now asked for, not with
+    /// those of the record it was made for: an edit starting on it is stamped with them.
+    #[test]
+    fn a_draft_is_announced_with_the_settings_now_asked_for() {
+        let _serial = serial();
+        let (state, dir) = state();
+        let other = {
+            let mut s = crate::develop::engine3::new_settings();
+            s.sharpen = Some(crate::develop_source::Sharpen { amount: 40, ..s.sharpen.expect("new edits are sharpened") });
+            s
+        };
+        assert_ne!(other, crate::develop::engine3::new_settings());
+        let a = claim3(&state, 1, &[]);
+        assert!(preload_insert(&a, cat(&state), &draft_token(&a, 1), crate::develop::draft::tests::image(&other)));
+        let photo = ToPrepare { photo_id: 1, path: dir.join("1.ARW"), record: None, look: None, asked: std::time::Instant::now() };
+        let answer = open(&state, state.jobs.develop_order.ticket(), cat(&state), photo, raw_probe(), Vec::new(), Ahead::none()).unwrap();
+        let DevelopSource::Raw { draft: true, raw_settings: Some(announced), .. } = &answer else { panic!("{answer:?}") };
+        assert_eq!(*announced, crate::develop::engine3::new_settings());
+    }
+
+    /// Neighbours whose picture is in the cache come before those that must be developed.
+    #[test]
+    fn neighbours_in_the_cache_are_loaded_first() {
+        let n = |photo_id: i64| ToPrepare { photo_id, path: PathBuf::from(format!("{photo_id}.ARW")), record: None, look: None, asked: std::time::Instant::now() };
+        let order = |cached: &[i64]| cached_first(&[n(2), n(3), n(4)], |p| cached.contains(&p.photo_id)).iter().map(|p| p.photo_id).collect::<Vec<_>>();
+        assert_eq!(order(&[]), [2, 3, 4]);
+        assert_eq!(order(&[3]), [3, 2, 4]);
+        assert_eq!(order(&[4, 3]), [3, 4, 2]);
     }
 
     /// **Forced.** Opening another photo trips the first claim, releases its image, and

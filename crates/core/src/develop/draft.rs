@@ -147,15 +147,21 @@ pub(crate) fn kept(root: &Path, path: &Path, settings: &RawSettings) -> Option<K
     cache::read_draft_in(root, &key, settings, LONG_SIDE).map(|(info, half, tail)| Kept { info, half, look: KeptLook::from(&tail) })
 }
 
-/// Keep a draft for the next open. Best effort, like every write to the cache.
-pub(crate) fn remember(root: &Path, path: &Path, settings: &RawSettings, kept: &Kept, cache_budget_bytes: u64) {
+/// Keep a draft for the next open, and say whether the cache has it now. Best effort, like
+/// every write to the cache; the caller sees to the budget (`cache::trim_in`) once it is done
+/// writing.
+pub(crate) fn remember(root: &Path, path: &Path, settings: &RawSettings, kept: &Kept, cache_budget_bytes: u64) -> bool {
     if cache_budget_bytes == 0 {
-        return;
+        return false;
     }
-    let Some(key) = CacheKey::for_file(path) else { return };
+    let Some(key) = CacheKey::for_file(path) else { return false };
     let tail = kept.look.as_ref().map(KeptLook::bytes).unwrap_or_default();
-    if let Err(e) = cache::write_draft_in(root, &key, settings, LONG_SIDE, &kept.info, &kept.half, &tail) {
-        eprintln!("develop: {e}");
+    match cache::write_draft_in(root, &key, settings, LONG_SIDE, &kept.info, &kept.half, &tail) {
+        Ok(()) => true,
+        Err(e) => {
+            eprintln!("develop: {e}");
+            false
+        }
     }
 }
 

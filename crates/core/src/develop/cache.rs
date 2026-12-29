@@ -575,6 +575,12 @@ fn cache_dirs(root: &Path) -> Vec<PathBuf> {
         .unwrap_or_default()
 }
 
+/// [`usage_in`] for the tests of what fills the cache.
+#[cfg(test)]
+pub(crate) fn usage_bytes_in(root: &Path) -> u64 {
+    usage_in(root)
+}
+
 fn usage_in(root: &Path) -> u64 {
     cache_dirs(root)
         .iter()

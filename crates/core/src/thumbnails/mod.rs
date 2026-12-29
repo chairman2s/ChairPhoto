@@ -1759,6 +1759,14 @@ pub(crate) mod tests {
         }
     }
 
+    /// Put `picture` where the 2048 px preview of the file at `path` is cached, as if it had
+    /// been made: for tests of what reads the preview of a file no decoder can open.
+    pub(crate) fn plant_preview(path: &Path, picture: &RgbImage) {
+        let cached = cache_path_for(path, PREVIEW).unwrap();
+        std::fs::create_dir_all(cached.parent().unwrap()).unwrap();
+        picture.save_with_format(&cached, image::ImageFormat::Jpeg).unwrap();
+    }
+
     pub(crate) fn test_lock() -> std::sync::MutexGuard<'static, ()> {
         static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
         LOCK.get_or_init(|| Mutex::new(()))

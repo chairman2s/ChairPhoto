@@ -552,16 +552,18 @@ same pixels give the same picture
     burst each get their own.
   - *Colour fringes towards the corners* (`rawdev/fringe.rs`). A lens draws red and blue at
     slightly other sizes than green. How far is measured per tile and fitted as one law of the
-    radius; red is then moved onto green before the demosaic. A tile's shift is what the
-    colour shows more than green over the two slopes multiplied, so a subject with more
-    contrast in red than in green reads the same, and a tile where the two show different
-    things (correlation under 0.5) does not count. **Blue is moved by half of its reading,
+    radius; red is then moved onto green before the demosaic. A tile's colour is first
+    brought to green's contrast, and its shift is what it then shows more than green over
+    the mean of the two slopes, so a subject with more contrast in red than in green reads
+    the same; a tile where the two show different things (correlation under 0.5) does not
+    count. **Blue is moved by half of its reading,
     and only where red is moved**: the frame reads blue one to four times as far out as the
     developed picture shows it (its outline is softer than green's, which is not a mere
     displacement), and red moved alone turns a soft purple seam into a harder blue one.
     How much is done falls off instead of switching: in full where the tiles scatter by a
     quarter of a pixel round the law, nothing from 0.4 px (photos mostly out of focus, few
-    edges); in full up to a noise of 0.004 (green's standard deviation at a tenth of white),
+    edges); in full with 200 tiles of detail and 40 of them in the outer part, nothing with
+    100 and 20; in full up to a noise of 0.004 (green's standard deviation at a tenth of white),
     nothing from 0.008, because the denoiser draws a noisy frame's colours together where it
     finds detail (the same scene read 0.94 px at ISO 100 and 0.42 px at ISO 25600). Nothing
     is done where the law moves nothing by 0.6 px (a phone's lens read twice what was

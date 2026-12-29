@@ -84,7 +84,7 @@ fn read_out(mut frame: Mosaic) -> Mosaic {
 /// A frame whose greens differ as a Canon 7D's do, and whose red and blue the lens drew larger
 /// and smaller than green: what revision 11 puts right. Large enough for the engine to tell.
 fn lens_shot() -> Mosaic {
-    let (w, h) = (1440usize, 1312usize);
+    let (w, h) = (2400usize, 2000usize);
     let (cx, cy) = ((w as f32 - 1.0) / 2.0, (h as f32 - 1.0) / 2.0);
     let wb = [2.0, 1.0, 1.5];
     // Soft blobs on a grid that is not the sensor's, each of its own colour.
@@ -100,7 +100,7 @@ fn lens_shot() -> Mosaic {
         .map(|i| {
             let (x, y) = (i % w, i / w);
             let c = BAYER.at(x, y);
-            // Red 0.15 % larger, blue 0.1 % smaller: 1.5 and 1 px in the corners.
+            // Red 0.15 % larger, blue 0.1 % smaller: 2.3 and 1.6 px in the corners.
             let size = [1.0 / 1.0015, 1.0, 1.0 / 0.999][c];
             let v = scene(cx + (x as f32 - cx) * size, cy + (y as f32 - cy) * size, c) / wb[c];
             let v = if c == 1 && y % 2 == 0 { v * 1.023 } else { v };

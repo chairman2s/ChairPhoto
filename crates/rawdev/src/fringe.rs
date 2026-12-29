@@ -29,8 +29,9 @@ const BRIGHT: f32 = 0.9;
 const DARK: f32 = 0.004;
 /// The least detail (mean squared slope of the relative detail, per pixel) a tile needs to count.
 const TEXTURE: f64 = 2e-5;
-/// Tiles that count, and how many of them beyond 0.7 of the way to the corner, for a law: fewer
-/// say nothing of the corners.
+/// Tiles that count, and how many of them beyond 0.7 of the way to the corner, for a law: with
+/// no more than these nothing is said of the corners, and only with twice as many is the law
+/// believed in full (so that a tile more or less does not switch a frame on or off).
 const TILES: usize = 100;
 const OUTER: usize = 20;
 /// The tiles' scatter round the law (px) up to which it is believed in full, and from which
@@ -157,9 +158,10 @@ fn tiles(m: &Mosaic, (px, py): (usize, usize)) -> Vec<Tile> {
         .into_par_iter()
         .filter_map(|t| {
             let (x0, y0) = (t % tw * TILE, t / tw * TILE);
-            // Sums over the tile: the colour's slope squared, both slopes multiplied, the colour's
-            // slope times what the colour shows more than green, and the two details themselves.
-            let (mut cc, mut cg, mut gg, mut cd, mut count) = (0f64, 0f64, 0f64, 0f64, 0usize);
+            // Sums over the tile: the slopes squared and multiplied, each slope times each
+            // detail, and the details squared and multiplied.
+            let (mut cc, mut cg, mut gg, mut count) = (0f64, 0f64, 0f64, 0usize);
+            let (mut sc_c, mut sc_g, mut sg_c, mut sg_g) = (0f64, 0f64, 0f64, 0f64);
             let (mut vc, mut vg, mut vcg) = (0f64, 0f64, 0f64);
             for y in y0.max(1)..(y0 + TILE).min(qh - 1) {
                 let ry = (4 * y + py + 1) as f64 - cy;
@@ -175,7 +177,10 @@ fn tiles(m: &Mosaic, (px, py): (usize, usize)) -> Vec<Tile> {
                     cc += sc * sc;
                     cg += sc * sg;
                     gg += sg * sg;
-                    cd += sc * (c - g);
+                    sc_c += sc * c;
+                    sc_g += sc * g;
+                    sg_c += sg * c;
+                    sg_g += sg * g;
                     vc += c * c;
                     vg += g * g;
                     vcg += c * g;
@@ -184,12 +189,20 @@ fn tiles(m: &Mosaic, (px, py): (usize, usize)) -> Vec<Tile> {
             }
             let r = ((4 * (y0 + TILE / 2) + py + 1) as f64 - cy).hypot((4 * (x0 + TILE / 2) + px + 1) as f64 - cx) / half;
             // The colour shows `k · green(x - s)`: its contrast is its own (a red roof has much
-            // of it, a leaf little), so the shift is what it shows more than green over the two
-            // slopes multiplied, not over its own squared, which would read `s / k`. Noise of
-            // the two planes is not shared and so does not shorten this either. A tile where
-            // the two do not show the same thing (red flowers on leaves) says nothing.
+            // of it, a leaf little), and read against its own slope alone the shift comes out
+            // as `s / k`. So the colour is first brought to green's contrast (`k` from how much
+            // detail each has), and the shift is then what it shows more than green over the
+            // mean of the two slopes, which stays true for shifts as large as the detail is
+            // fine. A tile where the two do not show the same thing (red flowers on leaves)
+            // says nothing.
             let alike = vcg > ALIKE * (vc * vg).sqrt() && cg > ALIKE * (cc * gg).sqrt();
-            (2 * count >= TILE * TILE && cc > 1e-9 && alike).then(|| Tile { r, shift: cd / cg, detail: cc.min(gg) / count as f64 })
+            if !(2 * count >= TILE * TILE && cc > 1e-9 && alike && vg > 0.0) {
+                return None;
+            }
+            let k = (vc / vg).sqrt();
+            let more = (sc_c / (k * k) - sc_g / k) + (sg_c / k - sg_g);
+            let slope = 0.5 * (cc / (k * k) + 2.0 * cg / k + gg);
+            Some(Tile { r, shift: more / slope, detail: cc.min(gg) / count as f64 })
         })
         .collect()
 }
@@ -197,9 +210,11 @@ fn tiles(m: &Mosaic, (px, py): (usize, usize)) -> Vec<Tile> {
 /// The law most tiles agree on, `None` where they are too few or too scattered, or it is too
 /// small to matter.
 fn law(tiles: &[Tile], calm: f64) -> Option<Part> {
-    let (law, spread, _) = fit(tiles)?;
+    let (law, spread, n) = fit(tiles)?;
     let most = (3..=10).map(|i| law.at(i as f64 / 10.0).abs()).fold(0.0, f64::max);
-    let share = calm * ((DOUBT - spread) / (DOUBT - SPREAD)).min(1.0);
+    let outer = tiles.iter().filter(|t| t.detail > TEXTURE && t.r > 0.7).count();
+    let enough = |have: usize, least: usize| ((have as f64 - least as f64) / least as f64).clamp(0.0, 1.0);
+    let share = calm * enough(n, TILES) * enough(outer, OUTER) * ((DOUBT - spread) / (DOUBT - SPREAD)).min(1.0);
     (share > 0.0 && (LEAST..=MOST).contains(&(share * most))).then_some(Part { law: Law { a: share * law.a, b: share * law.b }, share })
 }
 
@@ -477,7 +492,7 @@ mod tests {
     /// the corners, in every Bayer pattern; red is moved onto green, blue half of its way.
     #[test]
     fn colours_a_lens_spread_are_found_and_moved_back() {
-        let (w, h) = (1440, 1312);
+        let (w, h) = (2400, 2000);
         let half = 0.5 * (w as f64).hypot(h as f64);
         for pattern in [[0, 1, 1, 2], [1, 0, 2, 1], [2, 1, 1, 0], [1, 2, 0, 1]] {
             let mut m = scene(w, h, Cfa::Bayer(pattern), 1.0015, 0.999);
@@ -503,7 +518,7 @@ mod tests {
     /// light, which halves its detail against its surroundings) is read as far out as it is.
     #[test]
     fn more_contrast_in_red_than_in_green_reads_the_same_shift() {
-        let (w, h) = (1440, 1312);
+        let (w, h) = (2400, 2000);
         let half = 0.5 * (w as f64).hypot(h as f64);
         let m = scene_of(w, h, BAYER, 1.0015, 1.0, &|c, v| if c == 1 { v + 0.25 } else { v });
         let [red, _] = measure(&m);
@@ -515,7 +530,7 @@ mod tests {
     /// read out of it.
     #[test]
     fn red_that_shows_another_thing_than_green_is_left() {
-        let mut m = scene_of(1440, 1312, BAYER, 1.0015, 1.0, &|c, v| if c == 0 { 0.7 - v } else { v });
+        let mut m = scene_of(2400, 2000, BAYER, 1.0015, 1.0, &|c, v| if c == 0 { 0.7 - v } else { v });
         let before = m.data.clone();
         assert_eq!(align(&mut m, 1.0), Moved::default());
         assert!(before == m.data);
@@ -524,9 +539,9 @@ mod tests {
     /// Values that are no numbers stop nothing and spread nowhere.
     #[test]
     fn values_that_are_no_numbers_are_stepped_over() {
-        let (w, h) = (1440, 1312);
+        let (w, h) = (2400, 2000);
         let mut m = scene(w, h, BAYER, 1.002, 1.0);
-        for i in [5 * w + 7, 700 * w + 100, 701 * w + 101, 1300 * w + 1400] {
+        for i in [5 * w + 7, 700 * w + 100, 701 * w + 101, 1900 * w + 2300] {
             m.data[i] = f32::NAN;
         }
         m.data[900 * w + 300] = f32::INFINITY;
@@ -538,7 +553,7 @@ mod tests {
     /// A noisy frame is moved by less, and a very noisy one not at all; blue never without red.
     #[test]
     fn noise_and_a_red_that_stays_hold_the_rest_back() {
-        let (w, h) = (1440, 1312);
+        let (w, h) = (2400, 2000);
         let clean = scene(w, h, BAYER, 1.0015, 0.999);
         let (mut whole, mut part, mut none) = (clean.clone(), clean.clone(), clean.clone());
         let (all, some) = (align(&mut whole, 1.0).red.unwrap(), align(&mut part, 0.5).red.unwrap());
@@ -560,9 +575,9 @@ mod tests {
     #[test]
     fn nothing_is_moved_without_a_clear_shift() {
         let xtrans = Cfa::XTrans([[1, 1, 0, 1, 1, 2], [1, 1, 2, 1, 1, 0], [2, 0, 1, 0, 2, 1], [1, 1, 2, 1, 1, 0], [1, 1, 0, 1, 1, 2], [0, 2, 1, 2, 0, 1]]);
-        let mut flat = scene(1440, 1312, BAYER, 1.0, 1.0);
+        let mut flat = scene(2400, 2000, BAYER, 1.0, 1.0);
         flat.data.iter_mut().for_each(|v| *v = 0.2);
-        for mut m in [scene(1440, 1312, BAYER, 1.0, 1.0), flat, scene(1440, 1312, xtrans, 1.002, 0.998), scene(480, 400, BAYER, 1.002, 0.998)] {
+        for mut m in [scene(2400, 2000, BAYER, 1.0, 1.0), flat, scene(2400, 2000, xtrans, 1.002, 0.998), scene(480, 400, BAYER, 1.002, 0.998)] {
             let before = m.data.clone();
             assert_eq!(align(&mut m, 1.0), Moved::default());
             assert!(before == m.data);
@@ -573,7 +588,7 @@ mod tests {
     /// photosites round it.
     #[test]
     fn what_clipped_stays_and_nothing_overshoots() {
-        let (w, h) = (1440, 1312);
+        let (w, h) = (2400, 2000);
         let mut m = scene(w, h, BAYER, 1.002, 0.998);
         for y in 900..1000 {
             for x in 100..260 {
@@ -595,7 +610,7 @@ mod tests {
     fn the_threads_do_not_show() {
         let run = |n| {
             rayon::ThreadPoolBuilder::new().num_threads(n).build().unwrap().install(|| {
-                let mut m = scene(1440, 1312, BAYER, 1.0015, 0.999);
+                let mut m = scene(2400, 2000, BAYER, 1.0015, 0.999);
                 (align(&mut m, 1.0), m.data)
             })
         };

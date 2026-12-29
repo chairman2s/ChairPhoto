@@ -265,11 +265,17 @@ mod tests {
         let e = crate::plugins::edit::cover::cover_thumb(&file, cat(), 7, &json).unwrap_err();
         assert!(e.contains("not been made"), "{e}");
 
-        let mut image = Arc::into_inner(test_image(4, 4)).unwrap();
-        image.made_by = crate::plugins::edit::MadeBy::Engine3 { settings, clipped: Arc::new(crate::plugins::edit::ClipMap { bits: vec![0; 2] }), no_sharpening: false, on_card: false };
-        let token = SourceToken::Working { photo_id: 7, generation: 3 };
-        assert!(with_resident(|r| r.insert(cat(), token, Arc::new(image))));
-        assert!(!would_develop(For::File, cat(), 7, &file, &want));
+        // The open photo as a graphics card drew it, then as the processor did.
+        for on_card in [true, false] {
+            let mut image = Arc::into_inner(test_image(4, 4)).unwrap();
+            let clipped = Arc::new(crate::plugins::edit::ClipMap { bits: vec![0; 2] });
+            image.made_by = crate::plugins::edit::MadeBy::Engine3 { settings: settings.clone(), clipped, no_sharpening: false, on_card };
+            let token = SourceToken::Working { photo_id: 7, generation: 3 };
+            assert!(with_resident(|r| r.insert(cat(), token, Arc::new(image))));
+            assert!(!would_develop(For::Screen, cat(), 7, &file, &want));
+            assert_eq!(would_develop(For::File, cat(), 7, &file, &want), on_card, "a file is the processor's");
+            crate::develop::release_all();
+        }
         crate::develop::release_all();
     }
 

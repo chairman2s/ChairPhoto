@@ -798,6 +798,14 @@ mod tests {
         assert!(set.find_photo(cat(), 1, &saved(&e3), For::Screen).is_none());
         set.drop_unfit(cat(), 1, &saved(&e3));
         assert_eq!(set.retain_rekey(cat(), &[1, 2], 2), [2], "photo 1's needs a decode");
+
+        // What a graphics card drew fits the version, and only a screen may have it.
+        let drawn = by(MadeBy::Engine3 { settings, clipped: Arc::new(ClipMap { bits: vec![0; 2] }), no_sharpening: false, on_card: true });
+        set.insert(cat(), token(3), drawn);
+        assert!(set.find_photo(cat(), 3, &saved(&e3), For::Screen).is_some());
+        assert!(set.find_photo(cat(), 3, &saved(&e3), For::File).is_none());
+        set.insert(cat(), token(4), three);
+        assert!(set.find_photo(cat(), 4, &saved(&e3), For::File).is_some());
     }
 
     #[test]

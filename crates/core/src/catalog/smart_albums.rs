@@ -12,7 +12,7 @@
 //! interpolation → injection-safe), and an unknown field or operator is a
 //! `CatalogError::Validation` (never silently ignored).
 
-use super::{Catalog, CatalogError, Result, SmartAlbum};
+use super::{dates, Catalog, CatalogError, Result, SmartAlbum};
 use rusqlite::{params, ToSql};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -118,7 +118,15 @@ impl Catalog {
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let mut out = Vec::with_capacity(rows.len());
         for (id, uuid, name, rule_json) in rows {
-            let photo_count = self.smart_album_count(&rule_json)?;
+            // One rule this version cannot read must not take the whole list with it; opening
+            // that album says what is wrong with it.
+            let photo_count = match self.smart_album_count(&rule_json) {
+                Err(CatalogError::Validation(e)) => {
+                    eprintln!("smart albums: \"{name}\" cannot be counted: {e}");
+                    0
+                }
+                count => count?,
+            };
             out.push(SmartAlbum {
                 id,
                 uuid,
@@ -347,21 +355,18 @@ fn capture_time_predicate(
     wheres: &mut Vec<String>,
     binds: &mut Vec<Box<dyn ToSql>>,
 ) -> Result<()> {
-    // capture_time is stored as ISO 8601 text, so lexicographic comparison == time order.
+    // capture_time is stored as ISO 8601 text, so lexicographic comparison == time order; what
+    // a bare date means against it is `dates`' to say.
     match op {
         "before" => {
-            wheres.push("p.capture_time < ?".into());
-            binds.push(json_string(value)?);
+            wheres.push(format!("{} AND p.capture_time < ?", dates::CLOCK_WAS_SET));
+            binds.push(Box::new(dates::moment(&require_string(value)?)?));
         }
-        "after" => {
-            wheres.push("p.capture_time > ?".into());
-            binds.push(json_string(value)?);
-        }
+        // From the start of that day on: the editor's "on or after".
+        "after" => dates::capture_range(Some(&require_string(value)?), None, wheres, binds)?,
         "between" => {
             let (lo, hi) = json_pair(value)?;
-            wheres.push("p.capture_time BETWEEN ? AND ?".into());
-            binds.push(json_string(lo)?);
-            binds.push(json_string(hi)?);
+            dates::capture_range(Some(&require_string(lo)?), Some(&require_string(hi)?), wheres, binds)?;
         }
         other => return Err(CatalogError::Validation(format!("unknown op '{other}' for capture_time"))),
     }
@@ -580,11 +585,11 @@ mod tests {
             "between",
             serde_json::json!(["2026-06-01", "2026-07-01"]),
         ));
-        assert_eq!(w, vec!["p.capture_time BETWEEN ? AND ?".to_string()]);
+        assert_eq!(w, vec!["p.capture_time >= ?".to_string(), "p.capture_time < ?".to_string()]);
         assert_eq!(b, 2);
 
         let (w, b) = tr(&cond("capture_time", "after", serde_json::json!("2026-01-01")));
-        assert_eq!(w, vec!["p.capture_time > ?".to_string()]);
+        assert_eq!(w, vec!["p.capture_time >= ?".to_string()]);
         assert_eq!(b, 1);
     }
 
@@ -634,7 +639,7 @@ mod tests {
             "conditions": [
                 { "field": "rating",       "op": "gte",      "value": 4 },
                 { "field": "camera_model", "op": "is",       "value": "ILCE-7RM6" },
-                { "field": "capture_time", "op": "between",  "value": ["a", "b"] },
+                { "field": "capture_time", "op": "before",   "value": "2026-01-01" },
                 { "field": "flag",         "op": "is",       "value": "has-gps" }
             ]
         })
@@ -643,9 +648,9 @@ mod tests {
         assert_eq!(wheres.len(), 4, "one fragment per condition, in order");
         assert_eq!(wheres[0], "p.rating >= ?");
         assert_eq!(wheres[1], "p.camera_model = ? COLLATE NOCASE");
-        assert_eq!(wheres[2], "p.capture_time BETWEEN ? AND ?");
-        // rating(1) + camera_model(1) + capture_time(2) + flag(0) = 4
-        assert_eq!(binds.len(), 4);
+        assert_eq!(wheres[2], "p.capture_time >= '0001' AND p.capture_time < ?");
+        // rating(1) + camera_model(1) + capture_time(1) + flag(0) = 3
+        assert_eq!(binds.len(), 3);
     }
 
     #[test]
@@ -706,6 +711,40 @@ mod tests {
 
         cat.delete_smart_album(id).unwrap();
         assert!(cat.list_smart_albums().unwrap().is_empty());
+    }
+
+    /// The fault: a range ended at the first moment of its last day, so "18 July to 18 July"
+    /// matched nothing.
+    #[test]
+    fn a_date_range_includes_all_of_its_last_day() {
+        let (cat, root) = temp_catalog("dates");
+        // The last one is a camera whose clock was never set: on no day.
+        let times = [
+            "2025-07-17T23:59:59", "2025-07-18T00:00:00", "2025-07-18T23:59:59", "2025-07-19T00:00:00", "0000-00-00T00:00:00",
+        ];
+        for (i, time) in times.iter().enumerate() {
+            let id = cat.upsert_photo(&root.join(format!("{i}.arw")), None, 1, 10).unwrap().id;
+            cat.conn.execute("UPDATE photos SET capture_time = ?1 WHERE id = ?2", params![time, id]).unwrap();
+        }
+        let count = |op: &str, value: serde_json::Value| cat.smart_album_count(&cond("capture_time", op, value)).unwrap();
+        assert_eq!(count("between", serde_json::json!(["2025-07-18", "2025-07-18"])), 2);
+        assert_eq!(count("between", serde_json::json!(["2025-07-01", "2025-07-18"])), 3);
+        assert_eq!(count("between", serde_json::json!(["2025-07-18T00:00:00", "2025-07-18T00:00:00"])), 1, "a moment");
+        assert_eq!(count("before", serde_json::json!("2025-07-18")), 1);
+        assert_eq!(count("after", serde_json::json!("2025-07-18")), 3);
+        for bad in ["2025-02-30", "soon", ""] {
+            for (op, value) in [("before", serde_json::json!(bad)), ("between", serde_json::json!(["2025-07-18", bad]))] {
+                assert!(matches!(rule_to_sql(&cond("capture_time", op, value)), Err(CatalogError::Validation(_))), "{bad}");
+            }
+        }
+        // A rule stored by something else with such a date does not hide the other albums.
+        cat.create_smart_album("Good", r#"{"conditions":[]}"#).unwrap();
+        cat.conn
+            .execute("UPDATE smart_albums SET rule_json = ?1", params![cond("capture_time", "before", "soon".into())])
+            .unwrap();
+        cat.create_smart_album("Other", r#"{"conditions":[]}"#).unwrap();
+        let counts: Vec<i64> = cat.list_smart_albums().unwrap().iter().map(|a| a.photo_count).collect();
+        assert_eq!(counts, [0, 5]);
     }
 
     #[test]

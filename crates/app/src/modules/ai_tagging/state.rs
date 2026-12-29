@@ -308,6 +308,10 @@ impl AiState {
 
     /// A tag write landed: catalog-derived views re-read (React's `notifyChange`).
     fn changed(&self, cx: &mut Context<Self>) {
+        // Only tags given to photos come here.
+        if let Some(from) = self.suggestions().map(|p| p.from) {
+            self.shell.update(cx, |s, _| s.note_other_action(crate::shell::mark_history::OtherAction::Tags, from));
+        }
         self.model.update(cx, |m, cx| m.refresh(cx));
     }
 

@@ -187,9 +187,10 @@ cargo build -p chairphoto-app --no-default-features --features edit,collage,slid
 | `collage`, `slideshow` | Mosaic render; slideshow video | ffmpeg for slideshow |
 | `chairframe` | Publish photos to the house's photo frames (ChairFrame-Server) | network, only to the server you set |
 | `review` | Living-room review: guests pick, rate and tag from their phones while the TV shows the photos | listens on the home network, only while a review you started is open |
+| `find` | Find by pointing: tap the photos that look closer to the one you remember (brings `smarttags`) | — |
 
 `raw`, `edit`, `ai`, `instagram`, `collage`, `slideshow`, `localsend`, `map`, `faces`,
-`smarttags`, `chairframe`, `review` and `tag-graph` are on by default; `flickr` and `smugmug` are opt-in.
+`smarttags`, `chairframe`, `review`, `find` and `tag-graph` are on by default; `flickr` and `smugmug` are opt-in.
 
 `faces-cuda` and `smarttags-cuda` additionally run inference on an NVIDIA GPU; both fall
 back to CPU rather than failing.

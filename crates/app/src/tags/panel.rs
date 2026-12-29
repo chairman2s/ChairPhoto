@@ -204,6 +204,8 @@ impl TagPanel {
     }
 
     // --- dialogs -----------------------------------------------------------------------------
+    // Where a dialog has one field to start with, it is focused after the dialog opens: opening
+    // takes the focus.
 
     fn remember(&mut self, dialog: TagDialog, cx: &mut Context<Self>) {
         self.tags.update(cx, |t, _| t.last_dialog = Some(dialog));
@@ -220,21 +222,27 @@ impl TagPanel {
         let tags = self.tags.clone();
         let view = cx.new(|cx| create::TagCreate::new(tags, parent_path, window, cx));
         self.remember(TagDialog::Create(view.downgrade()), cx);
+        let field = view.read(cx).text.clone();
         self.dialog_close = Some(super::open_dialog("New tags", 560., view, window, cx));
+        field.update(cx, |i, cx| i.focus(window, cx));
     }
 
     pub fn open_move(&mut self, tag: TagWithCount, window: &mut Window, cx: &mut Context<Self>) {
         let tags = self.tags.clone();
         let view = cx.new(|cx| move_tag::TagMove::new(tags, tag, window, cx));
         self.remember(TagDialog::Move(view.downgrade()), cx);
+        let field = view.read(cx).filter.clone();
         self.dialog_close = Some(super::open_dialog("Move tag", 520., view, window, cx));
+        field.update(cx, |i, cx| i.focus(window, cx));
     }
 
     pub fn open_merge(&mut self, tag: TagWithCount, window: &mut Window, cx: &mut Context<Self>) {
         let tags = self.tags.clone();
         let view = cx.new(|cx| merge::TagMerge::new(tags, tag, window, cx));
         self.remember(TagDialog::Merge(view.downgrade()), cx);
+        let field = view.read(cx).filter.clone();
         self.dialog_close = Some(super::open_dialog("Merge tag", 620., view, window, cx));
+        field.update(cx, |i, cx| i.focus(window, cx));
     }
 
     pub fn open_split(&mut self, tag: TagWithCount, window: &mut Window, cx: &mut Context<Self>) {
@@ -242,7 +250,9 @@ impl TagPanel {
         let tags = self.tags.clone();
         let view = cx.new(|cx| split::TagSplit::new(tags, tag, photo_ids, window, cx));
         self.remember(TagDialog::Split(view.downgrade()), cx);
+        let field = view.read(cx).path.clone();
         self.dialog_close = Some(super::open_dialog("Split tag", 620., view, window, cx));
+        field.update(cx, |i, cx| i.focus(window, cx));
     }
 
     /// The row's context menu.

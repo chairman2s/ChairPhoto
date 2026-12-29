@@ -233,6 +233,9 @@ impl Console {
                 match done {
                     Ok((settled, offer)) => {
                         c.host.status(settled_line(&settled), cx);
+                        if settled.accepted > 0 {
+                            c.host.shell.update(cx, |s, _| s.note_other_action(crate::shell::mark_history::OtherAction::Guests, catalog));
+                        }
                         // Tags, ratings and albums changed: the Library reads them again.
                         c.host.model.update(cx, |m, cx| m.refresh(cx));
                         let choices = Choices::new(offer.proposals.clone(), &offer.title);

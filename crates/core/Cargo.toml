@@ -18,7 +18,7 @@ name = "chairphoto_core"
 
 [features]
 # The same names as the GPUI app's features (`crates/app/Cargo.toml`), which forward to these.
-default = ["ai", "edit", "raw", "instagram", "collage", "slideshow", "localsend", "map", "faces", "smarttags", "chairframe", "review"]
+default = ["ai", "edit", "raw", "instagram", "collage", "slideshow", "localsend", "map", "faces", "smarttags", "chairframe", "review", "find"]
 ai = ["dep:reqwest", "dep:base64"]
 # Send a photo to a device on the LAN over LocalSend's documented v2 HTTP protocol (UDP
 # multicast discovery + prepare-upload/upload). Send-only. Reuses `reqwest` (HTTP) and the
@@ -75,6 +75,10 @@ smarttags = ["dep:ort", "dep:reqwest", "dep:libloading"]
 # mirroring `faces-cuda`. Additive — implies `smarttags`. Falls back to CPU (never crashing)
 # when the CUDA runtime/cuDNN or a GPU is missing.
 smarttags-cuda = ["smarttags", "ort/cuda"]
+# Find by pointing: twelve photos on screen, tap the closer ones, a few rounds to the photo one
+# remembers (docs/find-by-pointing.md). It searches the picture vectors Smart Tagging's index
+# makes, hence the feature it brings along; no deps of its own.
+find = ["smarttags"]
 # The slideshow → movie engine (renders selected photos to an .mp4 via ffmpeg). No extra
 # Rust deps — it shells out to the external `ffmpeg` binary (detected on PATH at runtime,
 # like exiftool/Chrome) — so this is purely a compile gate. See docs/slideshow.md.
@@ -84,7 +88,7 @@ slideshow = []
 # `jpeg-encoder` writes the 4:2:0 JPEG with its ICC profile and metadata segments (the `image`
 # crate's encoder writes 4:4:4 only); `moxcms`, already in the tree as `image`'s colour
 # dependency, supplies the sRGB ICC profile. See docs/chairframe.md.
-chairframe = ["dep:reqwest", "dep:jpeg-encoder", "dep:moxcms", "dep:icu_normalizer", "dep:icu_properties"]
+chairframe = ["dep:reqwest", "dep:jpeg-encoder", "dep:moxcms", "dep:icu_properties"]
 # Living-room review: for the length of a review the owner starts, a small HTTP server on the
 # home network's address shows chosen photos to the phones and the TV in the room and takes
 # picks, stars and suggestions (docs/living-room-review.md). The only place ChairPhoto
@@ -135,7 +139,7 @@ cc = { version = "1", features = ["parallel"] }
 # Only compiled when the `raw` feature is on: engine 3, from sensor data to a linear picture
 # (docs/editing.md "Engine 3"). Pure code with no dependency but rayon.
 chairphoto-rawdev = { path = "../rawdev", optional = true }
-serde = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 rusqlite = { version = "0.31", features = ["bundled"] }
 uuid = { version = "1", features = ["v4", "v5"] }
@@ -225,7 +229,7 @@ kamadak-exif = "0.6.1"
 jpeg-encoder = { version = "0.7.1", optional = true }
 # Only compiled when the `chairframe` feature is on. Already in Cargo.lock through `url`'s
 # `idna`, so no new download: file names in the composed form (NFC) the server keeps them in, and without what does not print.
-icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"], optional = true }
+icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
 icu_properties = { version = "2", default-features = false, features = ["compiled_data"], optional = true }
 # Only compiled when the `chairframe` feature is on. Already resolved in Cargo.lock at 0.8.1 as
 # `image`'s dependency, so no new download: the sRGB ICC profile that JPEG embeds.
@@ -252,3 +256,8 @@ rustix = { version = "1.1", default-features = false, features = ["fs", "std"] }
 [[example]]
 name = "review_room"
 required-features = ["review", "test-hooks"]
+
+# How many rounds a search takes, with a simulated person (docs/find-by-pointing.md, "Measured").
+# The logic it measures is in every build.
+[[example]]
+name = "find_rounds"

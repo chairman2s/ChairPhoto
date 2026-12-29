@@ -76,7 +76,8 @@ pub const ENABLED_KEY: &str = "modules.enabled";
 ///   folded into the Darkroom, #104);
 /// - `metrics` — `metrics.exportParity`;
 /// - `geocode` — the map backend's `geocode.endpoint` (the Map module's id is `map`);
-/// - `cull` — the cull session's resume point, `cull.cursor.photo_id` (`loupe::cull`).
+/// - `cull` — the cull session's places, `cull.cursors`, and `cull.cursor.photo_id`,
+///   the one place kept before (`loupe::cull`).
 pub const RESERVED_NAMESPACES: &[&str] =
     &["modules", "indexing", "sharpness", "editor", "develop", "basic-editor", "metrics", "geocode", "cull"];
 

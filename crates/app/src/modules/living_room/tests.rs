@@ -396,6 +396,46 @@ fn a_start_that_lands_after_the_module_was_turned_off_is_closed(cx: &mut TestApp
 
 // ── The end and the suggestions ───────────────────────────────────────────────
 
+/// What was accepted is not a mark: the first Ctrl+Z after it says so and touches nothing, the
+/// next one takes the owner's own mark back.
+#[gpui_kit::test]
+fn accepting_suggestions_stops_the_next_undo(cx: &mut TestAppContext) {
+    use crate::shell::{mark_history::Direction, state::Mark};
+    let dir = TempDir::new("living-room-undo");
+    let app = start(cx);
+    let ids = catalog_with_photos(&app, &dir, 2, cx);
+    app.wired.shell.update(cx, |s, cx| {
+        s.library.select_single(ids[1]);
+        s.apply_mark(Mark::Rating(3), false, cx);
+        s.library.select_all();
+        cx.notify();
+    });
+    work(cx);
+    assert_eq!(rating_of(&app, ids[1]), 3);
+
+    let rig = open(&app, cx);
+    let before = start_review(&app, &rig, cx);
+    let address = address(&rig, cx);
+    let anna = join(&address, "Anna");
+    assert_eq!(act(&address, serde_json::json!({ "key": anna, "do": "stars", "photo": 0, "stars": 5 })), Some(200));
+    end_review(&app, &rig, cx);
+    click(&app, "living-room-rating-accept-0", cx);
+    click(&app, "living-room-apply", cx);
+    work(cx);
+    assert_eq!((rating_of(&app, ids[0]), rating_of(&app, ids[1])), (5, 3));
+
+    let undo = |cx: &mut TestAppContext| {
+        app.wired.shell.update(cx, |s, cx| s.undo_marks(Direction::Undo, true, cx));
+        work(cx);
+        app.wired.model.read_with(cx, |m, _| m.status.to_string())
+    };
+    assert_eq!(undo(cx), "What guests suggested can't be undone here.");
+    assert_eq!((rating_of(&app, ids[0]), rating_of(&app, ids[1])), (5, 3));
+    undo(cx);
+    assert_eq!((rating_of(&app, ids[0]), rating_of(&app, ids[1])), (5, 0));
+    finish(&app, &rig, before, cx);
+}
+
 #[gpui_kit::test]
 fn ending_brings_up_the_suggestions_and_apply_writes_only_what_was_accepted(cx: &mut TestAppContext) {
     let dir = TempDir::new("living-room-apply");

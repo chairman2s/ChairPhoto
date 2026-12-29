@@ -272,6 +272,29 @@ impl CompareSession {
         }
     }
 
+    /// Whether `verdict` was decided in this session, in this mode.
+    pub fn decided(&self, verdict: &Verdict) -> bool {
+        verdict.epoch == self.epoch
+    }
+
+    /// A settled `verdict` was undone: back to the pair, or the batch, it was decided on.
+    pub fn unsettle(&mut self, verdict: &Verdict) {
+        if !self.decided(verdict) {
+            return;
+        }
+        match verdict.next {
+            Advance::Duel { from, to } if self.duel == to => {
+                self.duel = from;
+                self.focus = self.pool.get(from.challenger_idx).copied();
+            }
+            Advance::Grid { from_start, keeper } => {
+                self.start = from_start;
+                self.focus = Some(keeper);
+            }
+            Advance::Duel { .. } => {}
+        }
+    }
+
     /// "Keep this" / K on `keeper`. In a duel it is the verdict for that pane's side. In the
     /// grid the keeper is picked and its on-screen rivals rejected — the batch, never the
     /// whole pool — then, once [settled](Self::settle) as written, the next batch comes up.

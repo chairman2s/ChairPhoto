@@ -31,6 +31,7 @@ use crate::loupe::zoom::fitted;
 use crate::library::*;
 use crate::shell::actions::{OpenCompare, ToggleLoupe};
 use crate::shell::sidebar::RAIL_W;
+use crate::shell::mark_history::Direction;
 use crate::shell::state::{Mark, ShellState};
 use chairphoto_core::catalog::{Photo, PickState, StorageStatus};
 use chairphoto_core::image_pool::ImageKind;
@@ -162,14 +163,36 @@ impl LibraryView {
         self.shell.update(cx, |s, cx| s.select_with(cx, f));
     }
 
+    /// A key's move: it waits for an undo under way, which may go back to another photo.
+    fn move_by_key(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut LibrarySession) + 'static) {
+        self.shell.update(cx, |s, cx| s.when_settled(cx, |s, cx| s.select_with(cx, f)));
+    }
+
     /// Arrows: React stepped only with an active photo.
     fn step(&mut self, delta: isize, extend: bool, cx: &mut Context<Self>) {
-        self.select(cx, |l| l.step_active(delta, extend));
+        self.move_by_key(cx, move |l| l.step_active(delta, extend));
+    }
+
+    /// ↓/↑: the photo below or above.
+    fn step_row(&mut self, down: bool, extend: bool, cx: &mut Context<Self>) {
+        let cols = self.cols;
+        self.move_by_key(cx, move |l| {
+            let active = l.selection().active_id;
+            let from = active.and_then(|a| l.photos().iter().position(|p| p.id == a));
+            // An active photo that is no tile (a stack's child) is above the first row, as for →.
+            let delta = match from {
+                Some(from) => layout::row_step(l.photos().len(), from, cols, down),
+                None => if down { 1 } else { 0 },
+            };
+            if delta != 0 {
+                l.step_active(delta, extend);
+            }
+        });
     }
 
     /// Home/End/Page keys: move the active photo to `photos[target(len, active index)]`.
-    fn jump(&mut self, cx: &mut Context<Self>, target: impl FnOnce(usize, Option<usize>) -> Option<usize>) {
-        self.select(cx, |l| {
+    fn jump(&mut self, cx: &mut Context<Self>, target: impl FnOnce(usize, Option<usize>) -> Option<usize> + 'static) {
+        self.move_by_key(cx, move |l| {
             let active = l.selection().active_id;
             let from = active.and_then(|a| l.photos().iter().position(|p| p.id == a));
             if let Some(ix) = target(l.photos().len(), from) {
@@ -181,15 +204,13 @@ impl LibraryView {
 
     fn page(&mut self, direction: isize, cx: &mut Context<Self>) {
         let step = (self.visible_rows.max(1) * self.cols.max(1)) as isize * direction;
-        self.jump(cx, |len, from| layout::page_target(len, from, step));
+        self.jump(cx, move |len, from| layout::page_target(len, from, step));
     }
 
-    /// A culling key: with an active photo, mark the targets and advance (one write path,
+    /// A culling key: mark the targets, if there are any, and advance (one write path,
     /// `ShellState::apply_mark`).
     fn mark(&mut self, mark: Mark, cx: &mut Context<Self>) {
-        if self.has_active(cx) {
-            self.shell.update(cx, |s, cx| s.apply_mark(mark, true, cx));
-        }
+        self.shell.update(cx, |s, cx| s.apply_mark(mark, true, cx));
     }
 
     // --- rendering ---------------------------------------------------------------------
@@ -627,7 +648,10 @@ impl Render for LibraryView {
         let n = shell.library.photos().len();
         let tile_min = shell.layout.thumb_size;
         let rows_loaded = shell.rows_loaded;
-        let message = layout::empty_message(shell.library.scope());
+        let message: SharedString = match n {
+            0 => crate::shell::find::empty_message(shell.library.scope(), &shell.scope_info, &shell.lists).into(),
+            _ => SharedString::default(),
+        };
         let active = shell.library.selection().active_id;
         let width = self.measured().map(|(w, _)| w).unwrap_or_else(|| self.estimate_width(window, shell));
         let cols = layout::columns(width, tile_min);
@@ -652,6 +676,10 @@ impl Render for LibraryView {
             .on_action(cx.listener(|this, _: &SelectPrevious, _, cx| this.step(-1, false, cx)))
             .on_action(cx.listener(|this, _: &ExtendNext, _, cx| this.step(1, true, cx)))
             .on_action(cx.listener(|this, _: &ExtendPrevious, _, cx| this.step(-1, true, cx)))
+            .on_action(cx.listener(|this, _: &SelectBelow, _, cx| this.step_row(true, false, cx)))
+            .on_action(cx.listener(|this, _: &SelectAbove, _, cx| this.step_row(false, false, cx)))
+            .on_action(cx.listener(|this, _: &ExtendBelow, _, cx| this.step_row(true, true, cx)))
+            .on_action(cx.listener(|this, _: &ExtendAbove, _, cx| this.step_row(false, true, cx)))
             .on_action(cx.listener(|this, _: &SelectFirst, _, cx| this.jump(cx, |len, _| (len > 0).then_some(0))))
             .on_action(cx.listener(|this, _: &SelectLast, _, cx| this.jump(cx, |len, _| len.checked_sub(1))))
             .on_action(cx.listener(|this, _: &PageDown, _, cx| this.page(1, cx)))
@@ -673,6 +701,12 @@ impl Render for LibraryView {
             .on_action(cx.listener(|this, _: &LabelBlue, _, cx| this.mark(Mark::Label("Blue".into()), cx)))
             .on_action(cx.listener(|this, _: &LabelPurple, _, cx| this.mark(Mark::Label("Purple".into()), cx)))
             .on_action(cx.listener(|this, _: &LabelNone, _, cx| this.mark(Mark::Label(String::new()), cx)))
+            .on_action(cx.listener(|this, _: &UndoMarks, _, cx| {
+                this.shell.update(cx, |s, cx| s.undo_marks(Direction::Undo, true, cx))
+            }))
+            .on_action(cx.listener(|this, _: &RedoMarks, _, cx| {
+                this.shell.update(cx, |s, cx| s.undo_marks(Direction::Redo, true, cx))
+            }))
             .on_action(cx.listener(|this, _: &OpenActive, window, cx| {
                 if this.has_active(cx) {
                     window.dispatch_action(Box::new(ToggleLoupe), cx);
@@ -705,7 +739,7 @@ impl Render for LibraryView {
                             .text_size(TEXT_BODY)
                             .text_color(colors.mute)
                             .text_center()
-                            .child(message)
+                            .child(message.clone())
                             .aria_label(message)
                             .test_support(),
                     )

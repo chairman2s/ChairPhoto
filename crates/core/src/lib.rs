@@ -24,6 +24,7 @@ use base64 as _;
 pub mod develop_source;
 pub mod export;
 pub mod external_edit;
+pub mod find;
 #[cfg(feature = "flickr")]
 pub mod flickr;
 #[cfg(any(feature = "raw", feature = "edit"))]

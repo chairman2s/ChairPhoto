@@ -30,6 +30,7 @@
 //! heard. While either job runs, neither can be started here (React's shared job phase).
 
 use super::logic::{batch_confirm_message, index_done_message, match_done_message};
+use crate::shell::mark_history::OtherAction;
 use crate::image_store::ImageStore;
 use crate::model::{AppModel, AppModelEvent};
 use crate::modules::ModuleSettings;
@@ -833,7 +834,10 @@ impl FacesState {
         };
         self.run(cx, move |app| with_catalog_as(app, from, work), move |s, result, cx| {
             match result {
-                Ok(v) => then(s, v, cx),
+                Ok(v) => {
+                    s.shell.update(cx, |s, _| s.note_other_action(OtherAction::Faces, from));
+                    then(s, v, cx)
+                }
                 Err(e) => s.status(format!("Faces: could not {what}: {e}"), cx),
             }
             s.follow_photo(true, cx);
@@ -935,7 +939,10 @@ impl FacesState {
             move |s, result, cx| {
                 s.batch_busy = None;
                 match result {
-                    Ok(out) => s.status(batch_confirm_message(&out, count, &person), cx),
+                    Ok(out) => {
+                        s.shell.update(cx, |s, _| s.note_other_action(OtherAction::Faces, from));
+                        s.status(batch_confirm_message(&out, count, &person), cx)
+                    }
                     Err(e) => s.status(format!("Could not confirm {person} on the selected photos: {e}"), cx),
                 }
                 s.follow_photo(true, cx);

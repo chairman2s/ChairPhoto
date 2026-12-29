@@ -26,6 +26,7 @@ use crate::image_store::{ImageState, ImageStore};
 use crate::keymap::contexts;
 use crate::library::CloseDialog;
 use crate::model::AppModel;
+use crate::shell::mark_history::OtherAction;
 use crate::shell::state::ShellState;
 use crate::shell::style::Colors;
 use crate::loupe::zoom::fitted;
@@ -236,7 +237,11 @@ impl StackDialog {
                 match result {
                     Ok(_) => {
                         d.done.insert(group, Outcome::Stacked);
-                        d.shell.update(cx, |s, cx| s.refresh_rows(cx));
+                        let from = d.from;
+                        d.shell.update(cx, |s, cx| {
+                            s.note_other_action(OtherAction::Stacks, from);
+                            s.refresh_rows(cx)
+                        });
                     }
                     Err(e) => d.error = Some(e),
                 }

@@ -59,7 +59,10 @@ for nested AND/OR, which is not implemented.
 | `flag` (flags)                    | derived predicate                | `is` — values: `has-gps`, `monochrome` (`p.is_grayscale=1`), `is-raw` (extension set) |
 
 Text `contains` becomes a case-insensitive `LIKE '%v%'`. `capture_time` compares ISO
-strings, which sorts correctly for ISO 8601. A `tag`/`under` condition expands via
+strings, which sorts correctly for ISO 8601. A date means its whole day (`catalog/dates.rs`):
+`between` includes the last day, up to midnight, and `after` (shown as "on or after") the day it
+names; `before` ends where that day starts. Text that is not a date is a validation error; the
+editor says so in place of the count, as it does for a number that is not one. A `tag`/`under` condition expands via
 `descendant_tag_ids` into an `EXISTS(… pt.tag_id IN (…))`, so multiple tag conditions AND
 correctly. Every value is a **bound parameter** — no string interpolation anywhere. An
 unknown field or operator is a validation error, never silently ignored.

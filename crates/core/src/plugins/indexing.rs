@@ -60,11 +60,15 @@ impl IndexingSpeed {
         let cpus = available_cpus.max(1);
         match self {
             // Two workers, two intra-op threads each — matches the old
-            // `DETECT_PARALLELISM = 2` throttle and leaves headroom for the UI.
-            IndexingSpeed::Background => IndexingPlan {
-                parallelism: 2.min(cpus),
-                intra_threads: 2.min(cpus),
-            },
+            // `DETECT_PARALLELISM = 2` throttle and leaves headroom for the UI. On two or three
+            // cores, one thread each: never more threads than cores, and never more than `Full`.
+            IndexingSpeed::Background => {
+                let parallelism = 2.min(cpus);
+                IndexingPlan {
+                    parallelism,
+                    intra_threads: (cpus / parallelism).clamp(1, 2),
+                }
+            }
             // Saturate: keep just two concurrent photos so they overlap, but hand each ONNX
             // session ~half the cores of intra-op threads (2 x cpus/2 ~= cpus). Measured the
             // fastest of every split tried; pushing parallelism higher regressed on both
@@ -199,6 +203,18 @@ mod tests {
                 intra_threads: 1
             }
         );
+    }
+
+    /// On every machine, neither speed uses more threads than there are cores, and Background
+    /// never uses more than Full.
+    #[test]
+    fn background_is_never_heavier_than_full() {
+        for cpus in 1..=64 {
+            let (background, full) = (IndexingSpeed::Background.plan(cpus), IndexingSpeed::Full.plan(cpus));
+            let threads = |p: IndexingPlan| p.parallelism * p.intra_threads;
+            assert!(threads(background) <= threads(full) && threads(full) <= cpus, "{cpus}: {background:?} {full:?}");
+            assert!(background.intra_threads <= full.intra_threads, "{cpus}");
+        }
     }
 
     /// `load_indexing_plan` reads the `indexing.speed` setting and resolves a plan; an unset

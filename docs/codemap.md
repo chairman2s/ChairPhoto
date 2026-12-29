@@ -57,6 +57,8 @@ layer.
 | Feature | UI (`app/`) | Model (`model/`) | Service (`core/app/`) | Domain (`core/`) | Doc |
 |---|---|---|---|---|---|
 | Library grid, selection | `library/` (`grid.rs` `LibraryView`, `layout.rs`) | `library/session.rs` `LibrarySession`, `library/query.rs` `LibraryQuery` | `mod.rs` | `catalog/query.rs` | — |
+| Marks and their undo | `shell/state.rs` (`apply_mark`, `undo_marks`, `marking`), `shell/mark_history.rs` | — | — | `catalog/marks.rs` (`mark_photos`, `restore_marks`) | `marking-and-finding.md` |
+| Search box, stars and date filters, filter chips | `shell/find.rs`, `shell/command_pill.rs` | `library/session.rs` (`LibraryScope`) | — | `catalog/search.rs`, `catalog/dates.rs`, `catalog/query.rs` | `marking-and-finding.md` |
 | Shell chrome (title bar, command pill, bench, sidebar) | `shell/` | `shell_timing.rs` | — | — | `appearance.md` |
 | Inspector, culling signals | `inspector/`, `shell/inspector.rs` | — | `iptc.rs` | `photo_signals.rs`, `catalog/culling.rs` | — |
 | Loupe, compare, cull, duel, proof sheet | `loupe/` | `compare_duel.rs`, `darkroom/spreads.rs` | — | `media.rs` | — |
@@ -84,6 +86,7 @@ layer.
 | Faces | `modules/faces/` | — | `faces.rs`, `faces/` | `plugins/faces/` (`engine.rs`, `matcher.rs`, `indexer.rs`, `store.rs`, `regions.rs`), `xmp/regions/` | `face-tagging.md` |
 | AI tagging | `modules/ai_tagging/` | — | `ai.rs` | `plugins/ai/` | `ai-tagging.md` |
 | Smart Tagging (CLIP) | `modules/smart_tagging/` | — | `smarttags.rs` | `plugins/smarttags/` | `ai-tagging.md` |
+| Find by pointing | `modules/find/` (`Finder`, `view.rs` `FindView`), `/` in `view.rs` `find_by_pointing` | `find.rs` (`Session`, `Job`) | `find.rs` (`load`, `Library`) | `find/` (`rounds.rs` `Pool`, `search.rs` `Belief`, `Odds`, `facts.rs`, `vectors.rs`), `examples/find_rounds.rs` | `find-by-pointing.md` |
 | Map, geotagging | `modules/map/` | — | — | `plugins/map/` (`geocode.rs`, `cluster.rs`, `tiles/`), `xmp/gps.rs` | `map-and-geotagging.md` |
 | Statistics | `modules/statistics/` | `statistics.rs` | — | `catalog/stats.rs` | `statistics.md` |
 | Tag graph | `modules/tag_graph/` | `tag_graph/` | — | — | `tag-graph.md` |

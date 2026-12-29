@@ -123,6 +123,7 @@ impl ModuleInstance for DevInstance {
                 id: "dev-view".into(),
                 label: "Dev view".into(),
                 icon: None,
+                alone: false,
                 view: dev_view("main", "Dev main view", s),
             }],
         }

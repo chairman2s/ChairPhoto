@@ -80,6 +80,7 @@ use chairphoto_core::catalog::{
     CullingFilter, ImportBatch, Photo, PhotoPage, PhotoQuery, PhotoSort, StorageStatus, StorageTier,
 };
 use std::collections::{BTreeMap, HashSet};
+use std::sync::Arc;
 
 /// Everything that decides which photos the Library is showing.
 ///
@@ -98,6 +99,8 @@ pub struct LibraryScope {
     pub batch: Option<ImportBatch>,
     /// Evaluate a saved smart-album rule live.
     pub smart_album_id: Option<i64>,
+    /// Exactly these photos: what "Find by pointing" hands over.
+    pub only: Option<Arc<[i64]>>,
     /// The culling chip: all / unrated / pick / reject / edited.
     pub filter: CullingFilter,
     pub storage_tier: StorageTier,
@@ -107,6 +110,12 @@ pub struct LibraryScope {
     pub lens: Option<String>,
     /// Colour labels, OR-combined (`""` = the No-label dot). Empty = no label filter.
     pub labels: Vec<String>,
+    /// The words in the search box, trimmed. Empty = no search.
+    pub search: String,
+    /// At least this many stars. 0 = no star filter.
+    pub min_rating: i64,
+    /// The first and last day taken (`YYYY-MM-DD`), both included; either may be open.
+    pub dates: (Option<String>, Option<String>),
     pub sort: PhotoSort,
 }
 
@@ -118,12 +127,16 @@ pub fn default_scope() -> LibraryScope {
         batch_id: None,
         batch: None,
         smart_album_id: None,
+        only: None,
         filter: CullingFilter::All,
         storage_tier: StorageTier::All,
         facets: Vec::new(),
         camera: None,
         lens: None,
         labels: Vec::new(),
+        search: String::new(),
+        min_rating: 0,
+        dates: (None, None),
         sort: PhotoSort::Date,
     }
 }
@@ -156,12 +169,16 @@ impl PartialEq for LibraryScope {
             && self.album_id == other.album_id
             && self.batch_id == other.batch_id
             && self.smart_album_id == other.smart_album_id
+            && self.only == other.only
             && self.filter == other.filter
             && self.storage_tier == other.storage_tier
             && self.facets == other.facets
             && self.camera == other.camera
             && self.lens == other.lens
             && self.labels == other.labels
+            && self.search == other.search
+            && self.min_rating == other.min_rating
+            && self.dates == other.dates
             && self.sort == other.sort
     }
 }
@@ -175,12 +192,17 @@ impl LibraryScope {
             album_id: self.album_id,
             batch_id: self.batch_id,
             smart_album_id: self.smart_album_id,
+            only: self.only.clone(),
             facets: self.facets.clone(),
             culling_filter: self.filter,
             storage_tier: self.storage_tier,
             camera: self.camera.clone(),
             lens: self.lens.clone(),
             labels: self.labels.clone(),
+            search: self.search.clone(),
+            min_rating: self.min_rating,
+            date_from: self.dates.0.clone(),
+            date_to: self.dates.1.clone(),
             sort: self.sort,
             window: None,
         }
@@ -427,11 +449,11 @@ impl LibrarySession {
         }
     }
 
-    // The four scopes are one primary filter each (the culling chips and facets still AND
-    // on top — see docs/smart-albums.md), so picking one clears the other three. Clearing one
+    // The scopes are one primary filter each (the culling chips and facets still AND
+    // on top — see docs/smart-albums.md), so picking one clears the others. Clearing one
     // leaves the others alone: there is nothing to be exclusive with.
 
-    /// Pick a tag scope (or clear it). Picking clears the other three scopes.
+    /// Pick a tag scope (or clear it). Picking clears the other scopes.
     pub fn select_tag(&mut self, tag_id: Option<i64>) {
         self.update_scope(false, |s| {
             s.tag_id = tag_id;
@@ -440,11 +462,12 @@ impl LibrarySession {
                 s.batch_id = None;
                 s.batch = None;
                 s.smart_album_id = None;
+                s.only = None;
             }
         });
     }
 
-    /// Pick an album scope (or clear it). Picking clears the other three scopes.
+    /// Pick an album scope (or clear it). Picking clears the other scopes.
     pub fn select_album(&mut self, album_id: Option<i64>) {
         self.update_scope(false, |s| {
             s.album_id = album_id;
@@ -453,11 +476,12 @@ impl LibrarySession {
                 s.batch_id = None;
                 s.batch = None;
                 s.smart_album_id = None;
+                s.only = None;
             }
         });
     }
 
-    /// Pick an import-batch scope (or clear it). Picking clears the other three scopes.
+    /// Pick an import-batch scope (or clear it). Picking clears the other scopes.
     pub fn select_batch(&mut self, batch: Option<ImportBatch>) {
         self.update_scope(false, |s| {
             s.batch_id = batch.as_ref().map(|b| b.id);
@@ -467,20 +491,31 @@ impl LibrarySession {
                 s.tag_id = None;
                 s.album_id = None;
                 s.smart_album_id = None;
+                s.only = None;
             }
         });
     }
 
-    /// Pick a smart-album scope (or clear it). Picking clears the other three scopes.
+    /// Pick a smart-album scope (or clear it). Picking clears the other scopes.
     pub fn select_smart_album(&mut self, smart_album_id: Option<i64>) {
         self.update_scope(false, |s| {
             s.smart_album_id = smart_album_id;
             if smart_album_id.is_some() {
+                s.only = None;
                 s.tag_id = None;
                 s.album_id = None;
                 s.batch_id = None;
                 s.batch = None;
             }
+        });
+    }
+
+    /// Show exactly these photos (or stop). Picking clears every other filter, so that all of
+    /// them are there, and keeps the order.
+    pub fn select_only(&mut self, ids: Option<Arc<[i64]>>) {
+        self.update_scope(false, |s| match ids {
+            Some(ids) => *s = LibraryScope { only: Some(ids), sort: s.sort, ..default_scope() },
+            None => s.only = None,
         });
     }
 
@@ -502,6 +537,21 @@ impl LibrarySession {
 
     pub fn set_lens(&mut self, lens: Option<String>) {
         self.update_scope(false, |s| s.lens = lens);
+    }
+
+    /// Search for `text` (the words are the core's to split); blank ends the search.
+    pub fn set_search(&mut self, text: &str) {
+        self.update_scope(false, |s| s.search = text.trim().to_string());
+    }
+
+    /// Keep photos with at least `stars` stars; 0 keeps all.
+    pub fn set_min_rating(&mut self, stars: i64) {
+        self.update_scope(false, |s| s.min_rating = stars);
+    }
+
+    /// Keep photos taken from one day to another, both included (`YYYY-MM-DD`).
+    pub fn set_dates(&mut self, from: Option<String>, to: Option<String>) {
+        self.update_scope(false, |s| s.dates = (from, to));
     }
 
     /// Add or remove one derived facet (appended at the end when added).
@@ -876,6 +926,24 @@ mod tests {
         }
 
         #[test]
+        fn exactly_these_photos_clears_every_filter_and_keeps_the_order() {
+            let mut s = LibrarySession::new();
+            s.select_tag(Some(7));
+            s.set_filter(CullingFilter::Pick);
+            s.set_sort(PhotoSort::SharpnessDesc);
+            let before = s.query_revision();
+            s.select_only(Some([4, 9].into()));
+            assert!(s.query_revision() > before, "other rows are on their way, as after any filter");
+            let query = PhotoQuery { only: Some([4, 9].into()), sort: PhotoSort::SharpnessDesc, ..default_scope().query() };
+            assert_eq!(s.query(), query);
+            s.select_only(None);
+            assert_eq!(s.scope().only, None);
+            s.select_only(Some([4].into()));
+            s.select_album(Some(3));
+            assert_eq!((s.scope().only.clone(), s.scope().album_id), (None, Some(3)));
+        }
+
+        #[test]
         fn leaves_the_other_scopes_alone_when_one_is_cleared() {
             let mut s = LibrarySession::new();
             s.select_tag(Some(7));
@@ -892,6 +960,9 @@ mod tests {
             s.set_sort(PhotoSort::SharpnessDesc);
             s.toggle_facet("has-gps");
             s.toggle_label("Blue");
+            s.set_search(" red owl ");
+            s.set_min_rating(3);
+            s.set_dates(Some("2025-07-18".into()), None);
             assert_eq!(
                 s.query(),
                 PhotoQuery {
@@ -899,12 +970,17 @@ mod tests {
                     album_id: None,
                     batch_id: Some(42),
                     smart_album_id: None,
+                    only: None,
                     facets: vec!["has-gps".into()],
                     culling_filter: CullingFilter::Reject,
                     storage_tier: StorageTier::All,
                     camera: None,
                     lens: None,
                     labels: vec!["Blue".into()],
+                    search: "red owl".into(),
+                    min_rating: 3,
+                    date_from: Some("2025-07-18".into()),
+                    date_to: None,
                     sort: PhotoSort::SharpnessDesc,
                     window: None,
                 }

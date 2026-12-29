@@ -72,6 +72,7 @@ impl ModuleInstance for MapInstance {
                 id: MAP_VIEW_ID.into(),
                 label: "Map".into(),
                 icon: Some(gpui_kit::component::Icon::new(gpui_kit::assets::IconName::Map)),
+                alone: false,
                 view: map,
             }],
             settings: vec![SettingsPanel { id: "map-settings".into(), view: settings }],

@@ -11,6 +11,7 @@ pub mod darkroom;
 pub mod deep_link;
 pub mod editing;
 pub mod chairframe;
+pub mod find;
 pub mod js_compat;
 pub mod library;
 pub mod obsidian;

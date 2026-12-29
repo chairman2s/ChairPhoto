@@ -40,7 +40,7 @@ required-features = ["edit"]
 [features]
 # The same names as the core's features, forwarded one by one, with the core's default set plus
 # the app-only `tag-graph`.
-default = ["ai", "edit", "raw", "instagram", "collage", "slideshow", "localsend", "map", "faces", "smarttags", "chairframe", "review", "tag-graph"]
+default = ["ai", "edit", "raw", "instagram", "collage", "slideshow", "localsend", "map", "faces", "smarttags", "chairframe", "review", "find", "tag-graph"]
 ai = ["chairphoto-core/ai"]
 localsend = ["chairphoto-core/localsend"]
 flickr = ["chairphoto-core/flickr"]
@@ -60,6 +60,9 @@ chairframe = ["chairphoto-core/chairframe"]
 # Living-room review (`modules::living_room`): a review of photos on the TV, with guests joining
 # from their phones on the home network. See docs/living-room-review.md.
 review = ["chairphoto-core/review"]
+# Find by pointing (`modules::find`): searches the vectors Smart Tagging's index makes. See
+# docs/find-by-pointing.md.
+find = ["smarttags", "chairphoto-core/find"]
 # The module registry's dev module (`modules::dev_module`), which contributes to every slot:
 # for looking at the slots in the running app. Never in `default`; tests get it anyway.
 dev-module = []

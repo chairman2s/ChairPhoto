@@ -17,7 +17,8 @@ mod vst;
 use crate::noise::{lattice, NoiseModel};
 use crate::{Cfa, Mosaic, Stop};
 use rayon::prelude::*;
-use vst::Curve;
+use crate::wide::wide;
+use vst::{Curve, Lanes, Tables, LANES};
 
 /// What is known about the noise in a mosaic.
 #[derive(Clone, Copy, Debug)]
@@ -79,25 +80,20 @@ pub fn run_unless(m: &Mosaic, noise: &Noise, strength: f32, guess: Guess, stop: 
     if m.check().is_err() || !(strength > 0.0) || noise.map.is_some_and(|v| v.len() != m.data.len()) {
         return Some(m.clone());
     }
-    let curves = [0, 1, 2].map(|c| Curve::new(&noise.model, c));
-    let [Some(r), Some(g), Some(b)] = curves else { return Some(m.clone()) };
+    // One curve per colour, the three made side by side.
+    let mut curves: Vec<Option<Curve>> = (0..3).into_par_iter().map(|c| Curve::new(&noise.model, c)).collect();
+    let (Some(b), Some(g), Some(r)) = (curves.pop().flatten(), curves.pop().flatten(), curves.pop().flatten()) else { return Some(m.clone()) };
     let curves = [r, g, b];
     let w = m.width;
-    let mut stable: Vec<f32> = vec![0.0; m.data.len()];
-    stable.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
-        for (x, o) in row.iter_mut().enumerate() {
-            *o = curves[m.cfa.at(x, y)].to(m.data[y * w + x]);
-        }
-    });
     let hard = strength.max(1.0);
     let unit = match noise.map {
         Some(map) => Some(local_unit(m, &noise.model, map, hard)),
         None if hard > 1.0 => Some(vec![hard; m.data.len()]),
         None => None,
     };
-    if let Some(u) = &unit {
-        stable.par_iter_mut().zip(u).for_each(|(v, u)| *v /= u);
-    }
+    let tables = Tables::new(&curves);
+    let scene = Scene::new(m, &noise.model, &tables, unit.as_deref(), hard, strength.min(1.0));
+    let stable = scene.stable();
     let seen = seen(m, &noise.model, unit.as_deref());
     // Not on a clean photo, where a network would cost time for nothing one can see, and not
     // where a burst was merged: it learnt the noise of single frames.
@@ -120,12 +116,17 @@ pub fn run_unless(m: &Mosaic, noise: &Noise, strength: f32, guess: Guess, stop: 
         stop,
     };
     let stable = lift(&stable, &grid);
+    // Of the photosite `i`. Its row and column without a division, which costs more than the
+    // rest: half a photosite off, the product cannot round to another row.
+    let across = 1.0 / w as f64;
     let var = |i: usize, x: f32| {
-        noise.model.variance(m.cfa.at(i % w, i / w), x) * unit.as_ref().map_or(1.0, |u| u[i] * u[i])
+        let y = ((i as f64 + 0.5) * across) as usize;
+        noise.model.variance(m.cfa.at(i - y * w, y), x) * unit.as_ref().map_or(1.0, |u| u[i] * u[i])
     };
-    let first = match guess {
-        Guess::Given(e) if e.len() == m.data.len() => {
-            let e = level(m, e, &var);
+    let held = |data: Vec<f32>| Mosaic { data, camera: m.camera.clone(), ..*m };
+    if let Guess::Given(e) = guess {
+        if e.len() == m.data.len() {
+            let e = scene.level(e.to_vec());
             let put = |(i, v): (usize, &f32)| {
                 let size = unit.as_ref().map_or(1.0, |u| u[i]);
                 let u = curves[m.cfa.at(i % w, i / w)].to_mean(*v, size / hard) / size;
@@ -135,84 +136,37 @@ pub fn run_unless(m: &Mosaic, noise: &Noise, strength: f32, guess: Guess, stop: 
                     stable[i]
                 }
             };
-            Some(e.par_iter().enumerate().map(put).collect::<Vec<f32>>())
-        }
-        _ => None,
-    };
-    let mix = strength.min(1.0);
-    // Averages over patches lie a little below their value's place on the scale, where the curve
-    // bends; the network answers with the place itself.
-    let light = |clean: &[f32], averaged: bool| -> Vec<f32> {
-        let one = |(i, v): (usize, &f32)| {
-            let (u, curve) = (unit.as_ref().map_or(1.0, |u| u[i]), &curves[m.cfa.at(i % w, i / w)]);
-            if averaged {
-                curve.from_mean(v * u, u / hard)
-            } else {
-                curve.from(v * u)
+            let e = e.par_iter().enumerate().map(put).collect::<Vec<f32>>();
+            // Lost detail is searched for where it can be told from noise.
+            let mut clear = scene.light(&e, true);
+            scene.clear(&mut clear, &|_, _| ());
+            let mut clean = patches::recover(&stable, &e, &grid);
+            if stop() {
+                return None;
             }
-        };
-        clean.par_iter().enumerate().map(one).collect()
-    };
-    // Signal over noise around each photosite of a clean picture.
-    let clear = |light: &[f32]| -> Vec<f32> {
-        let near = box_mean(light, w, m.height, CELL / 2);
-        near.par_iter().enumerate().map(|(i, l)| l / var(i, *l).sqrt()).collect()
-    };
-    // An estimate on the stabilised scale and in linear light, held to what the sensor says.
-    let hold = |clean: &[f32], light: &[f32]| -> Vec<f32> {
-        let back = doubt(&stable, clean, &grid);
-        let mut out = m.data.clone();
-        out.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
-            for (x, o) in row.iter_mut().enumerate() {
-                let i = y * w + x;
-                // How much of the way from the sensor's value to the estimate, in linear light,
-                // where a mixture of two unbiased values is unbiased.
-                let mut way = (1.0 - back[i]) * mix;
-                let moved = (clean[i] - stable[i]) * (1.0 - back[i]);
-                // A photosite far off (hot, or hit by a cosmic ray) may go back to where its
-                // neighbours are; a value none of them saw may not be made up.
-                if moved.abs() > FREE {
-                    let (lo, hi) = grid.around(&stable, x, y);
-                    if clean[i] < lo - 2.0 || clean[i] > hi + 2.0 {
-                        way *= limit(moved) / moved;
-                    }
-                }
-                let to = light[i];
-                if way > 0.0 && to.is_finite() {
-                    *o = if o.is_finite() { *o + (to - *o) * way } else { to };
-                }
-            }
-        });
-        let mut out = level(m, &out, &var);
-        even::even(m, &mut out, &grid, &var);
-        out
-    };
-    let mut out = m.clone();
-    if let Some(e) = first {
-        // Lost detail is searched for where it can be told from noise.
-        let clear = clear(&light(&e, true));
-        let mut clean = patches::recover(&stable, &e, &grid);
-        if stop() {
-            return None;
+            clean.par_iter_mut().enumerate().for_each(|(i, c)| *c += (e[i] - *c) * clearness(clear[i], 0.7, 16.0));
+            let mut out = scene.hold(&stable, &clean, &grid, true, None);
+            even::even(m, &mut out, &grid, &|y, x, out| scene.variance(y, x, out));
+            return Some(held(out));
         }
-        clean.par_iter_mut().enumerate().for_each(|(i, c)| *c += (e[i] - *c) * clearness(clear[i], 0.7, 16.0));
-        out.data = hold(&clean, &light(&clean, true));
-        return Some(out);
     }
     let clean = patches::denoise(&stable, &grid);
     if stop() {
         return None;
     }
-    let seen = light(&clean, true);
-    out.data = hold(&clean, &seen);
+    let net = match guess {
+        Guess::Small(net) if grid.network.iter().any(|n| *n > 0.0) => Some(net),
+        _ => None,
+    };
+    // What patches found, in linear light: kept where a network will be asked how clear it is.
+    let mut seen = net.map(|_| vec![0f32; m.data.len()]);
+    let mut out = scene.hold(&stable, &clean, &grid, true, seen.as_deref_mut());
+    even::even(m, &mut out, &grid, &|y, x, out| scene.variance(y, x, out));
     // For patches only: a network knows colours that no test on the frame can prove.
-    tint::quiet(m, &mut out.data, &var, mix);
-    if let (Guess::Small(net), true) = (guess, grid.network.iter().any(|n| *n > 0.0)) {
-        let part = |(i, c): (usize, &f32)| {
-            let (x, y) = (i % w, i / w);
-            share(*c) * heavy(grid.seen(x, y)) * grid.network(x, y)
-        };
-        let share: Vec<f32> = clear(&seen).par_iter().enumerate().map(part).collect();
+    tint::quiet(m, &mut out, &var, scene.mix);
+    if let (Some(net), Some(mut share)) = (net, seen) {
+        // The signal over its noise, then the network's part by it.
+        scene.clear(&mut share, &|y, row| scene.share(&grid, y, row));
         let input = small::Input {
             width: w,
             height: m.height,
@@ -224,10 +178,11 @@ pub fn run_unless(m: &Mosaic, noise: &Noise, strength: f32, guess: Guess, stop: 
             stop,
         };
         if let Some(e) = net.clean(&input) {
-            let there = hold(&e, &light(&e, false));
-            out.data.par_iter_mut().enumerate().for_each(|(i, o)| {
-                if share[i] > 0.0 && there[i].is_finite() {
-                    *o += (there[i] - *o) * share[i];
+            let mut there = scene.hold(&stable, &e, &grid, false, None);
+            even::even(m, &mut there, &grid, &|y, x, out| scene.variance(y, x, out));
+            out.par_iter_mut().zip(&there).zip(&share).for_each(|((o, there), share)| {
+                if *share > 0.0 && there.is_finite() {
+                    *o += (there - *o) * share;
                 }
             });
         }
@@ -235,7 +190,7 @@ pub fn run_unless(m: &Mosaic, noise: &Noise, strength: f32, guess: Guess, stop: 
     if stop() {
         return None;
     }
-    Some(out)
+    Some(held(out))
 }
 
 /// The network's part in a mixture with patches, by the local signal over its noise. Learnt from
@@ -305,87 +260,458 @@ fn seen(m: &Mosaic, model: &NoiseModel, unit: Option<&[f32]>) -> Vec<f32> {
 /// falls to nothing there, so the stabilised scale makes a common dip in a dark area look ten
 /// deviations deep, and every later step would keep it as detail: a black dot.
 fn lift(d: &[f32], g: &patches::Grid) -> Vec<f32> {
-    d.par_iter()
-        .enumerate()
-        .map(|(i, v)| {
-            if *v < 1.0 {
-                let lo = g.around(d, i % g.width, i / g.width).0;
-                if lo.is_finite() && *v < lo - 3.0 {
-                    return lo - 3.0;
-                }
+    let (w, h) = (g.width, g.height);
+    let one = |x: usize, y: usize| {
+        let v = d[y * w + x];
+        if v < 1.0 {
+            let lo = g.around(d, x, y).0;
+            if lo.is_finite() && v < lo - 3.0 {
+                return lo - 3.0;
             }
-            *v
-        })
-        .collect()
-}
-
-/// Where an estimate still misses the sensor by more than noise does, it is wrong there, not the
-/// sensor: how far to go back towards the measured values, by as much as the miss proves.
-fn doubt(noisy: &[f32], clean: &[f32], g: &patches::Grid) -> Vec<f32> {
-    // Capped, so that a hot photosite says nothing about the ones around it.
-    let miss: Vec<f32> = noisy.par_iter().zip(clean).map(|(n, c)| ((n - c) * (n - c)).min(16.0)).collect();
-    // Pure noise in 49 photosites stays below this all but once in ten thousand; a wrong alarm
-    // brings noise back, so it is set high.
-    let most = 2.0 * g.shared;
-    let mut miss = box_mean(&miss, g.width, g.height, 3);
-    miss.par_iter_mut().for_each(|e| *e = if *e > most { 1.0 - most / *e } else { 0.0 });
-    miss
-}
-
-/// Give an estimate the sensor's own brightness and colour over areas so wide that noise has
-/// averaged out: whatever it drifts by there is its error, not the picture. `var` is the variance
-/// of a photosite of a given brightness.
-fn level(m: &Mosaic, estimate: &[f32], var: &(impl Fn(usize, f32) -> f32 + Sync)) -> Vec<f32> {
-    let (w, h) = (m.width, m.height);
-    let (cw, ch) = (w.div_ceil(CELL), h.div_ceil(CELL));
-    // Sum of the misses and their number, per colour and cell.
-    let cells: Vec<[f32; 6]> = (0..cw * ch)
-        .into_par_iter()
-        .map(|cell| {
-            let (cx, cy) = (cell % cw * CELL, cell / cw * CELL);
-            let mut t = [0f32; 6];
-            for y in cy..(cy + CELL).min(h) {
-                for x in cx..(cx + CELL).min(w) {
-                    let i = y * w + x;
-                    let off = m.data[i] - estimate[i];
-                    if off.is_finite() {
-                        // One hot photosite must not tint the dark area around it.
-                        let most = 4.0 * var(i, estimate[i]).sqrt();
-                        let c = m.cfa.at(x, y);
-                        t[c] += off.clamp(-most, most);
-                        t[3 + c] += 1.0;
-                    }
-                }
-            }
-            t
-        })
-        .collect();
-    let wide = |k: usize| {
-        let v: Vec<f32> = cells.iter().map(|t| t[k]).collect();
-        box_mean(&box_mean(&v, cw, ch, 2), cw, ch, 2)
+        }
+        v
     };
-    let off: [Vec<f32>; 3] = std::array::from_fn(|c| {
-        wide(c).iter().zip(wide(3 + c)).map(|(s, n)| if n > 0.0 { s / n } else { 0.0 }).collect()
-    });
-    let place = |i: usize, n: usize| {
-        let t = ((i as f32 + 0.5) / CELL as f32 - 0.5).clamp(0.0, (n - 1) as f32);
-        let a = (t as usize).min(n.saturating_sub(2));
-        (a, (a + 1).min(n - 1), t - a as f32)
-    };
-    let mut out = estimate.to_vec();
-    out.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
-        let (y0, y1, fy) = place(y, ch);
-        for (x, o) in row.iter_mut().enumerate() {
-            let (x0, x1, fx) = place(x, cw);
-            let g = &off[m.cfa.at(x, y)];
-            let (a, b) = (g[y0 * cw + x0], g[y0 * cw + x1]);
-            let (c, d) = (g[y1 * cw + x0], g[y1 * cw + x1]);
-            let top = a + (b - a) * fx;
-            *o += top + (c + (d - c) * fx - top) * fy;
+    // How far the eight neighbours of `around` reach.
+    let [a, b] = g.steps;
+    let steps = [(-1, -1), (-1, 0), (-1, 1), (0, -1), (0, 1), (1, -1), (1, 0), (1, 1)].map(|(i, j)| (i * a.0 + j * b.0, i * a.1 + j * b.1));
+    let (rx, ry) = (steps.map(|s| s.0.unsigned_abs()).into_iter().max().unwrap_or(0), steps.map(|s| s.1.unsigned_abs()).into_iter().max().unwrap_or(0));
+    let mut out = vec![0f32; d.len()];
+    out.par_chunks_mut(w).enumerate().for_each(|(y, out)| {
+        if y < ry || y + ry >= h || w <= 2 * rx {
+            out.iter_mut().enumerate().for_each(|(x, o)| *o = one(x, y));
+            return;
+        }
+        // Away from the border all eight are there, and a row is done at once.
+        let n = w - 2 * rx;
+        let near = steps.map(|(dx, dy)| &d[((y as isize + dy) * w as isize + rx as isize + dx) as usize..][..n]);
+        lift_row(&near, &d[y * w + rx..][..n], &mut out[rx..rx + n]);
+        for x in (0..rx).chain(w - rx..w) {
+            out[x] = one(x, y);
         }
     });
     out
 }
+
+/// [`lift`] for photosites with all their neighbours: the second least of the eight, as
+/// [`patches::Grid::around`] finds it.
+#[inline(always)]
+fn lift_all(near: &[&[f32]; 8], d: &[f32], out: &mut [f32]) {
+    let n = out.len();
+    let near = near.map(|r| &r[..n]);
+    let d = &d[..n];
+    for x in 0..n {
+        let (mut least, mut next) = (f32::INFINITY, f32::INFINITY);
+        for r in near {
+            let v = r[x];
+            let (first, second) = (v < least, v < next);
+            next = if first {
+                least
+            } else if second {
+                v
+            } else {
+                next
+            };
+            least = if first { v } else { least };
+        }
+        let v = d[x];
+        out[x] = if v < 1.0 && next.abs() < f32::INFINITY && v < next - 3.0 { next - 3.0 } else { v };
+    }
+}
+wide!(fn lift_row(near: &[&[f32]; 8], d: &[f32], out: &mut [f32]) = lift_all);
+
+/// Rows worked on by one thread at a time: whole [`CELL`]s.
+const BAND: usize = 4 * CELL;
+
+/// The frame and what is known of its noise, for the steps that go through it row by row.
+struct Scene<'a> {
+    m: &'a Mosaic,
+    model: &'a NoiseModel,
+    /// Noise of each photosite on the stabilised scale, where it is not 1.
+    unit: Option<&'a [f32]>,
+    hard: f32,
+    mix: f32,
+    /// Rows after which the filters repeat.
+    period: usize,
+    /// Per row of a period, along the row: the curves, the filter colours, and the model's
+    /// `read` and `gain` of each.
+    lanes: Vec<Lanes<'a>>,
+    colours: Vec<[usize; LANES]>,
+    /// Where in a [`CELL`] each colour's photosites lie.
+    places: Vec<[Vec<u8>; 3]>,
+    read: Vec<[f32; LANES]>,
+    gain: Vec<[f32; LANES]>,
+}
+
+/// One thread's rows.
+#[derive(Default)]
+struct Rows {
+    windows: Windows,
+    a: Vec<f32>,
+    b: Vec<f32>,
+    c: Vec<f32>,
+    d: Vec<f32>,
+}
+
+impl Rows {
+    fn of(w: usize) -> Rows {
+        Rows { a: vec![0.0; w], b: vec![0.0; w], c: vec![0.0; w], d: vec![0.0; w], ..Default::default() }
+    }
+}
+
+impl<'a> Scene<'a> {
+    fn new(m: &'a Mosaic, model: &'a NoiseModel, tables: &'a Tables, unit: Option<&'a [f32]>, hard: f32, mix: f32) -> Self {
+        let period = if matches!(m.cfa, Cfa::Bayer(_)) { 2 } else { 6 };
+        let colours: Vec<[usize; LANES]> = (0..period).map(|y| std::array::from_fn(|x| m.cfa.at(x, y))).collect();
+        Scene {
+            m,
+            model,
+            unit,
+            hard,
+            mix,
+            period,
+            lanes: colours.iter().map(|c| Lanes::new(tables, *c)).collect(),
+            places: colours.iter().map(|row| [0, 1, 2].map(|c| (0..CELL as u8).filter(|x| row[*x as usize] == c).collect())).collect(),
+            read: colours.iter().map(|c| c.map(|c| model.read[c])).collect(),
+            gain: colours.iter().map(|c| c.map(|c| model.gain[c])).collect(),
+            colours,
+        }
+    }
+
+    /// The frame on the scale where its noise has deviation 1.
+    fn stable(&self) -> Vec<f32> {
+        let w = self.m.width;
+        let mut stable: Vec<f32> = vec![0.0; self.m.data.len()];
+        stable.par_chunks_mut(w).zip(self.m.data.par_chunks(w)).enumerate().for_each(|(y, (row, data))| {
+            vst::to_row(&self.lanes[y % self.period], data, row);
+            if let Some(u) = self.unit {
+                over(row, &u[y * w..][..w]);
+            }
+        });
+        stable
+    }
+
+    /// The standard deviation of the noise of row `y`, were its true values `x`.
+    fn deviation(&self, y: usize, x: &[f32], out: &mut [f32]) {
+        let k = y % self.period;
+        let unit = self.unit.map(|u| &u[y * self.m.width..][..x.len()]);
+        deviation(&self.read[k], &self.gain[k], [self.model.prnu, self.model.spread()], x, unit, out);
+    }
+
+    /// The variance of the noise of the first photosites of row `y`, were their true values
+    /// `x`: [`NoiseModel::variance`] times the square of the frame's own unit there.
+    fn variance(&self, y: usize, x: &[f32], out: &mut [f32]) {
+        let k = y % self.period;
+        let unit = self.unit.map(|u| &u[y * self.m.width..][..x.len()]);
+        variance(&self.read[k], &self.gain[k], [self.model.prnu, self.model.spread()], x, unit, out);
+    }
+
+    /// Row `y` of an estimate on the stabilised scale, in linear light. Averages over patches
+    /// lie a little below their value's place on the scale, where the curve bends; a network
+    /// answers with the place itself.
+    fn light_row(&self, y: usize, clean: &[f32], averaged: bool, out: &mut [f32], s: &mut [Vec<f32>; 2]) {
+        let lanes = &self.lanes[y % self.period];
+        let w = out.len();
+        let Some(unit) = self.unit.map(|u| &u[y * self.m.width..][..w]) else {
+            // Then nothing was made harder either: noise of deviation 1.
+            return if averaged { vst::from_mean_row(lanes, clean, out) } else { vst::from_row(lanes, clean, out) };
+        };
+        let [scaled, size] = s;
+        scale(clean, unit, self.hard, &mut scaled[..w], &mut size[..w]);
+        if averaged {
+            vst::from_mean_sized_row(lanes, &scaled[..w], &size[..w], out);
+        } else {
+            vst::from_row(lanes, &scaled[..w], out);
+        }
+    }
+
+    /// [`Scene::light_row`] of every row.
+    fn light(&self, clean: &[f32], averaged: bool) -> Vec<f32> {
+        let w = self.m.width;
+        let mut out = vec![0f32; clean.len()];
+        out.par_chunks_mut(w).zip(clean.par_chunks(w)).enumerate().for_each_init(
+            || [vec![0f32; w], vec![0f32; w]],
+            |s, (y, (out, clean))| self.light_row(y, clean, averaged, out, s),
+        );
+        out
+    }
+
+    /// Signal over noise around each photosite of a clean picture in linear light, in its
+    /// place; every row is then given to `then`.
+    fn clear(&self, light: &mut Vec<f32>, then: &(dyn Fn(usize, &mut [f32]) + Sync)) {
+        let (w, h) = (self.m.width, self.m.height);
+        let from = &light[..];
+        let mut out = vec![0f32; from.len()];
+        out.par_chunks_mut(BAND * w).enumerate().for_each_init(
+            || Rows::of(w),
+            |s, (band, out)| {
+                s.windows.start(w, h, CELL / 2, band * BAND);
+                for (y, out) in (band * BAND..).zip(out.chunks_exact_mut(w)) {
+                    s.windows.row(y, |y, row| row.copy_from_slice(&from[y * w..][..w]), &mut s.a);
+                    self.deviation(y, &s.a, &mut s.b);
+                    ratio(&s.a, &s.b, out);
+                    then(y, out);
+                }
+            },
+        );
+        *light = out;
+    }
+
+    /// The network's part at each photosite of row `y`, from how clear the picture is there.
+    fn share(&self, g: &patches::Grid, y: usize, row: &mut [f32]) {
+        for (cell, row) in row.chunks_mut(CELL).enumerate() {
+            let (heavy, network) = (heavy(g.seen(cell * CELL, y)), g.network(cell * CELL, y));
+            for c in row {
+                *c = share(*c) * heavy * network;
+            }
+        }
+    }
+
+    /// An estimate on the stabilised scale (`averaged`: by patches), held to what the sensor
+    /// says. `keep` is given the estimate in linear light.
+    fn hold(&self, stable: &[f32], clean: &[f32], g: &patches::Grid, averaged: bool, keep: Option<&mut [f32]>) -> Vec<f32> {
+        let (m, w, h) = (self.m, self.m.width, self.m.height);
+        let cw = w.div_ceil(CELL);
+        // Pure noise in 49 photosites stays below this all but once in ten thousand; a wrong
+        // alarm brings noise back, so it is set high.
+        let most = 2.0 * g.shared;
+        let mut out = vec![0f32; m.data.len()];
+        let mut cells = vec![[0f32; 6]; cw * h.div_ceil(CELL)];
+        let band = |s: &mut (Rows, [Vec<f32>; 2]), band: usize, out: &mut [f32], cells: &mut [[f32; 6]], mut keep: Option<&mut [f32]>| {
+            let (s, spare) = s;
+            s.windows.start(w, h, 3, band * BAND);
+            for (y, out) in (band * BAND..).zip(out.chunks_exact_mut(w)) {
+                let at = y * w..(y + 1) * w;
+                let (stable_row, clean_row, data) = (&stable[at.clone()], &clean[at.clone()], &m.data[at.clone()]);
+                // Where an estimate still misses the sensor by more than noise does, it is wrong
+                // there, not the sensor: how far to go back towards the measured values, by as
+                // much as the miss proves. Capped, so that a hot photosite says nothing about
+                // the ones around it.
+                s.windows.row(y, |y, row| miss(&stable[y * w..][..w], &clean[y * w..][..w], row), &mut s.a);
+                self.light_row(y, clean_row, averaged, &mut s.b, spare);
+                // How much of the way from the sensor's value to the estimate, in linear light,
+                // where a mixture of two unbiased values is unbiased.
+                if ways(&s.a, most, self.mix, stable_row, clean_row, &mut s.c) {
+                    // A photosite far off (hot, or hit by a cosmic ray) may go back to where its
+                    // neighbours are; a value none of them saw may not be made up.
+                    for x in 0..w {
+                        let back = if s.a[x] > most { 1.0 - most / s.a[x] } else { 0.0 };
+                        let moved = (clean_row[x] - stable_row[x]) * (1.0 - back);
+                        if moved.abs() > FREE {
+                            let (lo, hi) = g.around(stable, x, y);
+                            if clean_row[x] < lo - 2.0 || clean_row[x] > hi + 2.0 {
+                                s.c[x] *= limit(moved) / moved;
+                            }
+                        }
+                    }
+                }
+                mixed(data, &s.b, &s.c, out);
+                if let Some(keep) = keep.as_deref_mut() {
+                    keep[(y - band * BAND) * w..][..w].copy_from_slice(&s.b);
+                }
+                self.misses(y, out, &mut cells[(y / CELL - band * (BAND / CELL)) * cw..][..cw], s);
+            }
+        };
+        let rows = || (Rows::of(w), [vec![0f32; w], vec![0f32; w]]);
+        let bands = out.par_chunks_mut(BAND * w).zip(cells.par_chunks_mut(BAND / CELL * cw)).enumerate();
+        match keep {
+            Some(keep) => bands.zip(keep.par_chunks_mut(BAND * w)).for_each_init(rows, |s, ((b, (out, cells)), keep)| band(s, b, out, cells, Some(keep))),
+            None => bands.for_each_init(rows, |s, (b, (out, cells))| band(s, b, out, cells, None)),
+        }
+        self.settle(&mut out, &cells);
+        out
+    }
+
+    /// What row `y` of an estimate misses the sensor by, added to the sums of its cells: per
+    /// colour the misses, then their number.
+    fn misses(&self, y: usize, estimate: &[f32], cells: &mut [[f32; 6]], s: &mut Rows) {
+        let w = estimate.len();
+        let colours = &self.colours[y % self.period];
+        self.deviation(y, estimate, &mut s.d);
+        // One hot photosite must not tint the dark area around it.
+        capped(&self.m.data[y * w..][..w], estimate, &mut s.d, &mut s.c);
+        // Each colour's sum in the order of its photosites; a cell does not wait for the last.
+        let places = &self.places[y % self.period];
+        for ((off, n), t) in s.d.chunks(CELL).zip(s.c.chunks(CELL)).zip(cells) {
+            if off.len() < CELL {
+                for (x, (off, n)) in off.iter().zip(n).enumerate() {
+                    t[colours[x]] += off;
+                    t[3 + colours[x]] += n;
+                }
+                continue;
+            }
+            for (c, places) in places.iter().enumerate() {
+                let (mut sum, mut count) = (t[c], t[3 + c]);
+                for &x in places {
+                    sum += off[x as usize];
+                    count += n[x as usize];
+                }
+                (t[c], t[3 + c]) = (sum, count);
+            }
+        }
+    }
+
+    /// Give an estimate the sensor's own brightness and colour over areas so wide that noise has
+    /// averaged out: whatever it drifts by there is its error, not the picture.
+    fn level(&self, mut estimate: Vec<f32>) -> Vec<f32> {
+        let (w, h) = (self.m.width, self.m.height);
+        let cw = w.div_ceil(CELL);
+        let mut cells = vec![[0f32; 6]; cw * h.div_ceil(CELL)];
+        cells.par_chunks_mut(cw).zip(estimate.par_chunks(CELL * w)).enumerate().for_each_init(
+            || Rows::of(w),
+            |s, (cy, (cells, rows))| {
+                for (y, row) in (cy * CELL..).zip(rows.chunks_exact(w)) {
+                    self.misses(y, row, cells, s);
+                }
+            },
+        );
+        self.settle(&mut estimate, &cells);
+        estimate
+    }
+
+    /// The second half of [`Scene::level`]: from the sums of the misses per cell (per colour,
+    /// then their number) to a shift of every photosite.
+    fn settle(&self, estimate: &mut [f32], cells: &[[f32; 6]]) {
+        let (w, h) = (self.m.width, self.m.height);
+        let (cw, ch) = (w.div_ceil(CELL), h.div_ceil(CELL));
+        let wide = |k: usize| {
+            let v: Vec<f32> = cells.iter().map(|t| t[k]).collect();
+            box_mean(&box_mean(&v, cw, ch, 2), cw, ch, 2)
+        };
+        let off: [Vec<f32>; 3] = std::array::from_fn(|c| {
+            wide(c).iter().zip(wide(3 + c)).map(|(s, n)| if n > 0.0 { s / n } else { 0.0 }).collect()
+        });
+        let place = |i: usize, n: usize| {
+            let t = ((i as f32 + 0.5) / CELL as f32 - 0.5).clamp(0.0, (n - 1) as f32);
+            let a = (t as usize).min(n.saturating_sub(2));
+            (a, (a + 1).min(n - 1), t - a as f32)
+        };
+        let columns: Vec<(usize, usize, f32)> = (0..w).map(|x| place(x, cw)).collect();
+        estimate.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
+            let (y0, y1, fy) = place(y, ch);
+            let colours = &self.colours[y % self.period];
+            // The cells above and below, per colour.
+            let lines: [(&[f32], &[f32]); 3] = std::array::from_fn(|c| (&off[c][y0 * cw..][..cw], &off[c][y1 * cw..][..cw]));
+            for (row, columns) in row.chunks_mut(LANES).zip(columns.chunks(LANES)) {
+                for ((o, &(x0, x1, fx)), colour) in row.iter_mut().zip(columns).zip(colours) {
+                    let (above, below) = lines[*colour];
+                    let (a, b) = (above[x0], above[x1]);
+                    let (c, d) = (below[x0], below[x1]);
+                    let top = a + (b - a) * fx;
+                    *o += top + (c + (d - c) * fx - top) * fy;
+                }
+            }
+        });
+    }
+}
+
+/// `v / by`.
+#[inline(always)]
+fn over_all(v: &mut [f32], by: &[f32]) {
+    v.iter_mut().zip(by).for_each(|(v, u)| *v /= u);
+}
+wide!(fn over(v: &mut [f32], by: &[f32]) = over_all);
+
+/// `a / b`.
+#[inline(always)]
+fn ratio_all(a: &[f32], b: &[f32], out: &mut [f32]) {
+    out.iter_mut().zip(a).zip(b).for_each(|((o, a), b)| *o = a / b);
+}
+wide!(fn ratio(a: &[f32], b: &[f32], out: &mut [f32]) = ratio_all);
+
+/// An estimate and the noise's size as [`Curve::from_mean`] takes them: `clean · unit` and
+/// `unit / hard`.
+#[inline(always)]
+fn scale_all(clean: &[f32], unit: &[f32], hard: f32, scaled: &mut [f32], size: &mut [f32]) {
+    for (((s, z), c), u) in scaled.iter_mut().zip(size).zip(clean).zip(unit) {
+        (*s, *z) = (c * u, u / hard);
+    }
+}
+wide!(fn scale(clean: &[f32], unit: &[f32], hard: f32, scaled: &mut [f32], size: &mut [f32]) = scale_all);
+
+/// `sqrt` of [`NoiseModel::variance`] along a row whose photosites have `read` and `gain` in
+/// turn, times `unit`; `[prnu, spread]` are the model's.
+#[inline(always)]
+fn deviation_all(read: &[f32; LANES], gain: &[f32; LANES], [prnu, spread]: [f32; 2], x: &[f32], unit: Option<&[f32]>, out: &mut [f32]) {
+    for (g, (out, x)) in out.chunks_mut(LANES).zip(x.chunks(LANES)).enumerate() {
+        let unit = unit.map(|u| &u[g * LANES..][..out.len()]);
+        for (k, (((o, x), read), gain)) in out.iter_mut().zip(x).zip(read).zip(gain).enumerate() {
+            let x = if *x > 0.0 { *x } else { 0.0 };
+            let var = (read + gain * x + prnu * x * x) * spread;
+            *o = (var * unit.map_or(1.0, |u| u[k] * u[k])).sqrt();
+        }
+    }
+}
+wide!(fn deviation(read: &[f32; LANES], gain: &[f32; LANES], k: [f32; 2], x: &[f32], unit: Option<&[f32]>, out: &mut [f32]) = deviation_all);
+
+/// [`NoiseModel::variance`] along a row whose photosites have `read` and `gain` in turn,
+/// times the square of `unit`; `[prnu, spread]` are the model's.
+#[inline(always)]
+fn variance_all(read: &[f32; LANES], gain: &[f32; LANES], [prnu, spread]: [f32; 2], x: &[f32], unit: Option<&[f32]>, out: &mut [f32]) {
+    for (g, (out, x)) in out.chunks_mut(LANES).zip(x.chunks(LANES)).enumerate() {
+        let unit = unit.map(|u| &u[g * LANES..][..out.len()]);
+        for (k, (((o, x), read), gain)) in out.iter_mut().zip(x).zip(read).zip(gain).enumerate() {
+            let x = if *x > 0.0 { *x } else { 0.0 };
+            let var = (read + gain * x + prnu * x * x) * spread;
+            *o = var * unit.map_or(1.0, |u| u[k] * u[k]);
+        }
+    }
+}
+wide!(fn variance(read: &[f32; LANES], gain: &[f32; LANES], k: [f32; 2], x: &[f32], unit: Option<&[f32]>, out: &mut [f32]) = variance_all);
+
+/// The squared miss of an estimate, capped at 16.
+#[inline(always)]
+fn miss_all(noisy: &[f32], clean: &[f32], out: &mut [f32]) {
+    for ((o, n), c) in out.iter_mut().zip(noisy).zip(clean) {
+        let q = (n - c) * (n - c);
+        *o = if q < 16.0 { q } else { 16.0 };
+    }
+}
+wide!(fn miss(noisy: &[f32], clean: &[f32], out: &mut [f32]) = miss_all);
+
+/// How much of the way to the estimate each photosite goes, from the mean `miss` around it.
+/// `true` if one of them is moved by more than [`FREE`].
+#[inline(always)]
+fn ways_all(miss: &[f32], most: f32, mix: f32, stable: &[f32], clean: &[f32], way: &mut [f32]) -> bool {
+    let mut far = false;
+    for (((way, e), n), c) in way.iter_mut().zip(miss).zip(stable).zip(clean) {
+        let back = if *e > most { 1.0 - most / *e } else { 0.0 };
+        *way = (1.0 - back) * mix;
+        far |= ((c - n) * (1.0 - back)).abs() > FREE;
+    }
+    far
+}
+wide!(fn ways(miss: &[f32], most: f32, mix: f32, stable: &[f32], clean: &[f32], way: &mut [f32]) -> bool = ways_all);
+
+/// The sensor's values, each gone `way` towards `to`.
+#[inline(always)]
+fn mixed_all(data: &[f32], to: &[f32], way: &[f32], out: &mut [f32]) {
+    for (((o, v), to), way) in out.iter_mut().zip(data).zip(to).zip(way) {
+        let (v, to, way) = (*v, *to, *way);
+        let finite = v.abs() < f32::INFINITY;
+        let there = if finite { v + (to - v) * way } else { to };
+        *o = if way > 0.0 && to.abs() < f32::INFINITY { there } else { v };
+    }
+}
+wide!(fn mixed(data: &[f32], to: &[f32], way: &[f32], out: &mut [f32]) = mixed_all);
+
+/// What an estimate misses the sensor by, no more than four of the deviations in `off`, and 1
+/// in `n`; nothing in both where it is not a number. `off` comes in as the deviations.
+#[inline(always)]
+fn capped_all(data: &[f32], estimate: &[f32], off: &mut [f32], n: &mut [f32]) {
+    for (((off, n), v), e) in off.iter_mut().zip(n).zip(data).zip(estimate) {
+        let (miss, most) = (v - e, 4.0 * *off);
+        let finite = miss.abs() < f32::INFINITY;
+        let within = if miss < -most {
+            -most
+        } else if miss > most {
+            most
+        } else {
+            miss
+        };
+        (*off, *n) = if finite { (within, 1.0) } else { (0.0, 0.0) };
+    }
+}
+wide!(fn capped(data: &[f32], estimate: &[f32], off: &mut [f32], n: &mut [f32]) = capped_all);
 
 /// Value between four cells of a picture `wide` cells across.
 #[inline(always)]
@@ -428,34 +754,140 @@ fn local_unit(m: &Mosaic, model: &NoiseModel, map: &[f32], hard: f32) -> Vec<f32
 
 /// Mean over a (2r+1)² window, shrunk at the edges.
 pub(crate) fn box_mean(d: &[f32], w: usize, h: usize, r: usize) -> Vec<f32> {
-    let line = |src: &[f32], out: &mut [f32]| {
-        let n = src.len();
-        let mut count = r.min(n);
-        let mut sum: f64 = src[..count].iter().map(|v| *v as f64).sum();
-        for i in 0..n {
-            if i + r < n {
-                sum += src[i + r] as f64;
-                count += 1;
-            }
-            if i > r {
-                sum -= src[i - r - 1] as f64;
-                count -= 1;
-            }
-            out[i] = (sum / count as f64) as f32;
-        }
-    };
-    let mut a = vec![0f32; w * h];
-    a.par_chunks_mut(w).zip(d.par_chunks(w)).for_each(|(o, s)| line(s, o));
     let mut out = vec![0f32; w * h];
-    out.par_chunks_mut(w).enumerate().for_each(|(y, o)| {
-        let (y0, y1) = (y.saturating_sub(r), (y + r + 1).min(h));
-        for row in a[y0 * w..y1 * w].chunks_exact(w) {
-            o.iter_mut().zip(row).for_each(|(o, v)| *o += v);
+    if w == 0 {
+        return out;
+    }
+    // Bands of some 64 rows, but few enough that the rows read again where two meet cost little.
+    let band = 64.max(8 * r);
+    out.par_chunks_mut(band * w).enumerate().for_each_init(Windows::default, |s, (b, out)| {
+        s.start(w, h, r, b * band);
+        for (y, out) in (b * band..).zip(out.chunks_exact_mut(w)) {
+            s.row(y, |y, row| row.copy_from_slice(&d[y * w..][..w]), out);
         }
-        o.iter_mut().for_each(|v| *v /= (y1 - y0) as f32);
     });
     out
 }
+
+/// Rows taken through [`across`] together.
+const TOGETHER: usize = 8;
+
+/// [`box_mean`] a row at a time, of a picture whose rows are made as they are needed: no more
+/// than a few rows are held, and none of the picture is.
+#[derive(Default)]
+struct Windows {
+    w: usize,
+    h: usize,
+    r: usize,
+    /// The first row read, and how many were since.
+    first: usize,
+    read: usize,
+    /// The means along the last rows read, as many as `slots`, each in the place its number
+    /// from `first` gives it.
+    ring: Vec<f32>,
+    slots: usize,
+    /// The rows being read, [`TOGETHER`] of them.
+    rows: Vec<f32>,
+    at: Vec<usize>,
+}
+
+impl Windows {
+    /// Begin anew: rows of a `w`×`h` picture will be asked for in order, from `y` on.
+    fn start(&mut self, w: usize, h: usize, r: usize, y: usize) {
+        // What one row's window needs must outlast the reading of the next ones.
+        let slots = (2 * r).div_ceil(TOGETHER) * TOGETHER + TOGETHER;
+        self.ring.resize(slots * w, 0.0);
+        self.rows.resize(TOGETHER * w, 0.0);
+        (self.w, self.h, self.r, self.slots) = (w, h, r, slots);
+        (self.first, self.read) = (y.saturating_sub(r), 0);
+    }
+
+    /// The means around the photosites of row `y`; `fill` writes a row of the picture.
+    fn row(&mut self, y: usize, fill: impl Fn(usize, &mut [f32]), out: &mut [f32]) {
+        let (w, r) = (self.w, self.r);
+        let (y0, y1) = (y.saturating_sub(r), (y + r + 1).min(self.h));
+        while self.first + self.read < y1 {
+            let from = self.first + self.read;
+            for (k, row) in self.rows.chunks_exact_mut(w).enumerate().take(self.h - from) {
+                fill(from + k, row);
+            }
+            across(&self.rows, &mut self.ring[self.read % self.slots * w..][..TOGETHER * w], w, r);
+            self.read += TOGETHER;
+        }
+        self.at.clear();
+        self.at.extend((y0..y1).map(|row| (row - self.first) % self.slots * w));
+        down(&self.ring, &self.at, out);
+    }
+}
+
+/// The mean of up to `2r + 1` values along each of [`TOGETHER`] rows `w` long. A running sum,
+/// which is a chain from one photosite to the next: side by side, the rows do not wait for
+/// each other.
+#[inline(always)]
+fn across_all(rows: &[f32], out: &mut [f32], w: usize, r: usize) {
+    let rows: [&[f32]; TOGETHER] = std::array::from_fn(|k| &rows[k * w..(k + 1) * w]);
+    let mut count = r.min(w);
+    let mut sum: [f64; TOGETHER] = std::array::from_fn(|k| rows[k][..count].iter().map(|v| *v as f64).sum());
+    let mut outs = out.chunks_exact_mut(w);
+    let mut outs: [&mut [f32]; TOGETHER] = std::array::from_fn(|_| outs.next().expect("a row for each"));
+    let one = |i: usize, sum: &mut [f64; TOGETHER], count: &mut usize, outs: &mut [&mut [f32]; TOGETHER]| {
+        if i + r < w {
+            (0..TOGETHER).for_each(|k| sum[k] += rows[k][i + r] as f64);
+            *count += 1;
+        }
+        if i > r {
+            (0..TOGETHER).for_each(|k| sum[k] -= rows[k][i - r - 1] as f64);
+            *count -= 1;
+        }
+        (0..TOGETHER).for_each(|k| outs[k][i] = (sum[k] / *count as f64) as f32);
+    };
+    // Where the window is whole there is nothing to ask.
+    let (whole, end) = ((r + 1).min(w), w.saturating_sub(r).max((r + 1).min(w)));
+    (0..whole).for_each(|i| one(i, &mut sum, &mut count, &mut outs));
+    if whole < end {
+        let by = count as f64;
+        let add: [&[f32]; TOGETHER] = std::array::from_fn(|k| &rows[k][whole + r..end + r]);
+        let sub: [&[f32]; TOGETHER] = std::array::from_fn(|k| &rows[k][whole - r - 1..end - r - 1]);
+        let n = end - whole;
+        let to = outs.each_mut().map(|o| &mut o[whole..end]);
+        for i in 0..n {
+            for k in 0..TOGETHER {
+                sum[k] += add[k][i] as f64;
+                sum[k] -= sub[k][i] as f64;
+                to[k][i] = (sum[k] / by) as f32;
+            }
+        }
+    }
+    (end..w).for_each(|i| one(i, &mut sum, &mut count, &mut outs));
+}
+wide!(fn across(rows: &[f32], out: &mut [f32], w: usize, r: usize) = across_all);
+
+/// The mean of the rows of `ring` that start at `at`, added in that order.
+#[inline(always)]
+fn down_all(ring: &[f32], at: &[usize], out: &mut [f32]) {
+    // As many as fill the registers: each sum waits for its own last step only.
+    const SOME: usize = 64;
+    let (w, n) = (out.len(), at.len() as f32);
+    let whole = w / SOME * SOME;
+    for (i, out) in out[..whole].chunks_exact_mut(SOME).enumerate() {
+        let mut sum = [0f32; SOME];
+        for at in at {
+            let row: &[f32; SOME] = ring[at + i * SOME..][..SOME].try_into().unwrap();
+            for k in 0..SOME {
+                sum[k] += row[k];
+            }
+        }
+        for k in 0..SOME {
+            out[k] = sum[k] / n;
+        }
+    }
+    for (x, out) in out.iter_mut().enumerate().skip(whole) {
+        let mut sum = 0f32;
+        at.iter().for_each(|at| sum += ring[at + x]);
+        *out = sum / n;
+    }
+}
+wide!(fn down(ring: &[f32], at: &[usize], out: &mut [f32]) = down_all);
 
 #[cfg(test)]
 mod tests {

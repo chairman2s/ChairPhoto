@@ -5,6 +5,9 @@
 //! its parents' names, so "birds" also finds what is tagged `Animals/Birds/Owl`. A word is found
 //! anywhere inside another one, whatever its case.
 //!
+//! An accent counts however it is stored: a Mac writes "å" in a file name as two characters, an
+//! "a" and a ring, where nearly everything else writes one. Each word is looked for both ways.
+//!
 //! This is a scan, on purpose: a word inside a word is something no index of SQLite's answers,
 //! and the scan is fast enough (`docs/marking-and-finding.md` has the measurement).
 
@@ -16,16 +19,28 @@ const MAX_WORDS: usize = 16;
 const TEXT_COLUMNS: [&str; 6] =
     ["iptc_title", "iptc_headline", "iptc_description", "iptc_city", "iptc_state", "iptc_country"];
 
-/// The words of `text`, each once.
+/// The words of `text`, each once, in lower case, their accents as one character.
 fn words(text: &str) -> Vec<String> {
     let mut words: Vec<String> = Vec::new();
-    for word in text.split_whitespace().map(str::to_lowercase) {
+    let one = icu_normalizer::ComposingNormalizerBorrowed::new_nfc();
+    for word in text.split_whitespace().map(|w| one.normalize(&w.to_lowercase()).into_owned()) {
         if !words.contains(&word) {
             words.push(word);
         }
     }
     words.truncate(MAX_WORDS);
     words
+}
+
+/// `word` as it may be stored: as it is, and with its accents as characters of their own when it
+/// has any.
+fn spellings(word: String) -> Vec<String> {
+    let apart = icu_normalizer::DecomposingNormalizerBorrowed::new_nfd().normalize(&word).into_owned();
+    if apart == word {
+        vec![word]
+    } else {
+        vec![word, apart]
+    }
 }
 
 /// A word as SQLite patterns: a `LIKE`, and a `GLOB` where that one is not enough.
@@ -90,24 +105,27 @@ pub(super) fn matching(
 ) {
     binds.extend(cheap_binds);
     for word in words(text) {
-        let pattern = Word::new(&word);
-        // The whole path first: cheap, and it rules nearly every row out before the file name
-        // is cut from it (`rtrim` takes the trailing characters that are not a slash).
-        let mut any = vec![format!(
-            "({} AND {})",
-            pattern.in_text("p.path", binds),
-            pattern.in_text("substr(p.path, length(rtrim(p.path, replace(p.path, '/', ''))) + 1)", binds),
-        )];
-        any.extend(TEXT_COLUMNS.iter().map(|column| pattern.in_text(&format!("p.{column}"), binds)));
-        // `full_path_norm` is already lower case, in every script. NOT INDEXED reads the tag
-        // links straight through: a word that is in most tags took five times as long by index,
-        // and one that is in few loses about 10 ms.
-        any.push(
-            "p.id IN (SELECT pt.photo_id FROM photo_tags pt NOT INDEXED \
-             WHERE pt.tag_id IN (SELECT id FROM tags WHERE instr(full_path_norm, ?) > 0))"
-                .into(),
-        );
-        binds.push(Box::new(word));
+        let mut any = Vec::new();
+        for word in spellings(word) {
+            let pattern = Word::new(&word);
+            // The whole path first: cheap, and it rules nearly every row out before the file
+            // name is cut from it (`rtrim` takes the trailing characters that are not a slash).
+            any.push(format!(
+                "({} AND {})",
+                pattern.in_text("p.path", binds),
+                pattern.in_text("substr(p.path, length(rtrim(p.path, replace(p.path, '/', ''))) + 1)", binds),
+            ));
+            any.extend(TEXT_COLUMNS.iter().map(|column| pattern.in_text(&format!("p.{column}"), binds)));
+            // `full_path_norm` is already lower case, in every script. NOT INDEXED reads the tag
+            // links straight through: a word that is in most tags took five times as long by
+            // index, and one that is in few loses about 10 ms.
+            any.push(
+                "p.id IN (SELECT pt.photo_id FROM photo_tags pt NOT INDEXED \
+                 WHERE pt.tag_id IN (SELECT id FROM tags WHERE instr(full_path_norm, ?) > 0))"
+                    .into(),
+            );
+            binds.push(Box::new(word));
+        }
         all.push(format!("({})", any.join(" OR ")));
     }
     // This `p` is the subquery's own, not the list's.
@@ -167,6 +185,20 @@ mod tests {
         assert_eq!(find(&cat, "  ").len(), 6, "blank finds everything");
     }
 
+    /// A Mac stores "å" in a file name as an "a" and a ring.
+    #[test]
+    fn an_accent_is_found_however_it_is_stored() {
+        let (cat, root) = catalog("accents");
+        let mac = photo(&cat, &root, "A\u{30a}lesund.arw", "iptc_title", "");
+        let other = photo(&cat, &root, "\u{c5}lesund-2.arw", "iptc_title", "");
+        let tagged = photo(&cat, &root, "c.arw", "iptc_title", "");
+        cat.assign_tag(tagged, cat.create_tag("Cafe\u{301}").unwrap()).unwrap();
+        for typed in ["\u{e5}lesund", "a\u{30a}lesund", "\u{c5}LES"] {
+            assert_eq!(find(&cat, typed), [mac, other], "{typed}");
+        }
+        assert_eq!(find(&cat, "caf\u{e9}"), [tagged]);
+    }
+
     #[test]
     fn every_word_must_be_found_and_signs_are_only_signs() {
         let (cat, root) = catalog("words");
@@ -208,6 +240,23 @@ mod tests {
         assert_eq!(list(&PhotoQuery { min_rating: 3, ..Default::default() }), ids[..2]);
         assert_eq!(list(&PhotoQuery { search: "owl2".into(), ..day.clone() }), [ids[2]]);
         assert!(cat.list_photos(&PhotoQuery { date_to: Some("soon".into()), ..day }).is_err());
+    }
+
+    /// A camera with an unset clock writes zeros: that is no day, and in no range. The last day
+    /// there is has a whole day too.
+    #[test]
+    fn an_unset_clock_is_on_no_day_and_the_last_day_counts() {
+        let (cat, root) = catalog("clock");
+        photo(&cat, &root, "a.arw", "capture_time", "0000-00-00T00:00:00");
+        let real = photo(&cat, &root, "b.arw", "capture_time", "2025-07-18T12:00:00");
+        let last = photo(&cat, &root, "c.arw", "capture_time", "9999-12-31T12:00:00");
+        photo(&cat, &root, "d.arw", "iptc_title", "no time at all");
+        let to = |day: &str| {
+            let q = PhotoQuery { date_to: Some(day.into()), sort: PhotoSort::Date, ..Default::default() };
+            cat.list_photos(&q).unwrap().iter().map(|p| p.id).collect::<Vec<_>>()
+        };
+        assert_eq!(to("2025-07-18"), [real]);
+        assert_eq!(to("9999-12-31"), [real, last]);
     }
 
     /// `docs/performance-harness.md`, "Search": a catalog of `CHAIRPHOTO_PERF_PHOTOS` rows

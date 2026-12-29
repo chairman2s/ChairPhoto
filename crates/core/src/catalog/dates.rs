@@ -22,10 +22,11 @@ pub fn normalize_date(raw: &str) -> Option<String> {
     Some(date.format("%Y-%m-%d").to_string())
 }
 
-/// The day after a `YYYY-MM-DD` date.
+/// The day after a `YYYY-MM-DD` date; `None` after the last day this text can hold (the year
+/// 10000 has a digit more, and would sort before all the others).
 fn day_after(date: &str) -> Option<String> {
     let date = chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").ok()?;
-    Some(date.succ_opt()?.format("%Y-%m-%d").to_string())
+    Some(date.succ_opt()?.format("%Y-%m-%d").to_string()).filter(|day| day.len() == 10)
 }
 
 /// A date, or a full local time, as it is compared; anything else is refused, because as text
@@ -36,6 +37,10 @@ pub(super) fn moment(raw: &str) -> Result<String> {
         .or_else(|| chrono::NaiveDateTime::parse_from_str(raw, "%Y-%m-%dT%H:%M:%S").ok().map(|_| raw.to_string()))
         .ok_or_else(|| CatalogError::Validation(format!("not a date: {raw}")))
 }
+
+/// `p.capture_time` is a time at all: a camera whose clock was never set writes zeros, which as
+/// text come before everything.
+pub(super) const CLOCK_WAS_SET: &str = "p.capture_time >= '0001'";
 
 /// Restrict `p.capture_time` to `from`..=`to`, either of which may be open. An end given as a
 /// date includes all of that day.
@@ -48,19 +53,20 @@ pub(super) fn capture_range(
     if let Some(from) = from {
         wheres.push("p.capture_time >= ?".into());
         binds.push(Box::new(moment(from)?));
+    } else if to.is_some() {
+        wheres.push(CLOCK_WAS_SET.into());
     }
     if let Some(to) = to {
         let to = moment(to)?;
-        match day_after(&to) {
-            Some(next) => {
-                wheres.push("p.capture_time < ?".into());
-                binds.push(Box::new(next));
-            }
-            None => {
-                wheres.push("p.capture_time <= ?".into());
-                binds.push(Box::new(to));
-            }
+        let is_day = normalize_date(&to).is_some();
+        if let Some(next) = day_after(&to).filter(|_| is_day) {
+            wheres.push("p.capture_time < ?".into());
+            binds.push(Box::new(next));
+        } else if !is_day {
+            wheres.push("p.capture_time <= ?".into());
+            binds.push(Box::new(to));
         }
+        // Else the last day there is: nothing is later.
     }
     Ok(())
 }
@@ -87,5 +93,6 @@ mod tests {
     fn the_day_after_crosses_months_and_years() {
         assert_eq!(day_after("2025-12-31").as_deref(), Some("2026-01-01"));
         assert_eq!(day_after("2024-02-28").as_deref(), Some("2024-02-29"));
+        assert_eq!(day_after("9999-12-31"), None);
     }
 }

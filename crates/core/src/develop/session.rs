@@ -869,16 +869,22 @@ pub(crate) fn publish(
     }
 }
 
-/// Measure what new edits of this frame need to look as its camera made it: engine 2's
-/// exposure offset, or the look engine 3's records carry. `look`: the camera's, if learned.
+/// Put on `image` what new edits of this frame need to look as its camera made it
+/// ([`camera_match`]).
 pub(crate) fn match_camera(path: &std::path::Path, image: &mut WorkingImage, look: Option<&str>) {
+    (image.camera_ev, image.camera_look) = camera_match(path, image, look);
+}
+
+/// Engine 2's exposure offset, or the look engine 3's records carry. `look`: the camera's, if
+/// learned.
+pub(crate) fn camera_match(path: &std::path::Path, image: &WorkingImage, look: Option<&str>) -> (Option<f32>, Option<String>) {
     if matches!(image.made_by, MadeBy::Engine2 { .. }) {
-        image.camera_ev = measure_camera_ev(path, image);
-        return;
+        return (measure_camera_ev(path, image), None);
     }
     let t = std::time::Instant::now();
-    image.camera_look = measure_look(image, look, camera_jpeg(path).as_ref());
+    let matched = measure_look(image, look, camera_jpeg(path).as_ref());
     eprintln!("develop: camera look ({}) in {:.2?}", if look.is_some() { "learned" } else { "general" }, t.elapsed());
+    (None, matched)
 }
 
 /// The camera's own JPEG of the frame at `path`: the app's preview when it has one, and

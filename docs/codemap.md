@@ -42,7 +42,7 @@ pixels ──core/media.rs on ImagePool──▶ app/image_store.rs (ImageStore,
 | Events core → UI | `core/app/events.rs` `CoreEvent`; `app/events.rs` |
 | App-wide UI state | `app/model.rs` `AppModel`; `app/shell/state.rs` `ShellState`; `app/view.rs` (root view) |
 | Keys and actions | `app/keymap.rs`, `app/shell/actions.rs` |
-| Pixels on screen | `app/image_store.rs` `ImageStore`; `core/media.rs`; `core/image_pool.rs` `ImagePool` |
+| Pixels on screen | `app/image_store.rs` `ImageStore`; `app/storage/returned.rs` (storage that comes back); `core/media.rs`; `core/image_pool.rs` `ImagePool` |
 | Thumbnails / preview cache | `core/thumbnails/mod.rs` |
 | Native-crash guard | `core/crash_marker.rs` |
 | Per-machine prefs | `app/machine_prefs.rs` `MachinePrefs`, `app/shell/layout_prefs.rs` |

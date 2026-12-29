@@ -188,9 +188,8 @@ fn plan(c: &Catalog, photo_id: i64, people: bool, file_names: bool, private: &Ha
     let item = if crate::scanner::is_video(Path::new(&photo.path)) {
         None
     } else {
-        // The photo's Library face: the version the grid and the loupe show.
-        let version = c.cover_of(photo_id)?.map(|(id, _, _)| id);
-        crate::export::resolve_originals(c, &[photo_id], &[], version).items.into_iter().next()
+        // The photo's Library face: the version the grid shows.
+        crate::export::resolve_originals(c, &[photo_id], &[], crate::export::Versions::Shown).items.into_iter().next()
     };
     let faces = if people { faces_of(c, photo_id, item.as_ref(), private) } else { Vec::new() };
     let input = PhotoIn {

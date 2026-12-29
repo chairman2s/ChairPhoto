@@ -101,7 +101,8 @@ moving within four seconds amends its step rather than adding one, so a keyboard
 second drag is one step. Step 0, "Before", holds what the version had when its history
 began, so the first change is always undoable.
 
-The History panel (top of the rail) lists the steps newest first; clicking one — or Ctrl+Z /
+The History panel (under the rail's controls, at a fixed height, so that a new step never moves
+the sliders) lists the steps newest first; clicking one — or Ctrl+Z /
 Ctrl+Shift+Z / Ctrl+Y — makes it current and saves its settings back into the version. The
 steps after it stay until the next change, which **replaces** them (a list, not a tree). At
 most 200 steps per version are kept. Pending changes are saved before a step, a version
@@ -362,7 +363,13 @@ implemented — the crop fixes shape, resize would fix pixels.
   an engine-2 version is the RAW through its pipeline at 2560 px, full size to zoom — from
   the Darkroom's own working image while it prints there, else from an offline load — and
   an engine-1 version renders as it always has; otherwise the unedited preview.
-- **Edited export.** "Show off" (JPEG) renders each chosen version at full resolution: an
+- **Which version goes out.** Each photo as the Library shows it: its cover, else its latest
+  edit, else the original (`export::Versions::Shown`, on `Catalog::cover_of`, the rule the
+  thumbnails follow). A version active in the inspector goes out for its own photo. The Export
+  dialog says how many photos have edits and offers the originals instead. LocalSend and
+  slideshows follow the same rule, and the version pickers of the publish forms start on it
+  when they are opened from the grid.
+- **Edited export.** "Show off" (JPEG) renders each version at full resolution: an
   engine-2 version from its working image (below — it *is* the view); an engine-1 version
   from a LibRaw decode tone-matched to the camera preview it was judged on, or from the
   original for JPEG-only photos. Per-version filenames (`<stem> - <version>.jpg`),
@@ -371,6 +378,12 @@ implemented — the crop fixes shape, resize would fix pixels.
   unedited tiers): the edit renders on the EXIF-oriented frame, then the user's rotation
   (`photos.user_rotation`, clockwise) turns the pixels (`export::render_export_image`). The
   loupe's own edit renders do not apply the user rotation yet.
+- **Unedited RAW export.** The camera's embedded picture when it is as big as the size asked for
+  (or as the RAW, to 2 %). Many cameras embed a small one (1616×1080 in a Sony A7C); then the RAW
+  is developed at full size as a new edit of it would start: the same engine, and the camera's
+  look or exposure match (`develop/new_edit.rs`). Only when that fails does the small picture go
+  out, and the result says so (`ExportResult::from_preview`). ChairFrame's pictures are still
+  made from the embedded one.
 - **Hand-off export (RAW + XMP) stays unedited** — you're giving the RAW to another editor;
   crop/exposure are not written into the sidecar (merge-safe invariant).
 

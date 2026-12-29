@@ -359,7 +359,11 @@ fn snapchat_warns_and_records_what_was_sent(cx: &mut TestAppContext) {
     let net = Arc::new(Mutex::new(Net::default()));
     let view = open(&app, fake(vec![device("Phone", "fp", "192.168.1.9")], net.clone()), SendMode::Snapchat { marker: "snapchat".into() }, cx);
     work(cx);
-    view.update(cx, |p, _| p.subject.active = Some(ActivePhoto { id: ids[0], width: Some(6000), height: Some(4000) }));
+    view.update(cx, |p, _| {
+        p.subject.active = Some(ActivePhoto { id: ids[0], width: Some(6000), height: Some(4000) });
+        assert_eq!(p.versions.chosen, Some(version), "as the grid shows it");
+        p.versions.pick(None);
+    });
     assert_eq!(view.read_with(cx, |p, _| p.warning()), Some(SNAPCHAT_WARNING));
     assert!(present(&app, "send-warning", cx));
     view.update(cx, |p, cx| {
@@ -391,7 +395,11 @@ fn stops_part_way(case: &str, why: &str, cx: &mut TestAppContext) {
         let dir = TempDir::new(&format!("localsend-partial-{case}"));
         let app = start(cx);
         let ids = catalog_with_files(&app, &dir, 5, cx);
-        let version = app.state.catalog.lock().unwrap().as_ref().unwrap().create_version(ids[0], "Story").unwrap();
+        let (version, second) = {
+            let guard = app.state.catalog.lock().unwrap();
+            let c = guard.as_ref().unwrap();
+            (c.create_version(ids[0], "Story").unwrap(), c.create_version(ids[1], "Edited").unwrap())
+        };
         let net = Arc::new(Mutex::new(Net { stop_after: Some((3, why.to_string())), ..Net::default() }));
         let view = open(&app, fake(vec![device("Phone", "fp", "192.168.1.9")], net.clone()), SendMode::Snapchat { marker: "snapchat".into() }, cx);
         work(cx);
@@ -403,8 +411,8 @@ fn stops_part_way(case: &str, why: &str, cx: &mut TestAppContext) {
         work(cx);
         assert_eq!(net.lock().unwrap().sends[0].2, ids, "{case}: all five were asked for");
         assert_eq!(publications(&app, ids[0]), [("snapchat".to_string(), Some(version))], "{case}");
-        for &id in &ids[1..3] {
-            assert_eq!(publications(&app, id), [("snapchat".to_string(), None)], "{case}: delivered, recorded");
+        for (id, version) in [(ids[1], Some(second)), (ids[2], None)] {
+            assert_eq!(publications(&app, id), [("snapchat".to_string(), version)], "{case}: sent as the Library shows it, recorded so");
         }
         for &id in &ids[3..] {
             assert!(publications(&app, id).is_empty(), "{case}: never reached the device, not recorded");

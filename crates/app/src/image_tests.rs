@@ -244,6 +244,76 @@ fn a_result_lands_in_the_cache_and_a_second_request_is_free(cx: &mut TestAppCont
     assert!(matches!(images.update(cx, |s, _| s.get(2, ImageKind::Thumb)), ImageState::Failed(_)));
 }
 
+/// Opening a photo again asks for it again, once; drawing it does not.
+#[gpui_kit::test]
+fn opening_a_photo_again_retries_it_once(cx: &mut TestAppContext) {
+    let (pool, images) = store(cx, 1 << 30);
+    let claim = images.update(cx, |s, _| s.new_claim());
+    let open = |index: usize, cx: &mut TestAppContext| {
+        images.update(cx, |s, cx| s.navigate_window_in(claim, None, &[1, 2], index, ImageKind::Preview, 1, 1, &[], cx));
+    };
+    open(0, cx);
+    for id in [1, 2] {
+        pool.finish(&preview(id), Err(format!("no reachable copy of photo {id}")));
+    }
+    cx.run_until_parked();
+    let before = pool.submitted();
+    for _ in 0..3 {
+        images.update(cx, |s, _| s.request_batch(&[(1, ImageKind::Preview), (2, ImageKind::Preview)]));
+    }
+    assert_eq!(pool.submitted(), before, "drawing asks for nothing");
+    open(1, cx);
+    assert_eq!(pool.last_batch(), [preview(2)], "the photo opened, not its neighbour");
+    pool.finish(&preview(2), Ok(pixels(4, 4)));
+    cx.run_until_parked();
+    assert!(ready(&images, 2, ImageKind::Preview, cx).is_some());
+}
+
+/// Photos whose storage was away are asked for again once a file of theirs is there; until then
+/// nothing is, and a photo that failed for another reason stays failed.
+#[gpui_kit::test]
+fn storage_that_comes_back_brings_its_photos_back(cx: &mut TestAppContext) {
+    use crate::storage::returned::EVERY;
+    let pool = Arc::new(FakePool::default());
+    let app = crate::tests::start_with_pool(cx, pool.clone());
+    let dir = crate::tests::TempDir::new("storage-back");
+    let ids = crate::tests::open_catalog_with_photos(&app, &dir, 3, cx);
+    let images = app.wired.images.clone();
+    let kinds = [ImageKind::Thumb, ImageKind::Preview];
+    let ask = |cx: &mut TestAppContext| {
+        let wanted: Vec<_> = ids.iter().flat_map(|&id| kinds.map(|k| (id, k))).collect();
+        images.update(cx, |s, _| s.request_batch(&wanted));
+    };
+    let look = |cx: &mut TestAppContext| {
+        cx.executor().advance_clock(EVERY);
+        cx.run_until_parked();
+        cx.update(|cx| crate::storage::Runner::get(cx).run_pending());
+        cx.run_until_parked();
+    };
+    ask(cx);
+    for (i, &id) in ids.iter().enumerate() {
+        for kind in kinds {
+            let why = if i == 2 { "not a picture".into() } else { format!("no reachable copy of photo {id}") };
+            pool.finish(&JobKey::photo(id, kind), Err(why));
+        }
+    }
+    cx.run_until_parked();
+    let before = pool.submitted();
+    for _ in 0..3 {
+        look(cx);
+        ask(cx);
+    }
+    assert_eq!(pool.submitted(), before, "nothing is there yet");
+
+    let file = dir.0.join("photos/2026/p0.ARW");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, "raw").unwrap();
+    look(cx);
+    ask(cx);
+    assert_eq!(pool.submitted(), before + 4, "both photos that could not be found, in both sizes");
+    assert!(matches!(images.update(cx, |s, _| s.get(ids[2], ImageKind::Thumb)), ImageState::Failed(_)));
+}
+
 /// AGENTS.md § Performance: the requested photo first, then N+1, then N−1 — as one batch, so
 /// the pool's LIFO stack holds them in that order. Moving on supersedes the old neighbours:
 /// queued ones are cancelled, and a preload that became the current photo is promoted.

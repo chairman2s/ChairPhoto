@@ -1293,9 +1293,14 @@ reconstruct which batch each photo belongs to from the sidecar alone.
 
 `export::export_photos` resolves each photo's best original via the resolver
 and writes to a destination folder by preset — **Hand-off** (RAW + its XMP sidecar) and
-**Show off** (JPEG: the selected version rendered at full resolution, or the embedded
-full-size preview when unedited, turned by the user's rotation; docs/editing.md "Edited
-export"). Unreachable originals are counted and reported ("N skipped —
+**Show off** (JPEG: each photo as the Library shows it, or the originals if chosen, turned by
+the user's rotation; docs/editing.md "Which version goes out"). The dialog chooses the long edge
+or full size, the JPEG quality, and whether the location goes along. The location is **left out
+by default**: the GPS position and the IPTC city, state and country, in the JPEG and in its
+sidecar. (Hand-off copies files as they are, location included, and the dialog says so; the
+publish forms and LocalSend send EXIF and GPS, as their own documents say.) The choices are
+remembered per computer (`export.*` in `MachinePrefs`), but not the choice of originals.
+Unreachable originals are counted and reported ("N skipped —
 connect the NAS"), never silently dropped. Destination collisions get a " (n)" suffix
 (the sidecar stays paired). File I/O runs off the UI thread. *Full bundle* (RAW +
 previews + catalog metadata) is the merge format; per-language /

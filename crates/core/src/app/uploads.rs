@@ -205,8 +205,8 @@ fn claim_upload_hooked(
     if expected.is_some_and(|e| !e.is(catalog)) {
         return Err(CATALOG_CHANGED.into());
     }
-    let resolved = crate::export::resolve_originals(catalog, &[photo_id], &[], version_id);
-    let item = resolved.items.into_iter().next().ok_or("Photo is unavailable (original offline?)")?;
+    let resolved = crate::export::resolve_originals(catalog, &[photo_id], &[], crate::export::Versions::ShownBut(photo_id, version_id));
+    let item = resolved.items.into_iter().next().ok_or("The photo's file, or this version of it, could not be found")?;
     let read = super::identity_of(catalog);
     before_join();
     let (generation, job) = service.generation(state).join_numbered()?;

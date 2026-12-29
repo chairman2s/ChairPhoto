@@ -14,6 +14,8 @@ mod compare;
 mod device;
 #[cfg(feature = "gpu")]
 mod network;
+#[cfg(feature = "gpu")]
+mod patches;
 
 #[cfg(feature = "gpu")]
 pub use compare::{apart, Apart};
@@ -36,6 +38,10 @@ impl Gpu {
     }
 
     pub(crate) fn clean(&self, _: &crate::denoise::small::Small, _: &crate::denoise::small::Input) -> Option<Vec<f32>> {
+        match *self {}
+    }
+
+    pub(crate) fn patches(&self, _: &[f32], _: &crate::denoise::patches::Grid) -> Option<Vec<f32>> {
         match *self {}
     }
 }

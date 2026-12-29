@@ -8,7 +8,7 @@
 mod even;
 pub(crate) mod layers;
 pub mod network;
-mod patches;
+pub(crate) mod patches;
 pub mod small;
 mod tint;
 pub mod utnet;
@@ -42,7 +42,7 @@ const FREE: f32 = 3.0;
 const MOST: f32 = 5.0;
 /// Side of the cells in which an estimate is compared with the sensor's brightness, a whole
 /// number of every filter pattern; five cells, twice over, are averaged.
-const CELL: usize = 12;
+pub(crate) const CELL: usize = 12;
 
 /// Where the first estimate of the clean mosaic comes from.
 #[derive(Clone, Copy, Default)]
@@ -156,7 +156,10 @@ pub(crate) fn run_on(m: &Mosaic, noise: &Noise, strength: f32, guess: Guess, gpu
             return Some(held(out));
         }
     }
-    let clean = patches::denoise(&stable, &grid);
+    let clean = match gpu {
+        Some(gpu) => gpu.patches(&stable, &grid)?,
+        None => patches::denoise(&stable, &grid),
+    };
     if stop() {
         return None;
     }

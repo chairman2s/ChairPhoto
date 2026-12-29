@@ -43,6 +43,11 @@ impl Grid<'_> {
         self.seen.get(y / CELL * self.width.div_ceil(CELL) + x / CELL).copied().unwrap_or(f32::MAX)
     }
 
+    /// Whether the second pass shows anywhere.
+    pub(crate) fn twice(&self) -> bool {
+        self.seen.is_empty() || self.seen.iter().any(|s| ramp(*s, 1.4, 2.2) != 0.0)
+    }
+
     /// Part of the second pass in the result. On a clean photo the first one leaves nothing that
     /// shows.
     fn second(&self, x: usize, y: usize) -> f32 {
@@ -87,7 +92,7 @@ impl Grid<'_> {
 /// Clean a stabilised mosaic (noise standard deviation 1) with no help.
 pub(crate) fn denoise(noisy: &[f32], g: &Grid) -> Vec<f32> {
     let first = pass::<4, 16, 16>(noisy, None, g, 48, 11, 3);
-    if !g.seen.is_empty() && g.seen.iter().all(|s| ramp(*s, 1.4, 2.2) == 0.0) {
+    if !g.twice() {
         return first;
     }
     let mut out = refine(noisy, &first, g);
@@ -175,26 +180,14 @@ fn groups_by<const P: usize, const N: usize, const D: usize>(
     if w < P || h < P {
         return noisy.to_vec();
     }
-    let [u, v] = g.steps;
-    let mut near: Vec<(isize, isize)> = (-reach..=reach)
-        .flat_map(|i| (-reach..=reach).map(move |j| (i * u.0 + j * v.0, i * u.1 + j * v.1)))
-        .filter(|(x, y)| x.abs() <= reach && y.abs() <= reach)
-        .collect();
+    let by_row = steps_within(g.steps, reach);
+    let mut near = by_row.clone();
     near.sort_by_key(|(x, y)| (x * x + y * y, *y, *x));
-    let mut by_row = near.clone();
-    by_row.sort_by_key(|(x, y)| (*y, *x));
     let even = (g.steps == [(2, 0), (0, 2)]).then_some(reach as usize / 2 * 2);
-    let refs = |n: usize| -> Vec<usize> {
-        let mut r: Vec<usize> = (0..=n - P).step_by(stride).collect();
-        if r.last() != Some(&(n - P)) {
-            r.push(n - P);
-        }
-        r
-    };
-    let (xs, ys) = (refs(w), refs(h));
+    let (xs, ys) = (references::<P>(w, stride), references::<P>(h, stride));
     let mut sum = vec![0f32; w * h];
     let mut weight = vec![0f32; w * h];
-    let bands: Vec<&[usize]> = ys.chunks(8).collect();
+    let bands: Vec<&[usize]> = ys.chunks(BAND).collect();
     // A few bands at a time, added in order: the same bytes for any number of threads. Enough of
     // them that no thread waits for the slowest of a round.
     for some in bands.chunks(16.max(2 * rayon::current_num_threads())) {
@@ -236,6 +229,65 @@ fn groups_by<const P: usize, const N: usize, const D: usize>(
         }
     };
     sum.par_iter().zip(&weight).zip(noisy).map(one).collect()
+}
+
+/// Rows of reference patches in a band.
+const BAND: usize = 8;
+
+/// The steps of the colour pattern that reach no further than `reach`, in the order of the
+/// places they lead to.
+pub(crate) fn steps_within([u, v]: [(isize, isize); 2], reach: isize) -> Vec<(isize, isize)> {
+    let mut near: Vec<(isize, isize)> = (-reach..=reach)
+        .flat_map(|i| (-reach..=reach).map(move |j| (i * u.0 + j * v.0, i * u.1 + j * v.1)))
+        .filter(|(x, y)| x.abs() <= reach && y.abs() <= reach)
+        .collect();
+    near.sort_by_key(|(x, y)| (*y, *x));
+    near
+}
+
+/// Where the reference patches lie along a side of `n`: `stride` apart, and one at the end.
+fn references<const P: usize>(n: usize, stride: usize) -> Vec<usize> {
+    let mut r: Vec<usize> = (0..=n - P).step_by(stride).collect();
+    if r.last() != Some(&(n - P)) {
+        r.push(n - P);
+    }
+    r
+}
+
+/// Which reference patches get a group, when every group is known beforehand: `members` holds
+/// for each reference, row by row, a bit for each of `steps`. The same choice, in the same order
+/// of turns, as [`groups`] makes on its way. Numbers of references, a list for each band.
+#[cfg(feature = "gpu")]
+pub(crate) fn turns<const P: usize>(g: &Grid, again: bool, steps: &[(isize, isize)], stride: usize, members: &[u32]) -> Vec<Vec<u32>> {
+    let (w, h) = (g.width, g.height);
+    let (xs, ys) = (references::<P>(w, stride), references::<P>(h, stride));
+    let words = steps.len().div_ceil(32);
+    let reach = steps.iter().map(|s| s.1).max().unwrap_or(0) as usize;
+    let task = if again { Task::Again } else { Task::First };
+    let band = |rows: &[usize]| {
+        let band = Band { noisy: &[], guide: &[], task, g, near: &[], by_row: &[], even: None, keep: 0, reach, rows, xs: &xs, plain: true };
+        let y0 = rows[0].saturating_sub(reach);
+        let y1 = (rows[rows.len() - 1] + reach + P).min(h);
+        let mut done = vec![0u8; (y1 - y0) * w];
+        let mut out = Vec::new();
+        for (x, y) in band.order() {
+            if !band.needs::<P>(&done, y0, x, y) {
+                continue;
+            }
+            let me = y.div_ceil(stride) * xs.len() + x.div_ceil(stride);
+            out.push(me as u32);
+            for (i, (dx, dy)) in steps.iter().enumerate() {
+                if members[me * words + i / 32] >> (i % 32) & 1 == 1 {
+                    let at = (y as isize + dy) as usize * w + (x as isize + dx) as usize - y0 * w;
+                    for r in 0..P {
+                        done[at + r * w..][..P].iter_mut().for_each(|n| *n = n.saturating_add(1));
+                    }
+                }
+            }
+        }
+        out
+    };
+    ys.par_chunks(BAND).map(band).collect()
 }
 
 /// The groups of a few reference rows; the unit of parallel work.

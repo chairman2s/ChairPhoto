@@ -543,13 +543,18 @@ same pixels give the same picture
   `crates/rawdev/tests/revision.rs` holds what each draws (`revision_10.txt`,
   `revision_11.txt`): a new revision adds a file and a test, and changes neither of the old.
   Revisions 1 to 9 were test versions; a version saved with one is refused with the reason.
-- **Revision 11** puts right two faults of the camera, on Bayer frames only (X-Trans pictures
+- **Revision 11** puts right three faults, on Bayer frames only (X-Trans pictures
   are revision 10's, byte for byte), each read off the frame itself:
   - *The two greens* (`rawdev/green.rs`). On some bodies the green photosites beside red read
     brighter than those beside blue (a Canon 7D: 2.3 % at ISO 100), which leaves a weave over
     smooth areas. One number per frame, from blocks that are neither dark nor clipped, taken
     out only when it is at least 0.3 % and most blocks agree on its direction. Frames of a
     burst each get their own.
+  - *Violet dots on the edge of something blown* (`rawdev/highlights.rs`, `rebuild_as`). A
+    clipped photosite was rebuilt from its unclipped neighbours alone, which on a hard edge are
+    the dark side: green stayed at its ceiling between a red and a blue at their higher ones.
+    Clipped neighbours now count for the light their ceiling proves. In nine sunlit A7R VI files
+    0.4 to 1.4 % of the clipped spots were violet, and 0.05 to 0.8 % are now.
   - *Colour fringes towards the corners* (`rawdev/fringe.rs`). A lens draws red and blue at
     slightly other sizes than green. How far is measured per tile and fitted as one law of the
     radius; red is then moved onto green before the demosaic. A tile's colour is first

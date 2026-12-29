@@ -256,7 +256,7 @@ fn finish_told(
 ) -> Result<(demosaic::Planes, fringe::Moved), String> {
     // Before the denoiser: it finds each filter's ceiling by the pile of values at it, which
     // smoothing would spread.
-    highlights::rebuild(frame);
+    highlights::rebuild_as(frame, options.revision);
     // The denoiser is what a noisy frame's colours cannot be trusted after; without it they
     // are as the lens drew them.
     let calm = noise.as_ref().map_or(1.0, |n| fringe::calm(&n.model));

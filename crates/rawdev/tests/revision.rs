@@ -192,11 +192,17 @@ fn revision_11_draws_what_it_drew() {
 }
 
 /// What 11 puts right is there to be seen in its own picture and not in revision 10's: the
-/// frame with a sensor's and a lens's faults differs between them, the others do not.
+/// frame with a sensor's and a lens's faults differs between them, and the Bayer frames with
+/// blown highlights; the others do not.
 #[test]
 fn revision_11_differs_only_where_it_has_something_to_do() {
     let (old, new) = (pictures(10), pictures(11));
     for ((name, a), (_, b)) in old.iter().zip(&new) {
+        // The edges of what is blown, on Bayer frames (`highlights::rebuild`).
+        if ["bayer.clipped", "bayer.readout"].contains(name) {
+            assert!(a != b, "{name} has blown edges");
+            continue;
+        }
         assert!(a == b, "{name} has neither fault and should be drawn as before");
     }
     let lens = lens_shot();

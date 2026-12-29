@@ -46,6 +46,8 @@ pub mod oauth;
 pub mod publications;
 #[cfg(feature = "localsend")]
 pub mod localsend;
+#[cfg(feature = "review")]
+pub mod review;
 pub mod scans;
 pub mod sharpness;
 #[cfg(feature = "smarttags")]

@@ -56,6 +56,7 @@ pub mod slideshow;
 #[cfg(feature = "smugmug")]
 pub mod smugmug;
 pub mod stack_proposals;
+pub mod review;
 #[cfg(any(test, feature = "test-hooks"))]
 pub mod test_home;
 #[cfg(test)]

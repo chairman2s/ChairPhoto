@@ -93,6 +93,7 @@ layer.
 | Flickr / SmugMug / Instagram | `modules/flickr/`, `modules/smugmug/`, `modules/instagram/` | — | `flickr.rs`, `smugmug.rs`, `instagram.rs` | `flickr/`, `smugmug/`, `instagram/` | `flickr.md`, `smugmug.md`, `instagram.md` |
 | LocalSend / Snapchat | `modules/localsend/` | `publishing.rs` | `localsend.rs` | `localsend/` | `localsend.md`, `adr/0001-*` |
 | ChairFrame publishing | `modules/chairframe/` (`Sender`, `form.rs` `SendForm`, `settings.rs`, `published.rs` the inspector's block) | `chairframe.rs` | `chairframe.rs` (`open`, `picture`, `claim_send`, `SendJob::run`, `published`, `remove`, `forget`, `leftovers`, `server_moved`) | `chairframe/` (`shape.rs`, `crop.rs`, `client.rs` `Client`, `render.rs`, `naming.rs`, `store.rs`, `test_server.rs`) | `chairframe.md` |
+| Living-room review | `modules/living_room/` (`ReviewHost`, `view.rs` `Console`) | `review.rs` | `review.rs` (`start`, `past`, `offer`, `settle`, `discard`) | `review/` (`state.rs` `Review`, `server.rs` `Room`, `rules.rs`, `http.rs`, `net.rs`, `copies.rs`, `qr.rs`, `store.rs`, `pages/`) | `living-room-review.md` |
 | Performance harness | `crates/app/examples/*_bench.rs` | — | — | `catalog/performance_harness.rs`, `thumbnails/bench.rs`, `plugins/edit/bench.rs` | `performance-harness.md` |
 
 ## Tests

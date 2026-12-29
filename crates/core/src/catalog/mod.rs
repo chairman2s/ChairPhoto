@@ -12,6 +12,7 @@ pub use autotags::{AutoTagRefusal, BlockedAutoTagRule, TagBatchOutcome};
 mod batches;
 mod busy;
 pub mod culling;
+mod dates;
 mod edits;
 pub use edits::{NewVersion, HISTORY_BASELINE_LABEL, HISTORY_CAP};
 mod facets;
@@ -41,6 +42,7 @@ pub(crate) mod working_files;
 #[cfg(test)]
 mod performance_harness;
 
+pub use dates::normalize_date;
 pub use facets::{Facet, SOFT_THRESHOLD_DEFAULT, SOFT_THRESHOLD_KEY};
 pub use identity::{
     bind_sidecar_identity, canonical_photo_identity, is_photo_identity, legacy_photo_identity,

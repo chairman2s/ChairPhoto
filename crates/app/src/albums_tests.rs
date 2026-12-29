@@ -390,6 +390,12 @@ fn the_smart_album_editor_refuses_a_date_that_is_not_yyyy_mm_dd(cx: &mut TestApp
     set_input(&app, &ed.read_with(cx, |e, _| e.name.clone()), "Recent", cx);
     let input = ed.read_with(cx, |e, _| e.rows[0].inputs[0].clone());
     type_into(&app, &input, "5.1.2026", cx);
+    cx.update_window(app.window(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("sa-wrong").is_some(), "said while typing");
+        assert!(window.try_find("sa-count").is_none(), "no count that leaves the row out");
+    })
+    .unwrap();
     click(&app, "sa-save", cx);
     assert_eq!(ed.read_with(cx, |e, _| e.error.clone()).as_deref(), Some(crate::albums::rule::DATE_FORMAT_ERROR));
     assert!(has_dialog(&app, cx), "the editor stays open");

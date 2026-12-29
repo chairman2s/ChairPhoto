@@ -338,3 +338,101 @@ fn the_session_is_told_which_photos_lie_ahead(cx: &mut TestAppContext) {
     let back: Vec<i64> = ids[..4].iter().rev().copied().chain([ids[7]]).collect();
     assert_eq!(last(cx), (ids[5], Around { neighbours: vec![ids[6], ids[4]], ahead: back }));
 }
+
+// ── What an edit started on a draft is stamped with ─────────────────────────
+
+/// The draft of open `n`, announced under open `m` as core did before it announced a draft with
+/// the settings asked for: with those of the record the draft was made for.
+fn draft_made_for(session: &Session, photo: i64, n: usize, m: usize) -> DevelopSource {
+    let mut source = draft(session, photo, n);
+    if let DevelopSource::Raw { token, .. } = &mut source {
+        *token = Some(format!("d:{photo}:{m}"));
+    }
+    source
+}
+
+fn sharpening_saved(rig: &Rig, name_is_v: bool) -> Value {
+    let versions = rig.catalog(|c| c.list_versions(rig.ids[0]).unwrap());
+    let version = versions.iter().find(|v| (v.name == "V") == name_is_v).expect("the version");
+    serde_json::from_str::<Value>(&version.edit_json).unwrap()["raw"]["sharpen"]["amount"].clone()
+}
+
+/// A version sharpened at 40 is on its draft; the Original is picked and a slider moved, and
+/// the Darkroom is left before the picture is there. The draft serves both (no draft is
+/// sharpened), but the new edit is its own: saved with the automatic amount, not the 40 of the
+/// version the draft was made for — even when the draft is announced with that version's.
+#[gpui_kit::test]
+fn a_new_edit_on_another_versions_draft_gets_its_own_sharpening(cx: &mut TestAppContext) {
+    let (rig, session) = open("dk-first-own-amount", Some(&at_40()), cx);
+    let (photo, n) = (rig.ids[0], session.len() - 1);
+    session.send(&rig, n, draft(&session, photo, n), cx);
+    show(&rig, cx);
+    rig.darkroom(cx).update(cx, |d, cx| d.switch_version(None, cx));
+    work(cx);
+    let m = session.len() - 1;
+    assert!(m > n, "the Original's RAW was asked for");
+    session.send(&rig, m, draft_made_for(&session, photo, n, m), cx);
+    show(&rig, cx);
+    assert_eq!(slider(&rig, cx), Sharpening::Later);
+    rig.slide(Control::Tone(ToneKey::Ev), 1.0, cx);
+    rig.app.wired.shell.update(cx, |s, cx| s.show_library(cx));
+    work(cx);
+    assert_eq!(sharpening_saved(&rig, false), json!(100), "the new edit took the other version's amount");
+    assert_eq!(sharpening_saved(&rig, true), json!(40), "the version keeps its own");
+}
+
+/// Reset on a version's draft, then leaving: the version starts again as a new edit does, with
+/// the automatic amount, as a Reset on its picture gives it.
+#[gpui_kit::test]
+fn a_reset_on_the_draft_is_saved_with_the_automatic_amount(cx: &mut TestAppContext) {
+    let (rig, session) = open("dk-first-reset", Some(&at_40()), cx);
+    let (photo, n) = (rig.ids[0], session.len() - 1);
+    session.send(&rig, n, draft(&session, photo, n), cx);
+    show(&rig, cx);
+    rig.darkroom(cx).update(cx, |d, cx| d.reset(cx));
+    work(cx);
+    // Core answers a re-open, if there was one, with the draft it has.
+    for m in n + 1..session.len() {
+        session.send(&rig, m, draft_made_for(&session, photo, n, m), cx);
+    }
+    rig.app.wired.shell.update(cx, |s, cx| s.show_library(cx));
+    work(cx);
+    let saved = saved(&rig);
+    assert_eq!(saved["tone"]["ev"], Value::Null, "{saved}");
+    assert_eq!(sharpening_saved(&rig, true), json!(100), "{saved}");
+}
+
+/// **Forced.** The RAW is asked for again under the draft (another version of the same develop)
+/// and that open fails. The stage does not stay frozen on the draft's frame: the failure is
+/// said, and the sliders draw again.
+#[gpui_kit::test]
+fn a_reopen_that_fails_under_the_draft_does_not_freeze_the_stage(cx: &mut TestAppContext) {
+    let (rig, session) = open("dk-first-parked-fails", Some(&at_40()), cx);
+    let (photo, n) = (rig.ids[0], session.len() - 1);
+    let other = rig.catalog(|c| {
+        let id = c.create_version(photo, "Other").unwrap();
+        c.set_version_edit(id, &super::sharpening::record(r#","sharpen":{"amount":70,"method":1}"#)).unwrap();
+        id
+    });
+    session.send(&rig, n, draft(&session, photo, n), cx);
+    show(&rig, cx);
+    let inner = session.calls();
+    let failing = super::super::session::DevelopCalls {
+        open: Arc::new(move |state, ticket, from, photo, shown, around| {
+            (inner.open)(state, ticket, from, photo, shown, around)?;
+            Err("no reachable copy of the photo".into())
+        }),
+        close: Arc::new(|_, _| Ok(())),
+    };
+    rig.darkroom(cx).update(cx, |d, _| d.set_develop_calls(failing));
+    rig.darkroom(cx).update(cx, |d, cx| d.switch_version(Some(other), cx));
+    work(cx);
+    assert!(session.len() - 1 > n, "the other version's RAW was asked for");
+    assert_eq!(stage_source(&rig, cx), SourceToken::Preview, "the draft is gone with the open that failed");
+    let jobs = rig.edit_jobs().len();
+    rig.slide(Control::Tone(ToneKey::Ev), 1.0, cx);
+    advance(cx, SETTLE * 2);
+    show(&rig, cx);
+    assert!(rig.edit_jobs().len() > jobs, "the stage was left frozen");
+    assert_eq!(drawn(&rig).1["tone"]["ev"], json!(1));
+}

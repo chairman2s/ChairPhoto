@@ -362,8 +362,11 @@ impl OpenPhoto {
     pub fn stamp(&self) -> Option<RawStamp> {
         let stamp = self.source.stamp().filter(|_| !self.engine1_version)?;
         // The resident image has the amount of the record before. One starting now has its own,
-        // which is being made.
-        Some(if self.held() { stamp.with_sharpening(Sharpen::AUTOMATIC.amount) } else { stamp })
+        // which is being made. So has a new edit on a draft: no draft is sharpened, and the one
+        // shown may have been made for a version with an amount of its own. (A record that names
+        // its RAW settings keeps them: `as_linear_record` stamps only what has none.)
+        let new_on_draft = self.source.token.is_none() && self.source.draft_token.is_some() && !is_linear(&self.working);
+        Some(if self.held() || new_on_draft { stamp.with_sharpening(Sharpen::AUTOMATIC.amount) } else { stamp })
     }
 
     /// The stage keeps an older picture until the RAW is made with the record's sharpening.
@@ -1107,8 +1110,9 @@ impl Darkroom {
                                 Ok(source) => this.on_source(&source, None, cx),
                                 Err(e) => {
                                     eprintln!("darkroom: develop open photo {photo_id}: {e}");
-                                    // Not a picture that is held for good: say why there is no other.
-                                    if this.open.as_ref().is_some_and(|o| o.held()) {
+                                    // Not a picture that is held for good, nor a draft's frame the
+                                    // stage is parked on: say why there is no other.
+                                    if this.open.as_ref().is_some_and(|o| o.held() || o.parked) {
                                         this.on_source(&DevelopSource::Failed { reason: e }, None, cx);
                                     }
                                 }

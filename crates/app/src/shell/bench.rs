@@ -25,7 +25,7 @@ use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu};
 use gpui_kit::component::{IconName, Sizable as _};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    div, px, relative, Action, Anchor, AnyElement, Context, FocusHandle, FontWeight, ObjectFit, SharedString,
+    div, px, relative, Action, Anchor, AnyElement, Context, FocusHandle, FontWeight, Hsla, ObjectFit, SharedString,
     TestSupportExt as _,
 };
 
@@ -369,7 +369,7 @@ impl RootView {
                         .test_support(),
                 );
             }
-            let pick = |id: &'static str, label: &'static str, on: bool| {
+            let pick = |id: &'static str, label: &'static str, on: bool, color: Hsla| {
                 div()
                     .id(id)
                     .flex()
@@ -381,7 +381,7 @@ impl RootView {
                     .text_size(TEXT_BODY)
                     .cursor_pointer()
                     .child(label)
-                    .when(on, |b| b.bg(colors.sel).border_color(colors.ok).text_color(colors.ok))
+                    .when(on, |b| b.bg(colors.sel).border_color(color).text_color(color))
                     .when(!on, |b| b.border_color(colors.border).text_color(colors.dim).hover(|s| s.text_color(colors.txt)))
             };
             let mut dots = div().flex().items_center().gap(px(5.));
@@ -455,12 +455,12 @@ impl RootView {
                                     .gap(px(14.))
                                     .child(stars)
                                     .child(
-                                        pick("bench-pick", "Pick", picked).on_click(cx.listener(move |this, _, _, cx| {
+                                        pick("bench-pick", "Pick", picked, colors.ok).on_click(cx.listener(move |this, _, _, cx| {
                                             this.mark(Mark::Pick(if picked { PickState::None } else { PickState::Pick }), cx)
                                         })).test_support(),
                                     )
                                     .child(
-                                        pick("bench-reject", "Reject", rejected).on_click(cx.listener(move |this, _, _, cx| {
+                                        pick("bench-reject", "Reject", rejected, colors.danger).on_click(cx.listener(move |this, _, _, cx| {
                                             this.mark(Mark::Pick(if rejected { PickState::None } else { PickState::Reject }), cx)
                                         })).test_support(),
                                     ),

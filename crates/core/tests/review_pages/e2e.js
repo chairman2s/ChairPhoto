@@ -11,7 +11,12 @@ const fs = require('fs');
 const path = require('path');
 const assert = require('assert');
 
-const [bin, scratch, shots, ...photos] = process.argv.slice(2);
+const [bin, within, shots, ...photos] = process.argv.slice(2);
+// The catalog goes into a folder of this run's own inside the one named, and only that is
+// removed afterwards: whatever else is in the folders named stays as it is.
+fs.mkdirSync(within, { recursive: true });
+const scratch = fs.mkdtempSync(path.join(within, 'review-e2e-'));
+process.on('exit', () => fs.rmSync(scratch, { recursive: true, force: true }));
 
 function room() {
   const child = spawn(bin, [scratch, ...photos], { stdio: ['pipe', 'pipe', 'inherit'] });
@@ -36,7 +41,6 @@ function room() {
 }
 
 async function main() {
-  fs.rmSync(scratch, { recursive: true, force: true });
   fs.mkdirSync(shots, { recursive: true });
   const owner = room();
   assert.match(await owner.line(), /^READY /);

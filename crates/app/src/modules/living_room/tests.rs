@@ -464,13 +464,17 @@ fn ending_brings_up_the_suggestions_and_apply_writes_only_what_was_accepted(cx: 
     let past = rig.console.read_with(cx, |c, _| c.past.clone());
     assert_eq!((past.len(), past[0].guests, past[0].undecided), (1, 2, 0));
     let session = past[0].id;
-    assert!(present(&app, ("living-room-past", session as usize), cx));
+    assert!(!present(&app, ("living-room-past", session as usize), cx), "one click away, not under the form");
+    click(&app, "living-room-earlier", cx);
+    assert!(present(&app, ("living-room-past", session as usize), cx) && !present(&app, "living-room-start", cx));
+    click(&app, "living-room-earlier", cx);
+    assert!(present(&app, "living-room-start", cx));
+    click(&app, "living-room-earlier", cx);
     // Its record can be deleted; what was accepted stays.
-    // (The row is below the fold of the dialog's scroll area: asked directly.)
-    assert!(present(&app, gpui_kit::ElementId::from(gpui_kit::SharedString::from(format!("living-room-past-delete-{session}"))), cx));
-    rig.console.update(cx, |c, cx| c.discard(session, cx));
+    click(&app, gpui_kit::ElementId::from(gpui_kit::SharedString::from(format!("living-room-past-delete-{session}"))), cx);
     work(cx);
     assert!(rig.console.read_with(cx, |c, _| c.past.is_empty()));
+    assert!(present(&app, "living-room-start", cx), "with none left the form is back");
     assert_eq!(tags_of(&app, ids[0]), ["Lametta"]);
     finish(&app, &rig, before, cx);
 }

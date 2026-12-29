@@ -68,6 +68,8 @@ pub struct Console {
     /// What the last Apply did.
     pub settled: Option<Settled>,
     pub busy: bool,
+    /// The form shows the earlier reviews in place of its settings.
+    pub earlier: bool,
     pub error: Option<String>,
     /// The review whose end this console has already answered by showing its suggestions.
     answered: Option<i64>,
@@ -97,6 +99,7 @@ impl Console {
             sheet: None,
             settled: None,
             busy: false,
+            earlier: false,
             error: None,
             answered: None,
             _subscriptions: subscriptions,
@@ -300,6 +303,10 @@ impl Console {
     fn form_face(&mut self, colors: Colors, cx: &mut Context<Self>) -> Face {
         let mut foot: Vec<AnyElement> = Vec::new();
         let chosen = self.snapshot.photos.len();
+        if self.earlier && !self.past.is_empty() {
+            let (body, back) = (self.earlier_reviews(colors, cx), self.chip("living-room-earlier", "Back to the new review", false, colors, cx, |c, _| c.earlier = false));
+            return Face { body, foot: vec![ui::row().child(back).into_any_element()] };
+        }
         let mut out: Vec<AnyElement> = vec![
             div().id("living-room-photos").child(ui::sub(self.form.photos_line(chosen), colors)).test_support().into_any_element(),
             ui::label("Title", colors).into_any_element(),
@@ -363,19 +370,31 @@ impl Console {
         let starting = self.review.read(cx).starting;
         let blocked = self.blocked();
         let ready = blocked.is_none() && !starting && self.networks.is_some();
-        foot.push(
-            ui::row()
-                .child(ui::clickable(ui::primary("living-room-start", if starting { "Starting\u{2026}" } else { "Start review" }, ready, colors), ready, cx.listener(|c, _, _, cx| c.start(cx))))
-                .into_any_element(),
-        );
+        let mut actions = ui::row().child(ui::clickable(ui::primary("living-room-start", if starting { "Starting\u{2026}" } else { "Start review" }, ready, colors), ready, cx.listener(|c, _, _, cx| c.start(cx))));
+        if !self.past.is_empty() {
+            // Their own face, one click away: under the form they were out of sight, below
+            // what must be read before Start.
+            let undecided: usize = self.past.iter().map(|p| p.undecided).sum();
+            let label = match undecided {
+                0 => format!("Earlier reviews ({})", self.past.len()),
+                n => format!("Earlier reviews ({}) \u{b7} {} to decide", self.past.len(), ui::plural(n, "suggestion", "suggestions")),
+            };
+            actions = actions.child(self.chip("living-room-earlier", label, false, colors, cx, |c, _| c.earlier = true));
+        }
+        foot.push(actions.into_any_element());
         if let Some(why) = blocked.filter(|_| self.networks.is_some()) {
             foot.push(div().id("living-room-blocked").child(ui::sub(why, colors)).test_support().into_any_element());
         }
         if let Some(why) = self.review.read(cx).error.clone() {
             foot.push(ui::error("living-room-start-error", why, colors));
         }
-        if !self.past.is_empty() {
-            out.push(ui::label("Earlier reviews", colors).into_any_element());
+        Face { body: out, foot }
+    }
+
+    /// The catalog's earlier reviews: what each still offers, and deleting its record.
+    fn earlier_reviews(&mut self, colors: Colors, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let mut out: Vec<AnyElement> = vec![ui::label("Earlier reviews", colors).into_any_element()];
+        {
             for past in self.past.clone() {
                 let session = past.id;
                 let mut words = vec![ui::plural(past.guests, "guest", "guests"), ui::plural(past.photos, "photo", "photos")];
@@ -397,7 +416,7 @@ impl Console {
                 );
             }
         }
-        Face { body: out, foot }
+        out
     }
 
     fn room_face(&mut self, colors: Colors, cx: &mut Context<Self>) -> Face {

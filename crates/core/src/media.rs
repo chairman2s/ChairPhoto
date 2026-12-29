@@ -124,6 +124,9 @@ pub fn render_image(state: &AppState, key: JobKey) -> Result<DecodedImage, Strin
     }
 }
 
+/// How the error starts when no file of the photo can be found: its storage may only be away.
+pub const NO_COPY: &str = "no reachable copy";
+
 /// [`render_image`]'s photo body: the cached tier's JPEG, decoded once and rotated, and
 /// whether it is the cover version's render ([`DecodedImage::cover`]).
 fn decode_tier(id: i64, kind: ImageKind, resolved: Resolved) -> Result<(DynamicImage, bool), String> {
@@ -133,7 +136,7 @@ fn decode_tier(id: i64, kind: ImageKind, resolved: Resolved) -> Result<(DynamicI
     let decode = |bytes: &[u8]| image::load_from_memory(bytes).map_err(|e| e.to_string());
     let rotate = |img| crate::thumbnails::rotate_image(img, rotation);
     let Some(absolute) = absolute else {
-        let e = format!("no reachable copy of photo {id}");
+        let e = format!("{NO_COPY} of photo {id}");
         return match kind {
             // The kept thumbnail is already rotated, and it is this catalog's photo: its key
             // names both by UUID (#258).

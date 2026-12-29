@@ -246,6 +246,7 @@ pub fn wire(
     });
     clear_images_on_catalog_switch(&model, &images, cx).detach();
     note_looks_when_rows_land(&shell, &images, cx).detach();
+    storage::returned::watch(&images, model.read(cx).state().clone(), cx).detach();
     let modules = modules::ModuleRegistry::install(&model, &shell, &images, cx);
     let storage = cx.new(|cx| storage::StorageState::new(&model, &shell, cx));
     let tags = cx.new(|cx| tags::TagsState::new(&model, cx));

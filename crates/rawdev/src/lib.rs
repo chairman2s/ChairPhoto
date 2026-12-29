@@ -100,6 +100,8 @@ pub fn develop_measured_on(
     stop: Stop,
 ) -> Result<(Linear, sharpen::Capture, bool), String> {
     if gpu.fault().is_none() {
+        // The times are kept for one picture only.
+        gpu.laps();
         let made = gpu.guarded(|| measured(frame, options, optics, Some(gpu), stop));
         if let (Some(made), None) = (made, gpu.fault()) {
             let (picture, about) = made?;

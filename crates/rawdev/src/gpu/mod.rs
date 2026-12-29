@@ -24,6 +24,8 @@ mod network;
 mod patches;
 #[cfg(feature = "gpu")]
 mod proof;
+#[cfg(feature = "gpu")]
+mod scene;
 
 #[cfg(feature = "gpu")]
 pub use compare::{apart, Apart};
@@ -41,6 +43,10 @@ impl Gpu {
         match *self {}
     }
 
+    pub fn laps(&self) -> Vec<(&'static str, std::time::Duration)> {
+        match *self {}
+    }
+
     pub fn prove(&self, _: &crate::Cfa) -> Option<()> {
         match *self {}
     }
@@ -54,6 +60,24 @@ impl Gpu {
     }
 
     pub(crate) fn fill_in(&self, _: &crate::Mosaic, _: crate::Stop) -> Option<crate::demosaic::Planes> {
+        match *self {}
+    }
+
+    pub(crate) fn denoises(&self, _: &crate::Mosaic) -> bool {
+        match *self {}
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn denoise(
+        &self,
+        _: &crate::Mosaic,
+        _: &crate::noise::NoiseModel,
+        _: &crate::denoise::vst::Tables,
+        _: f32,
+        _: f32,
+        _: &crate::denoise::patches::Grid,
+        _: Option<&crate::denoise::small::Small>,
+    ) -> Option<Vec<f32>> {
         match *self {}
     }
 

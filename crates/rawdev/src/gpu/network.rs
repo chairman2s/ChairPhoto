@@ -69,12 +69,20 @@ impl Gpu {
         let tiles = net.tiles(f)?;
         let t = std::time::Instant::now();
         let mut work = self.work(f.stop);
-        let out = self.clean_by(net, f, &tiles, &mut work);
+        let out = self.clean_from(net, f, &tiles, &mut work);
         self.lap("network", t);
         out
     }
 
-    fn clean_by(&self, net: &Small, f: &Input, tiles: &Tiles, work: &mut Work) -> Option<Vec<f32>> {
+    fn clean_from(&self, net: &Small, f: &Input, tiles: &Tiles, work: &mut Work) -> Option<Vec<f32>> {
+        let stable = self.give(f.stable)?;
+        let made = self.clean_in(net, f, &stable, tiles, work)?;
+        work.take(&made, f.width * f.height)
+    }
+
+    /// [`Gpu::clean`] of a picture that is on the card, and stays there; `f.stable` and
+    /// `f.share` are not looked at.
+    pub(super) fn clean_in(&self, net: &Small, f: &Input, stable: &Buffer, tiles: &Tiles, work: &mut Work) -> Option<Buffer> {
         let (w, h, cell) = (f.width, f.height, net.cell());
         let (n, inputs) = (TILE / cell, (2 * cell * cell + 1).div_ceil(4));
         let layers = net.layers();
@@ -88,7 +96,6 @@ impl Gpu {
             blocks.push(pairs.into_iter().map(two).collect::<Option<_>>()?);
         }
 
-        let stable = self.give(f.stable)?;
         let unit = self.give(f.unit.unwrap_or(&[1.0]))?;
         let mean = self.room(w * h)?;
         let near = self.give(&near(&f.cfa))?;
@@ -110,7 +117,7 @@ impl Gpu {
             }
             Some(())
         };
-        rows(work, "local_mean", &[(1, &stable), (2, &mean), (3, &near)], 200.0)?;
+        rows(work, "local_mean", &[(1, stable), (2, &mean), (3, &near)], 200.0)?;
 
         let together = TOGETHER.min(tiles.at.len());
         let map = |side: usize, fours: usize| self.room(together * (side + 2) * (side + 2) * fours * 4);
@@ -123,7 +130,7 @@ impl Gpu {
         let whole = TILE.div_ceil(8) as u32;
         for some in tiles.at.chunks(together) {
             for (i, t) in some.iter().enumerate() {
-                let buffers = [(1, &stable), (4, &mean), (5, &unit), (6, &input)];
+                let buffers = [(1, stable), (4, &mean), (5, &unit), (6, &input)];
                 work.run(program("fetch"), &numbers(t.0, t.1, i), &buffers, [n.div_ceil(8) as u32, n.div_ceil(8) as u32, 1], 20.0 * (TILE * TILE) as f64)?;
             }
             let k = some.len();
@@ -150,8 +157,8 @@ impl Gpu {
                 work.run(program("join"), &numbers(t.0, t.1, i), &[(7, &answer), (8, &sum), (9, &weight)], [whole, whole, 1], 20.0 * (TILE * TILE) as f64)?;
             }
         }
-        rows(work, "end", &[(1, &stable), (10, &sum), (11, &weight), (12, &mean)], 4.0)?;
-        work.take(&mean, w * h)
+        rows(work, "end", &[(1, stable), (10, &sum), (11, &weight), (12, &mean)], 4.0)?;
+        Some(mean)
     }
 }
 

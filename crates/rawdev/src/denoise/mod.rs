@@ -5,14 +5,14 @@
 //! What comes out never differs from what went in by more than noise can explain, so a clean
 //! photo passes through almost untouched and nothing is painted in that the sensor did not see.
 
-mod even;
+pub(crate) mod even;
 pub(crate) mod layers;
 pub mod network;
 pub(crate) mod patches;
 pub mod small;
 mod tint;
 pub mod utnet;
-mod vst;
+pub(crate) mod vst;
 
 use crate::gpu::Gpu;
 use crate::noise::{lattice, NoiseModel};
@@ -99,7 +99,6 @@ pub(crate) fn run_on(m: &Mosaic, noise: &Noise, strength: f32, guess: Guess, gpu
     };
     let tables = Tables::new(&curves);
     let scene = Scene::new(m, &noise.model, &tables, unit.as_deref(), hard, strength.min(1.0));
-    let stable = scene.stable();
     let seen = seen(m, &noise.model, unit.as_deref());
     // Not on a clean photo, where a network would cost time for nothing one can see, and not
     // where a burst was merged: it learnt the noise of single frames.
@@ -121,7 +120,18 @@ pub(crate) fn run_on(m: &Mosaic, noise: &Noise, strength: f32, guess: Guess, gpu
         network,
         stop,
     };
-    let stable = lift(&stable, &grid);
+    let held = |data: Vec<f32>| Mosaic { data, camera: m.camera.clone(), ..*m };
+    // All of it on the card, but for merged bursts and whatever else has noise of its own.
+    if let (Some(gpu), None, Guess::Small(_) | Guess::Patches) = (gpu, &unit, &guess) {
+        if gpu.denoises(m) {
+            let net = match guess {
+                Guess::Small(net) if grid.network.iter().any(|n| *n > 0.0) => Some(net),
+                _ => None,
+            };
+            return gpu.denoise(m, &noise.model, &tables, curves[1].to(1.0), strength.min(1.0), &grid, net).map(held);
+        }
+    }
+    let stable = lift(&scene.stable(), &grid);
     // Of the photosite `i`. Its row and column without a division, which costs more than the
     // rest: half a photosite off, the product cannot round to another row.
     let across = 1.0 / w as f64;
@@ -129,7 +139,6 @@ pub(crate) fn run_on(m: &Mosaic, noise: &Noise, strength: f32, guess: Guess, gpu
         let y = ((i as f64 + 0.5) * across) as usize;
         noise.model.variance(m.cfa.at(i - y * w, y), x) * unit.as_ref().map_or(1.0, |u| u[i] * u[i])
     };
-    let held = |data: Vec<f32>| Mosaic { data, camera: m.camera.clone(), ..*m };
     if let Guess::Given(e) = guess {
         if e.len() == m.data.len() {
             let e = scene.level(e.to_vec());

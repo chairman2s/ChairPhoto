@@ -36,16 +36,23 @@ impl Gpu {
         let since = std::time::Instant::now();
         let mut work = self.work(g.stop);
         let own = self.give(noisy)?;
-        let clean = self.room(w * h)?;
-        let whole = vec![f32::MAX; w.div_ceil(CELL) * h.div_ceil(CELL)];
-        let shown = self.give(if g.seen.is_empty() { &whole } else { &g.seen })?;
-        self.pass(&mut work, &FIRST, &own, &own, &shown, &clean, g)?;
-        if g.twice() {
-            self.pass(&mut work, &AGAIN, &own, &clean, &shown, &clean, g)?;
-        }
+        let clean = self.patches_in(&mut work, &own, g)?;
         let out = work.take(&clean, w * h)?;
         self.lap("patches", since);
         Some(out)
+    }
+
+    /// [`Gpu::patches`] of a picture that is on the card, and stays there.
+    pub(super) fn patches_in(&self, work: &mut Work, own: &Buffer, g: &Grid) -> Option<Buffer> {
+        let (w, h) = (g.width, g.height);
+        let clean = self.room(w * h)?;
+        let whole = vec![f32::MAX; w.div_ceil(CELL) * h.div_ceil(CELL)];
+        let shown = self.give(if g.seen.is_empty() { &whole } else { &g.seen })?;
+        self.pass(work, &FIRST, own, own, &shown, &clean, g)?;
+        if g.twice() {
+            self.pass(work, &AGAIN, own, &clean, &shown, &clean, g)?;
+        }
+        Some(clean)
     }
 
     /// One pass over the picture `own`, guided by `guide`, into `clean`.

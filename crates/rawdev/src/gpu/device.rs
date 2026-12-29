@@ -45,6 +45,8 @@ pub struct Moved {
     /// Bytes copied to the card and back.
     pub there: u64,
     pub back: u64,
+    /// The most memory that was taken on the card at once, in bytes, as far as it is known.
+    pub memory: u64,
 }
 
 pub struct Gpu {
@@ -175,7 +177,7 @@ impl Gpu {
         locked(&self.fault).is_none().then_some(())
     }
 
-    /// The time each stage took since this was last asked, from handing its data over to having
+    /// The time each stage of the last picture took, from handing its data over to having
     /// the answer in the processor's memory.
     pub fn laps(&self) -> Vec<(&'static str, Duration)> {
         std::mem::take(&mut locked(&self.laps))
@@ -226,7 +228,12 @@ impl Gpu {
         self.sound()?;
         let usage = BufferUsages::STORAGE | BufferUsages::COPY_SRC | BufferUsages::COPY_DST;
         let b = self.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: bytes, usage, mapped_at_creation: false });
-        self.sound().map(|()| b)
+        self.sound()?;
+        if let Some(r) = self.device.generate_allocator_report() {
+            let mut moved = locked(&self.moved);
+            moved.memory = moved.memory.max(r.total_reserved_bytes);
+        }
+        Some(b)
     }
 
     /// A copy of `data` on the card.

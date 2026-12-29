@@ -68,12 +68,13 @@ impl Gpu {
             self.fail("the processor could not develop the test photo");
             return None;
         };
-        let (laps, moved) = (self.laps(), self.moved());
+        let (laps, moved, since) = (self.laps(), self.moved(), std::time::Instant::now());
         let there = self.guarded(|| crate::measured(&proof.photo, &Options::default(), None, Some(self), &|| false));
-        // Its times and its work are nobody's.
+        // Its stages and its work are nobody's; the time counts, for whoever waits for a picture.
         self.laps();
         self.keep_moved(moved);
         laps.into_iter().for_each(|(stage, took)| self.keep_lap(stage, took));
+        self.lap("test photo", since);
         let (picture, _) = match there? {
             Ok(there) => there,
             Err(e) => {
@@ -109,12 +110,13 @@ mod tests {
             let apart = gpu.prove(&cfa);
             println!("{apart:?} {:?}", gpu.fault());
             assert!(apart.is_some_and(|a| a.most <= 1));
-            assert!(gpu.laps().is_empty());
+            assert_eq!(gpu.laps().iter().map(|l| l.0).collect::<Vec<_>>(), ["test photo"]);
             let photo = photo(cfa);
             let (_, _, on_card) = develop_measured_on(&gpu, &photo, &Options::default(), None, &|| false).unwrap();
             assert!(on_card);
             let stages: Vec<_> = gpu.laps().iter().map(|l| l.0).collect();
-            assert_eq!(stages, ["patches", "network", "demosaic"], "the photo must need them all");
+            let of = "brightness and colour";
+            assert_eq!(stages, [of, "patches", of, "network", of, "demosaic", "test photo"], "the photo must need them all");
         }
     }
 

@@ -9,6 +9,7 @@ use super::utnet::half;
 use crate::Cfa;
 use rayon::prelude::*;
 use std::collections::BTreeMap;
+use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
@@ -181,7 +182,7 @@ impl Small {
     }
 
     /// How far left of and above the frame the trained pattern starts.
-    fn origin(&self, cfa: &Cfa) -> Option<(usize, usize)> {
+    pub(crate) fn origin(&self, cfa: &Cfa) -> Option<(usize, usize)> {
         let trained = match cfa {
             Cfa::Bayer(_) if self.cell == 4 => &BAYER,
             Cfa::XTrans(_) if self.cell == 6 => &XTRANS,
@@ -195,8 +196,13 @@ impl Small {
     /// Where the tiles lie, and which of them are asked for; `None` if none is, or if the network
     /// was trained for other sensors.
     pub(crate) fn tiles(&self, f: &Input) -> Option<Tiles> {
-        let (ox, oy) = self.origin(&f.cfa)?;
-        let (w, h) = (f.width, f.height);
+        self.tiles_where(&f.cfa, [f.width, f.height], |xs, mut ys| ys.any(|y| f.share[y * f.width..][xs.clone()].iter().any(|s| *s > 0.0)))
+    }
+
+    /// [`Small::tiles`] for a frame of `[w, h]`; `asks` tells whether anything in the part
+    /// `(columns, rows)` of it is asked for.
+    pub(crate) fn tiles_where(&self, cfa: &Cfa, [w, h]: [usize; 2], asks: impl Fn(Range<usize>, Range<usize>) -> bool) -> Option<Tiles> {
+        let (ox, oy) = self.origin(cfa)?;
         let period = if self.cell == 4 { 2 } else { 6 };
         let starts = |n: usize, o: usize| -> Vec<isize> {
             let mut v = vec![-(o as isize) - 2 * period as isize * 6];
@@ -210,7 +216,7 @@ impl Small {
         // Patches do the rest: tiles where the answer has no share are skipped.
         let wanted = |t: &(isize, isize)| {
             let cut = |a: isize, n: usize| (a.max(0) as usize).min(n)..((a + TILE as isize).max(0) as usize).min(n);
-            cut(t.1, h).any(|y| f.share[y * w..][cut(t.0, w)].iter().any(|s| *s > 0.0))
+            asks(cut(t.0, w), cut(t.1, h))
         };
         let wanted: Vec<bool> = tiles.iter().map(wanted).collect();
         let at: Vec<(isize, isize)> = tiles.into_iter().zip(&wanted).filter(|(_, w)| **w).map(|(t, _)| t).collect();

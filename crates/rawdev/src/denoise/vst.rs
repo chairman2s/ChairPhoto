@@ -169,6 +169,12 @@ impl Tables {
         }
         Tables { all, ends: [0, 1, 2].map(|c| [curves[c].first, curves[c].last, curves[c].up[N]]) }
     }
+
+    /// All the knots, and of each colour the slopes past either end and the top.
+    #[cfg(feature = "gpu")]
+    pub(crate) fn numbers(&self) -> (&[f32], [[f32; 3]; 3]) {
+        (&self.all, self.ends)
+    }
 }
 
 /// The curves under the photosites of one mosaic row, as they repeat along it, for whole rows

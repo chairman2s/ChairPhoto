@@ -17,7 +17,7 @@ const SIDE: usize = CELL / 2;
 const MOST: usize = 18;
 
 /// Which place in the repeating pattern (see `noise::lattice`) a photosite takes.
-fn place(cfa: &Cfa, x: usize, y: usize) -> usize {
+pub(crate) fn place(cfa: &Cfa, x: usize, y: usize) -> usize {
     match cfa {
         Cfa::Bayer(_) => y % 2 * 2 + x % 2,
         Cfa::XTrans(_) => (y + x / 3 % 2 * 3) % 6 * 3 + x % 3,

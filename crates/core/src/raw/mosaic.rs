@@ -3,6 +3,7 @@
 //! no colour. A file whose readout is not one value per photosite behind a Bayer or X-Trans
 //! filter is refused with the reason, and the caller develops it with engine 2.
 
+use super::known::{Levels, Reading};
 use super::optics::Said;
 use super::{c_field, camera_rect, crash_block_reason, crash_subject, ffi, KIND_DECODE, KIND_UNPACK};
 use chairphoto_rawdev::ingest::Readout;
@@ -56,8 +57,9 @@ fn unsupported<T>(why: impl Into<String>) -> Result<T, MosaicError> {
     Err(MosaicError::Unsupported(why.into()))
 }
 
-/// Unpack `path`'s sensor data. `abort` is polled between the steps.
-pub fn decode_mosaic(path: &Path, abort: &AtomicBool) -> Result<RawMosaic, MosaicError> {
+/// Unpack `path`'s sensor data, read as engine `revision` reads it ([`super::known`]). `abort` is
+/// polled between the steps.
+pub fn decode_mosaic(path: &Path, abort: &AtomicBool, revision: u32) -> Result<RawMosaic, MosaicError> {
     let failed = |e: String| MosaicError::Failed(e);
     let c_path = CString::new(path.to_string_lossy().as_bytes()).map_err(|_| failed("path contains a NUL byte".into()))?;
     let subject = crash_subject(path);
@@ -88,7 +90,7 @@ pub fn decode_mosaic(path: &Path, abort: &AtomicBool) -> Result<RawMosaic, Mosai
                 check("unpack")?;
                 ok("libraw_unpack", ffi::libraw_unpack(lr))?;
                 check("copy")?;
-                read_unpacked(lr, path)
+                read_unpacked(lr, path, Reading::of(revision))
             })();
             ffi::libraw_recycle(lr);
             ffi::libraw_close(lr);
@@ -136,7 +138,7 @@ fn check_header(lr: &ffi::libraw_data_t) -> Result<(), MosaicError> {
 ///
 /// # Safety
 /// `lr` is a live handle on which `libraw_unpack` succeeded.
-unsafe fn read_unpacked(lr: *mut ffi::libraw_data_t, path: &Path) -> Result<RawMosaic, MosaicError> {
+unsafe fn read_unpacked(lr: *mut ffi::libraw_data_t, path: &Path, reading: Reading) -> Result<RawMosaic, MosaicError> {
     // Again: unpacking may have changed what the header said.
     check_header(&*lr)?;
     let (idata, sizes, color, rawdata) = (&(*lr).idata, &(*lr).sizes, &(*lr).color, &(*lr).rawdata);
@@ -209,6 +211,8 @@ unsafe fn read_unpacked(lr: *mut ffi::libraw_data_t, path: &Path) -> Result<RawM
     }
     let m = &color.rgb_cam;
     let rgb_cam: [[f32; 3]; 3] = std::array::from_fn(|r| std::array::from_fn(|c| m[r][c]));
+    let (make, model) = (c_field(&idata.make), c_field(&idata.model));
+    let rgb_cam = reading.matrix(&make, &model, rgb_cam);
     if rgb_cam.iter().any(|r| !r.iter().all(|v| v.is_finite()) || (r.iter().sum::<f32>() - 1.0).abs() > 0.01) {
         return unsupported("the camera's colour matrix is unknown");
     }
@@ -225,7 +229,7 @@ unsafe fn read_unpacked(lr: *mut ffi::libraw_data_t, path: &Path) -> Result<RawM
         black,
         black_rows: tile_h,
         black_cols: tile_w,
-        white: color.maximum as f32,
+        white: reading.white(&make, Levels { black: color.black, maximum: color.maximum, linear_max: color.linear_max[1] as u32 }) as f32,
     };
     let data = readout.normalize().map_err(MosaicError::Unsupported)?;
     let wbct = super::white_balance_table(color);
@@ -240,7 +244,7 @@ unsafe fn read_unpacked(lr: *mut ffi::libraw_data_t, path: &Path) -> Result<RawM
             wb: [balance[0] / balance[1], 1.0, balance[2] / balance[1]],
             cam_to_srgb: rgb_cam,
             iso: (iso.is_finite() && iso > 0.0).then_some(iso),
-            camera: format!("{} {}", c_field(&idata.make), c_field(&idata.model)).trim().to_string(),
+            camera: format!("{make} {model}").trim().to_string(),
         },
         info: PictureInfo {
             width: width as u32,
@@ -277,8 +281,8 @@ mod tests {
         let dir = crate::test_support::TestTmpDir::new("mosaic");
         let f = dir.join("x.ARW");
         std::fs::write(&f, b"not a raw").unwrap();
-        assert!(matches!(decode_mosaic(&f, &idle()), Err(MosaicError::Failed(e)) if e.contains("libraw_open_file")));
-        assert!(matches!(decode_mosaic(&f, &AtomicBool::new(true)), Err(MosaicError::Failed(e)) if e.contains("aborted")));
+        assert!(matches!(decode_mosaic(&f, &idle(), 11), Err(MosaicError::Failed(e)) if e.contains("libraw_open_file")));
+        assert!(matches!(decode_mosaic(&f, &AtomicBool::new(true), 11), Err(MosaicError::Failed(e)) if e.contains("aborted")));
     }
 
     #[test]
@@ -290,7 +294,12 @@ mod tests {
     /// picture rectangle `inset` (left, top, width, height). Every sample is its filter's
     /// number × 1000 + 100 + a black level that repeats 2×2 from the active area's corner;
     /// `filter` is LibRaw's own, asked for at active-area coordinates.
-    fn synthetic(filters: u32, (left, top): (u16, u16), inset: (u16, u16, u16, u16)) -> Mosaic {
+    fn synthetic(filters: u32, margins: (u16, u16), inset: (u16, u16, u16, u16)) -> Mosaic {
+        synthetic_as(filters, margins, inset, chairphoto_rawdev::REVISION, |_| {})
+    }
+
+    /// [`synthetic`] as engine `revision` reads it, with what `state` changes in the handle.
+    fn synthetic_as(filters: u32, (left, top): (u16, u16), inset: (u16, u16, u16, u16), revision: u32, state: impl Fn(&mut ffi::libraw_data_t)) -> Mosaic {
         const XTRANS: [[i8; 6]; 6] =
             [[1, 1, 0, 1, 1, 2], [1, 1, 2, 1, 1, 0], [2, 0, 1, 0, 2, 1], [1, 1, 2, 1, 1, 0], [1, 1, 0, 1, 1, 2], [0, 2, 1, 2, 0, 1]];
         const TILE: [u32; 4] = [0, 10, 20, 30];
@@ -331,8 +340,9 @@ mod tests {
                     samples[y * w + x] = ((if f == 3 { 1 } else { f }) * 1000 + 100 + TILE[r % 2 * 2 + c % 2]) as u16;
                 }
             }
+            state(d);
             let own = std::mem::replace(&mut (*lr).rawdata.raw_image, samples.as_mut_ptr());
-            let got = read_unpacked(lr, Path::new(""));
+            let got = read_unpacked(lr, Path::new(""), Reading::of(revision));
             (*lr).rawdata.raw_image = own;
             ffi::libraw_close(lr);
             got.map(|r| r.mosaic).unwrap_or_else(|e| panic!("{e}"))
@@ -375,6 +385,32 @@ mod tests {
         assert_eq!(synthetic(RGGB, (12, 6), (13, 6, 20, 16)).cfa.at(0, 0), 1, "one pixel in: green");
     }
 
+    /// A lossy ARW 6 file of the A7R VI, as LibRaw hands it over: read by the revision that asks.
+    #[test]
+    fn a_readout_is_scaled_and_coloured_as_its_revision_reads_it() {
+        const RGGB: u32 = 0x9494_9494;
+        let read = |revision| {
+            synthetic_as(RGGB, (0, 0), (0, 0, 40, 30), revision, |d| {
+                (d.color.black, d.color.maximum, d.color.linear_max) = (1024, 39002, [32800; 4]);
+                (d.color.cblack[4], d.color.cblack[5]) = (0, 0);
+                for (to, c) in d.idata.make.iter_mut().zip(b"Sony\0") {
+                    *to = *c as _;
+                }
+                for (to, c) in d.idata.model.iter_mut().zip(b"ILCE-7RM6\0") {
+                    *to = *c as _;
+                }
+            })
+        };
+        let (was, now) = (read(10), read(11));
+        assert_eq!(was.camera, "Sony ILCE-7RM6");
+        assert_eq!(was.cam_to_srgb, [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], "as the decoder states it");
+        assert_ne!(now.cam_to_srgb, was.cam_to_srgb);
+        // A photosite that holds the value of white reads 1.0: 39002 before, 32766 now.
+        let ratio = now.data[0] / was.data[0];
+        assert!((ratio - (39002.0 - 1024.0) / (32766.0 - 1024.0)).abs() < 1e-4, "{ratio}");
+        assert_eq!((was.wb, was.cfa), (now.wb, now.cfa));
+    }
+
     /// Real files (`CHAIRPHOTO_RAW_CORPUS`): on flat patches, the mosaic's own averages taken
     /// through its white balance and matrix are LibRaw's linear picture, up to one factor per
     /// file — LibRaw scales by the brightest value it saw when that is below the stated white.
@@ -387,6 +423,9 @@ mod tests {
             println!("SKIPPED: corpus_mosaics_agree_with_libraws_linear_picture_on_flat_patches — set CHAIRPHOTO_RAW_CORPUS");
             return;
         };
+        // Revision 10 reads what the decoder states, as engine 2 does; a later one is only dumped
+        // (`super::super::known` puts right what is wrong there).
+        let revision = std::env::var("CHAIRPHOTO_MOSAIC_REVISION").map_or(10, |v| v.parse().unwrap());
         const N: usize = 48; // a whole number of both filter patterns
         let mut files: Vec<_> = std::fs::read_dir(dir).unwrap().flatten().map(|e| e.path()).collect();
         files.sort();
@@ -394,7 +433,7 @@ mod tests {
         for path in &files {
             let name = path.file_name().unwrap().to_string_lossy().into_owned();
             let t = std::time::Instant::now();
-            let raw = match decode_mosaic(path, &idle()) {
+            let raw = match decode_mosaic(path, &idle(), revision) {
                 Ok(r) => r,
                 Err(e) => {
                     println!("{name}: no mosaic — {e:?}");
@@ -408,7 +447,8 @@ mod tests {
                 chairphoto_rawdev::dump::write_mosaic(&mut f, m).unwrap();
             }
             let e2 = super::super::decode_linear(path, &idle()).unwrap();
-            assert_eq!((e2.cam_mul, e2.pre_mul, e2.rgb_cam, &e2.wbct), (raw.info.cam_mul, raw.info.pre_mul, raw.info.rgb_cam, &raw.info.wbct), "{name}");
+            assert_eq!((e2.cam_mul, e2.pre_mul, &e2.wbct), (raw.info.cam_mul, raw.info.pre_mul, &raw.info.wbct), "{name}");
+            assert!(revision > 10 || e2.rgb_cam == raw.info.rgb_cam, "{name}");
             // Engine 2's frame 2 is engine 3's picture; its pixels may reach further, for frame 1.
             let camera = e2.frames.camera;
             assert_eq!((camera.w as usize, camera.h as usize), (m.width, m.height), "{name}: one frame");
@@ -464,7 +504,7 @@ mod tests {
                 "{name}: {}x{} iso {:?} {:?} in {took:.2?}; {} patches, factor {k:.4}, median error {:.3} %, within 2 %: {:.1} %",
                 m.width, m.height, m.iso, m.cfa, pairs.len(), mid * 100.0, share * 100.0
             );
-            if !(mid < 0.004 && share > 0.95 && (0.99..1.34).contains(&k)) {
+            if revision == 10 && !(mid < 0.004 && share > 0.95 && (0.99..1.34).contains(&k)) {
                 bad.push(name);
             }
         }

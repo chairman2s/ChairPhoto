@@ -543,13 +543,18 @@ same pixels give the same picture
   `crates/rawdev/tests/revision.rs` holds what each draws (`revision_10.txt`,
   `revision_11.txt`): a new revision adds a file and a test, and changes neither of the old.
   Revisions 1 to 9 were test versions; a version saved with one is refused with the reason.
-- **Revision 11** puts right two faults of the camera, on Bayer frames only (X-Trans pictures
+- **Revision 11** puts right three faults, on Bayer frames only (X-Trans pictures
   are revision 10's, byte for byte), each read off the frame itself:
   - *The two greens* (`rawdev/green.rs`). On some bodies the green photosites beside red read
     brighter than those beside blue (a Canon 7D: 2.3 % at ISO 100), which leaves a weave over
     smooth areas. One number per frame, from blocks that are neither dark nor clipped, taken
     out only when it is at least 0.3 % and most blocks agree on its direction. Frames of a
     burst each get their own.
+  - *Violet dots on the edge of something blown* (`rawdev/highlights.rs`, `rebuild_as`). A
+    clipped photosite was rebuilt from its unclipped neighbours alone, which on a hard edge are
+    the dark side: green stayed at its ceiling between a red and a blue at their higher ones.
+    Clipped neighbours now count for the light their ceiling proves. In nine sunlit A7R VI files
+    0.4 to 1.4 % of the clipped spots were violet, and 0.05 to 0.8 % are now.
   - *Colour fringes towards the corners* (`rawdev/fringe.rs`). A lens draws red and blue at
     slightly other sizes than green. How far is measured per tile and fitted as one law of the
     radius; red is then moved onto green before the demosaic. A tile's colour is first
@@ -594,6 +599,24 @@ same pixels give the same picture
     in each picture (an A7C frame at 200 mm: 4.91 left alone, 0.94 by the camera's table,
     -0.28 by the engine, -0.63 with both; corrected twice it would read near -4).
   No lens or camera table is used by the engine, and nothing is read from maker notes.
+- **What the decoder gets wrong** (`raw/known.rs`, from revision 11; `raw::decode_mosaic` takes
+  the revision it reads for, so a version of revision 10 is still read as LibRaw states it):
+  - *Sony's lossy ARW 6* ("Compressed RAW 2": Compressed and Compressed HQ of the A7R VI, the A7 V
+    and later). LibRaw states white as 39002, the end of its decoding curve; Compressed clips at
+    32766. So blown highlights were not recognised as clipped, and were left magenta: in a
+    full-frame test photo 82 % of the clipped spots, against 3 % in the lossless file of the
+    same scene; with the right level 5 %. Compressed HQ records up to about 0.25 stops more
+    than the other modes, but where it clips differs across the frame, so what lies above the
+    common level is rebuilt like the rest.
+  - *The A7R VI's colour matrix.* Our LibRaw has no row for `ILCE-7RM6` and matches by the
+    beginning of the name, which gives the A7R's of 2013. It reads the camera's own 2500 to
+    8500 K presets as 2211 to 5566 K. The A7 V's row is used instead. LibRaw snapshot 202611
+    has a row for the body; measured on 18 photos it was further from the camera's JPEGs than
+    the A7 V's (mean CIEDE2000 2.79 and 2.39 with the general look, 2.89 for the old row). A
+    learned look absorbs most of any of them: with one, all three came within 0.05 of each other.
+  - **A look belongs to the matrix it was learned with**: one learned for such a body before is
+    not handed out (`raw::look_fits`); the next learning replaces it.
+  Engine 2 still draws from what LibRaw states, because its saved versions carry no revision.
 - **Not clipped.** Colours outside sRGB have negative channels and rebuilt highlights are above
   1; exposure, white balance and geometry keep them, and the display transform brings them into
   range. So a value of 1 does not mean the sensor clipped: *◩ Clipping* reads a one-bit map

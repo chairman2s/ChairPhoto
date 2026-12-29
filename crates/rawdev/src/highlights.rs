@@ -166,6 +166,15 @@ impl<const N: usize> Map<N> {
 /// Rebuild the clipped photosites in place, above 1.0 where the scene was. Returns how many
 /// were clipped; 0 means the frame was left exactly as it came.
 pub fn rebuild(m: &mut Mosaic) -> usize {
+    rebuild_as(m, crate::REVISION)
+}
+
+/// [`rebuild`] as engine `revision` does it. From 11 on, on Bayer frames, a clipped neighbour
+/// counts for the light its ceiling proves. Before, a photosite on the edge of something blown
+/// followed its few unclipped neighbours, which are the dark side of the edge: green stayed at
+/// its ceiling between a red and a blue at their higher ones, a violet dot.
+pub(crate) fn rebuild_as(m: &mut Mosaic, revision: u32) -> usize {
+    let edges = revision >= 11 && matches!(m.cfa, Cfa::Bayer(_));
     let (w, h) = (m.width, m.height);
     let top = ceilings(m);
     let clip: [f32; 3] = std::array::from_fn(|c| top[c] * NEAR);
@@ -290,11 +299,12 @@ pub fn rebuild(m: &mut Mosaic) -> usize {
             }
             for x in (0..w).filter(|x| marks[*x] != 0) {
                 let c = m.cfa.at(x, y);
-                let (mut sum, mut n, mut all) = ([0f32; 3], [0f32; 3], [0f32; 3]);
+                let (mut sum, mut n, mut all, mut least) = ([0f32; 3], [0f32; 3], [0f32; 3], [0f32; 3]);
                 for yy in y.saturating_sub(1)..(y + 2).min(h) {
                     for xx in x.saturating_sub(1)..(x + 2).min(w) {
                         let (d, v) = (m.cfa.at(xx, yy), m.data[yy * w + xx]);
                         all[d] += 1.0;
+                        least[d] += v;
                         if !clipped(xx, yy, v) {
                             sum[d] += v;
                             n[d] += 1.0;
@@ -313,7 +323,14 @@ pub fn rebuild(m: &mut Mosaic) -> usize {
                         k += sure;
                     }
                 }
-                let v = cube(a / k + off[c]).max(lid[c]);
+                let mut g = a / k;
+                if edges && (0..3).any(|q| q != c && n[q] < all[q]) {
+                    // What both other colours prove, so one that ran out alone (a blue sky's)
+                    // does not lift the rest.
+                    let proven = (0..3).filter(|q| *q != c && all[*q] > 0.0).map(|q| root(least[q] * wb[q] / all[q]) - off[q]);
+                    g = g.max(proven.fold(f32::INFINITY, f32::min).min(1e3));
+                }
+                let v = cube(g + off[c]).max(lid[c]);
                 out.push((x, v / wb[c]));
             }
             out
@@ -378,6 +395,35 @@ mod tests {
         let (r, g, b) = (at(50, 50), at(51, 50), at(51, 51));
         // The highest ceiling proves this much light, and grey surroundings make it white.
         assert!((r - 2.0).abs() < 0.05 && (g - 2.0).abs() < 0.05 && (b - 2.0).abs() < 0.05, "{r} {g} {b}");
+    }
+
+    /// A blown bar with hard edges on a dark ground, as a handrail in the sun.
+    #[test]
+    fn the_edge_of_something_blown_turns_white_not_violet() {
+        let violet = |revision| {
+            let mut m = frame(96, 96, CFAS[0], |x, y| if (y - 0.3 * x - 30.0).abs() < 6.0 { [3.0; 3] } else { [0.2; 3] });
+            let wb = m.wb;
+            m.data.iter_mut().for_each(|v| *v = v.min(1.0));
+            let was = m.data.clone();
+            rebuild_as(&mut m, revision);
+            let low = wb[0].min(wb[2]);
+            let (mut n, mut all) = (0, 0);
+            for y in 2..94 {
+                for x in 2..94 {
+                    let at = y * 96 + x;
+                    // Greens at their ceiling with three of their four red and blue neighbours at theirs.
+                    let near = [at - 1, at + 1, at - 96, at + 96].iter().filter(|i| was[**i] >= 1.0).count();
+                    if m.cfa.at(x, y) == 1 && was[at] >= 1.0 && near == 3 {
+                        all += 1;
+                        n += (m.data[at] * wb[1] < 0.8 * low) as usize;
+                    }
+                }
+            }
+            (n, all)
+        };
+        let ((before, all), (now, _)) = (violet(10), violet(11));
+        assert!(all > 20 && before > all / 2, "{before} of {all}");
+        assert_eq!(now, 0, "of {all}");
     }
 
     #[test]

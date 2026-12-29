@@ -84,6 +84,18 @@ impl LensCorrection {
         self.vignetting.as_ref().map_or(1., |v| v.eval(r))
     }
 
+    /// The develop has already moved red and blue this share of their way onto green
+    /// (`chairphoto_rawdev::fringe`; 1 = all of it, 0 = not moved): only the rest is left to
+    /// their own scales, or the fringe would be corrected a second time and come out on the
+    /// other side. Green's scale, the distortion and the vignetting stay.
+    pub fn already_on_green(&mut self, red: f32, blue: f32) {
+        let Some(tables) = &mut self.chromatic else { return };
+        for (table, done) in tables.iter_mut().zip([red, blue]) {
+            let left = 1. - done.clamp(0., 1.);
+            table.values.iter_mut().for_each(|v| *v = 1. + (*v - 1.) * left);
+        }
+    }
+
     /// Source radius scale for red, green and blue at output radius `r`.
     pub fn radial_scale(&self, r: f32) -> [f32; 3] {
         let g = self.distortion.as_ref().map_or(1., |d| d.eval(r));
@@ -119,6 +131,30 @@ mod tests {
         assert_eq!(r.eval(2.), 1.6);
         assert!(Radial::new(vec![0., 0.], vec![1., 1.]).is_none());
         assert!(Radial::new(vec![0., 1.], vec![1., f32::NAN]).is_none());
+    }
+
+    /// A colour the develop moved onto green is read where green is; the rest is the camera's.
+    #[test]
+    fn a_colour_already_on_green_takes_greens_scale() {
+        let table = |v: f32| Radial::new(vec![0., 1.], vec![1., v]).unwrap();
+        let camera = LensCorrection { distortion: Some(table(1.02)), chromatic: Some([table(1.0004), table(0.9997)]), vignetting: Some(table(1.5)), ..Default::default() };
+        let mut red = camera.clone();
+        red.already_on_green(1., 0.);
+        let (was, now) = (camera.radial_scale(1.), red.radial_scale(1.));
+        assert_eq!((now[0], now[1], now[2]), (was[1], was[1], was[2]));
+        assert!(was[0] != was[1] && red.validate());
+        assert_eq!((&red.distortion, &red.vignetting), (&camera.distortion, &camera.vignetting));
+        // Half moved: half of the cam's distance from green is left to the table.
+        let mut half = camera.clone();
+        half.already_on_green(0.5, 0.5);
+        let now = half.radial_scale(1.);
+        assert!((now[0] / now[1] - 1.0002).abs() < 1e-6 && (now[2] / now[1] - 0.99985).abs() < 1e-6, "{now:?}");
+        let mut none = camera.clone();
+        none.already_on_green(0., 0.);
+        assert_eq!(none, camera);
+        let mut bare = LensCorrection::default();
+        bare.already_on_green(1., 1.);
+        assert_eq!(bare, LensCorrection::default());
     }
 
     #[test]

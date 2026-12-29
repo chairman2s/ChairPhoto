@@ -186,17 +186,29 @@ pub(crate) fn remember(root: &Path, key: &CacheKey, settings: &RawSettings, d: &
 }
 
 fn develop(path: &Path, settings: &RawSettings, abort: &AtomicBool, read: &super::burst::Read) -> Result<FloatDecode, MosaicError> {
-    let crate::raw::RawMosaic { mosaic, info, optics } = read(path, abort)?;
+    let crate::raw::RawMosaic { mosaic, mut info, optics } = read(path, abort)?;
     if abort.load(Ordering::Relaxed) {
         return Err(MosaicError::Failed("decode aborted before develop".into()));
     }
     let clipped = ingest::pack_bits(&ingest::clipped(&mosaic.data, mosaic.width, mosaic.height));
     let options = options(settings);
     let stop = || abort.load(Ordering::Relaxed);
-    let (picture, capture) = chairphoto_rawdev::develop_measured(&mosaic, &options, optics, &stop)
+    let chairphoto_rawdev::Told { picture, capture, moved } = chairphoto_rawdev::develop_told(&mosaic, &options, optics, &stop)
         .map_err(|e| if stop() { aborted() } else { MosaicError::Unsupported(e) })?;
     drop(mosaic);
+    told(&mut info, &moved);
     decode_of(info, clipped, picture, capture)
+}
+
+/// What the develop did to the colours, written into the lens tables that travel with its
+/// picture (the decode cache keeps them, the stage and an export read them): what the engine
+/// moved a colour towards green is no longer the camera's table's to move. A draft keeps the
+/// camera's tables as they are: nothing is moved in it. Nor in a merged burst.
+fn told(info: &mut crate::raw::PictureInfo, moved: &chairphoto_rawdev::fringe::Moved) {
+    if let Some(lens) = &mut info.lens {
+        let done = |part: &Option<chairphoto_rawdev::fringe::Part>| part.map_or(0.0, |p| p.share as f32);
+        lens.already_on_green(done(&moved.red), done(&moved.blue));
+    }
 }
 
 /// The engine's picture as the cache keeps it.
@@ -287,6 +299,37 @@ pub(super) mod tests {
         let map = clipped.as_picture(3, 5);
         let marked: Vec<_> = map.enumerate_pixels().filter(|(_, _, p)| p.0 == [1.0; 3]).map(|(x, y, _)| (x, y)).collect();
         assert_eq!(marked, [(2, 4)]);
+    }
+
+    /// What the engine moved a colour is taken out of the camera's table, and the table goes
+    /// where the picture goes: into the image, and through the decode cache.
+    #[test]
+    fn what_the_engine_moved_is_not_left_to_the_cameras_table() {
+        use chairphoto_rawdev::fringe::{Law, Moved, Part};
+        let table = |v: f32| crate::lens::Radial { knots: vec![0.0, 1.0], values: vec![1.0, v] };
+        let camera = crate::lens::LensCorrection { source: "test".into(), distortion: Some(table(1.02)), chromatic: Some([table(1.0004), table(0.9996)]), ..Default::default() };
+        let part = |share: f64| Some(Part { law: Law { a: 1.0, b: 0.0 }, share });
+        let after = |moved: Moved| {
+            let mut i = PictureInfo { lens: Some(camera.clone()), ..info(4, 4, Orientation::NoTransforms) };
+            told(&mut i, &moved);
+            i
+        };
+        assert_eq!(after(Moved::default()).lens, Some(camera.clone()), "nothing moved: the camera's tables as they are");
+        let red = after(Moved { red: part(1.0), blue: None });
+        assert_eq!(red.lens.as_ref().unwrap().chromatic, Some([table(1.0), table(0.9996)]));
+        assert_eq!(red.lens.as_ref().unwrap().distortion, camera.distortion);
+        let both = after(Moved { red: part(0.5), blue: part(0.5) }).lens.unwrap().chromatic.unwrap();
+        assert!((both[0].values[1] - 1.0002).abs() < 1e-6 && (both[1].values[1] - 0.9998).abs() < 1e-6, "{both:?}");
+
+        let d = FloatDecode { info: red.clone(), half: half::pack(&[0.5; 48]), clipped: ingest::pack_bits(&[0; 16]), capture: Some(sharpen::Capture::NONE) };
+        let dir = crate::test_support::TestTmpDir::new("engine3-moved-lens");
+        let file = dir.join("a.raw");
+        std::fs::write(&file, b"raw").unwrap();
+        let key = cache::CacheKey::for_file(&file).unwrap();
+        cache::write_float_in(&dir, &key, &new_settings(), &d).unwrap();
+        let back = cache::read_float_in(&dir, &key, &new_settings()).expect("a hit");
+        assert_eq!(back.info.lens, red.lens);
+        assert_eq!(image_from(back, &new_settings()).lens, red.lens);
     }
 
     #[test]

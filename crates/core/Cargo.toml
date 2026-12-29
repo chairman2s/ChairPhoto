@@ -88,7 +88,7 @@ slideshow = []
 # `jpeg-encoder` writes the 4:2:0 JPEG with its ICC profile and metadata segments (the `image`
 # crate's encoder writes 4:4:4 only); `moxcms`, already in the tree as `image`'s colour
 # dependency, supplies the sRGB ICC profile. See docs/chairframe.md.
-chairframe = ["dep:reqwest", "dep:jpeg-encoder", "dep:moxcms", "dep:icu_normalizer", "dep:icu_properties"]
+chairframe = ["dep:reqwest", "dep:jpeg-encoder", "dep:moxcms", "dep:icu_properties"]
 # Living-room review: for the length of a review the owner starts, a small HTTP server on the
 # home network's address shows chosen photos to the phones and the TV in the room and takes
 # picks, stars and suggestions (docs/living-room-review.md). The only place ChairPhoto
@@ -229,7 +229,7 @@ kamadak-exif = "0.6.1"
 jpeg-encoder = { version = "0.7.1", optional = true }
 # Only compiled when the `chairframe` feature is on. Already in Cargo.lock through `url`'s
 # `idna`, so no new download: file names in the composed form (NFC) the server keeps them in, and without what does not print.
-icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"], optional = true }
+icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
 icu_properties = { version = "2", default-features = false, features = ["compiled_data"], optional = true }
 # Only compiled when the `chairframe` feature is on. Already resolved in Cargo.lock at 0.8.1 as
 # `image`'s dependency, so no new download: the sRGB ICC profile that JPEG embeds.

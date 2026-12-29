@@ -37,10 +37,66 @@ pub struct MarkStep {
     pub verdict: Option<Verdict>,
 }
 
+/// Something else done to photos, which Ctrl+Z does not take back. It is on the undo stack all
+/// the same: an undo right after it would otherwise take back an older mark, and not say so.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OtherAction {
+    Trash,
+    Remove,
+    Tags,
+    Stacks,
+    Captions,
+    Turn,
+    Faces,
+    /// What guests suggested in Living-room review and the owner accepted: ratings and tags.
+    #[cfg(feature = "review")]
+    Guests,
+}
+
+impl OtherAction {
+    /// What the first Ctrl+Z after it says. Two lines are all the status has room for.
+    pub fn line(self) -> &'static str {
+        match self {
+            OtherAction::Trash => "Trash can't be undone here. Restore photos in Trash.",
+            OtherAction::Remove => "Removing a photo can't be undone.",
+            OtherAction::Tags => "Tags can't be undone here.",
+            OtherAction::Stacks => "Stacks can't be undone here.",
+            OtherAction::Captions => "Captions can't be undone here.",
+            OtherAction::Turn => "Turning a photo can't be undone here.",
+            OtherAction::Faces => "Faces can't be undone here.",
+            #[cfg(feature = "review")]
+            OtherAction::Guests => "What guests suggested can't be undone here.",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum Entry {
+    Mark(MarkStep),
+    Other(OtherAction),
+}
+
+impl Entry {
+    fn held(&self) -> usize {
+        match self {
+            Entry::Mark(step) => step.changes.len(),
+            Entry::Other(_) => 0,
+        }
+    }
+}
+
+/// What [`MarkHistory::take`] finds.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Taken {
+    Mark(MarkStep),
+    Other(OtherAction),
+    Nothing,
+}
+
 #[derive(Debug, Default)]
 pub struct MarkHistory {
-    undo: Vec<MarkStep>,
-    redo: Vec<MarkStep>,
+    undo: Vec<Entry>,
+    redo: Vec<Entry>,
 }
 
 impl MarkHistory {
@@ -51,14 +107,22 @@ impl MarkHistory {
         self.push(Direction::Undo, step);
     }
 
+    /// Something other than a mark was done. Several in a row are one stop.
+    pub fn other(&mut self, action: OtherAction) {
+        if matches!(self.undo.last(), Some(Entry::Other(_))) {
+            self.undo.pop();
+        }
+        self.undo.push(Entry::Other(action));
+    }
+
     /// Put `step` on top of the stack that `direction` takes from.
     pub fn push(&mut self, direction: Direction, step: MarkStep) {
         let stack = self.stack(direction);
-        stack.push(step);
-        let mut held: usize = stack.iter().map(|s| s.changes.len()).sum();
+        stack.push(Entry::Mark(step));
+        let mut held: usize = stack.iter().map(Entry::held).sum();
         let mut drop = 0;
         while stack.len() - drop > 1 && (stack.len() - drop > MAX_STEPS || held > MAX_CHANGES) {
-            held -= stack[drop].changes.len();
+            held -= stack[drop].held();
             drop += 1;
         }
         stack.drain(..drop);
@@ -66,14 +130,17 @@ impl MarkHistory {
 
     /// The newest step that still means something. A verdict that changed no mark only moves
     /// its own Compare (`live`): once that is closed, it is dropped.
-    pub fn take(&mut self, direction: Direction, live: impl Fn(&Verdict) -> bool) -> Option<MarkStep> {
+    pub fn take(&mut self, direction: Direction, live: impl Fn(&Verdict) -> bool) -> Taken {
+        let means = |step: &MarkStep| !step.changes.is_empty() || step.verdict.as_ref().is_some_and(&live);
         let stack = self.stack(direction);
-        while let Some(step) = stack.pop() {
-            if !step.changes.is_empty() || step.verdict.as_ref().is_some_and(&live) {
-                return Some(step);
+        while let Some(entry) = stack.pop() {
+            match entry {
+                Entry::Mark(step) if means(&step) => return Taken::Mark(step),
+                Entry::Mark(_) => {}
+                Entry::Other(action) => return Taken::Other(action),
             }
         }
-        None
+        Taken::Nothing
     }
 
     pub fn clear(&mut self) {
@@ -81,7 +148,7 @@ impl MarkHistory {
         self.redo.clear();
     }
 
-    fn stack(&mut self, direction: Direction) -> &mut Vec<MarkStep> {
+    fn stack(&mut self, direction: Direction) -> &mut Vec<Entry> {
         match direction {
             Direction::Undo => &mut self.undo,
             Direction::Redo => &mut self.redo,

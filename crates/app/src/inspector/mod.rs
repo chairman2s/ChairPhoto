@@ -73,6 +73,7 @@ mod tests;
 
 use crate::image_store::ImageStore;
 use crate::model::{AppModel, AppModelEvent, EditorsChanged};
+use crate::shell::mark_history::OtherAction;
 use crate::shell::state::{InspectorTab, Mark, ShellState};
 use crate::storage::Runner;
 use chairphoto_core::app::{with_catalog_as, AppState, CatalogIdentity, CoreEvent};
@@ -833,6 +834,13 @@ impl PhotoInspector {
         self.model.update(cx, |m, cx| m.refresh(cx));
     }
 
+    /// Something Ctrl+Z does not take back was done to a photo of this catalog.
+    fn note(&mut self, action: OtherAction, from: Option<CatalogIdentity>, cx: &mut Context<Self>) {
+        if let Some(from) = from {
+            self.shell.update(cx, |s, _| s.note_other_action(action, from));
+        }
+    }
+
     fn status(&mut self, line: String, cx: &mut Context<Self>) {
         self.model.update(cx, |m, cx| m.set_status(line, cx));
     }
@@ -867,7 +875,10 @@ impl PhotoInspector {
         self.write(
             move |c| c.rotate_photo(id, delta),
             move |this, result, cx| match result {
-                Ok(_) => this.images.update(cx, |s, cx| s.invalidate(id, cx)),
+                Ok(_) => {
+                    this.note(OtherAction::Turn, this.from, cx);
+                    this.images.update(cx, |s, cx| s.invalidate(id, cx))
+                }
                 Err(e) => this.status(format!("Rotate failed: {e}"), cx),
             },
             cx,
@@ -886,8 +897,9 @@ impl PhotoInspector {
         self.write(
             move |c| c.unstack(child),
             |this, result, cx| {
-                if let Err(e) = result {
-                    this.status(format!("Unstack failed: {e}"), cx);
+                match result {
+                    Ok(_) => this.note(OtherAction::Stacks, this.from, cx),
+                    Err(e) => this.status(format!("Unstack failed: {e}"), cx),
                 }
                 this.data.stack.load = Load::Idle;
                 this.ensure_loaded(cx);
@@ -1079,6 +1091,9 @@ impl PhotoInspector {
                     return; // a switch cleared the bookkeeping; the save was bound to the old catalog
                 }
                 this.iptc_saving.remove(&id);
+                if result.is_ok() {
+                    this.note(OtherAction::Captions, Some(from), cx);
+                }
                 let shown = this.photo_id == Some(id) && this.from == Some(from);
                 if let Some(next) = this.iptc_queued.remove(&id) {
                     if let Err(e) = result {

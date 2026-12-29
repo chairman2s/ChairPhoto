@@ -20,11 +20,31 @@ same rule `ShellState::apply_mark` writes by. With several photos the bench's st
 Reject and label dots are on only where all of them agree, so a click that switches one off is
 never decided by the active photo alone. The inspector's controls mark the photo it shows.
 
+With photos selected, the active photo is always one of them
+(`LibrarySession::keep_active_selected`): Ctrl-clicking the active photo away, or a filter that
+hides it, makes the last one still selected active. So the bench, the loupe and the inspector name
+the photo a mark lands on.
+
+While the photos of a new search or filter are still being read, the grid shows the old ones: a
+mark or a cull session is refused then, and the status line says so (`ShellState::rows_are_old`).
+
 ## Undo
 
 Ctrl+Z takes the last marking action back and Ctrl+Shift+Z (or Ctrl+Y) makes it again, in the
-grid, the loupe, Compare and the cull session.
+grid, the loupe, Compare and the cull session. It covers these marks and nothing else.
 
+- **After anything else** done to photos — moving to the trash or removing, tags, stacks, a
+  caption, turning, faces, what guests suggested in Living-room review — the first Ctrl+Z changes nothing and says that this can't be undone
+  here (for the trash: where to restore). The next one goes on to the mark before it
+  (`OtherAction`, `ShellState::note_other_action`). Several such actions in a row are one stop.
+  What a new feature does to photos has to be noted there too, or the next Ctrl+Z silently takes
+  back an older mark.
+- **It goes back to the photo.** An undo or redo that touched one photo makes that photo active
+  again in the grid and the loupe, if the view lists it — also when it is only listed again
+  because of the undo — unless another photo was chosen meanwhile. A selection that has the photo
+  active already stays.
+- **Keys wait for it.** What is pressed before an undo has landed is held, in order, and then
+  means the photo the undo went back to (`ShellState::when_settled`; `CullView` holds its own).
 - **One action is one step**, however many photos it touched. `Catalog::mark_photos` writes an
   action in one transaction and answers with each photo's own earlier value; that answer is the
   step. A mark that changed nothing is no step.
@@ -53,12 +73,14 @@ it takes that filter off. An empty grid names everything it was asked for.
 - **Words** (`catalog/search.rs`). Every word must be found, in any of: the file name (not its
   folders), the IPTC title, headline and description, the city, state and country, or a tag's
   path — so a parent tag's name finds what is under it. Part of a word is enough and case never
-  matters, "ålesund" and "Ålesund" included. Place names are the photo's own IPTC fields; a photo
+  matters, "ålesund" and "Ålesund" included, and an accent stored as a character of its own (as
+  in file names from a Mac) counts the same. Place names are the photo's own IPTC fields; a photo
   that only has coordinates has none to find. The search starts 200 ms after the last key, or at
   Enter, which also returns to the photos. Escape empties the box.
 - **Stars** keep photos with that many or more.
 - **Dates** include both days. They are the capture time's, so a photo without one is on no day,
-  though the grid sorts it by its file's date.
+  though the grid sorts it by its file's date. A camera clock that was never set (all zeros) is no
+  capture time.
 
 Search is a scan with no index of its own: what it asks (a word inside a word) no SQLite index
 answers. Measured on 168,000 rows (`docs/performance-harness.md`, "Search"; core and SQLite

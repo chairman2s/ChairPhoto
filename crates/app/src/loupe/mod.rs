@@ -90,6 +90,8 @@ actions!(
         CullConfirm,
         /// H or ?: the keys.
         CullHelp,
+        /// L: to the photo an earlier session over these photos was left at.
+        CullLeftOff,
         /// ← / → in the Darkroom's Duel: the left / right variant wins the round.
         DuelLeft,
         DuelRight,
@@ -183,6 +185,7 @@ pub fn bindings() -> Vec<KeyBinding> {
         KeyBinding::new("escape", CullEscape, cull),
         KeyBinding::new("enter", CullConfirm, cull),
         KeyBinding::new("h", CullHelp, cull),
+        KeyBinding::new("l", CullLeftOff, cull),
         KeyBinding::new("?", CullHelp, cull),
         KeyBinding::new("shift-/", CullHelp, cull),
         // The Darkroom's overlays.

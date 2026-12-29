@@ -359,7 +359,7 @@ fn capture_time_predicate(
     // a bare date means against it is `dates`' to say.
     match op {
         "before" => {
-            wheres.push("p.capture_time < ?".into());
+            wheres.push(format!("{} AND p.capture_time < ?", dates::CLOCK_WAS_SET));
             binds.push(Box::new(dates::moment(&require_string(value)?)?));
         }
         // From the start of that day on: the editor's "on or after".
@@ -648,7 +648,7 @@ mod tests {
         assert_eq!(wheres.len(), 4, "one fragment per condition, in order");
         assert_eq!(wheres[0], "p.rating >= ?");
         assert_eq!(wheres[1], "p.camera_model = ? COLLATE NOCASE");
-        assert_eq!(wheres[2], "p.capture_time < ?");
+        assert_eq!(wheres[2], "p.capture_time >= '0001' AND p.capture_time < ?");
         // rating(1) + camera_model(1) + capture_time(1) + flag(0) = 3
         assert_eq!(binds.len(), 3);
     }
@@ -718,7 +718,10 @@ mod tests {
     #[test]
     fn a_date_range_includes_all_of_its_last_day() {
         let (cat, root) = temp_catalog("dates");
-        let times = ["2025-07-17T23:59:59", "2025-07-18T00:00:00", "2025-07-18T23:59:59", "2025-07-19T00:00:00"];
+        // The last one is a camera whose clock was never set: on no day.
+        let times = [
+            "2025-07-17T23:59:59", "2025-07-18T00:00:00", "2025-07-18T23:59:59", "2025-07-19T00:00:00", "0000-00-00T00:00:00",
+        ];
         for (i, time) in times.iter().enumerate() {
             let id = cat.upsert_photo(&root.join(format!("{i}.arw")), None, 1, 10).unwrap().id;
             cat.conn.execute("UPDATE photos SET capture_time = ?1 WHERE id = ?2", params![time, id]).unwrap();
@@ -741,7 +744,7 @@ mod tests {
             .unwrap();
         cat.create_smart_album("Other", r#"{"conditions":[]}"#).unwrap();
         let counts: Vec<i64> = cat.list_smart_albums().unwrap().iter().map(|a| a.photo_count).collect();
-        assert_eq!(counts, [0, 4]);
+        assert_eq!(counts, [0, 5]);
     }
 
     #[test]

@@ -30,7 +30,7 @@ pub mod photo_tags;
 pub mod split;
 pub mod state;
 
-pub use state::TagsState;
+pub use state::{TagsState, TagsWritten};
 
 use crate::shell::style::TEXT_BODY;
 use crate::storage::CloseDialog;

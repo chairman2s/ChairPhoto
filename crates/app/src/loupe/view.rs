@@ -39,7 +39,7 @@ use crate::loupe::{ProofAdopt, ProofClose, ProofDown, ProofNext, ProofPrevious, 
 use crate::model::AppModel;
 use crate::modules::{ModuleRegistry, PanelSlot};
 use crate::shell::actions::OpenCompare;
-use crate::shell::mark_history::Direction;
+use crate::shell::mark_history::{Direction, OtherAction};
 use crate::shell::state::{Mark, ShellState, StageView, Surface};
 use crate::storage::ui;
 use chairphoto_core::app::{with_catalog_as, CatalogIdentity};
@@ -463,7 +463,10 @@ impl LoupeView {
             this.update(cx, |this, cx| match result {
                 Ok(_) => {
                     this.images.update(cx, |s, cx| s.invalidate(photo, cx));
-                    this.shell.update(cx, |s, cx| s.refresh_rows(cx));
+                    this.shell.update(cx, |s, cx| {
+                        s.note_other_action(OtherAction::Turn, from);
+                        s.refresh_rows(cx)
+                    });
                 }
                 Err(e) => this.model.update(cx, |m, cx| m.set_status(format!("Could not rotate: {e}"), cx)),
             })
@@ -607,7 +610,9 @@ impl LoupeView {
     }
 
     fn step(&mut self, delta: isize, extend: bool, cx: &mut Context<Self>) {
-        self.shell.update(cx, |s, cx| s.select_with(cx, |l| l.step_active(delta, extend)));
+        self.shell.update(cx, |s, cx| {
+            s.when_settled(cx, move |s, cx| s.select_with(cx, |l| l.step_active(delta, extend)))
+        });
     }
 }
 
@@ -674,11 +679,7 @@ pub fn file_name(path: &str) -> SharedString {
 pub fn with_culling_actions<E: InteractiveElement>(el: E, shell: &Entity<ShellState>) -> E {
     let mark = |shell: Entity<ShellState>, mark: Mark| {
         move |cx: &mut App| {
-            shell.update(cx, |s, cx| {
-                if s.compare().is_some() || s.library.selection().active_id.is_some() {
-                    s.apply_mark(mark.clone(), true, cx)
-                }
-            })
+            shell.update(cx, |s, cx| s.apply_mark(mark.clone(), true, cx))
         }
     };
     macro_rules! on {

@@ -92,9 +92,53 @@ fn a_bench_control_toggles_what_the_whole_selection_shares(cx: &mut TestAppConte
     select(&app, &[ids[2], ids[1], ids[0]], cx);
     click(&app, "bench-star-4", cx);
     assert_eq!(ratings(&app, &ids), [4, 4, 4]);
-    assert_eq!(status(&app, cx), "Changed stars on 2 photos. Ctrl+Z to undo.");
+    assert_eq!(status(&app, cx), "Marked 2 photos. Ctrl+Z to undo.");
     click(&app, "bench-star-4", cx);
     assert_eq!(ratings(&app, &ids), [0, 0, 0], "now they all have it, a click clears");
+}
+
+/// The photos whose stars `press` changed, against what the bench said before it.
+fn assert_marks_what_it_names(app: &App, ids: &[i64], cx: &mut TestAppContext) {
+    let named = label(app, "bench-mark-name", cx).expect("the bench names what it marks");
+    let shown = app.wired.shell.read_with(cx, |s, _| s.loupe_target().map(|p| p.id));
+    let before = ratings(app, ids);
+    app.wired.shell.update(cx, |s, cx| s.apply_mark(Mark::Rating(5), false, cx));
+    cx.run_until_parked();
+    let written: Vec<i64> =
+        ids.iter().zip(before).filter(|(&id, was)| marks(app, id).0 != *was).map(|(&id, _)| id).collect();
+    match written[..] {
+        [one] => {
+            assert_eq!(named, format!("p{}.ARW", ids.iter().position(|&i| i == one).unwrap()));
+            assert_eq!(shown, Some(one), "the loupe and the inspector show it too");
+        }
+        _ => assert_eq!(named, format!("{} photos", written.len())),
+    }
+}
+
+/// The fault: Ctrl-click A, C, then C again named C and marked A.
+#[gpui_kit::test]
+fn the_photo_named_is_the_photo_marked(cx: &mut TestAppContext) {
+    use chairphoto_model::library::session::SelectMods;
+    let (app, _dir, ids) = with_photos(6, "marks-named", cx);
+    let ctrl = |n: usize, cx: &mut TestAppContext| {
+        app.wired.shell.update(cx, |s, cx| s.select_with(cx, |l| l.select(ids[n], SelectMods::CTRL)));
+        cx.run_until_parked();
+    };
+    select(&app, &ids[..1], cx);
+    ctrl(2, cx);
+    ctrl(2, cx);
+    assert_marks_what_it_names(&app, &ids, cx);
+    // Three, and the first let go again.
+    for n in [1, 3, 0] {
+        ctrl(n, cx);
+    }
+    assert_marks_what_it_names(&app, &ids, cx);
+    // A photo of the selection leaves the view: what is left is named.
+    select(&app, &ids[4..], cx);
+    set(&app, ids[5], 1);
+    app.wired.shell.update(cx, |s, cx| s.update_scope(cx, |l| l.set_filter(chairphoto_core::catalog::CullingFilter::Unrated)));
+    cx.run_until_parked();
+    assert_marks_what_it_names(&app, &ids, cx);
 }
 
 // --- undo ---------------------------------------------------------------------------------
@@ -282,6 +326,146 @@ fn undoing_in_a_cull_session_returns_to_the_photo(cx: &mut TestAppContext) {
     assert_eq!(marks(&app, ids[0]).0, 5);
     press(&app, "right", cx);
     assert_eq!(label(&app, "cull-undone", cx), None, "the line goes with the next move");
+}
+
+/// Run the storage runner's queued jobs (a caption's save is one).
+fn work(cx: &mut TestAppContext) {
+    cx.run_until_parked();
+    while cx.update(|cx| crate::storage::Runner::get(cx).run_pending()) > 0 {
+        cx.run_until_parked();
+    }
+}
+
+/// Keys pressed one after another with nothing between them: no write has landed yet.
+fn press_at_once(app: &App, keys: &[&str], cx: &mut TestAppContext) {
+    cx.update_window(app.window(), |_, window, cx| {
+        window.render_frame(cx);
+        for key in keys {
+            window.press(key, cx);
+        }
+    })
+    .unwrap();
+    cx.run_until_parked();
+}
+
+/// The fault: a key pressed right after Ctrl+Z marked the photo the session was on, not the
+/// one the undo returns to.
+#[gpui_kit::test]
+fn a_key_right_after_an_undo_in_a_cull_session_means_the_photo_it_returns_to(cx: &mut TestAppContext) {
+    let (app, _dir, ids) = with_photos(5, "marks-cull-fast", cx);
+    let view = cull(&app, cx);
+    let at = |cx: &mut TestAppContext| view.read_with(cx, |v, _| v.state.at().unwrap());
+    press(&app, "3", cx);
+    press(&app, "right", cx);
+    press_at_once(&app, &["ctrl-z", "5"], cx);
+    assert_eq!((ratings(&app, &ids), at(cx)), (vec![5, 0, 0, 0, 0], 1));
+    press(&app, "right", cx);
+    // A step, two decisions, another undo and the end are held in their order as well.
+    press_at_once(&app, &["ctrl-z", "right", "4", "2", "ctrl-z", "1", "escape"], cx);
+    assert_eq!(ratings(&app, &ids), [0, 4, 1, 0, 0]);
+    let summary = view.read_with(cx, |v, _| v.state.summary.clone()).expect("the session ended");
+    assert_eq!(summary.decided, 2);
+}
+
+/// Taking back a mark on one photo goes back to it, in the grid and the loupe, so that the
+/// next key means it.
+#[gpui_kit::test]
+fn undoing_one_photos_mark_goes_back_to_it(cx: &mut TestAppContext) {
+    let (app, _dir, ids) = with_photos(5, "marks-back", cx);
+    let active = |cx: &mut TestAppContext| app.wired.shell.read_with(cx, |s, _| s.library.selection().active_id);
+    for loupe in [false, true] {
+        select(&app, &ids[..1], cx);
+        app.wired.shell.update(cx, |s, cx| s.set_loupe(loupe, cx));
+        cx.run_until_parked();
+        press(&app, "3", cx);
+        press(&app, "right", cx);
+        assert_eq!(active(cx), Some(ids[2]));
+        press(&app, "ctrl-z", cx);
+        assert_eq!((active(cx), ratings(&app, &ids)), (Some(ids[0]), vec![0; 5]), "loupe: {loupe}");
+        // At once: each held key means the photo that is active when its turn comes.
+        press(&app, "3", cx);
+        press(&app, "right", cx);
+        press_at_once(&app, &["ctrl-z", "5", "4", "right", "2"], cx);
+        assert_eq!((ratings(&app, &ids), active(cx)), (vec![5, 4, 0, 2, 0], Some(ids[4])), "loupe: {loupe}");
+        for _ in 0..3 {
+            press(&app, "ctrl-z", cx);
+        }
+        assert_eq!(ratings(&app, &ids), [0; 5]);
+    }
+}
+
+/// The marked photo had left the view: it is back in it, and active, before the next key counts.
+#[gpui_kit::test]
+fn undoing_a_mark_goes_back_to_a_photo_the_view_had_dropped(cx: &mut TestAppContext) {
+    let (app, _dir, ids) = with_photos(4, "marks-back-filter", cx);
+    app.wired.shell.update(cx, |s, cx| s.update_scope(cx, |l| l.set_filter(chairphoto_core::catalog::CullingFilter::Unrated)));
+    cx.run_until_parked();
+    select(&app, &ids[1..2], cx);
+    press(&app, "3", cx);
+    press(&app, "right", cx);
+    press_at_once(&app, &["ctrl-z", "p"], cx);
+    assert_eq!(ratings(&app, &ids), [0; 4]);
+    assert_eq!(picks(&app, &ids), [PickState::None, PickState::Pick, PickState::None, PickState::None]);
+}
+
+/// A photo chosen by hand while the undo is under way is the one the next key means.
+#[gpui_kit::test]
+fn a_photo_chosen_during_an_undo_stays_chosen(cx: &mut TestAppContext) {
+    let (app, _dir, ids) = with_photos(4, "marks-back-click", cx);
+    select(&app, &ids[..1], cx);
+    press(&app, "3", cx);
+    app.wired.shell.update(cx, |s, cx| {
+        s.undo_marks(Direction::Undo, true, cx);
+        s.select_with(cx, |l| l.select_single(ids[3]));
+        s.apply_mark(Mark::Rating(2), true, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(ratings(&app, &ids), [0, 0, 0, 2]);
+}
+
+/// The fault: Ctrl+Z after moving a photo to the trash took an older mark back, unseen. The
+/// first one says that it cannot help and changes nothing; the next goes on.
+#[gpui_kit::test]
+fn undo_stops_at_an_action_it_cannot_take_back(cx: &mut TestAppContext) {
+    let (app, dir, ids) = with_photos(6, "marks-other", cx);
+    // A caption is only saved for a photo whose file is there.
+    std::fs::create_dir_all(dir.0.join("photos/2026")).unwrap();
+    std::fs::write(dir.0.join("photos/2026/p1.ARW"), b"raw").unwrap();
+    let from = app.wired.shell.read_with(cx, |s, _| s.rows_from().unwrap());
+    let root = app.wired.root.clone().unwrap();
+    app.state.catalog.lock().unwrap().as_ref().unwrap().set_stack_parent(ids[5], ids[0]).unwrap();
+    let tag = app.state.catalog.lock().unwrap().as_ref().unwrap().create_tag("Birds").unwrap();
+    app.wired.model.update(cx, |m, cx| m.refresh(cx));
+    cx.run_until_parked();
+    let inspector = root.read_with(cx, |r, _| r.inspector.clone());
+    inspector.update(cx, |i, cx| i.toggle_section(crate::inspector::Section::Iptc, cx));
+    type Act = Box<dyn Fn(&mut TestAppContext)>;
+    let acts: Vec<(Act, &str)> = vec![
+        (Box::new({ let (root, id) = (root.clone(), ids[4]); move |cx| root.update(cx, |r, cx| r.trash_photos(vec![id], from, cx)) }), "Trash"),
+        (Box::new({ let (tags, id) = (app.wired.tags.clone(), ids[1]); move |cx| tags.update(cx, |t, cx| { t.clipboard = vec![tag]; t.paste(vec![id], cx); t.paste(vec![id], cx) }) }), "Tags"),
+        (Box::new({ let (i, child) = (inspector.clone(), ids[5]); move |cx| i.update(cx, |i, cx| i.unstack(child, cx)) }), "Stacks"),
+        (Box::new({ let i = inspector.clone(); move |cx| i.update(cx, |i, cx| i.save_iptc(cx)) }), "Captions"),
+    ];
+    for (act, what) in acts {
+        select(&app, &ids[..1], cx);
+        press(&app, "4", cx);
+        work(cx); // the caption's fields are read
+        act(cx);
+        work(cx);
+        press(&app, "ctrl-z", cx);
+        assert_eq!(marks(&app, ids[0]).0, 4, "{what}: the older mark stays");
+        let said = status(&app, cx);
+        assert!(said.contains(what) && said.contains("undo"), "{what}: {said}");
+        press(&app, "ctrl-z", cx);
+        assert_eq!(marks(&app, ids[0]).0, 0, "{what}: the second goes on");
+    }
+    // A mark made after such an action is taken back first.
+    app.wired.tags.update(cx, |t, cx| t.paste(vec![ids[1]], cx));
+    cx.run_until_parked();
+    select(&app, &ids[1..2], cx);
+    press(&app, "2", cx);
+    press(&app, "ctrl-z", cx);
+    assert_eq!(marks(&app, ids[1]).0, 0);
 }
 
 /// Over the Darkroom, Ctrl+Z is the edit's: no mark moves.

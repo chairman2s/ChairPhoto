@@ -250,6 +250,13 @@ pub fn wire(
     let modules = modules::ModuleRegistry::install(&model, &shell, &images, cx);
     let storage = cx.new(|cx| storage::StorageState::new(&model, &shell, cx));
     let tags = cx.new(|cx| tags::TagsState::new(&model, cx));
+    {
+        let shell = shell.clone();
+        cx.subscribe(&tags, move |_, &tags::TagsWritten(from), cx| {
+            shell.update(cx, |s, _| s.note_other_action(shell::mark_history::OtherAction::Tags, from))
+        })
+        .detach();
+    }
     let albums = cx.new(|cx| albums::AlbumsState::new(&model, &shell, cx));
     let exports = cx.new(|cx| export::ExportState::new(&model, &shell, cx));
     loupe::window::install(&model, &shell, &images, &modules, cx);

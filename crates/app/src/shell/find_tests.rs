@@ -2,7 +2,7 @@
 //! grid, through the real wiring.
 
 use crate::shell::find::SEARCH_DEBOUNCE;
-use crate::tests::{click, colliding_catalog, core_switch, deliver_switch, open_catalog_with_photos, press, start, App, TempDir};
+use crate::tests::{click, colliding_catalog, core_switch, deliver_switch, open_catalog_with_photos, press, start, status, App, TempDir};
 use chairphoto_core::catalog::CullingFilter;
 use gpui_kit::component::input::InputState;
 use gpui_kit::test::TestWindowExt as _;
@@ -77,6 +77,47 @@ fn an_empty_result_says_what_was_searched_for(cx: &mut TestAppContext) {
     pause(cx);
     let said = text_of(&app, "grid-empty", cx).unwrap();
     assert!(said.starts_with("No photos match Search: owl · Picks."), "{said}");
+}
+
+/// The search has been asked for and its photos are not here yet: the photos on screen are the
+/// old ones, so neither a mark nor a cull session acts on them.
+#[gpui_kit::test]
+fn nothing_acts_on_the_photos_before_a_search(cx: &mut TestAppContext) {
+    let dir = TempDir::new("find-stale");
+    let app = start(cx);
+    let ids = open_catalog_with_photos(&app, &dir, 3, cx);
+    let ratings = |app: &App| {
+        let g = app.state.catalog.lock().unwrap();
+        ids.iter().map(|&i| g.as_ref().unwrap().get_photo(i).unwrap().rating).collect::<Vec<_>>()
+    };
+    app.wired.shell.update(cx, |s, cx| s.select_with(cx, |l| l.select_all()));
+    // Each key's own effects run; nothing in the background does.
+    let at_once = |keys: &[&str], cx: &mut TestAppContext| {
+        for key in keys {
+            cx.update_window(app.window(), |_, window, cx| {
+                window.render_frame(cx);
+                window.press(key, cx);
+            })
+            .unwrap();
+        }
+    };
+    type_search(&app, "p1", cx);
+    at_once(&["enter", "4"], cx);
+    assert_eq!(status(&app, cx), "Still finding photos. Try again when they are shown.");
+    cx.run_until_parked();
+    assert_eq!((rows(&app, cx), ratings(&app)), (vec![ids[1]], vec![0, 0, 0]));
+
+    click(&app, "chip-search", cx);
+    type_search(&app, "p2", cx);
+    at_once(&["enter"], cx);
+    cx.update_window(app.window(), |_, window, cx| window.dispatch_action(Box::new(crate::shell::actions::StartCullSession), cx)).unwrap();
+    cx.run_until_parked();
+    assert!(app.wired.root.clone().unwrap().read_with(cx, |r, _| r.cull().is_none()), "no session over the old photos");
+
+    // They are here: both work.
+    app.wired.shell.update(cx, |s, cx| s.select_with(cx, |l| l.select_all()));
+    press(&app, "3", cx);
+    assert_eq!(ratings(&app), [0, 0, 3]);
 }
 
 /// Stars and dates come from the filter menu; all of them combine, each with its own chip.

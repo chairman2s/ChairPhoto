@@ -1046,6 +1046,74 @@ fn a_cull_session_starts_at_the_one_selected_photo_and_keeps_a_place_per_set(cx:
     assert_eq!(session(cx), (ids.clone(), 4), "and the view still has its own");
 }
 
+/// The fault: one photo is selected nearly always, so a session started there, and its first
+/// step wrote over the place a long session had been left at.
+#[gpui_kit::test]
+fn a_cull_session_keeps_the_place_left_off_until_a_decision(cx: &mut TestAppContext) {
+    let (app, _pool, _dir, ids) = app_with(8, "cull-left-off", cx);
+    let keys = |keys: &[&str], cx: &mut TestAppContext| keys.iter().for_each(|k| press(&app, k, cx));
+    let at = |cx: &mut TestAppContext| cull(&app, cx).unwrap().read_with(cx, |v, _| v.state.at().unwrap());
+    app.wired.shell.update(cx, |s, cx| s.clear_selection(cx));
+    start_cull(&app, cx);
+    keys(&["right", "right", "right", "right", "escape", "enter"], cx);
+
+    // Started at another photo: looking around keeps the old place, and offers it.
+    const OFFER: &str = "You left off at photo 5. Press L to go there.";
+    for _ in 0..2 {
+        select(&app, ids[1], cx);
+        start_cull(&app, cx);
+        assert_eq!((at(cx), label_of(&app, "cull-note", cx).as_deref()), (1, Some(OFFER)));
+        press(&app, "right", cx);
+        cx.executor().advance_clock(CURSOR_DEBOUNCE);
+        cx.run_until_parked();
+        assert_eq!(label_of(&app, "cull-note", cx).as_deref(), Some(OFFER), "still there after a step");
+        keys(&["escape", "enter"], cx);
+    }
+    // The key goes there, and from there on the place moves along again.
+    select(&app, ids[1], cx);
+    start_cull(&app, cx);
+    press(&app, "l", cx);
+    assert_eq!((at(cx), label_of(&app, "cull-note", cx)), (4, None));
+    keys(&["right", "escape", "enter"], cx);
+    app.wired.shell.update(cx, |s, cx| s.clear_selection(cx));
+    start_cull(&app, cx);
+    assert_eq!(at(cx), 5);
+    keys(&["escape", "enter"], cx);
+    // A decision elsewhere makes that the place.
+    select(&app, ids[1], cx);
+    start_cull(&app, cx);
+    keys(&["3", "escape", "enter"], cx);
+    app.wired.shell.update(cx, |s, cx| s.clear_selection(cx));
+    start_cull(&app, cx);
+    assert_eq!(at(cx), 2);
+}
+
+/// The one place saved before there was one per set is used once, where its photo is in the set.
+#[gpui_kit::test]
+fn the_old_saved_cull_place_is_used_once(cx: &mut TestAppContext) {
+    const OLD_KEY: &str = "cull.cursor.photo_id";
+    let (app, _pool, _dir, ids) = app_with(6, "cull-old-place", cx);
+    let catalog = |f: &dyn Fn(&chairphoto_core::catalog::Catalog)| f(app.state.catalog.lock().unwrap().as_ref().unwrap());
+    let session = |cx: &mut TestAppContext| {
+        start_cull(&app, cx);
+        let at = cull(&app, cx).unwrap().read_with(cx, |v, _| (v.state.at().unwrap(), v.state.resume_note.is_some()));
+        press(&app, "escape", cx);
+        press(&app, "enter", cx);
+        at
+    };
+    catalog(&|c| c.set_setting(OLD_KEY, &ids[4].to_string()).unwrap());
+    select_set(&app, &ids[..2], cx);
+    assert_eq!(session(cx), (0, false), "not in this set: no word of it, and it is kept");
+    app.wired.shell.update(cx, |s, cx| s.clear_selection(cx));
+    assert_eq!(session(cx), (4, true));
+    app.wired.shell.update(cx, |s, cx| {
+        s.clear_selection(cx);
+        s.update_scope(cx, |l| l.set_filter(CullingFilter::Unrated));
+    });
+    cx.run_until_parked();
+    assert_eq!(session(cx), (0, false), "another set does not get it a second time");
+}
+
 /// The session occludes the shell: a click on the cull photo, over a grid tile, neither focuses
 /// the grid nor changes its selection, and the culling keys still mark the cull photo.
 #[gpui_kit::test]

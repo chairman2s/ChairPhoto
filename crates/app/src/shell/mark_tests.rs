@@ -348,6 +348,25 @@ fn press_at_once(app: &App, keys: &[&str], cx: &mut TestAppContext) {
     cx.run_until_parked();
 }
 
+/// The fault: a key pressed right after Ctrl+Z marked the photo the session was on, not the
+/// one the undo returns to.
+#[gpui_kit::test]
+fn a_key_right_after_an_undo_in_a_cull_session_means_the_photo_it_returns_to(cx: &mut TestAppContext) {
+    let (app, _dir, ids) = with_photos(5, "marks-cull-fast", cx);
+    let view = cull(&app, cx);
+    let at = |cx: &mut TestAppContext| view.read_with(cx, |v, _| v.state.at().unwrap());
+    press(&app, "3", cx);
+    press(&app, "right", cx);
+    press_at_once(&app, &["ctrl-z", "5"], cx);
+    assert_eq!((ratings(&app, &ids), at(cx)), (vec![5, 0, 0, 0, 0], 1));
+    press(&app, "right", cx);
+    // A step, two decisions, another undo and the end are held in their order as well.
+    press_at_once(&app, &["ctrl-z", "right", "4", "2", "ctrl-z", "1", "escape"], cx);
+    assert_eq!(ratings(&app, &ids), [0, 4, 1, 0, 0]);
+    let summary = view.read_with(cx, |v, _| v.state.summary.clone()).expect("the session ended");
+    assert_eq!(summary.decided, 2);
+}
+
 /// Taking back a mark on one photo goes back to it, in the grid and the loupe, so that the
 /// next key means it.
 #[gpui_kit::test]

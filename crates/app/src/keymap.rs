@@ -66,7 +66,7 @@ const MUTED_IN_MENUS_AND_INPUTS: &[&str] = &["[", "]"];
 /// and stepped to the next photo (2026-12-23). `every_plain_key_is_typed_in_an_input` checks
 /// that every unmodified printable binding is listed here or in [`MUTED_IN_MENUS_AND_INPUTS`].
 const TYPED_IN_INPUTS: &[&str] =
-    &["0", "1", "2", "3", "4", "5", "p", "x", "u", "r", "y", "g", "b", "v", "n", "c", "k", "h", "?", "space"];
+    &["0", "1", "2", "3", "4", "5", "p", "x", "u", "r", "y", "g", "b", "v", "n", "c", "k", "h", "l", "?", "space"];
 
 actions!(
     chairphoto,

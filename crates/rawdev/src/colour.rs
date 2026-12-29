@@ -327,6 +327,38 @@ fn small_of<T: Sync>(rgb: &[T], value: impl Fn(&T) -> f32 + Sync, w: usize, h: u
     (shrink_of(rgb, value, w, h, ow, oh), ow, oh)
 }
 
+/// An 8-bit RGB picture made small, at most `edge` long: each pixel the mean of the values it
+/// covers, as they are (no light is computed), rounded. A picture that fits comes back as it
+/// is. For a camera's full-size JPEG on its way to [`match_photo_rgb8`], which looks at a
+/// picture of 512.
+pub fn shrink_rgb8(rgb: &[u8], width: usize, height: usize, edge: usize) -> (Vec<u8>, usize, usize) {
+    if width.max(height) <= edge || width == 0 || height == 0 || rgb.len() != width * height * 3 {
+        return (rgb.to_vec(), width, height);
+    }
+    let (small, w, h) = small_of(rgb, |v| *v as f32, width, height, edge);
+    (small.iter().map(|v| (v + 0.5).clamp(0.0, 255.0) as u8).collect(), w, h)
+}
+
+/// An 8-bit picture in Adobe RGB (1998) turned into sRGB in place: Adobe's gamma undone, the
+/// primaries changed as light, the sRGB curve put on. What cannot be shown in sRGB is cut off.
+pub fn adobe_rgb8_to_srgb(rgb: &mut [u8]) {
+    const ADOBE_GAMMA: f32 = 2.199_218_8; // 2 + 51/256
+    let light: [f32; 256] = std::array::from_fn(|i| (i as f32 / 255.0).powf(ADOBE_GAMMA));
+    let srgb = |c: f32| -> u8 {
+        let c = c.clamp(0.0, 1.0);
+        let e = if c <= 0.003_130_8 { 12.92 * c } else { 1.055 * c.powf(1.0 / 2.4) - 0.055 };
+        (e * 255.0).round() as u8
+    };
+    rgb.par_chunks_mut(3 * 4096).for_each(|part| {
+        for px in part.chunks_exact_mut(3) {
+            let (r, g, b) = (light[px[0] as usize], light[px[1] as usize], light[px[2] as usize]);
+            px[0] = srgb(1.398_25 * r - 0.398_25 * g);
+            px[1] = srgb(g);
+            px[2] = srgb(-0.042_93 * g + 1.042_93 * b);
+        }
+    });
+}
+
 /// Where the JPEG's picture lies on the plain decode: the camera corrects distortion and trims
 /// the frame, so the two differ by a zoom, a shift and a little barrel.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1466,6 +1498,26 @@ mod tests {
             }
         }
         (Linear { width: w, height: h, rgb: lin }, Display { width: w, height: h, rgb: jpg })
+    }
+
+    /// A flat picture stays flat, a fitting one is untouched, and a checkerboard of two
+    /// values comes out as their mean.
+    #[test]
+    fn an_eight_bit_picture_is_made_small_by_averaging() {
+        let flat = vec![200u8; 90 * 60 * 3];
+        assert_eq!(shrink_rgb8(&flat, 90, 60, 30), (vec![200u8; 30 * 20 * 3], 30, 20));
+        assert_eq!(shrink_rgb8(&flat, 90, 60, 90), (flat.clone(), 90, 60));
+        let board: Vec<u8> = (0..64 * 64).flat_map(|i| [if (i % 64 + i / 64) % 2 == 0 { 10u8 } else { 21 }; 3]).collect();
+        assert_eq!(shrink_rgb8(&board, 64, 64, 32), (vec![16u8; 32 * 32 * 3], 32, 32));
+    }
+
+    /// Grey stays grey, and a red of Adobe RGB needs a larger number in sRGB.
+    #[test]
+    fn adobe_rgb_becomes_srgb() {
+        let mut px = [128u8, 128, 128, 200, 100, 100, 0, 0, 0, 255, 255, 255];
+        adobe_rgb8_to_srgb(&mut px);
+        assert!(px[0] == px[1] && px[1] == px[2] && px[0].abs_diff(128) <= 4, "{px:?}");
+        assert!(px[3] > 200 && px[6..] == [0, 0, 0, 255, 255, 255], "{px:?}");
     }
 
     fn matched(seed: u32, ev: f32) -> Matched {

@@ -817,9 +817,10 @@ pub(crate) fn match_camera(path: &std::path::Path, image: &mut WorkingImage, loo
     eprintln!("develop: camera look ({}) in {:.2?}", if look.is_some() { "learned" } else { "general" }, t.elapsed());
 }
 
-/// The camera's own JPEG of the frame at `path`, as the app's preview keeps it.
+/// The camera's own JPEG of the frame at `path`: the app's preview when it has one, and
+/// otherwise the same picture without the preview's making (`thumbnails::camera_picture`).
 fn camera_jpeg(path: &std::path::Path) -> Option<image::RgbImage> {
-    crate::thumbnails::preview_bytes(path).ok().and_then(|b| image::load_from_memory(&b).ok()).map(|i| i.to_rgb8())
+    crate::thumbnails::camera_picture(path)
 }
 
 /// The look a new edit of `image` starts with (`look::of_photo`): `look`, the camera's learned

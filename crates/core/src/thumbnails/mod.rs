@@ -1407,6 +1407,8 @@ fn fnv1a(s: &str) -> u64 {
 }
 
 mod downscale;
+mod teacher;
+pub use teacher::camera_picture;
 
 #[cfg(test)]
 mod bench;

@@ -361,6 +361,15 @@ pub(crate) mod tests {
                     put("full", whole.width() as usize, whole.height() as usize, &floats(whole.as_raw()));
                     put("lin", small.width() as usize, small.height() as usize, &floats(small.as_raw()));
                     put("jpg", jpeg.width() as usize, jpeg.height() as usize, jpeg.as_raw());
+                    // The camera's picture as a first open has it, with no preview cached.
+                    let _cache = crate::thumbnails::tests::test_lock();
+                    let kept = std::env::var_os("XDG_CACHE_HOME");
+                    std::env::set_var("XDG_CACHE_HOME", format!("{stem}.nocache"));
+                    let t = Instant::now();
+                    let fresh = crate::thumbnails::camera_picture(path).unwrap();
+                    println!("DRAFT camera picture without a preview: {:.2?} ({}x{})", t.elapsed(), fresh.width(), fresh.height());
+                    kept.map(|k| std::env::set_var("XDG_CACHE_HOME", k));
+                    put("jpf", fresh.width() as usize, fresh.height() as usize, fresh.as_raw());
                     std::fs::write(format!("{stem}.light"), colour::light([image.cam_mul[0], image.cam_mul[1], image.cam_mul[2]]).to_string()).unwrap();
                 }
             }

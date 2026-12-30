@@ -19,6 +19,8 @@ mod demosaic;
 #[cfg(feature = "gpu")]
 mod device;
 #[cfg(feature = "gpu")]
+mod look;
+#[cfg(feature = "gpu")]
 mod network;
 #[cfg(feature = "gpu")]
 mod patches;
@@ -31,6 +33,17 @@ mod scene;
 pub use compare::{apart, Apart};
 #[cfg(feature = "gpu")]
 pub use device::{name_of, Gpu, Moved, Pick};
+#[cfg(feature = "gpu")]
+pub use look::{Kind, Look, Stretch, KINDS};
+
+/// A picture that is still on the card, one number for each photosite.
+#[cfg(feature = "gpu")]
+pub(crate) struct Held {
+    pub(super) picture: wgpu::Buffer,
+}
+
+#[cfg(not(feature = "gpu"))]
+pub(crate) enum Held {}
 
 /// A graphics card, of which this build knows none.
 #[cfg(not(feature = "gpu"))]
@@ -47,6 +60,14 @@ impl Gpu {
         match *self {}
     }
 
+    pub(crate) fn begin(&self) {
+        match *self {}
+    }
+
+    pub(crate) fn step(&self, _: &str, _: std::time::Instant, _: std::time::Duration) {
+        match *self {}
+    }
+
     pub fn prove(&self, _: &crate::Cfa, _: u32) -> Option<()> {
         match *self {}
     }
@@ -59,7 +80,11 @@ impl Gpu {
         match *self {}
     }
 
-    pub(crate) fn fill_in(&self, _: &crate::Mosaic, _: crate::Stop) -> Option<crate::demosaic::Planes> {
+    pub(crate) fn picture(&self, _: &crate::Mosaic, _: Option<Held>, _: &[[f32; 3]; 3], _: Vec<f32>, _: crate::Stop) -> Option<crate::Linear> {
+        match *self {}
+    }
+
+    pub(crate) fn fetch(&self, _: &Held, _: &mut [f32], _: crate::Stop) -> Option<()> {
         match *self {}
     }
 
@@ -77,7 +102,7 @@ impl Gpu {
         _: f32,
         _: &crate::denoise::patches::Grid,
         _: Option<&crate::denoise::small::Small>,
-    ) -> Option<Vec<f32>> {
+    ) -> Option<Held> {
         match *self {}
     }
 

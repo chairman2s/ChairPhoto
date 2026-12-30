@@ -78,34 +78,91 @@ fn first(@builtin(global_invocation_id) id: vec3u) {
 @group(0) @binding(9) var<storage, read> before: array<vec4f>;
 @group(0) @binding(10) var<storage, read> dense: array<mat4x4f>;
 
+// Four quads by two at a time, so that the weights are read once for the eight.
 @compute @workgroup_size(8, 8)
 fn body(@builtin(global_invocation_id) id: vec3u) {
     let line = n.across + 2u * REACH;
     let rows = n.rows + 2u * REACH;
-    // The outermost quads have no neighbours, and nobody asks for them.
-    if any(id.xy == vec2u()) || id.x + 1u >= line || id.y + 1u >= rows {
+    let corner = vec2u(4u * id.x, 2u * id.y);
+    if corner.x >= line || corner.y >= rows {
         return;
     }
-    var sum: array<vec4f, FOURS>;
+    let first = (corner.y * line + corner.x) * FOURS;
+    let next = first + line * FOURS;
+    var sum: array<array<vec4f, 8>, FOURS>;
     for (var g = 0u; g < FOURS; g++) {
-        sum[g] = bias[g];
+        for (var q = 0u; q < 8u; q++) {
+            sum[g][q] = bias[g];
+        }
     }
     for (var t = 0u; t < 9u; t++) {
-        let at = ((id.y + t / 3u - 1u) * line + id.x + t % 3u - 1u) * FOURS;
+        // Before the first quad and past the last one lies nothing, or somebody else's row; what
+        // comes of it is not kept.
+        let step = ((t / 3u) * line + t % 3u) * FOURS - (line + 1u) * FOURS;
         for (var i = 0u; i < FOURS; i++) {
-            let v = before[at + i];
-            for (var g = 0u; g < FOURS; g++) {
-                sum[g] += dense[(t * FOURS + i) * FOURS + g] * v;
+            let at = first + step + i;
+            let below = next + step + i;
+            let a = before[at];
+            let b = before[at + FOURS];
+            let c = before[at + 2u * FOURS];
+            let d = before[at + 3u * FOURS];
+            let e = before[below];
+            let f = before[below + FOURS];
+            let g = before[below + 2u * FOURS];
+            let h = before[below + 3u * FOURS];
+            for (var o = 0u; o < FOURS; o++) {
+                let k = dense[(t * FOURS + i) * FOURS + o];
+                sum[o][0] += k * a;
+                sum[o][1] += k * b;
+                sum[o][2] += k * c;
+                sum[o][3] += k * d;
+                sum[o][4] += k * e;
+                sum[o][5] += k * f;
+                sum[o][6] += k * g;
+                sum[o][7] += k * h;
             }
         }
     }
-    let own = (id.y * line + id.x) * FOURS;
-    for (var g = 0u; g < FOURS; g++) {
-        made[own + g] = max(sum[g], vec4f()) + before[own + g];
+    for (var q = 0u; q < 8u; q++) {
+        let p = corner + vec2u(q % 4u, q / 4u);
+        // The outermost quads have no neighbours, and nobody asks for them.
+        if any(p == vec2u()) || p.x + 1u >= line || p.y + 1u >= rows {
+            continue;
+        }
+        let own = (p.y * line + p.x) * FOURS;
+        for (var g = 0u; g < FOURS; g++) {
+            made[own + g] = max(sum[g][q], vec4f()) + before[own + g];
+        }
     }
 }
 
 // For each photosite the two colours its filter does not have.
+@group(0) @binding(12) var<storage, read> gaps: array<vec2f>;
+@group(0) @binding(13) var<storage, read_write> sums: array<vec2f>;
+
+// The sums of `level::Level::filled` for a filter's cell of 2x2, in areas of 24x24: by place in
+// the cell the sum of each of the two colours made there.
+@compute @workgroup_size(8, 8)
+fn gather(@builtin(global_invocation_id) id: vec3u) {
+    let areas = vec2u((n.w + 23u) / 24u, (n.h + 23u) / 24u);
+    let area = vec2u(id.x, id.y + n.first);
+    if area.x >= areas.x || area.y >= areas.y {
+        return;
+    }
+    var four = array<vec2f, 4>();
+    for (var i = 0u; i < 24u * 12u; i++) {
+        // The first six rows of twelve.
+        let row = i / 24u;
+        let p = area * 24u + vec2u(i % 24u, row / 6u * 12u + row % 6u);
+        if p.x < n.w && p.y < n.h {
+            four[p.y % 2u * 2u + p.x % 2u] += gaps[p.y * n.w + p.x];
+        }
+    }
+    for (var k = 0u; k < 4u; k++) {
+        sums[(area.y * areas.x + area.x) * 4u + k] = four[k];
+    }
+}
+
 @group(0) @binding(11) var<storage, read_write> missing: array<f32>;
 
 fn decode(v: vec4f) -> vec4f {

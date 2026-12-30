@@ -14,7 +14,7 @@ mod tint;
 pub mod utnet;
 pub(crate) mod vst;
 
-use crate::gpu::Gpu;
+use crate::gpu::{Gpu, Held};
 use crate::noise::{lattice, NoiseModel};
 use crate::{Cfa, Mosaic, Stop};
 use rayon::prelude::*;
@@ -74,21 +74,45 @@ pub fn run_with(m: &Mosaic, noise: &Noise, strength: f32, guess: Guess) -> Mosai
 
 /// [`run_with`], or `None` soon after `stop` says so.
 pub fn run_unless(m: &Mosaic, noise: &Noise, strength: f32, guess: Guess, stop: Stop) -> Option<Mosaic> {
-    run_on(m, noise, strength, guess, None, stop)
+    match made(m, noise, strength, guess, None, stop)? {
+        Made::Here(m) => Some(m),
+        Made::There(_) => None,
+    }
 }
 
-/// [`run_unless`] with the slowest steps on a graphics card; `None` as well once that fails.
-pub(crate) fn run_on(m: &Mosaic, noise: &Noise, strength: f32, guess: Guess, gpu: Option<&Gpu>, stop: Stop) -> Option<Mosaic> {
+/// [`run_unless`] in place, with the slowest steps on a graphics card; `None` as well once that
+/// fails. What the card made is there still, for the next step.
+pub(crate) fn run_over(m: &mut Mosaic, noise: &Noise, strength: f32, guess: Guess, gpu: Option<&Gpu>, stop: Stop) -> Option<Option<Held>> {
+    match made(m, noise, strength, guess, gpu, stop)? {
+        Made::Here(new) => {
+            *m = new;
+            Some(None)
+        }
+        Made::There(held) => {
+            gpu?.fetch(&held, &mut m.data, stop)?;
+            Some(Some(held))
+        }
+    }
+}
+
+/// A clean frame, or its values on the card.
+enum Made {
+    Here(Mosaic),
+    There(Held),
+}
+
+fn made(m: &Mosaic, noise: &Noise, strength: f32, guess: Guess, gpu: Option<&Gpu>, stop: Stop) -> Option<Made> {
+    let since = std::time::Instant::now();
     let guess = match guess {
         Guess::BuiltIn => small::built_in(&m.cfa).map_or(Guess::Patches, Guess::Small),
         g => g,
     };
     if m.check().is_err() || !(strength > 0.0) || noise.map.is_some_and(|v| v.len() != m.data.len()) {
-        return Some(m.clone());
+        return Some(Made::Here(m.clone()));
     }
     // One curve per colour, the three made side by side.
     let mut curves: Vec<Option<Curve>> = (0..3).into_par_iter().map(|c| Curve::new(&noise.model, c)).collect();
-    let (Some(b), Some(g), Some(r)) = (curves.pop().flatten(), curves.pop().flatten(), curves.pop().flatten()) else { return Some(m.clone()) };
+    let (Some(b), Some(g), Some(r)) = (curves.pop().flatten(), curves.pop().flatten(), curves.pop().flatten()) else { return Some(Made::Here(m.clone())) };
     let curves = [r, g, b];
     let w = m.width;
     let hard = strength.max(1.0);
@@ -123,12 +147,14 @@ pub(crate) fn run_on(m: &Mosaic, noise: &Noise, strength: f32, guess: Guess, gpu
     let held = |data: Vec<f32>| Mosaic { data, camera: m.camera.clone(), ..*m };
     // All of it on the card, but for merged bursts and whatever else has noise of its own.
     if let (Some(gpu), None, Guess::Small(_) | Guess::Patches) = (gpu, &unit, &guess) {
-        if gpu.denoises(m) {
+        let denoises = gpu.denoises(m);
+        gpu.step("curves, and where noise shows", since, since.elapsed());
+        if denoises {
             let net = match guess {
                 Guess::Small(net) if grid.network.iter().any(|n| *n > 0.0) => Some(net),
                 _ => None,
             };
-            return gpu.denoise(m, &noise.model, &tables, curves[1].to(1.0), strength.min(1.0), &grid, net).map(held);
+            return gpu.denoise(m, &noise.model, &tables, curves[1].to(1.0), strength.min(1.0), &grid, net).map(Made::There);
         }
     }
     let stable = lift(&scene.stable(), &grid);
@@ -162,7 +188,7 @@ pub(crate) fn run_on(m: &Mosaic, noise: &Noise, strength: f32, guess: Guess, gpu
             clean.par_iter_mut().enumerate().for_each(|(i, c)| *c += (e[i] - *c) * clearness(clear[i], 0.7, 16.0));
             let mut out = scene.hold(&stable, &clean, &grid, true, None);
             even::even(m, &mut out, &grid, &|y, x, out| scene.variance(y, x, out));
-            return Some(held(out));
+            return Some(Made::Here(held(out)));
         }
     }
     let clean = match gpu {
@@ -215,7 +241,7 @@ pub(crate) fn run_on(m: &Mosaic, noise: &Noise, strength: f32, guess: Guess, gpu
     if stop() {
         return None;
     }
-    Some(held(out))
+    Some(Made::Here(held(out)))
 }
 
 /// The network's part in a mixture with patches, by the local signal over its noise. Learnt from

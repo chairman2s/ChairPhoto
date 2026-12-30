@@ -4,13 +4,15 @@
 //! [`Gpu::fault`], everything after it answers `None`, and the caller starts again on the
 //! processor.
 
+use super::look::{Kind, Look};
+use rayon::prelude::*;
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
-use wgpu::{Buffer, BufferUsages, ComputePipeline};
+use wgpu::{Buffer, BufferUsages, ComputePass, ComputePipeline, Features, MapMode, QuerySet};
 
 /// Memory one group of threads must be able to share: what the patches' largest program takes.
 /// Every desktop card since 2016 has it; WebGPU promises only half.
@@ -26,6 +28,15 @@ const LEAST: f64 = 2.5e8;
 const PATIENCE: Duration = Duration::from_secs(20);
 /// The same for a program that only plays a card.
 const PATIENCE_SOFT: Duration = Duration::from_secs(600);
+/// Runs of programs in one piece at most: as many as its memory for their numbers holds.
+const RUNS: usize = 256;
+/// Bytes of numbers one run has at most.
+const NUMBERS: usize = 256;
+/// Large pictures cross in blocks of this many bytes, one filled or emptied by the processor
+/// while the card copies another. The memory for them stays from picture to picture: asking for
+/// it anew takes longer than the copies.
+const BLOCK: usize = 4 << 20;
+const BLOCKS: usize = 8;
 
 /// Which device to take.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,7 +74,16 @@ pub struct Gpu {
     pub(super) proofs: Mutex<[Option<super::proof::Proof>; super::proof::ALL]>,
     /// The card stopped answering; see [`Gpu::hangs`].
     hangs: AtomicBool,
+    look: Mutex<Look>,
+    /// Whether each run is to be timed by the card's own clock.
+    watched: AtomicBool,
+    /// Memory of [`BLOCK`] bytes that both can reach, for the way there and for the way back.
+    shelves: [Mutex<Vec<Buffer>>; 2],
 }
+
+/// The ways of [`Gpu::shelves`].
+const THERE: usize = 0;
+const BACK: usize = 1;
 
 fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -125,6 +145,8 @@ impl Gpu {
         let asked = adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("raw engine"),
             required_limits: limits,
+            // A card without it is only not told how long each program took.
+            required_features: adapter.features() & Features::TIMESTAMP_QUERY,
             // Whole pictures come and go: no large blocks held back for small ones.
             memory_hints: wgpu::MemoryHints::MemoryUsage,
             ..Default::default()
@@ -140,7 +162,7 @@ impl Gpu {
         let (error, lost) = (keep(&fault), keep(&fault));
         device.on_uncaptured_error(Arc::new(move |e: wgpu::Error| error(e.to_string())));
         device.set_device_lost_callback(move |why, text| lost(format!("the graphics card was lost ({why:?}) {text}")));
-        Ok(Gpu { device, queue, info, programs: Default::default(), fault, laps: Default::default(), moved: Default::default(), pace: Mutex::new(FIRST), proofs: Default::default(), hangs: AtomicBool::new(false) })
+        Ok(Gpu { device, queue, info, programs: Default::default(), fault, laps: Default::default(), moved: Default::default(), pace: Mutex::new(FIRST), proofs: Default::default(), hangs: AtomicBool::new(false), look: Default::default(), watched: AtomicBool::new(false), shelves: Default::default() })
     }
 
     /// The device and its driver.
@@ -188,6 +210,36 @@ impl Gpu {
         std::mem::take(&mut locked(&self.moved))
     }
 
+    /// Time every run by the card's own clock from now on, or no longer. It costs a little, so
+    /// it is for one picture and not for all; `false` where the card has no such clock.
+    pub fn watch(&self, on: bool) -> bool {
+        let can = self.device.features().contains(Features::TIMESTAMP_QUERY);
+        self.watched.store(on && can, Ordering::Relaxed);
+        can
+    }
+
+    /// Where the time of the last picture went.
+    pub fn look(&self) -> Look {
+        std::mem::take(&mut locked(&self.look))
+    }
+
+    pub(crate) fn begin(&self) {
+        locked(&self.look).begin();
+    }
+
+    pub(super) fn keep_look(&self, look: Look) {
+        *locked(&self.look) = look;
+    }
+
+    /// Note a step of the processor's.
+    pub(crate) fn step(&self, what: &str, since: Instant, took: Duration) {
+        locked(&self.look).step(what, since, took);
+    }
+
+    fn spend(&self, kind: Kind, since: Instant) {
+        locked(&self.look).spend(kind, since.elapsed());
+    }
+
     pub(super) fn keep_moved(&self, m: Moved) {
         *locked(&self.moved) = m;
     }
@@ -197,7 +249,12 @@ impl Gpu {
     }
 
     pub(super) fn keep_lap(&self, stage: &'static str, took: Duration) {
-        locked(&self.laps).push((stage, took));
+        // Two of the same stage in a row, a picture made and then fetched, are one.
+        let mut laps = locked(&self.laps);
+        match laps.last_mut() {
+            Some(last) if last.0 == stage => last.1 += took,
+            _ => laps.push((stage, took)),
+        }
     }
 
     /// Whether the card stopped answering in the middle of its work. Letting go of such a device
@@ -226,6 +283,7 @@ impl Gpu {
             self.fail(format!("the picture needs {bytes} bytes in one piece, the card gives {most}"));
         }
         self.sound()?;
+        let since = Instant::now();
         let usage = BufferUsages::STORAGE | BufferUsages::COPY_SRC | BufferUsages::COPY_DST;
         let b = self.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: bytes, usage, mapped_at_creation: false });
         self.sound()?;
@@ -233,18 +291,105 @@ impl Gpu {
             let mut moved = locked(&self.moved);
             moved.memory = moved.memory.max(r.total_reserved_bytes);
         }
+        self.spend(Kind::Room, since);
         Some(b)
     }
 
     /// A copy of `data` on the card.
-    pub(crate) fn give<T: bytemuck::NoUninit>(&self, data: &[T]) -> Option<Buffer> {
-        const { assert!(size_of::<T>() == 4) };
+    pub(crate) fn give<T: bytemuck::NoUninit + Sync>(&self, data: &[T]) -> Option<Buffer> {
         let b = self.room(data.len())?;
-        if !data.is_empty() {
-            self.queue.write_buffer(&b, 0, bytemuck::cast_slice(data));
-            locked(&self.moved).there += 4 * data.len() as u64;
+        self.give_at(&b, 0, data).map(|()| b)
+    }
+
+    /// Copy `data` into `to`, from its number `first` on, before the work that is handed over next.
+    pub(crate) fn give_at<T: bytemuck::NoUninit + Sync>(&self, to: &Buffer, first: usize, data: &[T]) -> Option<()> {
+        const { assert!(size_of::<T>() == 4) };
+        if data.is_empty() {
+            return self.sound();
         }
-        self.sound().map(|()| b)
+        let since = Instant::now();
+        let at = 4 * first as u64;
+        locked(&self.moved).there += 4 * data.len() as u64;
+        if 4 * data.len() < BLOCK {
+            self.queue.write_buffer(to, at, bytemuck::cast_slice(data));
+            self.spend(Kind::There, since);
+            return self.sound();
+        }
+        // Half of the blocks are filled, each by a thread, while the card copies the others.
+        let mut shelf = self.shelf(THERE)?;
+        let mut sent = [None, None];
+        for (i, some) in data.chunks(BLOCKS / 2 * BLOCK / 4).enumerate() {
+            let blocks = &shelf[i % 2 * BLOCKS / 2..][..some.len().div_ceil(BLOCK / 4)];
+            if let Some(index) = sent[i % 2].take() {
+                self.wait(index)?;
+            }
+            blocks.iter().try_for_each(|b| self.map(b, MapMode::Write))?;
+            blocks.par_iter().zip(some.par_chunks(BLOCK / 4)).for_each(|(b, some)| {
+                let from: &[u8] = bytemuck::cast_slice(some);
+                b.get_mapped_range_mut(..).slice(..from.len()).copy_from_slice(from);
+            });
+            let mut e = self.device.create_command_encoder(&Default::default());
+            for (k, (b, some)) in blocks.iter().zip(some.chunks(BLOCK / 4)).enumerate() {
+                b.unmap();
+                e.copy_buffer_to_buffer(b, 0, to, at + ((i * BLOCKS / 2 + k) * BLOCK) as u64, 4 * some.len() as u64);
+            }
+            sent[i % 2] = Some(self.queue.submit([e.finish()]));
+        }
+        self.shelve(THERE, shelf.drain(..));
+        self.spend(Kind::There, since);
+        self.sound()
+    }
+
+    /// The blocks of memory for one way, for the caller alone; [`Gpu::shelve`] puts them back.
+    fn shelf(&self, way: usize) -> Option<Vec<Buffer>> {
+        let mut shelf = std::mem::take(&mut *locked(&self.shelves[way]));
+        let usage = if way == THERE { BufferUsages::MAP_WRITE | BufferUsages::COPY_SRC } else { BufferUsages::MAP_READ | BufferUsages::COPY_DST };
+        while shelf.len() < BLOCKS {
+            shelf.push(self.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: BLOCK as u64, usage, mapped_at_creation: false }));
+        }
+        self.sound().map(|()| shelf)
+    }
+
+    fn shelve(&self, way: usize, blocks: impl Iterator<Item = Buffer>) {
+        let mut shelf = locked(&self.shelves[way]);
+        shelf.extend(blocks);
+        shelf.truncate(BLOCKS);
+    }
+
+    /// Make a block that the card is done with readable or writable here.
+    fn map(&self, b: &Buffer, mode: MapMode) -> Option<()> {
+        let (tell, told) = std::sync::mpsc::channel();
+        b.map_async(mode, .., move |r| {
+            let _ = tell.send(r);
+        });
+        if let Err(e) = self.device.poll(wgpu::PollType::Poll) {
+            self.fail(format!("the graphics card did not answer: {e}"));
+        }
+        // Not ready in the one case that the card still copies into it.
+        let answer = told.try_recv().or_else(|_| {
+            self.hears(None);
+            told.try_recv()
+        });
+        if !matches!(answer, Ok(Ok(()))) {
+            self.fail(format!("memory shared with the card cannot be used: {answer:?}"));
+        }
+        self.sound()
+    }
+
+    /// Wait until the card has done what was handed over as `index`, or all of it.
+    fn wait(&self, index: wgpu::SubmissionIndex) -> Option<()> {
+        let since = Instant::now();
+        self.hears(Some(index));
+        self.spend(Kind::Wait, since);
+        self.sound()
+    }
+
+    fn hears(&self, submission_index: Option<wgpu::SubmissionIndex>) {
+        let timeout = Some(if self.is_software() { PATIENCE_SOFT } else { PATIENCE });
+        if let Err(e) = self.device.poll(wgpu::PollType::Wait { submission_index, timeout }) {
+            self.hangs.store(true, Ordering::Relaxed);
+            self.fail(format!("the graphics card stopped answering: {e}"));
+        }
     }
 
     /// The program `entry` of `source`, made once. `key` names the source.
@@ -275,7 +420,7 @@ impl Gpu {
 
     /// Begin a stage; `stop` is asked whenever a piece is handed over.
     pub(crate) fn work<'a>(&'a self, stop: crate::Stop<'a>) -> Work<'a> {
-        Work { gpu: self, stop, open: None, cost: 0.0, sent: VecDeque::new(), done: Instant::now() }
+        Work { gpu: self, stop, open: None, sent: VecDeque::new(), ahead: 0, over: 0, done: Instant::now(), clock: None }
     }
 }
 
@@ -292,23 +437,63 @@ pub(crate) struct Program<'a> {
 pub(crate) struct Work<'a> {
     gpu: &'a Gpu,
     stop: crate::Stop<'a>,
-    open: Option<wgpu::CommandEncoder>,
-    /// Operations in it.
-    cost: f64,
+    open: Option<Open>,
     sent: VecDeque<Piece>,
+    /// How many pieces were handed over, and how many are known to be done.
+    ahead: usize,
+    over: usize,
     /// When the last piece known to be done was.
     done: Instant,
+    /// The card's clock at its first watched run.
+    clock: Option<u64>,
+}
+
+/// The piece that is being written.
+struct Open {
+    encoder: wgpu::CommandEncoder,
+    /// Runs follow each other in one pass, but for watched ones and copies between them.
+    pass: Option<ComputePass<'static>>,
+    /// The runs' numbers, there and as they are collected.
+    numbers: Buffer,
+    bytes: Vec<u8>,
+    /// Operations in it.
+    cost: f64,
+    /// The card's clock before and after each run, and the runs' names.
+    stamps: Option<(QuerySet, Vec<String>)>,
 }
 
 struct Piece {
     index: wgpu::SubmissionIndex,
     cost: f64,
     at: Instant,
+    /// The clock's readings on their way back, and the runs' names.
+    stamps: Option<(Buffer, Vec<String>)>,
+}
+
+/// Numbers on their way back: [`Work::answer`] waits for them.
+pub(crate) struct Answer<T> {
+    here: Option<Buffer>,
+    /// The piece they come with.
+    piece: usize,
+    told: std::sync::mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>,
+    len: usize,
+    kind: std::marker::PhantomData<T>,
 }
 
 impl Work<'_> {
-    fn encoder(&mut self) -> &mut wgpu::CommandEncoder {
-        self.open.get_or_insert_with(|| self.gpu.device.create_command_encoder(&Default::default()))
+    fn open(&mut self) -> &mut Open {
+        let gpu = self.gpu;
+        self.open.get_or_insert_with(|| Open {
+            encoder: gpu.device.create_command_encoder(&Default::default()),
+            pass: None,
+            numbers: gpu.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: (RUNS * NUMBERS) as u64, usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST, mapped_at_creation: false }),
+            bytes: Vec::new(),
+            cost: 0.0,
+            stamps: gpu.watched.load(Ordering::Relaxed).then(|| {
+                let set = gpu.device.create_query_set(&wgpu::QuerySetDescriptor { label: None, ty: wgpu::QueryType::Timestamp, count: 2 * RUNS as u32 });
+                (set, Vec::new())
+            }),
+        })
     }
 
     /// Add a program's run to the piece at hand: `numbers` are its binding 0, `buffers` the
@@ -316,61 +501,85 @@ impl Work<'_> {
     /// them it is handed over.
     pub(crate) fn run(&mut self, p: Program, numbers: &[u32], buffers: &[(u32, &Buffer)], groups: [u32; 3], cost: f64) -> Option<()> {
         let gpu = self.gpu;
-        if self.cost > 0.0 && self.cost + cost > *locked(&gpu.pace) {
+        let full = |o: &Open| (o.cost > 0.0 && o.cost + cost > *locked(&gpu.pace)) || o.bytes.len() + NUMBERS > RUNS * NUMBERS;
+        if self.open.as_ref().is_some_and(full) {
             self.send()?;
         }
-        self.cost += cost;
         locked(&gpu.moved).operations += cost;
         let pipeline = gpu.program(p.key, p.entry, p.source)?;
         if groups.contains(&0) {
             return Some(());
         }
-        let most = gpu.device.limits().max_compute_workgroups_per_dimension;
-        if groups.iter().any(|g| *g > most) {
-            gpu.fail(format!("{groups:?} groups are more than the card takes"));
+        let limits = gpu.device.limits();
+        if groups.iter().any(|g| *g > limits.max_compute_workgroups_per_dimension) || 4 * numbers.len() > NUMBERS || limits.min_uniform_buffer_offset_alignment as usize > NUMBERS {
+            gpu.fail(format!("{groups:?} groups with {} numbers are more than the card takes", numbers.len()));
             return None;
         }
+        let since = Instant::now();
+        let open = self.open();
+        open.cost += cost;
+        let offset = open.bytes.len();
+        open.bytes.extend_from_slice(bytemuck::cast_slice(numbers));
         // Uniforms come in sixteens.
-        let mut numbers = numbers.to_vec();
-        numbers.resize(numbers.len().next_multiple_of(4), 0);
-        let size = 4 * numbers.len() as u64;
-        let first = gpu.device.create_buffer(&wgpu::BufferDescriptor { label: None, size, usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST, mapped_at_creation: false });
-        gpu.queue.write_buffer(&first, 0, bytemuck::cast_slice(&numbers));
-        let entries: Vec<_> = std::iter::once((0, &first))
-            .chain(buffers.iter().copied())
-            .map(|(binding, b)| wgpu::BindGroupEntry { binding, resource: b.as_entire_binding() })
+        let size = std::num::NonZeroU64::new((4 * numbers.len()).next_multiple_of(16) as u64);
+        open.bytes.resize(offset + NUMBERS, 0);
+        let first = wgpu::BufferBinding { buffer: &open.numbers, offset: offset as u64, size };
+        let entries: Vec<_> = std::iter::once(wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::Buffer(first) })
+            .chain(buffers.iter().map(|(binding, b)| wgpu::BindGroupEntry { binding: *binding, resource: b.as_entire_binding() }))
             .collect();
         let bound = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &pipeline.get_bind_group_layout(0), entries: &entries });
-        let mut pass = self.encoder().begin_compute_pass(&Default::default());
+        if let Some((set, names)) = &mut open.stamps {
+            open.pass = None;
+            let at = 2 * names.len() as u32;
+            names.push(format!("{}: {}", p.key.split(' ').next().unwrap_or_default(), p.entry));
+            let timestamp_writes = Some(wgpu::ComputePassTimestampWrites { query_set: set, beginning_of_pass_write_index: Some(at), end_of_pass_write_index: Some(at + 1) });
+            open.pass = Some(open.encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: None, timestamp_writes }).forget_lifetime());
+        }
+        let pass = open.pass.get_or_insert_with(|| open.encoder.begin_compute_pass(&Default::default()).forget_lifetime());
         pass.set_pipeline(&pipeline);
         pass.set_bind_group(0, &bound, &[]);
         pass.dispatch_workgroups(groups[0], groups[1], groups[2]);
-        drop(pass);
+        locked(&gpu.look).runs += 1;
+        gpu.spend(Kind::Write, since);
         gpu.sound()
     }
 
     /// Hand the piece over, and wait while the card has enough to do. `None` once the picture is
     /// not wanted any more or the card failed.
     pub(crate) fn send(&mut self) -> Option<()> {
-        if let Some(e) = self.open.take() {
-            let index = self.gpu.queue.submit([e.finish()]);
-            self.sent.push_back(Piece { index, cost: std::mem::take(&mut self.cost), at: Instant::now() });
+        let gpu = self.gpu;
+        if let Some(mut open) = self.open.take() {
+            let since = Instant::now();
+            open.pass = None;
+            if !open.bytes.is_empty() {
+                gpu.queue.write_buffer(&open.numbers, 0, &open.bytes);
+            }
+            let stamps = open.stamps.filter(|(_, names)| !names.is_empty()).map(|(set, names)| {
+                let size = 16 * names.len() as u64;
+                let buffer = |usage| gpu.device.create_buffer(&wgpu::BufferDescriptor { label: None, size, usage, mapped_at_creation: false });
+                let (there, here) = (buffer(BufferUsages::QUERY_RESOLVE | BufferUsages::COPY_SRC), buffer(BufferUsages::MAP_READ | BufferUsages::COPY_DST));
+                open.encoder.resolve_query_set(&set, 0..2 * names.len() as u32, &there, 0);
+                open.encoder.copy_buffer_to_buffer(&there, 0, &here, 0, size);
+                (here, names)
+            });
+            let index = gpu.queue.submit([open.encoder.finish()]);
+            self.sent.push_back(Piece { index, cost: open.cost, at: Instant::now(), stamps });
+            self.ahead += 1;
+            locked(&gpu.look).pieces += 1;
+            gpu.spend(Kind::Write, since);
         }
         while self.sent.len() > AHEAD {
             self.first_done()?;
         }
-        self.gpu.sound()?;
+        gpu.sound()?;
         (!(self.stop)()).then_some(())
     }
 
     /// Wait for the oldest piece, and learn from it how much the next ones should hold.
     fn first_done(&mut self) -> Option<()> {
         let Some(piece) = self.sent.pop_front() else { return self.gpu.sound() };
-        let timeout = Some(if self.gpu.is_software() { PATIENCE_SOFT } else { PATIENCE });
-        if let Err(e) = self.gpu.device.poll(wgpu::PollType::Wait { submission_index: Some(piece.index), timeout }) {
-            self.gpu.hangs.store(true, Ordering::Relaxed);
-            self.gpu.fail(format!("the graphics card stopped answering: {e}"));
-        }
+        self.gpu.wait(piece.index)?;
+        self.over += 1;
         let from = std::mem::replace(&mut self.done, Instant::now()).max(piece.at);
         let mut pace = locked(&self.gpu.pace);
         if piece.cost > 0.25 * *pace {
@@ -380,7 +589,23 @@ impl Work<'_> {
             *pace = (*pace * more).clamp(LEAST, 1e12);
         }
         drop(pace);
+        if let Some((here, names)) = piece.stamps {
+            self.read_clock(&here, names)?;
+        }
         self.gpu.sound()
+    }
+
+    fn read_clock(&mut self, here: &Buffer, names: Vec<String>) -> Option<()> {
+        let gpu = self.gpu;
+        gpu.map(here, MapMode::Read)?;
+        let view = here.get_mapped_range(..);
+        let ticks: Vec<u64> = view.chunks_exact(8).map(|b| b.iter().rev().fold(0, |v, b| v << 8 | u64::from(*b))).collect();
+        let first = *self.clock.get_or_insert(ticks[0]);
+        let nanos = f64::from(gpu.queue.get_timestamp_period());
+        let at = |t: u64| Duration::from_nanos((t.saturating_sub(first) as f64 * nanos) as u64);
+        let runs = names.into_iter().zip(ticks.chunks_exact(2)).map(|(what, t)| super::look::Stretch { what, from: at(t[0]), to: at(t[1]) });
+        locked(&gpu.look).card.extend(runs);
+        gpu.sound()
     }
 
     /// Hand over what is open and wait until all of it is done.
@@ -392,34 +617,113 @@ impl Work<'_> {
         self.gpu.sound()
     }
 
-    /// The first `len` numbers of a buffer, once everything before is done.
-    pub(crate) fn take<T: bytemuck::AnyBitPattern + bytemuck::NoUninit + Send + Sync>(&mut self, from: &Buffer, len: usize) -> Option<Vec<T>> {
-        use rayon::prelude::*;
+    /// Ask for the first `len` numbers of a buffer as they are once everything before is done,
+    /// and go on.
+    pub(crate) fn ask<T>(&mut self, from: &Buffer, len: usize) -> Option<Answer<T>> {
         const { assert!(size_of::<T>() == 4) };
-        if len == 0 {
-            return Some(Vec::new());
-        }
-        let size = 4 * len as u64;
-        let usage = BufferUsages::MAP_READ | BufferUsages::COPY_DST;
-        let here = self.gpu.device.create_buffer(&wgpu::BufferDescriptor { label: None, size, usage, mapped_at_creation: false });
-        self.gpu.sound()?;
-        self.encoder().copy_buffer_to_buffer(from, 0, &here, 0, size);
-        self.send()?;
         let (tell, told) = std::sync::mpsc::channel();
-        here.map_async(wgpu::MapMode::Read, .., move |r| {
-            let _ = tell.send(r);
-        });
-        self.finish()?;
-        match told.try_recv() {
+        let mut here = None;
+        if len > 0 {
+            let size = 4 * len as u64;
+            let b = self.gpu.device.create_buffer(&wgpu::BufferDescriptor { label: None, size, usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST, mapped_at_creation: false });
+            self.gpu.sound()?;
+            let open = self.open();
+            open.pass = None;
+            open.encoder.copy_buffer_to_buffer(from, 0, &b, 0, size);
+            self.send()?;
+            b.map_async(MapMode::Read, .., move |r| {
+                let _ = tell.send(r);
+            });
+            here = Some(b);
+        }
+        Some(Answer { here, piece: self.ahead, told, len, kind: Default::default() })
+    }
+
+    /// The numbers that were asked for.
+    pub(crate) fn answer<T: bytemuck::AnyBitPattern>(&mut self, a: Answer<T>) -> Option<Vec<T>> {
+        let Some(here) = a.here else { return Some(Vec::new()) };
+        while self.over < a.piece {
+            self.first_done()?;
+        }
+        match a.told.try_recv() {
             Ok(Ok(())) => {}
             other => {
                 self.gpu.fail(format!("the answer cannot be read: {other:?}"));
                 return None;
             }
         }
-        locked(&self.gpu.moved).back += size;
-        let view = here.get_mapped_range(..);
-        let numbers: &[T] = bytemuck::cast_slice(&view);
-        Some(numbers.par_iter().with_min_len(1 << 14).copied().collect())
+        let since = Instant::now();
+        locked(&self.gpu.moved).back += 4 * a.len as u64;
+        let numbers = bytemuck::cast_slice(&here.get_mapped_range(..)).to_vec();
+        self.gpu.spend(Kind::Back, since);
+        Some(numbers)
+    }
+
+    /// Go through the first `len` numbers of a buffer, once everything before is done: `each`
+    /// has them in their order, `block` at a time (as many of those as fit in [`BLOCK`]) with the
+    /// place of the first. While it looks at some the card copies the next.
+    pub(crate) fn read<T: bytemuck::AnyBitPattern>(&mut self, from: &Buffer, len: usize, block: usize, mut each: impl FnMut(usize, &[T])) -> Option<()> {
+        const { assert!(size_of::<T>() == 4) };
+        let gpu = self.gpu;
+        let some = BLOCK / 4 / block * block;
+        if some == 0 {
+            gpu.fail(format!("{block} numbers do not fit in one block"));
+            return None;
+        }
+        self.send()?;
+        let mut shelf = gpu.shelf(BACK)?;
+        let mut sent: VecDeque<(Buffer, wgpu::SubmissionIndex, usize)> = VecDeque::new();
+        let mut asked = 0;
+        loop {
+            while asked < len && !shelf.is_empty() {
+                let here = shelf.pop()?;
+                let mut e = gpu.device.create_command_encoder(&Default::default());
+                e.copy_buffer_to_buffer(from, 4 * asked as u64, &here, 0, 4 * some.min(len - asked) as u64);
+                sent.push_back((here, gpu.queue.submit([e.finish()]), asked));
+                asked += some;
+            }
+            // What was handed over before them is done before them.
+            while !self.sent.is_empty() {
+                self.first_done()?;
+            }
+            let Some((here, index, first)) = sent.pop_front() else { break };
+            gpu.wait(index)?;
+            gpu.map(&here, MapMode::Read)?;
+            let since = Instant::now();
+            {
+                let view = here.get_mapped_range(..);
+                each(first, &bytemuck::cast_slice(&view)[..some.min(len - first)]);
+            }
+            here.unmap();
+            gpu.spend(Kind::Back, since);
+            shelf.push(here);
+            if (self.stop)() {
+                return None;
+            }
+        }
+        gpu.shelve(BACK, shelf.into_iter());
+        locked(&gpu.moved).back += 4 * len as u64;
+        gpu.sound()
+    }
+
+    /// The first `len` numbers of a buffer, once everything before is done.
+    pub(crate) fn take<T: bytemuck::AnyBitPattern + bytemuck::NoUninit + Send + Sync>(&mut self, from: &Buffer, len: usize) -> Option<Vec<T>> {
+        if 4 * len < BLOCK {
+            let asked = self.ask(from, len)?;
+            return self.answer(asked);
+        }
+        let mut out: Vec<T> = bytemuck::zeroed_vec(len);
+        self.take_into(from, &mut out)?;
+        Some(out)
+    }
+
+    /// [`Work::take`] into memory that is there already.
+    pub(crate) fn take_into<T: bytemuck::AnyBitPattern + bytemuck::NoUninit + Send + Sync>(&mut self, from: &Buffer, out: &mut [T]) -> Option<()> {
+        self.read(from, out.len(), 1, |first, numbers| {
+            out[first..].par_chunks_mut(SOME).zip(numbers.par_chunks(SOME)).for_each(|(o, n)| o.copy_from_slice(n));
+        })
     }
 }
+
+/// Numbers one thread copies at a time.
+const SOME: usize = 1 << 16;

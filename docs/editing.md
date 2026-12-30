@@ -649,7 +649,7 @@ same pixels give the same picture
   Darkroom shows the camera's preview at once and its badge says it is preparing. Opening another
   photo stops the running develop between two blocks (`chairphoto_rawdev::develop_unless`), and a
   neighbour is prepared ahead only if it is in the cache or the last develop took at most
-  4 seconds (`engine3::worth_ahead`).
+  4 seconds, 10 when a graphics card did the heavy part (`engine3::worth_ahead`).
   A version seen elsewhere (Library loupe, Duel, export) is developed on its own
   (`develop/offline.rs`), gives way to the Darkroom's photo, and does not hold up other pictures
   (`image_pool::while_waiting`). A thumbnail never starts a develop: the grid shows the camera's

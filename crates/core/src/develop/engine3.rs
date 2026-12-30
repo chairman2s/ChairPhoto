@@ -24,13 +24,13 @@
 //! it is on the record beside the settings and not in the cache key.
 
 use super::cache::{self, CacheKey, FloatDecode};
-use super::{card, For};
+use super::{card, turn, For};
 use crate::develop_source::{FrameAt, RawSettings, Sharpen};
 use crate::framing::Frames;
 use crate::plugins::edit::{ClipMap, MadeBy, WorkingImage};
 use crate::raw::MosaicError;
 use chairphoto_rawdev::{half, ingest, sharpen, Linear};
-use image::{DynamicImage, GrayImage, Rgb32FImage};
+use image::Rgb32FImage;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
@@ -101,19 +101,23 @@ fn wait_for<'a>(lock: &'a Mutex<()>, abort: &AtomicBool) -> Result<MutexGuard<'a
     }
 }
 
-/// What the last develop took, in milliseconds; 0 before the first.
+/// What the last develop took, in milliseconds, and whether a graphics card did the heavy part
+/// ([`ON_CARD`]); 0 before the first.
 static LAST_TOOK: AtomicU64 = AtomicU64::new(0);
+const ON_CARD: u64 = 1 << 63;
 
 /// Beyond this a neighbour is not developed ahead: every core would work through photos the
 /// user may never open.
 const AHEAD: Duration = Duration::from_secs(4);
+/// The same with a graphics card, which leaves most cores free most of the time. (67 megapixels
+/// took 5.3 s with an RTX 3080, unpacking included.)
+const AHEAD_ON_CARD: Duration = Duration::from_secs(10);
 
 /// Whether to prepare the file at `path` before it is asked for: when that is a read from the
 /// cache, or the last develop was quick. Before the first one nobody knows, so no. A burst takes
 /// longer than any single frame said.
 pub(super) fn worth_ahead(root: &Path, path: &Path, settings: &RawSettings) -> bool {
-    let took = Duration::from_millis(LAST_TOOK.load(Ordering::Relaxed));
-    (settings.burst.is_empty() && quick(took)) || cached(root, path, settings, For::Screen)
+    (settings.burst.is_empty() && quick(LAST_TOOK.load(Ordering::Relaxed))) || cached(root, path, settings, For::Screen)
 }
 
 /// Whether [`load`] finds the file at `path` in the cache.
@@ -130,8 +134,14 @@ fn drawn_by(what: For) -> &'static [bool] {
     }
 }
 
-fn quick(took: Duration) -> bool {
-    !took.is_zero() && took <= AHEAD
+/// What [`LAST_TOOK`] keeps of a develop.
+fn told_time(took: Duration, on_card: bool) -> u64 {
+    took.as_millis().max(1) as u64 | if on_card { ON_CARD } else { 0 }
+}
+
+fn quick(last: u64) -> bool {
+    let (took, on_card) = (Duration::from_millis(last & !ON_CARD), last & ON_CARD != 0);
+    !took.is_zero() && took <= if on_card { AHEAD_ON_CARD } else { AHEAD }
 }
 
 /// The working image of the file at `path` with `settings`, from the cache or developed now — a
@@ -177,22 +187,26 @@ pub(super) fn load(
     let t = std::time::Instant::now();
     let d = if settings.burst.is_empty() {
         let d = develop(what, path, settings, abort, read)?;
-        LAST_TOOK.store(t.elapsed().as_millis().max(1) as u64, Ordering::Relaxed);
+        LAST_TOOK.store(told_time(t.elapsed(), d.on_card), Ordering::Relaxed);
         d
     } else {
         super::burst::again(path, settings, frames, abort, read)?
     };
-    // Even when nobody waits for it any more: the work is done, and whoever asked instead may
-    // want this picture with another amount of sharpening.
-    if let Some(key) = &key {
-        remember(root, key, settings, &d, cache_budget_bytes);
-    }
-    let _one = wait_for(&FINISHING, abort)?;
-    if abort.load(Ordering::Relaxed) {
-        return Err(aborted());
-    }
     let from = if d.on_card { "engine 3 on the graphics card" } else { "engine 3" };
-    Ok((image_from(d, settings), from))
+    std::thread::scope(|s| {
+        // The file is written while the picture is finished, so that nobody waits for the disk
+        // unless it is the slower of the two. Also when nobody waits for the picture any more:
+        // the work is done, and whoever asked instead may want it with another amount of
+        // sharpening. `TURN` is held until it is written, or that one would develop it again.
+        if let Some(key) = &key {
+            s.spawn(|| remember(root, key, settings, &d, cache_budget_bytes));
+        }
+        let _one = wait_for(&FINISHING, abort)?;
+        if abort.load(Ordering::Relaxed) {
+            return Err(aborted());
+        }
+        Ok((image_of(&d, settings), from))
+    })
 }
 
 /// Put a develop into the cache.
@@ -251,39 +265,49 @@ pub(super) fn decode_of(
 ///
 /// Settings that sharpen come with a decode that was measured for it: a fresh develop is, and the
 /// cache gives no other ([`cache::read_float_in`]).
-pub(crate) fn image_from(d: FloatDecode, settings: &RawSettings) -> WorkingImage {
-    let FloatDecode { info, half, clipped, capture, on_card } = d;
+pub(crate) fn image_from(mut d: FloatDecode, settings: &RawSettings) -> WorkingImage {
+    let rgb = half::unpack(&std::mem::take(&mut d.half));
+    finished(&d, rgb, settings)
+}
+
+/// [`image_from`] of a decode somebody else still needs.
+fn image_of(d: &FloatDecode, settings: &RawSettings) -> WorkingImage {
+    finished(d, half::unpack(&d.half), settings)
+}
+
+fn finished(d: &FloatDecode, rgb: Vec<f32>, settings: &RawSettings) -> WorkingImage {
+    let FloatDecode { info, clipped, capture, on_card, .. } = d;
     let (w, h) = (info.width, info.height);
-    let mut picture = Linear { width: w as usize, height: h as usize, rgb: half::unpack(&half) };
-    drop(half);
+    let mut picture = Linear { width: w as usize, height: h as usize, rgb };
     if let Some(s) = settings.sharpen {
-        sharpen::run(&mut picture, &capture.expect("measured"), s.amount as f32 / Sharpen::AUTOMATIC.amount as f32);
+        sharpen::run(&mut picture, capture.as_ref().expect("measured"), s.amount as f32 / Sharpen::AUTOMATIC.amount as f32);
     }
-    let linear = Rgb32FImage::from_raw(w, h, picture.rgb).expect("length checked by develop and the cache");
-    let flags = GrayImage::from_raw(w, h, ingest::unpack_bits(&clipped, w as usize * h as usize)).expect("one flag per pixel");
-    let (mut linear, mut flags) = (DynamicImage::ImageRgb32F(linear), DynamicImage::ImageLuma8(flags));
-    linear.apply_orientation(info.orientation);
-    flags.apply_orientation(info.orientation);
-    let area = linear.into_rgb32f();
+    let flags = ingest::unpack_bits(clipped, w as usize * h as usize);
+    assert_eq!((picture.rgb.len(), flags.len()), (w as usize * h as usize * 3, w as usize * h as usize), "checked by develop and the cache");
+    let ((area, flags), (w, h)) = (
+        rayon::join(|| turn::turned::<_, 3>(picture.rgb, (w, h), info.orientation), || turn::turned::<_, 1>(flags, (w, h), info.orientation)),
+        turn::size_of((w, h), info.orientation),
+    );
+    let area = Rgb32FImage::from_raw(w, h, area).expect("as many values as before");
     WorkingImage {
         // `raw::decode_mosaic` reads the camera's rectangle and nothing else.
         frames: Frames::whole(area.width(), area.height()),
         area,
         made_by: MadeBy::Engine3 {
             settings: settings.clone(),
-            clipped: Arc::new(ClipMap { bits: ingest::pack_bits(flags.into_luma8().as_raw()) }),
+            clipped: Arc::new(ClipMap { bits: ingest::pack_bits(&flags) }),
             // `Capture::NONE`, or as good as. Unknown (an old cache file) is not "no".
             no_sharpening: capture.is_some_and(|c| !(c.radius > 0.0)),
-            on_card,
+            on_card: *on_card,
         },
         cam_mul: info.cam_mul,
         pre_mul: info.pre_mul,
         rgb_cam: info.rgb_cam,
-        wbct: info.wbct,
+        wbct: info.wbct.clone(),
         decoder: crate::raw::decoder_version(),
         camera_ev: None,
         camera_look: None,
-        lens: info.lens,
+        lens: info.lens.clone(),
     }
 }
 
@@ -356,9 +380,11 @@ pub(super) mod tests {
 
     #[test]
     fn a_neighbour_is_developed_ahead_only_when_that_is_quick() {
-        assert!(!quick(Duration::ZERO), "not known yet");
-        assert!(quick(Duration::from_millis(900)));
-        assert!(!quick(Duration::from_secs(5)));
+        assert!(!quick(0), "not known yet");
+        let after = |ms, on_card| quick(told_time(Duration::from_millis(ms), on_card));
+        assert!(after(0, false) && after(900, false) && after(4000, false) && !after(4001, false) && !after(5000, false));
+        // With a card most cores are free meanwhile.
+        assert!(after(5300, true) && !after(10_001, true));
     }
 
     #[test]

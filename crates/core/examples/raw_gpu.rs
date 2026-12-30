@@ -12,9 +12,12 @@
 //! middle of each photo, with `--wide` a strip from edge to edge, as high as
 //! such a program can hold. `--revision 10` draws as that revision of the engine did; without it the newest
 //! draws, as it does for a new edit.
+//!
+//! After the times it shows where they go, from one more develop with the card's own clock read
+//! around every program: that one is slower than the others.
 
 use chairphoto_core::raw::decode_mosaic;
-use chairphoto_rawdev::gpu::{apart, name_of, Apart, Gpu, Pick};
+use chairphoto_rawdev::gpu::{apart, name_of, Apart, Gpu, Look, Pick, KINDS};
 use chairphoto_rawdev::{develop_told, develop_told_on, fringe, sharpen, Cfa, Mosaic, Options, OLDEST, REVISION};
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
@@ -119,6 +122,16 @@ fn try_one(gpu: &Gpu, name: &str, frame: &Mosaic, optics: Option<sharpen::Optics
         picture = Some(there);
     }
     let (card, laps) = best.ok_or("nothing was developed")?;
+    gpu.watch(true);
+    let t = Instant::now();
+    let watched = develop_told_on(gpu, frame, &options, optics, &|| false);
+    let slow = t.elapsed();
+    gpu.watch(false);
+    let look = gpu.look();
+    (gpu.laps(), gpu.moved());
+    if !watched?.on_card {
+        return Err(gpu.fault().unwrap_or_else(|| "the processor made the picture".into()));
+    }
     let mut alone = Duration::MAX;
     let mut plain = None;
     for _ in 0..if gpu.is_software() { 1 } else { 2 } {
@@ -127,12 +140,13 @@ fn try_one(gpu: &Gpu, name: &str, frame: &Mosaic, optics: Option<sharpen::Optics
         alone = alone.min(t.elapsed());
     }
     for (stage, took) in &laps {
-        println!("  {:<34}{:8.1} ms", if *stage == "test photo" { "the test photo after it".into() } else { format!("{stage}, on the card") }, ms(*took));
+        println!("  {:<34}{:8.1} ms", if *stage == "test photo" { "test photo, beside the last step".into() } else { format!("{stage}, on the card") }, ms(*took));
     }
     println!("  {:<34}{:8.1} ms", "the other steps, on the processor", ms(card.saturating_sub(laps.iter().map(|l| l.1).sum())));
     println!("  {:<34}{:8.1} ms", "whole develop with the card", ms(card));
     println!("  (counted: {:.0} thousand million operations on the card, {:.0} MB to it, {:.0} MB back; at most {:.0} MB of its memory at once)", work.operations / 1e9, work.there as f64 / 1e6, work.back as f64 / 1e6, work.memory as f64 / 1e6);
     println!("  {:<34}{:8.1} ms, {:.1} times as long", "whole develop on the processor", ms(alone), alone.as_secs_f64() / card.as_secs_f64());
+    show(&look, slow);
     let (mut a, mut b) = plain.zip(picture).ok_or("nothing was developed")?;
     let t = Instant::now();
     sharpen::run(&mut a.picture, &a.capture, 1.0);
@@ -152,6 +166,41 @@ fn try_one(gpu: &Gpu, name: &str, frame: &Mosaic, optics: Option<sharpen::Optics
         return Err(format!("the picture of {name} lies too far from the processor's"));
     }
     Ok(())
+}
+
+/// Where the time of a picture went.
+fn show(look: &Look, whole: Duration) {
+    println!("  Where the time goes, with the card's clock read around every program ({:.0} ms this time):", ms(whole));
+    // The same step comes once for each part of a picture.
+    let mut steps: Vec<(&str, Duration, Duration, usize)> = Vec::new();
+    for s in &look.steps {
+        match steps.iter_mut().find(|t| t.0 == s.what) {
+            Some(t) => (t.2, t.3) = (t.2 + (s.to - s.from), t.3 + 1),
+            None => steps.push((&s.what, s.from, s.to - s.from, 1)),
+        }
+    }
+    steps.sort_by_key(|s| s.1);
+    println!("    The processor's steps, some side by side (when the first began, how long in all):");
+    for (what, from, took, times) in steps {
+        println!("    {:>9.1}{:9.1} ms  {what}{}", ms(from), ms(took), if times > 1 { format!(", {times} times") } else { String::new() });
+    }
+    println!("    The processor on the card's behalf ({} pieces of work, {} runs of programs):", look.pieces, look.runs);
+    for ((_, what), (took, times)) in KINDS.iter().zip(look.spent) {
+        println!("    {:18.1} ms  {what}, {times} times", ms(took));
+    }
+    if look.card.is_empty() {
+        println!("    This card has no clock to read.");
+        return;
+    }
+    println!("    The card's programs:");
+    for (what, took, times) in look.programs() {
+        println!("    {:18.1} ms  {what}, {times} times", ms(took));
+    }
+    let (all, idle, gaps) = look.gaps();
+    println!("    From its first program to its last {:.1} ms, of which it ran none for {:.1} ms (copies count as none). The longest gaps:", ms(all), ms(idle));
+    for g in gaps {
+        println!("    {:>9.1}{:9.1} ms  {}", ms(g.from), ms(g.to - g.from), g.what);
+    }
 }
 
 /// A frame of `w` x `h` with slopes, edges and fine texture, and noise as at a high ISO.

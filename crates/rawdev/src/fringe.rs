@@ -157,15 +157,22 @@ fn kernel(sigma: f32, radius: usize) -> Vec<f32> {
     k.into_iter().map(|v| v / sum).collect()
 }
 
+/// Make `v` hold `n` numbers, whatever they are. New memory is handed over uncleared by the
+/// system and cleared by whoever writes to it first, so by all threads and not by one.
+fn sized(v: &mut Vec<f32>, n: usize) {
+    if v.len() != n {
+        *v = vec![0f32; n];
+    }
+}
+
 /// A Gaussian blur of a `w`-wide plane into `out`, mirrored at the borders; `across` is memory
 /// to work in.
 fn blur(src: &[f32], w: usize, k: &[f32], across: &mut Vec<f32>, out: &mut Vec<f32>) {
     let (h, r) = (src.len() / w, k.len() / 2);
-    for v in [&mut *across, &mut *out] {
-        v.clear();
-        v.resize(src.len(), 0.0);
-    }
+    sized(across, src.len());
+    sized(out, src.len());
     across.par_chunks_mut(w).zip(src.par_chunks(w)).for_each(|(out, row)| {
+        out.fill(0.0);
         // The middle a tap at a time, which the compiler turns into wide sums; the ends by
         // mirroring.
         if w > 2 * r {
@@ -179,6 +186,7 @@ fn blur(src: &[f32], w: usize, k: &[f32], across: &mut Vec<f32>, out: &mut Vec<f
     });
     let across = &*across;
     out.par_chunks_mut(w).enumerate().for_each(|(y, out)| {
+        out.fill(0.0);
         for (i, k) in k.iter().enumerate() {
             let from = &across[mirror(y as isize + i as isize - r as isize, h) * w..][..w];
             add(out, from, *k);
@@ -215,7 +223,7 @@ fn tiles(m: &Mosaic, (px, py): (usize, usize), room: &mut Room) -> Vec<Tile> {
     let n = qw * qh;
     let [colour, green, top] = &mut room.planes;
     for v in [&mut *colour, &mut *green, &mut *top] {
-        v.resize(n, 0.0);
+        sized(v, n);
     }
     (colour.par_chunks_mut(qw), green.par_chunks_mut(qw), top.par_chunks_mut(qw)).into_par_iter().enumerate().for_each(|(qy, (c, g, t))| {
         let y0 = py + 4 * qy;
@@ -251,12 +259,12 @@ fn tiles(m: &Mosaic, (px, py): (usize, usize), room: &mut Room) -> Vec<Tile> {
     let detail = |plane: &[f32], [across, detail, low]: &mut [Vec<f32>; 3]| {
         blur(plane, qw, &fine, across, detail);
         blur(plane, qw, &wide, across, low);
-        detail.iter_mut().zip(&*low).for_each(|(f, low)| *f = (*f - low) / low.max(1e-3));
+        detail.par_iter_mut().zip(&*low).with_min_len(1 << 14).for_each(|(f, low)| *f = (*f - low) / low.max(1e-3));
     };
     let [side_c, side_g] = &mut room.sides;
     rayon::join(|| detail(colour, side_c), || detail(green, side_g));
     let ([_, dc, low_c], [_, dg, low_g]) = (&*side_c, &*side_g);
-    let usable: Vec<bool> = (0..n).map(|i| top[i] < BRIGHT && low_c[i].min(low_g[i]) > DARK).collect();
+    let usable: Vec<bool> = (0..n).into_par_iter().with_min_len(1 << 14).map(|i| top[i] < BRIGHT && low_c[i].min(low_g[i]) > DARK).collect();
     // A place counts when all of its 5×5 does: five along the row, then five rows of that.
     let mut along_row = vec![false; n];
     along_row.par_chunks_mut(qw).zip(usable.par_chunks(qw)).for_each(|(out, row)| {
@@ -743,8 +751,8 @@ fn shift(m: &mut Mosaic, green: &[f32], (px, py): (usize, usize), law: Law, caps
         caps.hold(py + 2 * j, px, sx, sy);
     };
     let [over, new] = room;
-    over.resize(pw * ph, 0.0);
-    new.resize(pw * ph, 0.0);
+    sized(over, pw * ph);
+    sized(new, pw * ph);
     // What each photosite of the colour holds more than the green of the place its light came
     // from.
     over.par_chunks_mut(pw).enumerate().for_each_init(

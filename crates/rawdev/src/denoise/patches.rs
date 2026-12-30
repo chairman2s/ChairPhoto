@@ -232,7 +232,7 @@ fn groups_by<const P: usize, const N: usize, const D: usize>(
 }
 
 /// Rows of reference patches in a band.
-const BAND: usize = 8;
+pub(crate) const BAND: usize = 8;
 
 /// The steps of the colour pattern that reach no further than `reach`, in the order of the
 /// places they lead to.
@@ -254,40 +254,89 @@ fn references<const P: usize>(n: usize, stride: usize) -> Vec<usize> {
     r
 }
 
-/// Which reference patches get a group, when every group is known beforehand: `members` holds
-/// for each reference, row by row, a bit for each of `steps`. The same choice, in the same order
-/// of turns, as [`groups`] makes on its way. Numbers of references, a list for each band.
+/// Which reference patches of a band get a group, when somebody else finds what each group is
+/// made of: the same choice, in the same order of turns, as [`groups`] makes on its way. The
+/// patches of the first turn are asked for beforehand, and once their groups are known those of
+/// the other turns that still need one: most never do.
 #[cfg(feature = "gpu")]
-pub(crate) fn turns<const P: usize>(g: &Grid, again: bool, steps: &[(isize, isize)], stride: usize, members: &[u32]) -> Vec<Vec<u32>> {
-    let (w, h) = (g.width, g.height);
-    let (xs, ys) = (references::<P>(w, stride), references::<P>(h, stride));
-    let words = steps.len().div_ceil(32);
-    let reach = steps.iter().map(|s| s.1).max().unwrap_or(0) as usize;
-    let task = if again { Task::Again } else { Task::First };
-    let band = |rows: &[usize]| {
-        let band = Band { noisy: &[], guide: &[], task, g, near: &[], by_row: &[], even: None, keep: 0, reach, rows, xs: &xs, plain: true };
+pub(crate) struct Turns<'a, const P: usize> {
+    band: Band<'a>,
+    steps: &'a [(isize, isize)],
+    stride: usize,
+    /// Estimates so far, from row `y0` on.
+    done: Vec<u8>,
+    y0: usize,
+    /// The patches whose groups are to be found next, by their numbers, in the order of their
+    /// turns.
+    pub asked: Vec<u32>,
+    first: bool,
+}
+
+/// All the bands of a picture.
+#[cfg(feature = "gpu")]
+pub(crate) fn bands<const P: usize>(g: &Grid, stride: usize) -> (Vec<usize>, Vec<Vec<usize>>) {
+    (references::<P>(g.width, stride), references::<P>(g.height, stride).chunks(BAND).map(<[usize]>::to_vec).collect())
+}
+
+#[cfg(feature = "gpu")]
+impl<'a, const P: usize> Turns<'a, P> {
+    /// `xs` and `rows` as [`bands`] has them, `steps` in the order of the places they lead to.
+    pub(crate) fn new(g: &'a Grid<'a>, again: bool, steps: &'a [(isize, isize)], stride: usize, xs: &'a [usize], rows: &'a [usize]) -> Self {
+        let reach = steps.iter().map(|s| s.1).max().unwrap_or(0) as usize;
+        let task = if again { Task::Again } else { Task::First };
+        let band = Band { noisy: &[], guide: &[], task, g, near: &[], by_row: &[], even: None, keep: 0, reach, rows, xs, plain: true };
         let y0 = rows[0].saturating_sub(reach);
-        let y1 = (rows[rows.len() - 1] + reach + P).min(h);
-        let mut done = vec![0u8; (y1 - y0) * w];
+        let y1 = (rows[rows.len() - 1] + reach + P).min(g.height);
+        let mut all = Turns { band, steps, stride, done: vec![0u8; (y1 - y0) * g.width], y0, asked: Vec::new(), first: true };
+        all.asked = all.needing(0..1);
+        all
+    }
+
+    /// The patches of some turns that need a group as things stand.
+    fn needing(&self, turns: std::ops::Range<usize>) -> Vec<u32> {
+        let across = self.band.xs.len();
+        self.band
+            .turns(turns)
+            .filter(|(x, y)| self.band.needs::<P>(&self.done, self.y0, *x, *y))
+            .map(|(x, y)| (y.div_ceil(self.stride) * across + x.div_ceil(self.stride)) as u32)
+            .collect()
+    }
+
+    /// Of the patches that were `asked` for, those that get a group, given a bit for each step
+    /// that leads to one of the group, `words` of them for each patch. From then on others are
+    /// asked for.
+    pub(crate) fn go(&mut self, members: &[u32]) -> Vec<u32> {
+        let (w, h) = (self.band.g.width, self.band.g.height);
+        let words = self.steps.len().div_ceil(32);
+        let across = self.band.xs.len();
+        let place = |n: usize, end: usize| (n * self.stride).min(end - P);
         let mut out = Vec::new();
-        for (x, y) in band.order() {
-            if !band.needs::<P>(&done, y0, x, y) {
+        for (me, bits) in std::mem::take(&mut self.asked).into_iter().zip(members.chunks_exact(words)) {
+            let (x, y) = (place(me as usize % across, w), place(me as usize / across, h));
+            if !self.band.needs::<P>(&self.done, self.y0, x, y) {
                 continue;
             }
-            let me = y.div_ceil(stride) * xs.len() + x.div_ceil(stride);
-            out.push(me as u32);
-            for (i, (dx, dy)) in steps.iter().enumerate() {
-                if members[me * words + i / 32] >> (i % 32) & 1 == 1 {
-                    let at = (y as isize + dy) as usize * w + (x as isize + dx) as usize - y0 * w;
+            out.push(me);
+            let here = (y - self.y0) * w + x;
+            for (k, word) in bits.iter().enumerate() {
+                let mut left = *word;
+                while left != 0 {
+                    let (dx, dy) = self.steps[k * 32 + left.trailing_zeros() as usize];
+                    left &= left - 1;
+                    let at = here.wrapping_add_signed(dy * w as isize + dx);
                     for r in 0..P {
-                        done[at + r * w..][..P].iter_mut().for_each(|n| *n = n.saturating_add(1));
+                        if let Ok(row) = <&mut [u8; P]>::try_from(&mut self.done[at + r * w..][..P]) {
+                            *row = row.map(|n| n.saturating_add(1));
+                        }
                     }
                 }
             }
         }
+        if std::mem::replace(&mut self.first, false) {
+            self.asked = self.needing(1..4);
+        }
         out
-    };
-    ys.par_chunks(BAND).map(band).collect()
+    }
 }
 
 /// The groups of a few reference rows; the unit of parallel work.
@@ -403,7 +452,12 @@ impl Band<'_> {
     /// Where the band's reference patches are, in the order of their turns: every other one
     /// first, so that the rest often find their place covered.
     fn order(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
-        let turns = [(0, 0), (1, 1), (1, 0), (0, 1)].into_iter();
+        self.turns(0..4)
+    }
+
+    /// Those of some of the four turns.
+    fn turns(&self, which: std::ops::Range<usize>) -> impl Iterator<Item = (usize, usize)> + '_ {
+        let turns = [(0, 0), (1, 1), (1, 0), (0, 1)].into_iter().skip(which.start).take(which.len());
         turns.flat_map(move |(odd_x, odd_y)| {
             let rows = self.rows.iter().copied().skip(odd_y).step_by(2);
             rows.flat_map(move |y| self.xs.iter().copied().skip(odd_x).step_by(2).map(move |x| (x, y)))
@@ -415,12 +469,14 @@ impl Band<'_> {
     fn needs<const P: usize>(&self, done: &[u8], y0: usize, x: usize, y: usize) -> bool {
         let g = self.g;
         let wanted = match self.task {
-            Task::Residual => f32::MAX,
+            Task::Residual => return true,
             Task::Again if (0..4).all(|k| g.second(x + k % 2 * (P - 1), y + k / 2 * (P - 1)) == 0.0) => return false,
             _ => g.wanted(x + P / 2, y + P / 2),
         };
+        // Whole numbers reach `wanted` where they reach the next whole one: 6 at most.
+        let enough = wanted.ceil() as u8;
         let there = |r: usize| (y - y0 + r) * g.width + x;
-        !(0..P).all(|r| done[there(r)..][..P].iter().all(|n| f32::from(*n) >= wanted))
+        !(0..P).all(|r| done[there(r)..][..P].iter().fold(true, |all, n| all & (*n >= enough)))
     }
 }
 

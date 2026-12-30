@@ -32,28 +32,41 @@ fn filtering(lane: u32, k: f32) {
         var a = -c;
         if j == r / 4u {
             a[r % 4u] += edge;
+            column[r] = a[r % 4u];
         }
-        var positive = true;
-        for (var i = 0u; i < N; i++) {
-            if r == i {
-                pivot[j] = a;
-            }
-            if j == i / 4u {
-                column[r] = a[i % 4u];
-            }
-            workgroupBarrier();
-            let own = column[i];
-            positive = positive && own > 0.0;
-            if r > i {
-                a -= column[r] / own * pivot[j];
-            }
-            workgroupBarrier();
-        }
+        workgroupBarrier();
+        // It has none where a number on its diagonal is not positive: most often the answer is as
+        // near as that.
         if lane == 0u {
+            var positive = true;
+            for (var i = 0u; i < N; i++) {
+                positive = positive && column[i] > 0.0;
+            }
             go = u32(!positive);
         }
         if workgroupUniformLoad(&go) == 0u {
-            break;
+            var positive = true;
+            for (var i = 0u; i < N; i++) {
+                if r == i {
+                    pivot[j] = a;
+                }
+                if j == i / 4u {
+                    column[r] = a[i % 4u];
+                }
+                workgroupBarrier();
+                let own = column[i];
+                positive = positive && own > 0.0;
+                if r > i {
+                    a -= column[r] / own * pivot[j];
+                }
+                workgroupBarrier();
+            }
+            if lane == 0u {
+                go = u32(!positive);
+            }
+            if workgroupUniformLoad(&go) == 0u {
+                break;
+            }
         }
         // The strongest direction outgrows the others in the powers of the matrix: first its
         // fourth, then a vector sent through that a few times.

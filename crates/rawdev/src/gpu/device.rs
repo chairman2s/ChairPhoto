@@ -63,6 +63,17 @@ pub struct Moved {
     pub memory: u64,
 }
 
+/// The most memory a stage had on the card at once, in bytes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Taken {
+    pub stage: &'static str,
+    /// What we asked for and had not given back, whether in use or kept for what comes next.
+    pub counted: u64,
+    /// What the allocator had taken from the system for it, as far as it is known: whole blocks, and what was
+    /// given back and not yet freed.
+    pub reserved: u64,
+}
+
 pub struct Gpu {
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -70,6 +81,7 @@ pub struct Gpu {
     programs: Mutex<HashMap<String, ComputePipeline>>,
     fault: Arc<Mutex<Option<String>>>,
     laps: Mutex<Vec<(&'static str, Duration)>>,
+    taken: Mutex<Vec<Taken>>,
     moved: Mutex<Moved>,
     /// Operations that take about [`PIECE`].
     pace: Mutex<f64>,
@@ -97,6 +109,11 @@ struct Spares {
     open: Vec<u64>,
     /// What is to be zero before anything that is handed over next.
     clear: Vec<Buffer>,
+    /// Bytes in rooms, here and on the shelves; the most of them since a stage ended, and the
+    /// most the allocator had.
+    held: u64,
+    most: u64,
+    reserved: u64,
 }
 
 impl Spares {
@@ -107,6 +124,10 @@ impl Spares {
         let fits = |(b, begun): &(Buffer, u64)| (bytes..=4 * bytes).contains(&b.size()) && open.iter().all(|o| o > begun);
         let at = (0..free.len()).filter(|i| fits(&free[*i])).min_by_key(|i| free[*i].0.size())?;
         Some(free.swap_remove(at).0)
+    }
+
+    fn rest(&mut self) {
+        self.held -= self.free.drain(..).map(|(b, _)| b.size()).sum::<u64>();
     }
 }
 
@@ -218,7 +239,7 @@ impl Gpu {
         let (error, lost) = (keep(&fault), keep(&fault));
         device.on_uncaptured_error(Arc::new(move |e: wgpu::Error| error(e.to_string())));
         device.set_device_lost_callback(move |why, text| lost(format!("the graphics card was lost ({why:?}) {text}")));
-        Ok(Gpu { device, queue, info, programs: Default::default(), fault, laps: Default::default(), moved: Default::default(), pace: Mutex::new(FIRST), proofs: Default::default(), hangs: AtomicBool::new(false), look: Default::default(), watched: AtomicBool::new(false), way: Default::default(), spares: Default::default(), shelves: Default::default() })
+        Ok(Gpu { device, queue, info, programs: Default::default(), fault, laps: Default::default(), taken: Default::default(), moved: Default::default(), pace: Mutex::new(FIRST), proofs: Default::default(), hangs: AtomicBool::new(false), look: Default::default(), watched: AtomicBool::new(false), way: Default::default(), spares: Default::default(), shelves: Default::default() })
     }
 
     /// The device and its driver.
@@ -259,6 +280,35 @@ impl Gpu {
     /// the answer in the processor's memory.
     pub fn laps(&self) -> Vec<(&'static str, Duration)> {
         std::mem::take(&mut locked(&self.laps))
+    }
+
+    /// The most memory each stage had since this was last asked, in the order in which their
+    /// work was written down.
+    pub fn taken(&self) -> Vec<Taken> {
+        let mut s = locked(&self.spares);
+        (s.most, s.reserved) = (s.held, 0);
+        drop(s);
+        std::mem::take(&mut locked(&self.taken))
+    }
+
+    pub(super) fn keep_taken(&self, t: Vec<Taken>) {
+        *locked(&self.taken) = t;
+    }
+
+    /// A stage asks for no more: note the most it had, and begin to count for the next.
+    fn note_taken(&self, stage: &'static str) {
+        let now = {
+            let mut s = locked(&self.spares);
+            let now = Taken { stage, counted: s.most.max(s.held), reserved: s.reserved };
+            (s.most, s.reserved) = (s.held, 0);
+            now
+        };
+        let reserved = now.reserved.max(self.device.generate_allocator_report().map_or(0, |r| r.total_reserved_bytes));
+        let mut all = locked(&self.taken);
+        match all.iter_mut().find(|t| t.stage == stage) {
+            Some(t) => (t.counted, t.reserved) = (t.counted.max(now.counted), t.reserved.max(reserved)),
+            None => all.push(Taken { reserved, ..now }),
+        }
     }
 
     /// What it was given to do since this was last asked.
@@ -310,6 +360,7 @@ impl Gpu {
     }
 
     pub(crate) fn lap(&self, stage: &'static str, since: Instant) {
+        self.note_taken(stage);
         self.keep_lap(stage, since.elapsed());
     }
 
@@ -347,7 +398,7 @@ impl Gpu {
 
     /// Give back to the system the memory that is kept and not in use.
     pub(crate) fn rest(&self) {
-        locked(&self.spares).free.clear();
+        locked(&self.spares).rest();
     }
 
     /// Hand work over, after what is to be zero before it. Until both are handed over nobody gets
@@ -383,16 +434,24 @@ impl Gpu {
                 let usage = BufferUsages::STORAGE | BufferUsages::COPY_SRC | BufferUsages::COPY_DST;
                 let b = self.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: bytes, usage, mapped_at_creation: false });
                 self.sound()?;
-                // The report lists every piece there is: not for each small one.
-                if let Some(r) = (bytes >= 1 << 20).then(|| self.device.generate_allocator_report()).flatten() {
-                    let mut moved = locked(&self.moved);
-                    moved.memory = moved.memory.max(r.total_reserved_bytes);
-                }
+                self.count(bytes);
                 b
             }
         };
         self.spend(Kind::Room, since);
         Some(Room { buffer, spares: self.spares.clone() })
+    }
+
+    /// Note that there are `bytes` more on the card.
+    fn count(&self, bytes: u64) {
+        // The report lists every piece there is: not for each small one.
+        let reserved = (bytes >= 1 << 20).then(|| self.device.generate_allocator_report()).flatten().map_or(0, |r| r.total_reserved_bytes);
+        let mut s = locked(&self.spares);
+        s.held += bytes;
+        (s.most, s.reserved) = (s.most.max(s.held), s.reserved.max(reserved));
+        drop(s);
+        let mut moved = locked(&self.moved);
+        moved.memory = moved.memory.max(reserved);
     }
 
     /// A copy of `data` on the card.
@@ -450,6 +509,7 @@ impl Gpu {
         let usage = if way == THERE { BufferUsages::MAP_WRITE | BufferUsages::COPY_SRC } else { BufferUsages::MAP_READ | BufferUsages::COPY_DST };
         while shelf.len() < BLOCKS {
             shelf.push(self.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: BLOCK as u64, usage, mapped_at_creation: false }));
+            self.count(BLOCK as u64);
         }
         self.sound().map(|()| shelf)
     }
@@ -741,7 +801,7 @@ impl Work<'_> {
         }
         drop(pace);
         if let Some(stage) = piece.ends {
-            self.gpu.lap(stage, std::mem::replace(&mut self.since, self.done));
+            self.gpu.keep_lap(stage, self.done - std::mem::replace(&mut self.since, self.done));
         }
         if let Some((here, names)) = piece.stamps {
             self.read_clock(&here, names)?;
@@ -780,10 +840,11 @@ impl Work<'_> {
     /// A stage ends with what is written so far; its time is known once the card has done that.
     pub(crate) fn ends(&mut self, stage: &'static str) -> Option<()> {
         self.send()?;
+        self.gpu.note_taken(stage);
         match self.sent.back_mut() {
             // Two that end with the same piece are told as one.
             Some(last) => last.ends = Some(stage),
-            None => self.gpu.lap(stage, std::mem::replace(&mut self.since, Instant::now())),
+            None => self.gpu.keep_lap(stage, std::mem::replace(&mut self.since, Instant::now()).elapsed()),
         }
         Some(())
     }
@@ -930,6 +991,33 @@ mod tests {
     const ADD: &str = "@group(0) @binding(0) var<uniform> n: vec4u;
 @group(0) @binding(1) var<storage, read_write> v: array<u32>;
 @compute @workgroup_size(64) fn add(@builtin(global_invocation_id) id: vec3u) { v[id.x] += n.x; }";
+
+    /// What a stage had at once is what was asked for and not given back, its spares with it, and
+    /// the next one begins with what is still there.
+    #[test]
+    fn memory_is_counted_for_each_stage() {
+        // A device of its own: the other tests ask for memory too.
+        if card("memory_is_counted_for_each_stage").is_none() {
+            return;
+        }
+        let gpu = Gpu::open(Pick::Any).unwrap();
+        const LEN: usize = 1 << 19;
+        let (a, b) = (gpu.room(LEN).unwrap(), gpu.room(LEN).unwrap());
+        drop(a);
+        let c = gpu.room(LEN).unwrap();
+        gpu.lap("first", Instant::now());
+        gpu.rest();
+        drop((b, c));
+        gpu.rest();
+        let d = gpu.room(LEN / 2).unwrap();
+        gpu.lap("second", Instant::now());
+        gpu.lap("third", Instant::now());
+        let taken = gpu.taken();
+        let counted: Vec<_> = taken.iter().map(|t| (t.stage, t.counted / LEN as u64)).collect();
+        assert_eq!(counted, [("first", 8), ("second", 8), ("third", 2)]);
+        assert!(taken.iter().all(|t| t.reserved == 0 || t.reserved >= t.counted.min(4 * LEN as u64)));
+        drop(d);
+    }
 
     /// Memory let go serves again once every piece that was being written then is handed over, and
     /// only for something not much smaller.

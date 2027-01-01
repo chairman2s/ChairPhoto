@@ -101,7 +101,7 @@ fn try_one(gpu: &Gpu, name: &str, frame: &Mosaic, optics: Option<sharpen::Optics
     println!("\n{name}: {} x {}, {:.1} megapixels, {}", frame.width, frame.height, (frame.width * frame.height) as f64 / 1e6, frame.camera);
     let mut best: Option<(Duration, Vec<(&'static str, Duration)>)> = None;
     let mut picture = None;
-    let mut work = gpu.moved();
+    let (mut work, mut taken) = (gpu.moved(), gpu.taken());
     for _ in 0..if gpu.is_software() { 1 } else { ROUNDS } {
         let t = Instant::now();
         let there = develop_told_on(gpu, frame, &options, optics, &|| false)?;
@@ -117,7 +117,7 @@ fn try_one(gpu: &Gpu, name: &str, frame: &Mosaic, optics: Option<sharpen::Optics
                 None => laps.push((stage, took)),
             }
         }
-        work = gpu.moved();
+        (work, taken) = (gpu.moved(), gpu.taken());
         if best.as_ref().is_none_or(|b| took < b.0) {
             best = Some((took, laps));
         }
@@ -130,7 +130,7 @@ fn try_one(gpu: &Gpu, name: &str, frame: &Mosaic, optics: Option<sharpen::Optics
     let slow = t.elapsed();
     gpu.watch(false);
     let look = gpu.look();
-    (gpu.laps(), gpu.moved());
+    (gpu.laps(), gpu.moved(), gpu.taken());
     if !watched?.on_card {
         return Err(gpu.fault().unwrap_or_else(|| "the processor made the picture".into()));
     }
@@ -146,7 +146,12 @@ fn try_one(gpu: &Gpu, name: &str, frame: &Mosaic, optics: Option<sharpen::Optics
     }
     println!("  {:<34}{:8.1} ms", "the other steps, on the processor", ms(card.saturating_sub(laps.iter().map(|l| l.1).sum())));
     println!("  {:<34}{:8.1} ms", "whole develop with the card", ms(card));
-    println!("  (counted: {:.0} thousand million operations on the card, {:.0} MB to it, {:.0} MB back; at most {:.0} MB of its memory at once)", work.operations / 1e9, work.there as f64 / 1e6, work.back as f64 / 1e6, work.memory as f64 / 1e6);
+    println!("  (counted: {:.0} thousand million operations on the card, {:.0} MB to it, {:.0} MB back)", work.operations / 1e9, work.there as f64 / 1e6, work.back as f64 / 1e6);
+    println!("  The most of the card's memory at once, as we count it and as the allocator had it from the system (the driver takes more for itself, which neither sees):");
+    for t in &taken {
+        println!("  {:>43.0} MB, {:.0} MB  {}", t.counted as f64 / 1e6, t.reserved as f64 / 1e6, t.stage);
+    }
+    println!("  {:>43.0} MB, {:.0} MB  in all", taken.iter().map(|t| t.counted).max().unwrap_or(0) as f64 / 1e6, work.memory as f64 / 1e6);
     println!("  {:<34}{:8.1} ms, {:.1} times as long", "whole develop on the processor", ms(alone), alone.as_secs_f64() / card.as_secs_f64());
     show(&look, slow);
     let first = picture.as_ref().ok_or("nothing was developed")?;
@@ -192,7 +197,7 @@ fn ways(gpu: &Gpu, frame: &Mosaic, options: &Options, optics: Option<sharpen::Op
             gpu.watch(false);
             let there = there?;
             let look = gpu.look();
-            (gpu.laps(), gpu.moved());
+            (gpu.laps(), gpu.moved(), gpu.taken());
             if !there.on_card {
                 return Err(gpu.fault().unwrap_or_else(|| "the processor made the picture".into()));
             }

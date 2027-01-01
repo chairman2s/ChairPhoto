@@ -1,6 +1,6 @@
 //! Whether a card draws what the processor draws: a small made-up photo, developed on both.
 
-use super::{apart, Apart, Gpu};
+use super::{apart, Apart, Gpu, Taken};
 use crate::{develop_told, Cfa, Linear, Mosaic, Options, OLDEST, REVISION};
 
 const SIDES: (usize, usize) = (240, 168);
@@ -83,7 +83,7 @@ impl Gpu {
             self.fail("the processor could not develop the test photo");
             return None;
         };
-        let (laps, moved, look, since) = (self.laps(), self.moved(), self.look(), std::time::Instant::now());
+        let (laps, taken, moved, look, since) = (self.laps(), self.taken(), self.moved(), self.look(), std::time::Instant::now());
         let there = self.guarded(|| crate::told_on(&proof.photo, &Options::of(revision), None, Some(self), &|| false));
         self.rest();
         // Its stages and its work are nobody's; the time counts, for whoever waits for a picture.
@@ -93,6 +93,10 @@ impl Gpu {
         self.step("the test photo", since, since.elapsed());
         laps.into_iter().for_each(|(stage, took)| self.keep_lap(stage, took));
         self.lap("test photo", since);
+        let own = self.taken();
+        let most = |of: fn(&Taken) -> u64| own.iter().map(of).max().unwrap_or(0);
+        let own = Taken { stage: "test photo", counted: most(|t| t.counted), reserved: most(|t| t.reserved) };
+        self.keep_taken(taken.into_iter().chain([own]).collect());
         let picture = match there? {
             Ok(there) => there.picture,
             Err(e) => {

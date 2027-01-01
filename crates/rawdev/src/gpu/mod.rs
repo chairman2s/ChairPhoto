@@ -32,7 +32,7 @@ mod scene;
 #[cfg(feature = "gpu")]
 pub use compare::{apart, Apart};
 #[cfg(feature = "gpu")]
-pub use device::{name_of, Gpu, Moved, Pick};
+pub use device::{name_of, Gpu, Moved, Pick, Taken};
 #[cfg(feature = "gpu")]
 pub use look::{Kind, Look, Stretch, KINDS};
 #[cfg(feature = "gpu")]

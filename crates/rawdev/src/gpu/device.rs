@@ -522,7 +522,7 @@ impl Gpu {
 
     /// Begin a stage; `stop` is asked whenever a piece is handed over.
     pub(crate) fn work<'a>(&'a self, stop: crate::Stop<'a>) -> Work<'a> {
-        Work { gpu: self, stop, open: None, sent: VecDeque::new(), ahead: 0, over: 0, done: Instant::now(), clock: None }
+        Work { gpu: self, stop, open: None, sent: VecDeque::new(), ahead: 0, over: 0, done: Instant::now(), since: Instant::now() }
     }
 }
 
@@ -546,8 +546,8 @@ pub(crate) struct Work<'a> {
     over: usize,
     /// When the last piece known to be done was.
     done: Instant,
-    /// The card's clock at its first watched run.
-    clock: Option<u64>,
+    /// When the stage at hand began.
+    since: Instant,
 }
 
 /// The piece that is being written.
@@ -590,6 +590,8 @@ struct Piece {
     at: Instant,
     /// The clock's readings on their way back, and the runs' names.
     stamps: Option<(Buffer, Vec<String>)>,
+    /// The stage that ends with it.
+    ends: Option<&'static str>,
 }
 
 /// Numbers on their way back: [`Work::answer`] waits for them.
@@ -686,7 +688,7 @@ impl Work<'_> {
                 (here, names)
             });
             let index = gpu.submit(Some(open.encoder.finish()));
-            self.sent.push_back(Piece { index, cost: open.cost, at: Instant::now(), stamps });
+            self.sent.push_back(Piece { index, cost: open.cost, at: Instant::now(), stamps, ends: None });
             self.ahead += 1;
             locked(&gpu.look).pieces += 1;
             gpu.spend(Kind::Write, since);
@@ -712,6 +714,9 @@ impl Work<'_> {
             *pace = (*pace * more).clamp(LEAST, 1e12);
         }
         drop(pace);
+        if let Some(stage) = piece.ends {
+            self.gpu.lap(stage, std::mem::replace(&mut self.since, self.done));
+        }
         if let Some((here, names)) = piece.stamps {
             self.read_clock(&here, names)?;
         }
@@ -723,7 +728,7 @@ impl Work<'_> {
         gpu.map(here, MapMode::Read)?;
         let view = here.get_mapped_range(..);
         let ticks: Vec<u64> = view.chunks_exact(8).map(|b| b.iter().rev().fold(0, |v, b| v << 8 | u64::from(*b))).collect();
-        let first = *self.clock.get_or_insert(ticks[0]);
+        let first = locked(&gpu.look).clock(ticks[0]);
         let nanos = f64::from(gpu.queue.get_timestamp_period());
         let at = |t: u64| Duration::from_nanos((t.saturating_sub(first) as f64 * nanos) as u64);
         let runs = names.into_iter().zip(ticks.chunks_exact(2)).map(|(what, t)| super::look::Stretch { what, from: at(t[0]), to: at(t[1]) });
@@ -738,6 +743,17 @@ impl Work<'_> {
             self.first_done()?;
         }
         self.gpu.sound()
+    }
+
+    /// A stage ends with what is written so far; its time is known once the card has done that.
+    pub(crate) fn ends(&mut self, stage: &'static str) -> Option<()> {
+        self.send()?;
+        match self.sent.back_mut() {
+            // Two that end with the same piece are told as one.
+            Some(last) => last.ends = Some(stage),
+            None => self.gpu.lap(stage, std::mem::replace(&mut self.since, Instant::now())),
+        }
+        Some(())
     }
 
     /// Ask for the first `len` numbers of a buffer as they are once everything before is done,

@@ -16,8 +16,8 @@ use wgpu::Buffer;
 /// Cells of the finer kind, whole periods of both filters.
 const SIDE: usize = 6;
 /// Rows of photosites and rows of cells in one run of a program.
-const ROWS: usize = 256;
-const LINES: usize = 64;
+const ROWS: usize = 1024;
+const LINES: usize = 512;
 /// How far the averages of `tint` reach, in cells, widest first.
 const REACH: [usize; 6] = [16, 8, 4, 2, 1, 0];
 
@@ -203,12 +203,6 @@ impl Gpu {
     /// once it fails or `g.stop` says so. `range`: the stabilised value of white in green.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn denoise(&self, m: &Mosaic, model: &NoiseModel, tables: &Tables, range: f32, mix: f32, g: &Grid, net: Option<&Small>) -> Option<Held> {
-        let mut since = Instant::now();
-        let mut lap = |work: &mut Work, stage| {
-            work.finish()?;
-            self.lap(stage, std::mem::replace(&mut since, Instant::now()));
-            Some(())
-        };
         let mut work = self.work(g.stop);
         let (w, h) = (m.width, m.height);
         let (head, places) = pattern(&m.cfa, g);
@@ -238,9 +232,9 @@ impl Gpu {
             frame.each(&mut work, "lift", 20, &[(3, &raw), (5, &stable)])?;
             stable
         };
-        lap(&mut work, "brightness and colour")?;
+        work.ends("brightness and colour")?;
         let clean = self.patches_in(&mut work, &stable, g)?;
-        lap(&mut work, "patches")?;
+        work.ends("patches")?;
         let [made, light] = frame.hold(&mut work, &stable, &clean, true)?;
         drop(clean);
         let made = frame.quiet(&mut work, made)?;
@@ -252,8 +246,10 @@ impl Gpu {
             let blocks = [frame.asked, (h + origin.1).div_ceil(CELL)];
             let asks = self.room(blocks[0] * blocks[1])?;
             frame.over(&mut work, "ask", Default::default(), blocks, LINES, 8, 4 * CELL * CELL, &[(16, &asks), (17, &share)])?;
+            let input = Input { width: w, height: h, cfa: m.cfa, stable: &[], range, unit: None, share: &[], stop: g.stop };
+            let begun = self.begun(net, &input, &stable, &mut work)?;
             let asks: Vec<u32> = work.take(&asks, blocks[0] * blocks[1])?;
-            lap(&mut work, "brightness and colour")?;
+            work.ends("brightness and colour")?;
             // A tile begins and ends with a cell of the network's pattern.
             let tiles = net.tiles_where(&m.cfa, [w, h], |xs, ys| {
                 let within = |r: std::ops::Range<usize>, o: usize| (r.start + o) / CELL..(r.end + o).div_ceil(CELL);
@@ -261,16 +257,16 @@ impl Gpu {
                 within(ys, origin.1).any(|y| asks[y * blocks[0]..][xs.clone()].iter().any(|a| *a > 0))
             });
             if let Some(tiles) = tiles {
-                let input = Input { width: w, height: h, cfa: m.cfa, stable: &[], range, unit: None, share: &[], stop: g.stop };
                 // This is where a picture takes the most memory.
                 self.rest();
-                let clean = self.clean_in(net, &input, &stable, &tiles, &mut work)?;
-                lap(&mut work, "network")?;
+                let clean = self.clean_in(net, &input, &stable, begun, &tiles, &mut work)?;
+                work.ends("network")?;
                 let [there, _] = frame.hold(&mut work, &stable, &clean, false)?;
                 frame.each(&mut work, "join", 4, &[(5, &made), (17, &share), (18, &there)])?;
             }
         }
-        lap(&mut work, "brightness and colour")?;
+        work.ends("brightness and colour")?;
+        work.finish()?;
         self.rest();
         Some(Held { picture: made })
     }

@@ -38,6 +38,8 @@ pub struct Stretch {
 #[derive(Clone, Debug, Default)]
 pub struct Look {
     begun: Option<Instant>,
+    /// The card's clock at its first watched run.
+    clock: Option<u64>,
     /// By [`KINDS`]: how long, and how often.
     pub spent: [(Duration, usize); KINDS.len()],
     /// The processor's own steps. They may lie side by side.
@@ -53,6 +55,11 @@ pub struct Look {
 impl Look {
     pub(super) fn begin(&mut self) {
         *self = Look { begun: Some(Instant::now()), ..Default::default() };
+    }
+
+    /// Where this picture's time began by the card's clock, which now shows `ticks`.
+    pub(super) fn clock(&mut self, ticks: u64) -> u64 {
+        *self.clock.get_or_insert(ticks)
     }
 
     pub(super) fn spend(&mut self, kind: Kind, took: Duration) {

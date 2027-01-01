@@ -1072,14 +1072,7 @@ impl DarkroomView {
                     .flex_col()
                     .gap(px(2.))
                     .py(px(3.))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, e: &MouseDownEvent, _, cx| {
-                            if e.click_count >= 2 {
-                                this.set_straighten(0.0, cx);
-                            }
-                        }),
-                    )
+                    .capture_any_mouse_down(on_double_click(cx, |this, cx| this.set_straighten(0.0, cx)))
                     .child(
                         div()
                             .flex()

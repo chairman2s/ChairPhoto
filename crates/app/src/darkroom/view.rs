@@ -67,6 +67,21 @@ pub enum Control {
     LutAmount,
 }
 
+/// A slider row's double-click. Heard before the slider is: its knob keeps every press to itself,
+/// and its track would put the value under the mouse after the reset. So the slider never gets the
+/// second press, and a hand that moves during it drags nothing.
+pub(super) fn on_double_click<'a, F: Fn(&mut DarkroomView, &mut Context<DarkroomView>) + 'static>(
+    cx: &'a Context<DarkroomView>,
+    reset: F,
+) -> impl Fn(&MouseDownEvent, &mut Window, &mut gpui_kit::App) + 'static + use<'a, F> {
+    cx.listener(move |this, e: &MouseDownEvent, _, cx| {
+        if e.button == MouseButton::Left && e.click_count >= 2 {
+            reset(this, cx);
+            cx.stop_propagation();
+        }
+    })
+}
+
 impl Control {
     /// Every slider, in rail order.
     pub fn all() -> Vec<Control> {
@@ -1014,14 +1029,7 @@ impl DarkroomView {
             .flex_col()
             .gap(px(2.))
             .py(px(3.))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, e: &MouseDownEvent, _, cx| {
-                    if e.click_count >= 2 {
-                        this.reset_control(control, cx);
-                    }
-                }),
-            )
+            .capture_any_mouse_down(on_double_click(cx, move |this, cx| this.reset_control(control, cx)))
             .child(
                 div()
                     .flex()

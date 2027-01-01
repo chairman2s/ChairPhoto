@@ -675,10 +675,19 @@ version looks like**; a card only gets to it sooner.
 - **Look-alike patches in turns.** Whether a patch needs a group depends on what the ones before it
   cover, so the card searches the patches of the first turn, the processor sees which others are
   still needed (`Turns` in `denoise/patches.rs`), and only those are searched. 32 bands of the
-  picture are one part, and two parts are under way at once.
+  picture are one part, and up to four parts are under way at once: the processor chooses on a
+  thread of its own, and between two runs that make groups whatever part can go on does so.
+- **Making the groups** is what takes the card longest. There are three ways to do it (`gpu::WAYS`),
+  which differ only in where a group's numbers lie meanwhile and in what is asked before a noise
+  filter's next direction; they give the same picture within the limits below. `Way::default()` is
+  taken; `raw_gpu` below times all three, since which is the soonest depends on the card.
+- **Memory serves again** within a picture (`device.rs`, `Spares`): what one step lets go the next
+  one gets, but only for work begun after everything that used it was handed over.
 - **Side by side**: pictures of 4 MB and more cross in blocks, one filled or emptied while the card
   copies another; the picture's memory is made ready while the card denoises; the blur is measured
-  while the test photo below is drawn.
+  while the test photo below is drawn. The card begins the demosaic while the processor still reads
+  from the frame whether red and blue are to move, and begins anew only where they are; its strips
+  come back while it works on the next ones.
 - **Every revision** is drawn there, as `Options::revision` says. What revision 11 added (the two
   greens evened, blown edges, red and blue moved onto green) runs on the processor before, between and
   after the card's stages, by the same code. Red and blue are moved by what the frame reads after the
@@ -712,7 +721,8 @@ version looks like**; a card only gets to it sooner.
   crash marker `raw-gpu`; its subject is the card, its driver and `gpu::REVISION`, so a new driver
   or new programs get a fresh chance.
 - **The desktop stays usable**: work is handed over in pieces meant to take about 12 ms, two ahead at
-  most; their size follows the time the last ones took.
+  most, or more small ones that are no more work than two; their size follows the time the last
+  ones took.
 - **Opening it** takes place at the first develop, on a thread of its own. A develop waits at most
   2 seconds for it and then goes to the processor.
 - **Memory** grows with the photo; `raw_gpu` below prints it. A card with too little of it, or
@@ -725,7 +735,7 @@ version looks like**; a card only gets to it sooner.
 lies from the processor's, and *IT WORKS* or *IT DOES NOT WORK* with the reason. It also shows where
 the time goes (`rawdev/gpu/look.rs`), from one develop more that is not among the timed ones: the
 processor's steps, its copies and waits, each program's time by the card's own clock, and the times
-in which the card had nothing to do:
+in which the card had nothing to do. Last it times the ways to make the groups:
 
 ```bash
 cargo run --release -p chairphoto-core --features raw-gpu --example raw_gpu -- PHOTO.ARW
@@ -735,7 +745,8 @@ It draws with the newest revision, as a new edit does; `--revision 10` with that
 
 Tests need no card: Mesa's lavapipe plays one (they are `SKIPPED` without it). It shows that the
 picture is right and nothing about speed. The one real card measured so far, an RTX 3080 beside a
-12-core processor, at `gpu::REVISION` 1: 3.7 s for a 67 MP photo at ISO 12800, 6.9 s on the processor.
+12-core processor, at `gpu::REVISION` 2: 2.6 s for a 67 MP photo at ISO 12800 (6.9 s on the
+processor) and 1.8 to 2.4 s at ISO 100 (3.5 to 5.1 s). Revision 3 has not been timed on it yet.
 
 #### Merging a burst
 

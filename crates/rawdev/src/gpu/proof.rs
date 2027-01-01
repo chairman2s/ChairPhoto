@@ -85,6 +85,7 @@ impl Gpu {
         };
         let (laps, moved, look, since) = (self.laps(), self.moved(), self.look(), std::time::Instant::now());
         let there = self.guarded(|| crate::told_on(&proof.photo, &Options::of(revision), None, Some(self), &|| false));
+        self.rest();
         // Its stages and its work are nobody's; the time counts, for whoever waits for a picture.
         self.laps();
         self.keep_moved(moved);

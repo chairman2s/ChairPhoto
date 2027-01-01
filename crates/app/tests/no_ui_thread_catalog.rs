@@ -55,6 +55,12 @@ const ALLOWED: &[(&str, &str, &str, &str)] = &[
         "the `work` closure of `run_op`, which runs it on `Runner`",
     ),
     (
+        "darkroom/session/rails.rs",
+        "delete_old_versions",
+        "with_catalog_as(state,",
+        "the `work` closure of `run_op`, which runs it on `Runner`",
+    ),
+    (
         "loupe/cull.rs",
         "save_cursor",
         "if let Err(e) = with_catalog_as(app,",

@@ -1,4 +1,5 @@
-// The blocks' answers together, and the picture from them.
+// The blocks' answers together, and the picture from them. Of the sums only the rows are there that
+// blocks still add to: row y is row y % RING of `total`, zero before the first of them does.
 //
 // The loader puts first: P, STRIDE and R as in match.wgsl.
 
@@ -18,6 +19,9 @@ struct Numbers {
     // Whether what is there is an earlier estimate to be mixed with.
     again: u32,
     cells: u32,
+    // The row after the last one done here, for `end`; the rows of `total`.
+    last: u32,
+    ring: u32,
 }
 @group(0) @binding(0) var<uniform> n: Numbers;
 @group(0) @binding(1) var<storage, read> blocks: array<vec2f>;
@@ -49,11 +53,10 @@ fn add(@builtin(global_invocation_id) id: vec3u) {
         }
     }
     if sum.y > 0.0 {
-        total[u32(p.y) * n.w + u32(p.x)] += sum;
+        total[u32(p.y) % n.ring * n.w + u32(p.x)] += sum;
     }
 }
 
-@group(0) @binding(4) var<storage, read> summed: array<vec2f>;
 @group(0) @binding(5) var<storage, read> noisy: array<f32>;
 @group(0) @binding(6) var<storage, read> shown: array<f32>;
 @group(0) @binding(7) var<storage, read_write> clean: array<f32>;
@@ -61,11 +64,13 @@ fn add(@builtin(global_invocation_id) id: vec3u) {
 @compute @workgroup_size(8, 8)
 fn end(@builtin(global_invocation_id) id: vec3u) {
     let p = vec2u(id.x, id.y + n.y);
-    if p.x >= n.w || p.y >= n.h {
+    if p.x >= n.w || p.y >= n.last {
         return;
     }
     let at = p.y * n.w + p.x;
-    let sum = summed[at];
+    let held = p.y % n.ring * n.w + p.x;
+    let sum = total[held];
+    total[held] = vec2f();
     var v = noisy[at];
     if sum.y > 0.0 {
         v = sum.x / sum.y;

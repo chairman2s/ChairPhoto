@@ -1,5 +1,6 @@
 //! The RAW engine (engine 3): one or more frames of sensor data in, one scene-linear picture
 //! out. Pure code: the caller unpacks the file and owns threads, cancellation and caching.
+//! ([`unpack`] is two decoders for that caller; the engine does not use them.)
 //!
 //! Stages, in order: bad pixels → noise model → burst merge → highlight rebuild → denoise →
 //! demosaic → sharpen → colour. `develop` runs them for one frame, up to the demosaic; [`sharpen`]
@@ -29,6 +30,7 @@ pub mod sharpen;
 #[cfg(test)]
 mod testing;
 pub mod types;
+pub mod unpack;
 mod wide;
 
 pub use types::{Cfa, Linear, Mosaic};
@@ -141,32 +143,36 @@ pub fn develop_told(frame: &Mosaic, options: &Options, optics: Option<sharpen::O
 /// [`develop_told`] with the slow stages on a graphics card. Once anything goes wrong with the
 /// card the whole picture is made on the processor instead, so none is ever half the one and
 /// half the other, and what is told is of the picture that is given. Close to the
-/// processor's, not the same bits: see [`gpu`].
+/// processor's, not the same bits: see [`gpu`]. Where the card has too little free memory it is
+/// the processor's picture too, and the card is none the worse ([`gpu::Gpu::lacked`]).
 pub fn develop_told_on(gpu: &gpu::Gpu, frame: &Mosaic, options: &Options, optics: Option<sharpen::Optics>, stop: Stop) -> Result<Told, String> {
     options.check()?;
-    if gpu.fault().is_none() {
+    let attempt = || {
         // The times are kept for one picture only.
         gpu.laps();
         gpu.begin();
         let drawn = gpu.guarded(|| draw(frame, options, Some(gpu), stop));
-        if let (Some(drawn), None) = (drawn, gpu.fault()) {
-            let drawn = drawn?;
-            // Asked each time, right after the work: a card can go wrong at any moment. The
-            // processor finishes meanwhile.
-            let prove = || gpu.prove(&frame.cfa, options.revision).is_some();
-            let since = std::time::Instant::now();
-            let (made, took, proved) = std::thread::scope(|s| {
-                let proof = std::thread::Builder::new().spawn_scoped(s, prove);
-                let made = gpu.guarded(|| drawn.told(options, optics, true));
-                (made, since.elapsed(), proof.map_or_else(|_| prove(), |p| p.join().unwrap_or(false)))
-            });
-            gpu.step("blur measured", since, took);
-            if let (Some(made), true, None) = (made, proved, gpu.fault()) {
-                return Ok(made);
-            }
-        }
-    }
-    develop_told(frame, options, optics, stop)
+        gpu.rest();
+        gpu.sound()?;
+        let drawn = match drawn? {
+            Ok(drawn) => drawn,
+            Err(why) => return Some(Err(why)),
+        };
+        // Asked each time, right after the work: a card can go wrong at any moment. The
+        // processor finishes meanwhile.
+        let prove = || gpu.prove(&frame.cfa, options.revision).is_some();
+        let since = std::time::Instant::now();
+        let (made, took, proved) = std::thread::scope(|s| {
+            let proof = std::thread::Builder::new().spawn_scoped(s, prove);
+            let made = gpu.guarded(|| drawn.told(options, optics, true));
+            (made, since.elapsed(), proof.map_or_else(|_| prove(), |p| p.join().unwrap_or(false)))
+        });
+        gpu.step("blur measured", since, took);
+        gpu.sound()?;
+        made.filter(|_| proved).map(Ok)
+    };
+    let made = if gpu.fault().is_none() { gpu.within([frame.width, frame.height], stop, attempt) } else { None };
+    made.unwrap_or_else(|| develop_told(frame, options, optics, stop))
 }
 
 fn told_on(frame: &Mosaic, options: &Options, optics: Option<sharpen::Optics>, gpu: Option<&gpu::Gpu>, stop: Stop) -> Result<Told, String> {
@@ -208,14 +214,33 @@ fn draw(frame: &Mosaic, options: &Options, gpu: Option<&gpu::Gpu>, stop: Stop) -
     // The picture's memory is new, and the computer clears it as it is first written to: with
     // a card at work the processor has time for that before it is needed.
     let size = 3 * frame.data.len();
-    let room = gpu.and_then(|_| std::thread::Builder::new().spawn(move || cleared(size)).ok());
-    let (moved, there) = ready(&mut frame, noise, options, ALONE, gpu, stop)?;
+    let mut room = Memory { there: Vec::new(), made: gpu.and_then(|_| std::thread::Builder::new().spawn(move || cleared(size)).ok()) };
+    let (moved, there) = ready(&mut frame, noise, options, ALONE, gpu, &mut room, stop)?;
     let k = &frame.cam_to_srgb;
     let picture = match gpu {
-        Some(gpu) => gpu.picture(&frame, there, k, room.and_then(|r| r.join().ok()).unwrap_or_default(), stop).ok_or(STOPPED)?,
-        None => demosaic::interpolate(&frame).to_linear(k),
+        Some(gpu) => gpu.picture(&frame, there, k, std::mem::take(room.get()), stop).ok_or(STOPPED)?,
+        None => {
+            drop(room);
+            demosaic::interpolate(&frame).to_linear(k)
+        }
     };
     Ok(Drawn { picture, moved, frame, model, ceilings })
+}
+
+/// Memory to work in, which a thread may still be making ready.
+#[derive(Default)]
+struct Memory {
+    there: Vec<f32>,
+    made: Option<std::thread::JoinHandle<Vec<f32>>>,
+}
+
+impl Memory {
+    fn get(&mut self) -> &mut Vec<f32> {
+        if let Some(made) = self.made.take() {
+            self.there = made.join().unwrap_or_default();
+        }
+        &mut self.there
+    }
 }
 
 /// `n` zeros in memory that is truly there: untouched, it would be handed out piece by piece.
@@ -336,7 +361,7 @@ pub(crate) const MERGED: bool = false;
 pub(crate) fn finish(frame: &mut Mosaic, noise: Option<denoise::Noise>, options: &Options, alone: bool, stop: Stop) -> Result<demosaic::Planes, String> {
     // Before the denoiser, as in [`draw`].
     highlights::rebuild_as(frame, options.revision);
-    ready(frame, noise, options, alone, None, stop)?;
+    ready(frame, noise, options, alone, None, &mut Memory::default(), stop)?;
     Ok(demosaic::interpolate(frame))
 }
 
@@ -349,14 +374,19 @@ fn ready(
     options: &Options,
     alone: bool,
     gpu: Option<&gpu::Gpu>,
+    room: &mut Memory,
     stop: Stop,
-) -> Result<(fringe::Moved, Option<gpu::Held>), String> {
+) -> Result<(fringe::Moved, Option<gpu::Strips>), String> {
     // The denoiser is what a noisy frame's colours cannot be trusted after; without it they
     // are as the lens drew them.
     let calm = noise.as_ref().map_or(1.0, |n| fringe::calm(&n.model));
     let mut there = None;
     if let Some(n) = noise {
-        there = denoise::run_over(frame, &n, options.denoise, Default::default(), gpu, stop).ok_or(STOPPED)?;
+        let held = denoise::run_over(frame, &n, options.denoise, Default::default(), gpu, stop).ok_or(STOPPED)?;
+        there = match (gpu, held) {
+            (Some(gpu), Some(held)) => gpu.strips(frame, held).ok_or(STOPPED)?,
+            _ => None,
+        };
     }
     if stop() {
         return Err(STOPPED.into());
@@ -365,10 +395,18 @@ fn ready(
     if alone && options.revision >= 11 {
         // After the denoiser, which takes each photosite's noise as the sensor made it, and
         // before the demosaic, which expects the three colours to show an edge in one place.
-        moved = told(gpu, "colours moved onto green", || fringe::align(frame, calm));
-    }
-    if moved != fringe::Moved::default() {
-        there = None;
+        let plan = || told(gpu, "fringes measured", || fringe::plan(frame, calm));
+        // Most frames stay as they are, so the card goes on with this one meanwhile.
+        let plan = match (gpu, &mut there) {
+            (Some(gpu), Some(strips)) => gpu.meanwhile(strips, stop, plan).ok_or(STOPPED)?,
+            _ => plan(),
+        };
+        if let Some(plan) = plan {
+            moved = told(gpu, "colours moved onto green", || plan.carry_out(frame, room.get()));
+            if let (Some(gpu), Some(strips)) = (gpu, &mut there) {
+                gpu.anew(strips, frame).ok_or(STOPPED)?;
+            }
+        }
     }
     Ok((moved, there))
 }

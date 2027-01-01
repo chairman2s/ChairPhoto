@@ -58,7 +58,7 @@ pub(crate) fn develop(
         }
         step(i);
         let RawMosaic { mosaic, info, optics } = read(path, abort, settings.rev)?;
-        let clipped = ingest::pack_bits(&ingest::clipped(&mosaic.data, mosaic.width, mosaic.height));
+        let clipped = ingest::clip_bits(&mosaic.data, mosaic.width, mosaic.height);
         if i == 0 {
             // Now the size is known, and only one frame is in memory.
             room_for(paths.len(), mosaic.width * mosaic.height, available()).map_err(MosaicError::Failed)?;
@@ -70,10 +70,10 @@ pub(crate) fn develop(
     step(paths.len());
     let stop = || abort.load(Ordering::Relaxed);
     let options = engine3::options(settings);
-    let made = chairphoto_rawdev::develop_burst_measured(frames, reference, &options, &lenses, &stop)
+    let mut made = chairphoto_rawdev::develop_burst_measured(frames, reference, &options, &lenses, &stop)
         .map_err(|e| if stop() { stopped() } else { MosaicError::Unsupported(e) })?;
     let (info, clipped) = about.swap_remove(made.report.reference);
-    Ok(Made { decode: engine3::decode_of(info, clipped, made.picture, made.capture)?, report: made.report, needed: made.needed })
+    Ok(Made { decode: engine3::decode_of(info, clipped, &mut made.picture, made.capture)?, report: made.report, needed: made.needed })
 }
 
 /// Merge a saved burst again: the photo at `path`, whose version it is, and the other frames

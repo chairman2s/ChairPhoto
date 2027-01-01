@@ -14,11 +14,13 @@
 //! draws, as it does for a new edit.
 //!
 //! After the times it shows where they go, from one more develop with the card's own clock read
-//! around every program: that one is slower than the others.
+//! around every program: that one is slower than the others. And for each photo it tries the ways
+//! there are to run the program that takes the longest (`gpu::WAYS`): which is the soonest only a
+//! real card can tell.
 
 use chairphoto_core::raw::decode_mosaic;
-use chairphoto_rawdev::gpu::{apart, name_of, Apart, Gpu, Look, Pick, KINDS};
-use chairphoto_rawdev::{develop_told, develop_told_on, fringe, sharpen, Cfa, Mosaic, Options, OLDEST, REVISION};
+use chairphoto_rawdev::gpu::{apart, name_of, Apart, Gpu, Look, Pick, Way, KINDS, WAYS};
+use chairphoto_rawdev::{develop_told, develop_told_on, fringe, sharpen, Cfa, Linear, Mosaic, Options, OLDEST, REVISION};
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
@@ -56,11 +58,16 @@ fn ms(d: Duration) -> f64 {
     d.as_secs_f64() * 1e3
 }
 
+/// Why the processor made a picture.
+fn why(gpu: &Gpu) -> String {
+    gpu.fault().or_else(|| gpu.lacked()).unwrap_or_else(|| "the processor made the picture".into())
+}
+
 fn run(files: &[String], revision: u32, pick: Pick, wide: bool) -> Result<(), String> {
     println!("Graphics card: {}", name_of(pick).ok_or("Vulkan names no graphics card. On NVIDIA the driver's Vulkan part must be installed (try `vulkaninfo --summary`).")?);
     let t = Instant::now();
     let gpu = Gpu::open(pick)?;
-    gpu.prove(&Cfa::Bayer([0, 1, 1, 2]), revision).ok_or_else(|| format!("the small test photo failed: {}", gpu.fault().unwrap_or_default()))?;
+    gpu.prove(&Cfa::Bayer([0, 1, 1, 2]), revision).ok_or_else(|| format!("the small test photo failed: {}", why(&gpu)))?;
     println!("Ready after {:.0} ms, a test photo included (the first time ever takes longest).", ms(t.elapsed()));
     println!("RAW engine revision {revision}.");
     println!("Processor: {} threads.", std::thread::available_parallelism().map_or(1, |n| n.get()));
@@ -98,14 +105,14 @@ fn try_one(gpu: &Gpu, name: &str, frame: &Mosaic, optics: Option<sharpen::Optics
     let options = Options::of(revision);
     println!("\n{name}: {} x {}, {:.1} megapixels, {}", frame.width, frame.height, (frame.width * frame.height) as f64 / 1e6, frame.camera);
     let mut best: Option<(Duration, Vec<(&'static str, Duration)>)> = None;
-    let mut picture = None;
-    let mut work = gpu.moved();
+    let (mut picture, mut lacked) = (None, None);
+    let (mut work, mut taken) = (gpu.moved(), gpu.taken());
     for _ in 0..if gpu.is_software() { 1 } else { ROUNDS } {
         let t = Instant::now();
         let there = develop_told_on(gpu, frame, &options, optics, &|| false)?;
         let took = t.elapsed();
         if !there.on_card {
-            return Err(gpu.fault().unwrap_or_else(|| "the processor made the picture".into()));
+            return Err(why(gpu));
         }
         // A stage that comes back between others is one stage.
         let mut laps: Vec<(&str, Duration)> = Vec::new();
@@ -115,11 +122,12 @@ fn try_one(gpu: &Gpu, name: &str, frame: &Mosaic, optics: Option<sharpen::Optics
                 None => laps.push((stage, took)),
             }
         }
-        work = gpu.moved();
+        (work, taken) = (gpu.moved(), gpu.taken());
         if best.as_ref().is_none_or(|b| took < b.0) {
             best = Some((took, laps));
         }
         picture = Some(there);
+        lacked = gpu.lacked();
     }
     let (card, laps) = best.ok_or("nothing was developed")?;
     gpu.watch(true);
@@ -128,9 +136,9 @@ fn try_one(gpu: &Gpu, name: &str, frame: &Mosaic, optics: Option<sharpen::Optics
     let slow = t.elapsed();
     gpu.watch(false);
     let look = gpu.look();
-    (gpu.laps(), gpu.moved());
+    (gpu.laps(), gpu.moved(), gpu.taken());
     if !watched?.on_card {
-        return Err(gpu.fault().unwrap_or_else(|| "the processor made the picture".into()));
+        return Err(why(gpu));
     }
     let mut alone = Duration::MAX;
     let mut plain = None;
@@ -144,9 +152,21 @@ fn try_one(gpu: &Gpu, name: &str, frame: &Mosaic, optics: Option<sharpen::Optics
     }
     println!("  {:<34}{:8.1} ms", "the other steps, on the processor", ms(card.saturating_sub(laps.iter().map(|l| l.1).sum())));
     println!("  {:<34}{:8.1} ms", "whole develop with the card", ms(card));
-    println!("  (counted: {:.0} thousand million operations on the card, {:.0} MB to it, {:.0} MB back; at most {:.0} MB of its memory at once)", work.operations / 1e9, work.there as f64 / 1e6, work.back as f64 / 1e6, work.memory as f64 / 1e6);
+    println!("  (counted: {:.0} thousand million operations on the card, {:.0} MB to it, {:.0} MB back)", work.operations / 1e9, work.there as f64 / 1e6, work.back as f64 / 1e6);
+    if let Some(less) = lacked {
+        println!("  The memory was scarce, so the photo was drawn with less of it, which takes longer: {less}");
+    }
+    println!("  The most of the card's memory at once, as we count it and as the allocator had it from the system (the driver takes more for itself, which neither sees):");
+    for t in &taken {
+        println!("  {:>43.0} MB, {:.0} MB  {}", t.counted as f64 / 1e6, t.reserved as f64 / 1e6, t.stage);
+    }
+    println!("  {:>43.0} MB, {:.0} MB  in all", taken.iter().map(|t| t.counted).max().unwrap_or(0) as f64 / 1e6, taken.iter().map(|t| t.reserved).max().unwrap_or(0) as f64 / 1e6);
     println!("  {:<34}{:8.1} ms, {:.1} times as long", "whole develop on the processor", ms(alone), alone.as_secs_f64() / card.as_secs_f64());
     show(&look, slow);
+    let first = picture.as_ref().ok_or("nothing was developed")?;
+    let ways = ways(gpu, frame, &options, optics, &first.picture);
+    gpu.go(Way::default());
+    ways?;
     let (mut a, mut b) = plain.zip(picture).ok_or("nothing was developed")?;
     let t = Instant::now();
     sharpen::run(&mut a.picture, &a.capture, 1.0);
@@ -164,6 +184,51 @@ fn try_one(gpu: &Gpu, name: &str, frame: &Mosaic, optics: Option<sharpen::Optics
     // right either way, and a few levels apart.
     if most > 24 || more > 1e-5 || mean > 0.01 {
         return Err(format!("the picture of {name} lies too far from the processor's"));
+    }
+    Ok(())
+}
+
+/// Develop the same in every way the groups can be made, in turns and in another order each
+/// round, so that no way has a warmer card; `usual` is the picture of the way that is taken.
+fn ways(gpu: &Gpu, frame: &Mosaic, options: &Options, optics: Option<sharpen::Optics>, usual: &Linear) -> Result<(), String> {
+    println!("  The ways to make the groups (whole develop, best of {ROUNDS}; the program by the card's clock, best of 2):");
+    let mut best = WAYS.map(|_| (Duration::MAX, Duration::MAX));
+    let software = gpu.is_software();
+    for round in 0..if software { 1 } else { ROUNDS + 2 } {
+        // With the clock in the first two rounds: they also have the programs translated.
+        let watch = round < 2;
+        for turn in 0..WAYS.len() {
+            // Each is once first, once in the middle and once last of every three rounds: the
+            // last one of a round was ahead wherever it always was the same.
+            let at = (round + (WAYS.len() - 1) * turn) % WAYS.len();
+            let (way, (whole, program)) = (WAYS[at], &mut best[at]);
+            gpu.go(way);
+            gpu.watch(watch);
+            let t = Instant::now();
+            let there = develop_told_on(gpu, frame, options, optics, &|| false);
+            let took = t.elapsed();
+            gpu.watch(false);
+            let there = there?;
+            let look = gpu.look();
+            (gpu.laps(), gpu.moved(), gpu.taken());
+            if !there.on_card {
+                return Err(why(gpu));
+            }
+            if watch {
+                let own = format!("{}: ", way.name());
+                *program = look.programs().iter().filter(|p| p.0.starts_with(&own)).map(|p| p.1).sum::<Duration>().min(*program);
+                let Apart { most, mean, more, .. } = apart(usual, &there.picture, frame.wb, 0.0);
+                if most > 24 || more > 1e-5 || mean > 0.01 {
+                    return Err(format!("{way:?} gives another picture: {most} levels at most, {mean:.6} in the mean"));
+                }
+            }
+            if !watch || software {
+                *whole = took.min(*whole);
+            }
+        }
+    }
+    for (way, (whole, program)) in WAYS.into_iter().zip(best) {
+        println!("    {:>18.1} ms whole, {:.1} ms the program  {way:?}{}", ms(whole), ms(program), if way == Way::default() { ", the one taken" } else { "" });
     }
     Ok(())
 }

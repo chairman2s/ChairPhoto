@@ -2,6 +2,7 @@
 //! to the white level, and where it clipped. Here rather than with the decoder because these
 //! are loops over every photosite, and this crate is optimized even in a dev build.
 
+use crate::wide::wide;
 use crate::{Linear, Mosaic};
 use rayon::prelude::*;
 
@@ -170,19 +171,94 @@ pub fn reduced(m: &Mosaic) -> Result<Linear, String> {
 
 /// One byte per flag (0 or 1) as one bit each, most significant first.
 pub fn pack_bits(flags: &[u8]) -> Vec<u8> {
-    flags.par_chunks(8).map(|c| c.iter().enumerate().fold(0, |b, (i, v)| b | (v & 1) << (7 - i))).collect()
+    flags.par_chunks(8).with_min_len(1 << 12).map(byte_of).collect()
+}
+
+/// Up to eight flags as one byte.
+fn byte_of(flags: &[u8]) -> u8 {
+    flags.iter().enumerate().fold(0, |b, (i, v)| b | (v & 1) << (7 - i))
 }
 
 /// The first `n` of [`pack_bits`]' flags; bits that are not there read as 0.
 pub fn unpack_bits(bits: &[u8], n: usize) -> Vec<u8> {
-    (0..n).into_par_iter().map(|i| bits.get(i / 8).map_or(0, |b| b >> (7 - i % 8) & 1)).collect()
+    let mut flags = vec![0u8; n];
+    flags.par_chunks_mut(8).with_min_len(1 << 12).zip(bits).for_each(|(flags, byte)| {
+        if *byte != 0 {
+            flags.iter_mut().enumerate().for_each(|(i, f)| *f = byte >> (7 - i) & 1);
+        }
+    });
+    flags
 }
 
-/// Where the sensor clipped, one flag (0 or 1) per pixel, row-major: set when any photosite within a pixel's 3×3 neighbourhood is at white, which is
-/// every pixel whose colour a clipped photosite can have reached.
-pub fn clipped(data: &[f32], width: usize, height: usize) -> Vec<u8> {
-    /// Just under white: a compressed RAW lands a step below it.
-    const AT: f32 = 0.999;
+/// Just under white: a compressed RAW lands a step below it.
+const AT: f32 = 0.999;
+
+/// Where the sensor clipped, one bit per pixel as [`pack_bits`] packs them, row-major: set when
+/// any photosite within a pixel's 3×3 neighbourhood is at white, which is every pixel whose
+/// colour a clipped photosite can have reached.
+pub fn clip_bits(data: &[f32], width: usize, height: usize) -> Vec<u8> {
+    let mut bits = vec![0u8; (width * height).div_ceil(8)];
+    if bits.is_empty() {
+        return bits;
+    }
+    // Eight rows are a whole number of bytes, whatever the width.
+    bits.par_chunks_mut(width).enumerate().for_each_init(
+        || [vec![0u8; width], vec![0u8; width], vec![0u8; width], vec![0u8; width.next_multiple_of(8)]],
+        |[above, here, below, flags], (i, bits)| {
+            let hot = |y: usize, to: &mut [u8]| y < height && hot_row(to, &data[y * width..][..width]);
+            let first = 8 * i;
+            let mut any = [first > 0 && hot(first - 1, above), hot(first, here), false];
+            for y in first..(first + 8).min(height) {
+                any[2] = hot(y + 1, below);
+                if any != [false; 3] {
+                    flags[..width].fill(0);
+                    for (row, _) in [&*above, here, below].into_iter().zip(any).filter(|(_, any)| *any) {
+                        spread(&mut flags[..width], row);
+                    }
+                    // Eight flags, 0 or 1 each, become a byte whose first bit is the first of them.
+                    for (x, eight) in (0..).step_by(8).zip(flags.as_chunks::<8>().0) {
+                        let byte = (u64::from_le_bytes(*eight).wrapping_mul(0x8040_2010_0804_0201) >> 56) as u8;
+                        if byte != 0 {
+                            let at = (y - first) * width + x;
+                            bits[at / 8] |= byte >> (at % 8);
+                            if let (Some(next), 1..) = (bits.get_mut(at / 8 + 1), at % 8) {
+                                *next |= byte << (8 - at % 8);
+                            }
+                        }
+                    }
+                }
+                std::mem::swap(above, here);
+                std::mem::swap(here, below);
+                any = [any[1], any[2], false];
+            }
+        },
+    );
+    bits
+}
+
+/// Which photosites of a row are at white (0 or 1), and whether any is.
+#[inline(always)]
+fn hot_row_all(to: &mut [u8], row: &[f32]) -> bool {
+    let mut any = 0u8;
+    for (to, v) in to.iter_mut().zip(row) {
+        *to = (*v >= AT) as u8;
+        any |= *to;
+    }
+    any != 0
+}
+wide!(fn hot_row(to: &mut [u8], row: &[f32]) -> bool = hot_row_all);
+
+/// Adds the flags of a row to `to`, each there and one to either side.
+fn spread(to: &mut [u8], row: &[u8]) {
+    let w = to.len();
+    to.iter_mut().zip(row).for_each(|(t, r)| *t |= r);
+    to[1..].iter_mut().zip(row).for_each(|(t, r)| *t |= r);
+    to[..w - 1].iter_mut().zip(&row[1..]).for_each(|(t, r)| *t |= r);
+}
+
+/// What [`clip_bits`] has to give, a byte (0 or 1) per pixel, worked out one by one.
+#[cfg(test)]
+fn clipped(data: &[f32], width: usize, height: usize) -> Vec<u8> {
     let hot: Vec<u8> = data.par_iter().map(|&v| (v >= AT) as u8).collect();
     let rows: Vec<Vec<u8>> = (0..height)
         .into_par_iter()
@@ -301,6 +377,31 @@ mod tests {
         let at = |x: usize, y: usize| flags[y * 5 + x];
         let marked: Vec<(usize, usize)> = (0..4).flat_map(|y| (0..5).map(move |x| (x, y))).filter(|&(x, y)| at(x, y) == 1).collect();
         assert_eq!(marked, [(3, 0), (4, 0), (3, 1), (4, 1), (3, 2), (4, 2)]);
+    }
+
+    /// The quick map against the plain one: sizes that are no whole bytes, one row or column,
+    /// clipped photosites few and many, at every edge, and values that are no numbers.
+    #[test]
+    fn the_packed_clip_map_is_the_plain_ones() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed >> 16
+        };
+        for (w, h) in [(1, 1), (1, 40), (40, 1), (2, 9), (7, 8), (8, 7), (9, 17), (64, 16), (131, 90)] {
+            for one_in in [1, 3, 50, 1000, u64::MAX] {
+                let d: Vec<f32> = (0..w * h)
+                    .map(|_| match next() {
+                        n if n % one_in == 0 => 0.999,
+                        n if n % 11 == 0 => f32::NAN,
+                        n => (n % 998) as f32 / 1000.0,
+                    })
+                    .collect();
+                assert_eq!(clip_bits(&d, w, h), pack_bits(&clipped(&d, w, h)), "{w}x{h}, one in {one_in}");
+            }
+        }
     }
 
     #[test]

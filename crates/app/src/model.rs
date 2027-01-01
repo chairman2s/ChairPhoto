@@ -272,6 +272,12 @@ impl AppModel {
     /// The boot is over: `failed` ends it now; otherwise the init chain is done, and it ends
     /// once the photos are in too.
     fn end_boot(&mut self, failed: bool, cx: &mut Context<Self>) {
+        #[cfg(all(feature = "raw-gpu", feature = "edit", not(test)))]
+        if !failed {
+            let state = self.state.clone();
+            // It only begins that; the log tells how it went.
+            drop(crate::storage::Runner::get(cx).run(move || chairphoto_core::develop::get_card_ready(&state)));
+        }
         let ended = if failed { self.splash.fail() } else { self.splash.finish_init() };
         if ended {
             self.fade_splash(cx);

@@ -59,7 +59,20 @@ fn unsupported<T>(why: impl Into<String>) -> Result<T, MosaicError> {
 
 /// Unpack `path`'s sensor data, read as engine `revision` reads it ([`super::known`]). `abort` is
 /// polled between the steps.
+///
+/// The kinds of file that [`super::own`] knows are unpacked there, on every core; LibRaw then only
+/// opens them. The values are the same.
 pub fn decode_mosaic(path: &Path, abort: &AtomicBool, revision: u32) -> Result<RawMosaic, MosaicError> {
+    decode(path, abort, revision, true)
+}
+
+/// [`decode_mosaic`] with everything unpacked by LibRaw: what the other is measured against.
+#[doc(hidden)]
+pub fn decode_mosaic_by_libraw(path: &Path, abort: &AtomicBool, revision: u32) -> Result<RawMosaic, MosaicError> {
+    decode(path, abort, revision, false)
+}
+
+fn decode(path: &Path, abort: &AtomicBool, revision: u32, may_be_own: bool) -> Result<RawMosaic, MosaicError> {
     let failed = |e: String| MosaicError::Failed(e);
     let c_path = CString::new(path.to_string_lossy().as_bytes()).map_err(|_| failed("path contains a NUL byte".into()))?;
     let subject = crash_subject(path);
@@ -88,9 +101,14 @@ pub fn decode_mosaic(path: &Path, abort: &AtomicBool, revision: u32) -> Result<R
                 ok("libraw_open_file", ffi::libraw_open_file(lr, c_path.as_ptr()))?;
                 check_header(&*lr)?;
                 check("unpack")?;
-                ok("libraw_unpack", ffi::libraw_unpack(lr))?;
+                let own = if may_be_own { super::own::unpack(lr, path, abort) } else { None };
+                if own.is_none() {
+                    // Also when the file was given up because of `abort`.
+                    check("unpack")?;
+                    ok("libraw_unpack", ffi::libraw_unpack(lr))?;
+                }
                 check("copy")?;
-                read_unpacked(lr, path, Reading::of(revision))
+                read_unpacked(lr, own.as_deref(), path, Reading::of(revision))
             })();
             ffi::libraw_recycle(lr);
             ffi::libraw_close(lr);
@@ -134,15 +152,16 @@ fn check_header(lr: &ffi::libraw_data_t) -> Result<(), MosaicError> {
     Ok(())
 }
 
-/// The unpacked handle as a mosaic, or why it is not one.
+/// The unpacked handle as a mosaic, or why it is not one. `own`: the readout, raw_width ×
+/// raw_height, when [`super::own`] unpacked it and not LibRaw.
 ///
 /// # Safety
-/// `lr` is a live handle on which `libraw_unpack` succeeded.
-unsafe fn read_unpacked(lr: *mut ffi::libraw_data_t, path: &Path, reading: Reading) -> Result<RawMosaic, MosaicError> {
+/// `lr` is a live handle on which `libraw_unpack` or [`super::own::unpack`] succeeded.
+unsafe fn read_unpacked(lr: *mut ffi::libraw_data_t, own: Option<&[u16]>, path: &Path, reading: Reading) -> Result<RawMosaic, MosaicError> {
     // Again: unpacking may have changed what the header said.
     check_header(&*lr)?;
     let (idata, sizes, color, rawdata) = (&(*lr).idata, &(*lr).sizes, &(*lr).color, &(*lr).rawdata);
-    if rawdata.raw_image.is_null() {
+    if own.is_none() && rawdata.raw_image.is_null() {
         return unsupported(if rawdata.float_image.is_null() { NOT_SENSOR_DATA } else { "the sensor data is stored as floating point" });
     }
     let (left, top) = (sizes.left_margin as usize, sizes.top_margin as usize);
@@ -217,10 +236,16 @@ unsafe fn read_unpacked(lr: *mut ffi::libraw_data_t, path: &Path, reading: Readi
         return unsupported("the camera's colour matrix is unknown");
     }
 
-    let stride = sizes.raw_pitch as usize / 2;
+    let (samples, stride) = match own {
+        Some(samples) => (samples, raw_w),
+        None => {
+            let stride = sizes.raw_pitch as usize / 2;
+            // SAFETY: LibRaw allocates raw_pitch × raw_height bytes for the flat readout.
+            (std::slice::from_raw_parts(rawdata.raw_image, stride * raw_h), stride)
+        }
+    };
     let readout = Readout {
-        // SAFETY: LibRaw allocates raw_pitch × raw_height bytes for the flat readout.
-        samples: std::slice::from_raw_parts(rawdata.raw_image, stride * raw_h),
+        samples,
         stride,
         left: x0,
         top: y0,
@@ -342,7 +367,7 @@ mod tests {
             }
             state(d);
             let own = std::mem::replace(&mut (*lr).rawdata.raw_image, samples.as_mut_ptr());
-            let got = read_unpacked(lr, Path::new(""), Reading::of(revision));
+            let got = read_unpacked(lr, None, Path::new(""), Reading::of(revision));
             (*lr).rawdata.raw_image = own;
             ffi::libraw_close(lr);
             got.map(|r| r.mosaic).unwrap_or_else(|e| panic!("{e}"))

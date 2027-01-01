@@ -98,6 +98,23 @@ impl Tiff {
         matches!(e.kind, 4 | 13).then(|| self.u32(&e.value) as u64)
     }
 
+    /// An entry's values as whole numbers, to the last digit: shorts and longs.
+    #[cfg(feature = "raw")]
+    pub(crate) fn whole_numbers(&mut self, e: &Entry) -> Option<Vec<u32>> {
+        let size = match e.kind {
+            3 => 2,
+            4 => 4,
+            _ => return None,
+        };
+        let len = (e.count as usize).checked_mul(size)?;
+        let b = if len <= 4 {
+            e.value[..len].to_vec()
+        } else {
+            self.bytes(self.u32(&e.value) as u64, len)?
+        };
+        Some(b.chunks_exact(size).map(|c| if size == 2 { self.u16(c) as u32 } else { self.u32(c) }).collect())
+    }
+
     /// An entry's values as numbers: (signed) shorts, longs and rationals.
     pub(crate) fn numbers(&mut self, e: &Entry) -> Option<Vec<f32>> {
         let size = match e.kind {

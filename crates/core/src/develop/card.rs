@@ -1,12 +1,16 @@
 //! The graphics card engine 3 develops on, where there is one it can trust
 //! (docs/editing.md "On the graphics card").
 //!
-//! It is looked for at the first develop, on a thread of its own: the first programs a driver
-//! compiles can take seconds, and then the processor makes that one picture. Before it is used
+//! It is got ready when the app has started ([`super::get_card_ready`]), else at the first develop,
+//! on a thread of its own: after an update the driver compiles our programs for seconds (7.8 on an
+//! RTX 3080 with a photo opening beside it), and a develop that comes too early is the processor's.
+//! Before it is used
 //! it develops a small known photo as the processor does, by each revision of the engine, and
 //! again after every picture. Whatever goes wrong, the picture at hand is made on the processor
 //! and nobody hears of it but the log; after the second time the card is left alone until the app
-//! starts again. Bayer frames only: see [`develop`].
+//! starts again. Too little free memory is nothing that went wrong: others use the card too. The
+//! photo at hand is the processor's then, and the next one asks again. Bayer frames only: see
+//! [`develop`].
 //!
 //! A driver can also take the whole app down. Everything here runs under a crash marker whose
 //! subject names the card, its driver and our programs, so a new driver earns a new chance.
@@ -19,7 +23,7 @@ use chairphoto_rawdev::{develop_told, sharpen, Mosaic, Options, Stop, Told};
 #[cfg(not(feature = "raw-gpu"))]
 pub(super) use without::{develop, in_use};
 #[cfg(feature = "raw-gpu")]
-pub(super) use with::{develop, in_use};
+pub(super) use with::{develop, get_ready, in_use};
 
 #[cfg(not(feature = "raw-gpu"))]
 mod without {
@@ -51,11 +55,19 @@ mod with {
     const PATIENCE: Duration = Duration::from_secs(2);
     /// Faults after which the card is left alone until the app starts again.
     const FAULTS: u32 = 2;
+    /// A card that was lost for want of memory, or had none left to be opened, is not asked again
+    /// for so long: opening it takes the time of a develop, and others may still hold the memory.
+    #[cfg(not(test))]
+    const PAUSE: Duration = Duration::from_secs(60);
+    #[cfg(test)]
+    const PAUSE: Duration = Duration::from_secs(3);
 
     enum State {
         Unasked,
         Opening,
         Ready(Arc<Gpu>),
+        /// Asked anew from then on.
+        Later(Instant),
         Off,
     }
 
@@ -100,7 +112,7 @@ mod with {
         let gpu = Gpu::open(pick)?;
         for revision in OLDEST..=REVISION {
             if gpu.prove(&Cfa::Bayer([0, 1, 1, 2]), revision).is_none() {
-                let why = gpu.fault().unwrap_or_default();
+                let why = gpu.fault().unwrap_or_else(|| "out of memory".into());
                 let_go(Arc::new(gpu));
                 return Err(format!("{name}, revision {revision}: {why}"));
             }
@@ -122,10 +134,17 @@ mod with {
         }
     }
 
-    /// The card, once it is ready; `None` while the processor has to do.
-    fn ready() -> Option<Arc<Gpu>> {
-        let pick = pick()?;
-        let mut now = state();
+    /// Begin to open the card, unless that was done before; does not wait.
+    pub fn get_ready() {
+        if let Some(pick) = pick() {
+            begin(&mut state(), pick);
+        }
+    }
+
+    fn begin(now: &mut (State, u32), pick: Pick) {
+        if matches!(now.0, State::Later(when) if when <= Instant::now()) {
+            now.0 = State::Unasked;
+        }
         if matches!(now.0, State::Unasked) {
             now.0 = State::Opening;
             let begun = std::thread::Builder::new().name("raw-gpu-open".into()).spawn(move || {
@@ -135,6 +154,10 @@ mod with {
                     Ok(gpu) => {
                         eprintln!("develop: engine 3 may use {}, ready in {:.2?}", gpu.name(), t.elapsed());
                         State::Ready(Arc::new(gpu))
+                    }
+                    Err(why) if gpu::of_memory(&why) => {
+                        eprintln!("develop: engine 3 is on the processor for now: {why}");
+                        State::Later(Instant::now() + PAUSE)
                     }
                     Err(why) => {
                         eprintln!("develop: engine 3 stays on the processor: {why}");
@@ -147,6 +170,13 @@ mod with {
                 now.0 = State::Off;
             }
         }
+    }
+
+    /// The card, once it is ready; `None` while the processor has to do.
+    fn ready() -> Option<Arc<Gpu>> {
+        let pick = pick()?;
+        let mut now = state();
+        begin(&mut now, pick);
         let waited = STATE.1.wait_timeout_while(now, PATIENCE, |s| matches!(s.0, State::Opening));
         match &waited.unwrap_or_else(|e| e.into_inner()).0 .0 {
             State::Ready(gpu) => Some(gpu.clone()),
@@ -168,13 +198,21 @@ mod with {
             let _marker = crash_marker::enter(KIND, &subject(&name), &name);
             chairphoto_rawdev::develop_told_on(&gpu, m, options, optics, stop)
         };
+        if let Some(why) = gpu.lacked().filter(|_| made.as_ref().is_ok_and(|m| !m.on_card)) {
+            eprintln!("develop: engine 3 made this photo on the processor: {why}");
+        }
         if let Some(why) = gpu.fault() {
             let mut now = state();
             // Two develops may have met the same fault.
             if matches!(&now.0, State::Ready(g) if Arc::ptr_eq(g, &gpu)) {
-                now.1 += 1;
-                now.0 = if now.1 < FAULTS { State::Unasked } else { State::Off };
-                let next = if now.1 < FAULTS { "asked anew next time" } else { "left alone until the app starts again" };
+                let next = if gpu::of_memory(&why) {
+                    now.0 = State::Later(Instant::now() + PAUSE);
+                    "asked anew in a while"
+                } else {
+                    now.1 += 1;
+                    now.0 = if now.1 < FAULTS { State::Unasked } else { State::Off };
+                    if now.1 < FAULTS { "asked anew next time" } else { "left alone until the app starts again" }
+                };
                 eprintln!("develop: engine 3 went back to the processor; the graphics card is {next}: {why}");
                 drop(now);
                 // The state's own hold on it, which was just replaced, went with it; keep a
@@ -230,10 +268,26 @@ mod with {
             opened().expect("still in use").lose();
         }
 
-        /// An X-Trans frame for the screen is the processor's, and no fault of the card.
+        /// Getting the card ready answers at once, and the first develop after it finds it there.
         #[test]
-        fn an_x_trans_frame_never_goes_to_the_card() {
-            let bayer = Mosaic {
+        fn a_card_got_ready_before_is_there_for_the_first_develop() {
+            with_a_card("a_card_got_ready_before_is_there_for_the_first_develop", || {
+                *state() = (State::Unasked, 0);
+                let t = Instant::now();
+                get_ready();
+                assert!(t.elapsed() < Duration::from_secs(1) && !matches!(state().0, State::Unasked));
+                let card = opened().expect("it was asked for");
+                // Asked again, it is the same one.
+                get_ready();
+                assert!(matches!(&state().0, State::Ready(now) if Arc::ptr_eq(now, &card)));
+                *state() = (State::Off, 0);
+                get_ready();
+                assert!(matches!(state().0, State::Off), "a card that is left alone stays so");
+            });
+        }
+
+        fn slope() -> Mosaic {
+            Mosaic {
                 width: 96,
                 height: 96,
                 data: (0..96 * 96).map(|i| 0.1 + 0.3 * (i % 96) as f32 / 96.0).collect(),
@@ -242,7 +296,48 @@ mod with {
                 cam_to_srgb: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
                 iso: None,
                 camera: "test".into(),
-            };
+            }
+        }
+
+        /// However often the memory does not do, the card stays in use, and has the first photo
+        /// there is room for.
+        #[test]
+        fn too_little_memory_never_turns_the_card_off() {
+            with_a_card("too_little_memory_never_turns_the_card_off", || {
+                let drawn = || develop(For::Screen, &slope(), &Options::default(), None, &|| false).unwrap();
+                let whole = drawn();
+                let card = opened().expect("in use");
+                card.limit(1 << 20);
+                for _ in 0..2 * FAULTS {
+                    assert!(!drawn().on_card && in_use());
+                }
+                assert_eq!(faults(), (false, 0));
+                card.limit(u64::MAX);
+                let again = drawn();
+                assert!(again.on_card && again.picture == whole.picture);
+                assert!(Arc::ptr_eq(&card, &opened().expect("in use")), "it was never opened anew");
+            });
+        }
+
+        /// A card lost for want of memory is asked anew, but not at once, and that is not counted
+        /// either.
+        #[test]
+        fn a_card_lost_for_want_of_memory_is_asked_later() {
+            with_a_card("a_card_lost_for_want_of_memory_is_asked_later", || {
+                *state() = (State::Later(Instant::now() + PAUSE), 0);
+                let t = Instant::now();
+                assert!(ready().is_none() && t.elapsed() < Duration::from_secs(1), "nobody waits for it");
+                assert!(in_use() && matches!(state().0, State::Later(_)));
+                std::thread::sleep(PAUSE);
+                assert!(opened().is_some());
+                assert_eq!(faults(), (false, 0));
+            });
+        }
+
+        /// An X-Trans frame for the screen is the processor's, and no fault of the card.
+        #[test]
+        fn an_x_trans_frame_never_goes_to_the_card() {
+            let bayer = slope();
             let cfa = Cfa::XTrans([[1, 1, 0, 1, 1, 2], [1, 1, 2, 1, 1, 0], [2, 0, 1, 0, 2, 1], [1, 1, 2, 1, 1, 0], [1, 1, 0, 1, 1, 2], [0, 2, 1, 2, 0, 1]]);
             let xtrans = Mosaic { cfa, data: bayer.data.clone(), camera: "test".into(), ..bayer };
             with_a_card("an_x_trans_frame_never_goes_to_the_card", || {

@@ -519,6 +519,8 @@ same pixels give the same picture
   as-shot white balance and LibRaw's camera matrix. Orientation is applied to the finished
   picture. The rectangle is engine 2's frame 2, by the same rule (`raw::camera_rect`; see
   *Frame* above), so engine 1's exports, new engine-2 versions and engine 3 all show one frame.
+  Of two kinds of Sony file LibRaw only opens the file, and the values are unpacked on every core
+  (*Unpacking on every core*, below).
   **An engine-2 version on frame 1 does not**, on bodies with margins (Canon and some Fujifilm
   files): its crop, masks and spots must not be carried to an engine-3 version without mapping
   them. Nothing carries them today: a copy of a version keeps its engine and its frame, and
@@ -633,8 +635,9 @@ same pixels give the same picture
   range. So a value of 1 does not mean the sensor clipped: *◩ Clipping* reads a one-bit map
   made from the sensor data (`edit::ClipMap`).
 - **Cache.** Half floats of the unsharpened picture, the clip map and what sharpening needs, in a directory of their own beside engine 2's
-  (`rawfe1-…`; `develop::cache`), under the same size limit. A fresh develop goes through the
-  same half floats, so it equals the cache hit after it.
+  (`rawfe1-…`; `develop::cache`), under the same size limit. A fresh develop is rounded to the
+  same half floats (`half::pack_and_round`, in one pass with making them), so it equals the cache
+  hit after it.
   Settings that only say how much to sharpen are not part of the key.
 - **Which image a photo opens with** (`develop::Want`): the shown version's engine and settings;
   for the Original or an engine-1 version, what new edits use; for a preloaded neighbour, its
@@ -672,10 +675,23 @@ version looks like**; a card only gets to it sooner.
 - **Look-alike patches in turns.** Whether a patch needs a group depends on what the ones before it
   cover, so the card searches the patches of the first turn, the processor sees which others are
   still needed (`Turns` in `denoise/patches.rs`), and only those are searched. 32 bands of the
-  picture are one part, and two parts are under way at once.
+  picture are one part, and up to four parts are under way at once: the processor chooses on a
+  thread of its own, and between two runs that make groups whatever part can go on does so.
+- **Making the groups** is what takes the card longest. There are three ways to do it (`gpu::WAYS`),
+  which differ only in where a group's numbers lie meanwhile and in what is asked before a noise
+  filter's next direction; they give the same picture within the limits below. `Way::default()` is
+  taken; `raw_gpu` below times all three, since which is the soonest depends on the card.
+- **Memory serves again** within a picture (`device.rs`, `Spares`): what one step lets go the next
+  one gets, but only for work begun after everything that used it was handed over. Before a step
+  that needs much of another size it goes back to the system (`Work::rest`).
+- **Few whole pictures at once.** A step that makes one picture out of another writes some rows
+  beside it, which then take their place in it (`scene.rs`, `Behind`). The sums of the patches, and the
+  network's means, sums and weights, are kept of the rows at hand only.
 - **Side by side**: pictures of 4 MB and more cross in blocks, one filled or emptied while the card
   copies another; the picture's memory is made ready while the card denoises; the blur is measured
-  while the test photo below is drawn.
+  while the test photo below is drawn. The card begins the demosaic while the processor still reads
+  from the frame whether red and blue are to move, and begins anew only where they are; its strips
+  come back while it works on the next ones.
 - **Every revision** is drawn there, as `Options::revision` says. What revision 11 added (the two
   greens evened, blown edges, red and blue moved onto green) runs on the processor before, between and
   after the card's stages, by the same code. Red and blue are moved by what the frame reads after the
@@ -701,7 +717,7 @@ version looks like**; a card only gets to it sooner.
 - **Bayer only.** X-Trans frames stay on the processor (`card::develop`). The first real card asked,
   an RTX 3080, drew the Bayer test photo right by both revisions but the X-Trans one up to 5 levels
   off (0.092 in the mean); why is not known, and lavapipe does not show it.
-- **Faults.** Any error, a lost device, too little memory, no answer in 20 seconds, a value that is
+- **Faults.** Any error, a lost device, no answer in 20 seconds, a value that is
   no number, a failed proof: the photo at hand is developed on the processor from the start, and
   only the log says so. After the first fault the card is opened anew, after the second it
   is left alone until the app starts again.
@@ -709,11 +725,25 @@ version looks like**; a card only gets to it sooner.
   crash marker `raw-gpu`; its subject is the card, its driver and `gpu::REVISION`, so a new driver
   or new programs get a fresh chance.
 - **The desktop stays usable**: work is handed over in pieces meant to take about 12 ms, two ahead at
-  most; their size follows the time the last ones took.
-- **Opening it** takes place at the first develop, on a thread of its own. A develop waits at most
-  2 seconds for it and then goes to the processor.
-- **Memory** grows with the photo; `raw_gpu` below prints it. A card with too little of it, or
-  without buffers of 8 bytes per pixel in one piece, is a fault like any other.
+  most, or more small ones that are no more work than two; their size follows the time the last
+  ones took.
+- **Opening it** begins when the app has started, if new edits are engine 3's, else at the first
+  develop; on a thread of its own. After an update of ChairPhoto or the driver it takes seconds,
+  otherwise about half a one. A develop waits at most 2 seconds for it and then goes to the
+  processor.
+- **Memory** grows with the photo; `raw_gpu` below prints the most of each stage, as we count it and
+  as the allocator has it from the system. A 67 MP photo takes 1.26 GB counted and 1.30 GB reserved
+  (lavapipe, its limit on buffer sizes lifted); the driver's own share comes on top.
+- **Too little memory is no fault** (`rawdev/gpu/memory.rs`), since the desktop and other programs
+  use the same. All that is spare goes back and the photo is tried once more in smaller parts, with
+  what is not needed at the moment in the main memory (1.03 GB for the same photo). If there is no
+  room for that either, the processor makes this one photo. From then on every photo first asks for
+  all it will need at once and gives it back: where that is refused nothing is begun, so no photo
+  is made in vain before the processor makes it, and the first one there is room for is the
+  card's again. None of it counts towards leaving the card alone. Only if the driver loses the
+  device for want of memory, or there is none left to open it, does the app wait a minute
+  (`card.rs`, `PAUSE`) before it asks anew. One photo is on the card at a time. A card without
+  buffers of 8 bytes per pixel in one piece leaves such a photo to the processor.
 - `CHAIRPHOTO_RAW_GPU=off` in the environment never asks for a card. There is no setting for it yet.
 - **Changing the programs**: bump `gpu::REVISION` when a card draws other pixels. Whatever changes on
   the processor changes in the WGSL too; `rawdev/gpu/*`'s tests compare each stage with it.
@@ -722,7 +752,7 @@ version looks like**; a card only gets to it sooner.
 lies from the processor's, and *IT WORKS* or *IT DOES NOT WORK* with the reason. It also shows where
 the time goes (`rawdev/gpu/look.rs`), from one develop more that is not among the timed ones: the
 processor's steps, its copies and waits, each program's time by the card's own clock, and the times
-in which the card had nothing to do:
+in which the card had nothing to do. Last it times the ways to make the groups:
 
 ```bash
 cargo run --release -p chairphoto-core --features raw-gpu --example raw_gpu -- PHOTO.ARW
@@ -732,7 +762,10 @@ It draws with the newest revision, as a new edit does; `--revision 10` with that
 
 Tests need no card: Mesa's lavapipe plays one (they are `SKIPPED` without it). It shows that the
 picture is right and nothing about speed. The one real card measured so far, an RTX 3080 beside a
-12-core processor, at `gpu::REVISION` 1: 3.7 s for a 67 MP photo at ISO 12800, 6.9 s on the processor.
+12-core processor, at `gpu::REVISION` 2: 2.6 s for a 67 MP photo at ISO 12800 (6.9 s on the
+processor) and 1.8 to 2.4 s at ISO 100 (3.5 to 5.1 s). At revision 3: 1.7 to 1.8 s at ISO 12800 and 1.2
+to 1.5 s at ISO 100, with at most 2.9 GB reserved. Revision 4, which needs less memory, has not been
+timed on it yet.
 
 #### Merging a burst
 
@@ -965,6 +998,30 @@ which LibRaw decodes at about 20 ms a megapixel on one thread whatever the compi
 (`-march=native` and `x86-64-v3` measured: no faster) and whether it reads the file or a
 buffer in memory. `normalize` takes 51 ms for 24 MP on one thread and 19 ms on three
 (`rawdev`'s `ingest_speed` example).
+
+**Unpacking on every core** (`raw/own.rs`, `rawdev/unpack/`). LibRaw decodes a file on one
+core, and for a 67 MP A7R VI file that was nearly all of `decode_mosaic`: 1.4 to 2.1 s of 1.5 to
+2.3 s, beside 0.07 to 0.12 s in `normalize` and a few milliseconds each for opening, the
+orientation and the lens tables. Two kinds of Sony file are made of parts that do not need each
+other, and are unpacked here: **lossless compressed** (`lossless.rs`, tiles of lossless JPEG) and
+the lossy **ARW 6** (`arw6.rs`, *Compressed* and *Compressed HQ*, records of a wavelet). LibRaw
+still opens the file under the crash marker, names the decoder it would take, and gives the sizes,
+black level, white and colours. Only if the file's own tags say the same, and every part of its
+data is as the decoder knows it, do the values come from here; anything else, damage included,
+goes to LibRaw as before. So a new kind of file costs time, never a wrong picture. ARW 6 tiles
+whose height is a whole number of 16 rows are coded another way, which no test file has, and are
+LibRaw's. `unpack_speed` (an example of the core) times both on any file and compares them; on
+four threads of a busy machine, three rounds (January 2027):
+
+| A7R VI file | LibRaw | now |
+|---|---|---|
+| 67 MP, ARW 6 | 1.55 to 2.6 s | 0.27 to 0.44 s |
+| 67 MP, lossless | 1.4 to 1.6 s | 0.29 to 0.40 s |
+| 29 MP (APS-C), ARW 6 | 0.75 to 1.1 s | 0.08 to 0.20 s |
+| 29 MP (APS-C), lossless | 0.59 to 0.76 s | 0.09 to 0.17 s |
+
+With `CHAIRPHOTO_RAW_CORPUS` the tests of `raw/own.rs` compare every file with what LibRaw makes of
+it, to the bit, and then damaged copies of it.
 
 In the app (a dev build drawing with a software GPU) the first frame of a stage costs more
 than the draft: a cold Sony's draft is on screen 1.4 s after the click and its picture after

@@ -3,7 +3,8 @@
 //! decode cache.
 //!
 //! The picture always passes through half floats, on a fresh develop as on a cache hit, so
-//! the two give the same pixels.
+//! the two give the same pixels. After a fresh one that is a rounding in place, in the same pass
+//! that makes the cache's half floats.
 //!
 //! Capture sharpening ([`RawSettings::sharpen`]) comes after the cache, every time the picture is
 //! read from it ([`image_from`]). The cache keeps the picture without it and what it needs to
@@ -30,7 +31,9 @@ use crate::framing::Frames;
 use crate::plugins::edit::{ClipMap, MadeBy, WorkingImage};
 use crate::raw::MosaicError;
 use chairphoto_rawdev::{half, ingest, sharpen, Linear};
+use image::metadata::Orientation;
 use image::Rgb32FImage;
+use rayon::prelude::*;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
@@ -185,12 +188,12 @@ pub(super) fn load(
         return Ok((image, "cache"));
     }
     let t = std::time::Instant::now();
-    let d = if settings.burst.is_empty() {
-        let d = develop(what, path, settings, abort, read)?;
+    let (d, rgb) = if settings.burst.is_empty() {
+        let (d, rgb) = develop(what, path, settings, abort, read)?;
         LAST_TOOK.store(told_time(t.elapsed(), d.on_card), Ordering::Relaxed);
-        d
+        (d, Some(rgb))
     } else {
-        super::burst::again(path, settings, frames, abort, read)?
+        (super::burst::again(path, settings, frames, abort, read)?, None)
     };
     let from = if d.on_card { "engine 3 on the graphics card" } else { "engine 3" };
     std::thread::scope(|s| {
@@ -201,11 +204,18 @@ pub(super) fn load(
         if let Some(key) = &key {
             s.spawn(|| remember(root, key, settings, &d, cache_budget_bytes));
         }
-        let _one = wait_for(&FINISHING, abort)?;
+        let (_one, rgb) = match FINISHING.try_lock() {
+            Ok(one) => (one, rgb),
+            // Another picture is being finished: this one waits as half floats only.
+            Err(_) => {
+                drop(rgb);
+                (wait_for(&FINISHING, abort)?, None)
+            }
+        };
         if abort.load(Ordering::Relaxed) {
             return Err(aborted());
         }
-        Ok((image_of(&d, settings), from))
+        Ok((finished(&d, rgb.unwrap_or_else(|| half::unpack(&d.half)), settings), from))
     })
 }
 
@@ -220,19 +230,22 @@ pub(crate) fn remember(root: &Path, key: &CacheKey, settings: &RawSettings, d: &
     cache::trim_in(root, crate::raw::decoder_version(), cache_budget_bytes);
 }
 
-fn develop(what: For, path: &Path, settings: &RawSettings, abort: &AtomicBool, read: &super::burst::Read) -> Result<FloatDecode, MosaicError> {
+/// The file at `path` developed, as the cache keeps it and with its values as [`half::unpack`]
+/// would give them.
+fn develop(what: For, path: &Path, settings: &RawSettings, abort: &AtomicBool, read: &super::burst::Read) -> Result<(FloatDecode, Vec<f32>), MosaicError> {
     let crate::raw::RawMosaic { mosaic, mut info, optics } = read(path, abort, settings.rev)?;
     if abort.load(Ordering::Relaxed) {
         return Err(MosaicError::Failed("decode aborted before develop".into()));
     }
-    let clipped = ingest::pack_bits(&ingest::clipped(&mosaic.data, mosaic.width, mosaic.height));
+    let clipped = ingest::clip_bits(&mosaic.data, mosaic.width, mosaic.height);
     let options = options(settings);
     let stop = || abort.load(Ordering::Relaxed);
-    let chairphoto_rawdev::Told { picture, capture, moved, on_card } = card::develop(what, &mosaic, &options, optics, &stop)
+    let chairphoto_rawdev::Told { mut picture, capture, moved, on_card } = card::develop(what, &mosaic, &options, optics, &stop)
         .map_err(|e| if stop() { aborted() } else { MosaicError::Unsupported(e) })?;
     drop(mosaic);
     told(&mut info, &moved);
-    Ok(FloatDecode { on_card, ..decode_of(info, clipped, picture, capture)? })
+    let d = FloatDecode { on_card, ..decode_of(info, clipped, &mut picture, capture)? };
+    Ok((d, picture.rgb))
 }
 
 /// What the develop did to the colours, written into the lens tables that travel with its
@@ -246,11 +259,12 @@ fn told(info: &mut crate::raw::PictureInfo, moved: &chairphoto_rawdev::fringe::M
     }
 }
 
-/// The engine's picture as the cache keeps it, made on the processor.
+/// The engine's picture as the cache keeps it, made on the processor. `picture` is left with
+/// the values that come back from there.
 pub(super) fn decode_of(
     info: crate::raw::PictureInfo,
     clipped: Vec<u8>,
-    picture: Linear,
+    picture: &mut Linear,
     capture: sharpen::Capture,
 ) -> Result<FloatDecode, MosaicError> {
     if (picture.width, picture.height) != (info.width as usize, info.height as usize)
@@ -258,7 +272,7 @@ pub(super) fn decode_of(
     {
         return Err(MosaicError::Failed("the RAW engine returned a picture of another size".into()));
     }
-    Ok(FloatDecode { info, half: half::pack(&picture.rgb), clipped, capture: Some(capture), on_card: false })
+    Ok(FloatDecode { info, half: half::pack_and_round(&mut picture.rgb), clipped, capture: Some(capture), on_card: false })
 }
 
 /// The picture as the pipeline takes it, sharpened as `settings` say and turned for display.
@@ -270,11 +284,8 @@ pub(crate) fn image_from(mut d: FloatDecode, settings: &RawSettings) -> WorkingI
     finished(&d, rgb, settings)
 }
 
-/// [`image_from`] of a decode somebody else still needs.
-fn image_of(d: &FloatDecode, settings: &RawSettings) -> WorkingImage {
-    finished(d, half::unpack(&d.half), settings)
-}
-
+/// [`image_from`] of a decode somebody else still needs, whose `half` is unpacked already:
+/// `rgb`.
 fn finished(d: &FloatDecode, rgb: Vec<f32>, settings: &RawSettings) -> WorkingImage {
     let FloatDecode { info, clipped, capture, on_card, .. } = d;
     let (w, h) = (info.width, info.height);
@@ -282,10 +293,9 @@ fn finished(d: &FloatDecode, rgb: Vec<f32>, settings: &RawSettings) -> WorkingIm
     if let Some(s) = settings.sharpen {
         sharpen::run(&mut picture, capture.as_ref().expect("measured"), s.amount as f32 / Sharpen::AUTOMATIC.amount as f32);
     }
-    let flags = ingest::unpack_bits(clipped, w as usize * h as usize);
-    assert_eq!((picture.rgb.len(), flags.len()), (w as usize * h as usize * 3, w as usize * h as usize), "checked by develop and the cache");
-    let ((area, flags), (w, h)) = (
-        rayon::join(|| turn::turned::<_, 3>(picture.rgb, (w, h), info.orientation), || turn::turned::<_, 1>(flags, (w, h), info.orientation)),
+    assert_eq!(picture.rgb.len(), w as usize * h as usize * 3, "checked by develop and the cache");
+    let ((area, clipped), (w, h)) = (
+        rayon::join(|| turn::turned::<_, 3>(picture.rgb, (w, h), info.orientation), || turned_bits(clipped, (w, h), info.orientation)),
         turn::size_of((w, h), info.orientation),
     );
     let area = Rgb32FImage::from_raw(w, h, area).expect("as many values as before");
@@ -295,7 +305,7 @@ fn finished(d: &FloatDecode, rgb: Vec<f32>, settings: &RawSettings) -> WorkingIm
         area,
         made_by: MadeBy::Engine3 {
             settings: settings.clone(),
-            clipped: Arc::new(ClipMap { bits: ingest::pack_bits(&flags) }),
+            clipped: Arc::new(ClipMap { bits: clipped }),
             // `Capture::NONE`, or as good as. Unknown (an old cache file) is not "no".
             no_sharpening: capture.is_some_and(|c| !(c.radius > 0.0)),
             on_card: *on_card,
@@ -311,12 +321,20 @@ fn finished(d: &FloatDecode, rgb: Vec<f32>, settings: &RawSettings) -> WorkingIm
     }
 }
 
+/// The clip map `bits` of a picture of `(w, h)`, turned with it.
+fn turned_bits(bits: &[u8], (w, h): (u32, u32), orientation: Orientation) -> Vec<u8> {
+    let n = w as usize * h as usize;
+    if bits.par_iter().all(|b| *b == 0) {
+        return vec![0; n.div_ceil(8)];
+    }
+    ingest::pack_bits(&turn::turned::<_, 1>(ingest::unpack_bits(bits, n), (w, h), orientation))
+}
+
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
     use crate::develop::Want;
     use crate::raw::PictureInfo;
-    use image::metadata::Orientation;
 
     fn info(width: u32, height: u32, orientation: Orientation) -> PictureInfo {
         PictureInfo {
@@ -328,6 +346,56 @@ pub(super) mod tests {
             rgb_cam: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
             wbct: Vec::new(),
             lens: None,
+        }
+    }
+
+    /// The develop as the cache keeps it.
+    fn develop(what: For, path: &Path, settings: &RawSettings, abort: &AtomicBool, read: &crate::develop::burst::Read) -> Result<FloatDecode, MosaicError> {
+        super::develop(what, path, settings, abort, read).map(|(d, _)| d)
+    }
+
+    /// A fresh picture is made from the engine's own values, rounded; it is the one that its half
+    /// floats give, also when it had to wait for another and was unpacked again.
+    #[test]
+    fn a_fresh_picture_is_what_its_half_floats_give() {
+        let idle = AtomicBool::new(false);
+        let settings = new_settings();
+        let (d, rgb) = super::develop(For::File, Path::new("x"), &settings, &idle, &frame).unwrap_or_else(|e| panic!("{e}"));
+        assert!(rgb.iter().map(|v| v.to_bits()).eq(half::unpack(&d.half).iter().map(|v| v.to_bits())));
+        let want = image_from(d, &settings);
+        for busy in [false, true] {
+            let (image, from) = std::thread::scope(|s| {
+                let (held, is_held) = std::sync::mpsc::channel();
+                if busy {
+                    s.spawn(move || {
+                        let _one = wait_for(&FINISHING, &AtomicBool::new(false)).ok().unwrap();
+                        held.send(()).unwrap();
+                        std::thread::sleep(Duration::from_millis(1500));
+                    });
+                    is_held.recv().unwrap();
+                }
+                // Not a file: nothing is kept, so each is developed.
+                load(For::File, Path::new("x"), Path::new("x"), &settings, &[], &idle, 0, &frame).unwrap_or_else(|e| panic!("{e}"))
+            });
+            assert_eq!(from, "engine 3");
+            assert!(image.area == want.area, "another picture, busy: {busy}");
+        }
+    }
+
+    /// The clip map turned with as little work as it takes, against unpacking, turning and
+    /// packing it whatever it holds.
+    #[test]
+    fn the_clip_map_turns_as_the_plain_way_turns_it() {
+        use Orientation::*;
+        for (w, h) in [(13u32, 7u32), (16, 8), (1, 9)] {
+            for every in [3, 50, 1000] {
+                let n = (w * h) as usize;
+                let bits = ingest::pack_bits(&(0..n).map(|i| (i % every == 2) as u8).collect::<Vec<_>>());
+                for o in [NoTransforms, Rotate90, Rotate180, Rotate270, FlipHorizontal, FlipVertical, Rotate90FlipH, Rotate270FlipH] {
+                    let plain = ingest::pack_bits(&turn::turned::<_, 1>(ingest::unpack_bits(&bits, n), (w, h), o));
+                    assert_eq!(turned_bits(&bits, (w, h), o), plain, "{w}x{h}, {o:?}");
+                }
+            }
         }
     }
 

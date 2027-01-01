@@ -10,7 +10,7 @@
 
 /// Counted up when the programs change so that a card draws other pixels, or so that one that
 /// failed deserves another try. Part of the decode cache's key for pictures drawn by a card.
-pub const REVISION: u32 = 2;
+pub const REVISION: u32 = 3;
 
 #[cfg(feature = "gpu")]
 mod compare;
@@ -35,6 +35,8 @@ pub use compare::{apart, Apart};
 pub use device::{name_of, Gpu, Moved, Pick};
 #[cfg(feature = "gpu")]
 pub use look::{Kind, Look, Stretch, KINDS};
+#[cfg(feature = "gpu")]
+pub use patches::{Way, WAYS};
 
 /// A picture that is still on the card, one number for each photosite.
 #[cfg(feature = "gpu")]

@@ -35,6 +35,28 @@ struct Size {
 const FIRST: Size = Size { patch: 4, keep: 48, reach: 11, stride: 3 };
 const AGAIN: Size = Size { patch: 6, keep: 72, reach: 13, stride: 4 };
 
+/// Ways to make the groups. The picture is the same; which is the soonest only a card can tell.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Way {
+    /// As few numbers shared by a group of threads as can be, and as few waits for each other.
+    #[default]
+    Lean,
+    /// The sums of a block of patches in that shared memory, and not in the card's own.
+    Gathers,
+    /// Before each direction that stands out of the noise is looked for, asks whether one does.
+    Asks,
+}
+
+pub const WAYS: [Way; 3] = [Way::Lean, Way::Gathers, Way::Asks];
+
+impl Way {
+    /// As the programs are called in a [`super::Look`].
+    pub fn name(self) -> &'static str {
+        ["groups", "groups-gathered", "groups-asked"][self as usize]
+    }
+}
+
 impl Gpu {
     /// [`patches::denoise`] on the card; `None` once it fails or `g.stop` says so.
     pub(crate) fn patches(&self, noisy: &[f32], g: &Grid) -> Option<Vec<f32>> {
@@ -80,10 +102,15 @@ impl Gpu {
         let consts: String = consts.iter().map(|(k, v)| format!("const {k} = {v}u;\n")).collect();
         let source = |text: &str| format!("{consts}{text}");
         let search = || source(include_str!("match.wgsl"));
-        let solve = || source(&include_str!("groups.wgsl").replace("FILTER", if again { include_str!("again.wgsl") } else { include_str!("first.wgsl") }));
+        let way = self.way();
+        let solve = || {
+            let filter = if again { include_str!("again.wgsl").into() } else { include_str!("first.wgsl").replace("BELOW", if way == Way::Asks { include_str!("below.wgsl") } else { "" }) };
+            let sums = if way == Way::Gathers { include_str!("gathered.wgsl") } else { include_str!("direct.wgsl") };
+            format!("const AGAIN = {again};\n{}", source(&include_str!("groups.wgsl").replace("FILTER", &filter).replace("SUMS", sums)))
+        };
         let sums = || source(include_str!("sums.wgsl"));
         let key = |what: &str| format!("{what} {patch} {step}");
-        let (search_key, solve_key, sums_key) = (key("match"), key("groups"), key("sums"));
+        let (search_key, solve_key, sums_key) = (key("match"), key(way.name()), key("sums"));
 
         let (xs, all) = bands::<P>(g, stride);
         let (across, down) = (xs.len(), all.iter().map(Vec::len).sum::<usize>());
@@ -237,6 +264,12 @@ mod tests {
                 let g = Grid { width: w, height: h, steps: lattice(&cfa), shared: 1.0, seen, network: Vec::new(), stop: &|| false };
                 let here = patches::denoise(&noisy, &g);
                 let there = gpu.patches(&noisy, &g);
+                for way in WAYS {
+                    gpu.go(way);
+                    let (one, other) = (there.as_ref().unwrap(), gpu.patches(&noisy, &g).unwrap());
+                    assert!(one.iter().zip(&other).all(|(a, b)| (a - b).abs() < 1e-3), "{way:?}");
+                }
+                gpu.go(Way::default());
                 assert_eq!(gpu.fault(), None);
                 let off: Vec<f32> = here.iter().zip(&there.unwrap()).map(|(a, b)| (a - b).abs()).collect();
                 let worst = off.iter().copied().fold(0f32, f32::max);

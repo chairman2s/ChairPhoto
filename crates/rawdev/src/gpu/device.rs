@@ -5,6 +5,7 @@
 //! processor.
 
 use super::look::{Kind, Look};
+use super::patches::Way;
 use rayon::prelude::*;
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
@@ -77,6 +78,7 @@ pub struct Gpu {
     look: Mutex<Look>,
     /// Whether each run is to be timed by the card's own clock.
     watched: AtomicBool,
+    way: Mutex<Way>,
     /// Memory of [`BLOCK`] bytes that both can reach, for the way there and for the way back.
     shelves: [Mutex<Vec<Buffer>>; 2],
 }
@@ -162,7 +164,7 @@ impl Gpu {
         let (error, lost) = (keep(&fault), keep(&fault));
         device.on_uncaptured_error(Arc::new(move |e: wgpu::Error| error(e.to_string())));
         device.set_device_lost_callback(move |why, text| lost(format!("the graphics card was lost ({why:?}) {text}")));
-        Ok(Gpu { device, queue, info, programs: Default::default(), fault, laps: Default::default(), moved: Default::default(), pace: Mutex::new(FIRST), proofs: Default::default(), hangs: AtomicBool::new(false), look: Default::default(), watched: AtomicBool::new(false), shelves: Default::default() })
+        Ok(Gpu { device, queue, info, programs: Default::default(), fault, laps: Default::default(), moved: Default::default(), pace: Mutex::new(FIRST), proofs: Default::default(), hangs: AtomicBool::new(false), look: Default::default(), watched: AtomicBool::new(false), way: Default::default(), shelves: Default::default() })
     }
 
     /// The device and its driver.
@@ -216,6 +218,15 @@ impl Gpu {
         let can = self.device.features().contains(Features::TIMESTAMP_QUERY);
         self.watched.store(on && can, Ordering::Relaxed);
         can
+    }
+
+    /// Make the groups another way from now on: to try which one suits a card.
+    pub fn go(&self, way: Way) {
+        *locked(&self.way) = way;
+    }
+
+    pub(super) fn way(&self) -> Way {
+        *locked(&self.way)
     }
 
     /// Where the time of the last picture went.

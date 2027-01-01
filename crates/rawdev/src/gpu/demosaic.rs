@@ -1,6 +1,6 @@
 //! The demosaic net ([`crate::demosaic`]) on the card, strip by strip.
 
-use super::device::{Gpu, Program, Work};
+use super::device::{Gpu, Program, Room, Work};
 use super::Held;
 use crate::conv::Weights;
 use crate::demosaic::{mixed, Mirror, Net, Planes, E, MISSING, SOFT};
@@ -124,7 +124,7 @@ impl Gpu {
     /// For each photosite the two colours its filter does not have, on the card. The inner
     /// `None`: a frame no net does.
     #[allow(clippy::option_option)]
-    fn missing(&self, m: &Mosaic, there: Option<Held>, work: &mut Work) -> Option<Option<Buffer>> {
+    fn missing(&self, m: &Mosaic, there: Option<Held>, work: &mut Work) -> Option<Option<Room>> {
         let Some((net, sx, sy)) = Net::of(m) else { return Some(None) };
         let (w, h) = (m.width, m.height);
         let side = 2 * net.phases;
@@ -172,7 +172,7 @@ impl Gpu {
                 work.run(program("body"), &numbers, &[(7, bias), (8, &maps[(d + 1) % 2]), (9, &maps[d % 2]), (10, weights)], eights, dense)?;
             }
             let cost = dense + (net.skip_side.pow(2) * 8 * (net.extra + 1) * 2) as f64 * quads;
-            let buffers = [(5, &input), (6, &windows), (7, &last_bias), (9, &maps[body.len() % 2]), (10, &last), (11, &missing)];
+            let buffers: [(u32, &Buffer); 6] = [(5, &input), (6, &windows), (7, &last_bias), (9, &maps[body.len() % 2]), (10, &last), (11, &missing)];
             work.run(program("last"), &numbers, &buffers, groups(across, rows), cost)?;
         }
         Some(Some(missing))

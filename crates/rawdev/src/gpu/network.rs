@@ -1,7 +1,7 @@
 //! The denoising network ([`crate::denoise::small`]) on the card: the same tiles, weights and
 //! seams, several tiles side by side.
 
-use super::device::{Gpu, Program, Work};
+use super::device::{Gpu, Program, Room, Work};
 use crate::denoise::layers::Conv;
 use crate::denoise::small::{Input, Small, Tiles, SHARED, TILE, TRIM};
 use crate::Cfa;
@@ -17,8 +17,8 @@ struct Weights {
     /// Fours of channels read and written.
     fours: [usize; 2],
     inputs: usize,
-    weights: Buffer,
-    bias: Buffer,
+    weights: Room,
+    bias: Room,
     key: String,
 }
 
@@ -82,7 +82,7 @@ impl Gpu {
 
     /// [`Gpu::clean`] of a picture that is on the card, and stays there; `f.stable` and
     /// `f.share` are not looked at.
-    pub(super) fn clean_in(&self, net: &Small, f: &Input, stable: &Buffer, tiles: &Tiles, work: &mut Work) -> Option<Buffer> {
+    pub(super) fn clean_in(&self, net: &Small, f: &Input, stable: &Buffer, tiles: &Tiles, work: &mut Work) -> Option<Room> {
         let (w, h, cell) = (f.width, f.height, net.cell());
         let (n, inputs) = (TILE / cell, (2 * cell * cell + 1).div_ceil(4));
         let layers = net.layers();

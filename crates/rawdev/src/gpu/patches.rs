@@ -5,7 +5,7 @@
 //! those, and makes the groups. The picture is done some rows at a time, one part's account
 //! kept while the card works on another's.
 
-use super::device::{Answer, Gpu, Program, Work};
+use super::device::{Answer, Gpu, Program, Room, Work};
 use crate::denoise::patches::{self, bands, steps_within, Grid, Turns, BAND};
 use crate::denoise::CELL;
 use rayon::prelude::*;
@@ -75,7 +75,7 @@ impl Gpu {
     }
 
     /// [`Gpu::patches`] of a picture that is on the card, and stays there.
-    pub(super) fn patches_in(&self, work: &mut Work, own: &Buffer, g: &Grid) -> Option<Buffer> {
+    pub(super) fn patches_in(&self, work: &mut Work, own: &Buffer, g: &Grid) -> Option<Room> {
         let (w, h) = (g.width, g.height);
         let clean = self.room(w * h)?;
         let whole = vec![f32::MAX; w.div_ceil(CELL) * h.div_ceil(CELL)];
@@ -153,7 +153,8 @@ impl Gpu {
         let which = self.give(&which)?;
         let foot = 3 * stride + 2 * r + patch;
         let slots = ROOM / (8 * foot * foot);
-        let blocks = self.room(slots * foot * foot * 2)?;
+        // As large in both passes, unless the picture is small.
+        let blocks = self.room((wide * high * foot * foot * 2).min(ROOM / 4))?;
         let total = self.room(w * h * 2)?;
         // Counted from the program: the covariance, the filter, and what each photosite gathers.
         let n = patch * patch;
@@ -230,7 +231,9 @@ impl Gpu {
             }
             before += count;
         }
-        rows(work, "end", 0, h, [0, 0], &[(4, &total), (5, own), (6, shown), (7, clean)])
+        rows(work, "end", 0, h, [0, 0], &[(4, &total), (5, own), (6, shown), (7, clean)])?;
+        // So that its memory can serve what comes next.
+        work.send()
     }
 }
 

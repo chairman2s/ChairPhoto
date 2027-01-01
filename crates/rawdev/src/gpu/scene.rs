@@ -2,7 +2,7 @@
 //! picture goes there once and comes back once. The processor does what is a list and not a
 //! picture: how strongly noise is seen, which patches need a group, which tiles the network.
 
-use super::device::{Gpu, Program, Work};
+use super::device::{Gpu, Program, Room, Work};
 use super::Held;
 use crate::denoise::patches::Grid;
 use crate::denoise::small::{Input, Small};
@@ -49,9 +49,9 @@ struct Frame<'a> {
     ends: [[f32; 3]; 3],
     key: String,
     head: String,
-    data: Buffer,
-    tables: Buffer,
-    seen: Buffer,
+    data: Room,
+    tables: Room,
+    seen: Room,
 }
 
 impl Frame<'_> {
@@ -109,7 +109,7 @@ impl Frame<'_> {
 
     /// `Scene::hold` and `even::even`: the picture `clean` on the stabilised scale in linear
     /// light, bound to the sensor's. The second buffer is `clean` in linear light alone.
-    fn hold(&self, work: &mut Work, stable: &Buffer, clean: &Buffer, averaged: bool) -> Option<[Buffer; 2]> {
+    fn hold(&self, work: &mut Work, stable: &Buffer, clean: &Buffer, averaged: bool) -> Option<[Room; 2]> {
         let gpu = self.gpu;
         let [w, h] = self.size;
         let (made, light) = (gpu.room(w * h)?, gpu.room(w * h)?);
@@ -131,13 +131,13 @@ impl Frame<'_> {
         Some([made, light])
     }
 
-    fn rooms<const K: usize>(&self, len: usize) -> Option<[Buffer; K]> {
-        let made: Vec<Buffer> = (0..K).map(|_| self.gpu.room(len)).collect::<Option<_>>()?;
+    fn rooms<const K: usize>(&self, len: usize) -> Option<[Room; K]> {
+        let made: Vec<Room> = (0..K).map(|_| self.gpu.room(len)).collect::<Option<_>>()?;
         made.try_into().ok()
     }
 
     /// `tint::quiet`: `made` with its wide colour noise taken out, in a buffer of its own.
-    fn quiet(&self, work: &mut Work, made: Buffer) -> Option<Buffer> {
+    fn quiet(&self, work: &mut Work, made: Room) -> Option<Room> {
         let cells = self.fine[0] * self.fine[1];
         let [tones, kept] = self.rooms(cells * 4)?;
         let [own, along, wide] = self.rooms(cells * 8)?;
@@ -262,6 +262,8 @@ impl Gpu {
             });
             if let Some(tiles) = tiles {
                 let input = Input { width: w, height: h, cfa: m.cfa, stable: &[], range, unit: None, share: &[], stop: g.stop };
+                // This is where a picture takes the most memory.
+                self.rest();
                 let clean = self.clean_in(net, &input, &stable, &tiles, &mut work)?;
                 lap(&mut work, "network")?;
                 let [there, _] = frame.hold(&mut work, &stable, &clean, false)?;
@@ -269,6 +271,7 @@ impl Gpu {
             }
         }
         lap(&mut work, "brightness and colour")?;
+        self.rest();
         Some(Held { picture: made })
     }
 

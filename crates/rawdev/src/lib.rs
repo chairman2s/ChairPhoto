@@ -149,6 +149,7 @@ pub fn develop_told_on(gpu: &gpu::Gpu, frame: &Mosaic, options: &Options, optics
         gpu.laps();
         gpu.begin();
         let drawn = gpu.guarded(|| draw(frame, options, Some(gpu), stop));
+        gpu.rest();
         if let (Some(drawn), None) = (drawn, gpu.fault()) {
             let drawn = drawn?;
             // Asked each time, right after the work: a card can go wrong at any moment. The

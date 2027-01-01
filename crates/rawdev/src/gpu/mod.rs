@@ -41,7 +41,7 @@ pub use patches::{Way, WAYS};
 /// A picture that is still on the card, one number for each photosite.
 #[cfg(feature = "gpu")]
 pub(crate) struct Held {
-    pub(super) picture: wgpu::Buffer,
+    pub(super) picture: device::Room,
 }
 
 #[cfg(not(feature = "gpu"))]
@@ -63,6 +63,10 @@ impl Gpu {
     }
 
     pub(crate) fn begin(&self) {
+        match *self {}
+    }
+
+    pub(crate) fn rest(&self) {
         match *self {}
     }
 

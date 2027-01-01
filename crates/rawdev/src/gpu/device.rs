@@ -136,6 +136,12 @@ fn allowed(i: &wgpu::AdapterInfo, pick: Pick) -> bool {
     pick == Pick::Any || rank(i.device_type) < 3
 }
 
+/// What the card tells of work that is done. Another thread may be the one it told, and that one
+/// passes it on a moment after everybody can see that the work is done.
+fn heard<T>(told: &std::sync::mpsc::Receiver<T>) -> Result<T, std::sync::mpsc::RecvTimeoutError> {
+    told.recv_timeout(PATIENCE)
+}
+
 impl Gpu {
     /// Open the strongest device. The error says in plain words why there is none.
     pub fn open(pick: Pick) -> Result<Gpu, String> {
@@ -379,7 +385,7 @@ impl Gpu {
         // Not ready in the one case that the card still copies into it.
         let answer = told.try_recv().or_else(|_| {
             self.hears(None);
-            told.try_recv()
+            heard(&told)
         });
         if !matches!(answer, Ok(Ok(()))) {
             self.fail(format!("memory shared with the card cannot be used: {answer:?}"));
@@ -656,7 +662,7 @@ impl Work<'_> {
         while self.over < a.piece {
             self.first_done()?;
         }
-        match a.told.try_recv() {
+        match heard(&a.told) {
             Ok(Ok(())) => {}
             other => {
                 self.gpu.fail(format!("the answer cannot be read: {other:?}"));
@@ -738,3 +744,31 @@ impl Work<'_> {
 
 /// Numbers one thread copies at a time.
 const SOME: usize = 1 << 16;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gpu::tests::card;
+
+    /// Whoever asks the card how far it is may be told that somebody else's answer has come, and
+    /// tell them only after they saw that the work is done.
+    #[test]
+    fn an_answer_that_somebody_else_hears_of_arrives() {
+        let Some(gpu) = card("an_answer_that_somebody_else_hears_of_arrives") else { return };
+        let over = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            for _ in 0..3 {
+                s.spawn(|| {
+                    while !over.load(Ordering::Relaxed) {
+                        let _ = gpu.device.poll(wgpu::PollType::Poll);
+                    }
+                });
+            }
+            let mut work = gpu.work(&|| false);
+            let some = gpu.give(&[1u32, 2, 3]).unwrap();
+            let all = (0..3000).all(|_| work.take::<u32>(&some, 3) == Some(vec![1, 2, 3]));
+            over.store(true, Ordering::Relaxed);
+            assert!(all, "{:?}", gpu.fault());
+        });
+    }
+}

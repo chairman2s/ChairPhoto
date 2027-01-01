@@ -316,7 +316,7 @@ pub(crate) mod tests {
         let _ = crate::thumbnails::preview_bytes(path);
         for round in 0..2 {
             let t = Instant::now();
-            let raw = crate::raw::decode_mosaic(path, &idle).unwrap();
+            let raw = crate::raw::decode_mosaic(path, &idle, settings.rev).unwrap();
             let unpack = t.elapsed();
             let t = Instant::now();
             let made = make(&raw, &settings).unwrap();
@@ -382,10 +382,10 @@ pub(crate) mod tests {
             if round == 1 && std::env::var("CHAIRPHOTO_DRAFT_WHOLE").is_ok() {
                 let dir = crate::test_support::TestTmpDir::new("draft-fixture");
                 let t = Instant::now();
-                let (mut whole, _) = crate::develop::engine3::load(&dir, path, &settings, &[], &idle, 1 << 40, &crate::raw::decode_mosaic).unwrap();
+                let (mut whole, _) = crate::develop::engine3::load(crate::develop::For::File, &dir, path, &settings, &[], &idle, 1 << 40, &crate::raw::decode_mosaic).unwrap();
                 println!("DRAFT develop {:.2?}", t.elapsed());
                 let t = Instant::now();
-                let (mut hit, from) = crate::develop::engine3::load(&dir, path, &settings, &[], &idle, 1 << 40, &crate::raw::decode_mosaic).unwrap();
+                let (mut hit, from) = crate::develop::engine3::load(crate::develop::For::File, &dir, path, &settings, &[], &idle, 1 << 40, &crate::raw::decode_mosaic).unwrap();
                 println!("DRAFT cache hit ({from}) {:.2?}", t.elapsed());
                 let t = Instant::now();
                 crate::develop::session::match_camera(path, &mut hit, None);

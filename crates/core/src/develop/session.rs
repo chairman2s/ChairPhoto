@@ -26,7 +26,7 @@
 //! reads as "not resident", never as other pixels.
 
 use crate::app::{CoreEvent, EventSink};
-use super::{release_all, with_resident, Want};
+use super::{release_all, with_resident, For, Want};
 use crate::app::jobs::{JobClaim, JobStatus};
 use crate::app::editing::{DevelopTicket, DEVELOP_SUPERSEDED};
 use crate::app::{AppState, CatalogIdentity};
@@ -316,12 +316,24 @@ pub(crate) fn load_image(
     abort: &std::sync::atomic::AtomicBool,
     cache_budget_bytes: u64,
 ) -> Result<(WorkingImage, &'static str), String> {
-    load_image_from(path, want, abort, cache_budget_bytes, &crate::raw::decode_mosaic)
+    load_image_for(For::Screen, path, want, abort, cache_budget_bytes)
+}
+
+/// [`load_image`] for the screen or for a file.
+pub(crate) fn load_image_for(
+    what: For,
+    path: &std::path::Path,
+    want: &Want,
+    abort: &std::sync::atomic::AtomicBool,
+    cache_budget_bytes: u64,
+) -> Result<(WorkingImage, &'static str), String> {
+    load_image_from(what, path, want, abort, cache_budget_bytes, &crate::raw::decode_mosaic)
 }
 
 /// [`load_image`], with `read` to unpack a file for engine 3: `raw::decode_mosaic`, or the
 /// session's, which has this file's sensor data from its draft.
 fn load_image_from(
+    what: For,
     path: &std::path::Path,
     want: &Want,
     abort: &std::sync::atomic::AtomicBool,
@@ -329,12 +341,12 @@ fn load_image_from(
     read: &super::burst::Read,
 ) -> Result<(WorkingImage, &'static str), String> {
     let root = super::cache::root();
-    let engine3 = |s: &crate::develop_source::RawSettings| super::engine3::load(&root, path, s, &[], abort, cache_budget_bytes, read);
+    let engine3 = |s: &crate::develop_source::RawSettings| super::engine3::load(what, &root, path, s, &[], abort, cache_budget_bytes, read);
     let mut instead = None;
     match want {
         Want::Engine3(settings) => return engine3(settings).map_err(|e| e.to_string()),
         Want::Burst(settings, frames) => {
-            return super::engine3::load(&root, path, settings, frames, abort, cache_budget_bytes, read).map_err(|e| e.to_string())
+            return super::engine3::load(what, &root, path, settings, frames, abort, cache_budget_bytes, read).map_err(|e| e.to_string())
         }
         Want::New { engine3: true } => match engine3(&super::engine3::new_settings()) {
             Ok(done) => return Ok(done),
@@ -414,13 +426,13 @@ fn prepare(
         let unpacked = std::sync::Mutex::new(unpacked);
         // The develop takes the file this worker unpacked for the draft, once; any other (a
         // burst's frames) is read from the disk.
-        let read = |file: &std::path::Path, abort: &std::sync::atomic::AtomicBool| match unpacked.lock().ok().and_then(|mut u| u.take()) {
+        let read = |file: &std::path::Path, abort: &std::sync::atomic::AtomicBool, revision: u32| match unpacked.lock().ok().and_then(|mut u| u.take()) {
             Some(raw) if file == path => Ok(raw),
-            _ => crate::raw::decode_mosaic(file, abort),
+            _ => crate::raw::decode_mosaic(file, abort, revision),
         };
         // Nothing else runs beside the develop: one neighbour's draft made meanwhile cost it 8 %
         // (three threads, a 24 MP frame), and the photo that is open comes first.
-        let (mut image, from) = match load_image_from(&path, &want, &abort, prep.cache_budget_bytes, &read) {
+        let (mut image, from) = match load_image_from(For::Screen, &path, &want, &abort, prep.cache_budget_bytes, &read) {
             Ok(d) => d,
             Err(e) => {
                 if let Some(token) = &draft {
@@ -505,7 +517,7 @@ pub(crate) fn preload_neighbours(
     // a second, an image seconds.
     preload_drafts(claim, catalog, neighbours, prep);
     let in_cache = |n: &ToPrepare| {
-        Want::for_open(n.record.as_deref(), prep.new_engine).engine3().is_some_and(|s| super::engine3::cached(&super::cache::root(), &n.path, &s))
+        Want::for_open(n.record.as_deref(), prep.new_engine).engine3().is_some_and(|s| super::engine3::cached(&super::cache::root(), &n.path, &s, For::Screen))
     };
     for ToPrepare { photo_id: nid, path: npath, record, look, .. } in cached_first(neighbours, in_cache) {
         if abort.load(Ordering::Relaxed) {
@@ -641,7 +653,7 @@ fn drafted(
         // The camera's own JPEG, which the look is measured against, is decoded meanwhile.
         let (raw, teacher) = std::thread::scope(|s| {
             let teacher = s.spawn(|| (camera_jpeg(path), t.elapsed()));
-            let raw = crate::raw::decode_mosaic(path, abort);
+            let raw = crate::raw::decode_mosaic(path, abort, settings.rev);
             t_unpack = t.elapsed();
             let (teacher, took) = teacher.join().unwrap_or_default();
             t_jpeg = took;
@@ -1027,7 +1039,7 @@ mod tests {
         assert_eq!(resident_bytes(), 0);
 
         let mut image = test_image(8, 8).clone_for_test();
-        image.made_by = MadeBy::Engine3 { settings, clipped: Arc::new(crate::plugins::edit::ClipMap { bits: vec![0; 8] }), no_sharpening: false };
+        image.made_by = MadeBy::Engine3 { settings, clipped: Arc::new(crate::plugins::edit::ClipMap { bits: vec![0; 8] }), no_sharpening: false, on_card: false };
         assert_eq!(publish(&b, cat(&state), 1, &token_of(&b, 1), Arc::new(image)), Published::Resident);
         assert!(matches!(
             claim(&state, cat(&state), 1, &three, raw_probe(), &[]).unwrap(),
@@ -1050,14 +1062,14 @@ mod tests {
         let made = |percent| {
             let mut image = test_image(8, 8).clone_for_test();
             let clipped = Arc::new(crate::plugins::edit::ClipMap { bits: vec![0; 8] });
-            image.made_by = MadeBy::Engine3 { settings: with(percent), clipped, no_sharpening: percent == 0 };
+            image.made_by = MadeBy::Engine3 { settings: with(percent), clipped, no_sharpening: percent == 0, on_card: false };
             Arc::new(image)
         };
         let open = |percent| claim(&state, cat(&state), 1, &Want::Engine3(with(percent)), raw_probe(), &[]).unwrap();
         let Claimed::Decode(a) = open(100) else { panic!("nothing is resident") };
         let ta = token_of(&a, 1);
         assert_eq!(publish(&a, cat(&state), 1, &ta, made(100)), Published::Resident);
-        assert!(with_resident(|r| r.find_photo(cat(&state), 1, &Want::Engine3(with(40)))).is_none());
+        assert!(with_resident(|r| r.find_photo(cat(&state), 1, &Want::Engine3(with(40)), For::Screen)).is_none());
         let Claimed::Decode(b) = open(40) else { panic!("the other amount's image was handed over") };
         assert!(a.abort.load(Ordering::Relaxed) && resident(&ta).is_none());
         // The superseded worker lands late: its image goes nowhere.
@@ -1092,7 +1104,7 @@ mod tests {
     fn engine3_image() -> Arc<WorkingImage> {
         let mut image = test_image(8, 8).clone_for_test();
         let settings = crate::develop::engine3::new_settings();
-        image.made_by = MadeBy::Engine3 { settings, clipped: Arc::new(crate::plugins::edit::ClipMap { bits: vec![0; 8] }), no_sharpening: false };
+        image.made_by = MadeBy::Engine3 { settings, clipped: Arc::new(crate::plugins::edit::ClipMap { bits: vec![0; 8] }), no_sharpening: false, on_card: false };
         Arc::new(image)
     }
 
@@ -1172,7 +1184,7 @@ mod tests {
         let with = crate::develop_source::RawSettings { denoise: 0.5, ..crate::develop::engine3::new_settings() };
         let Claimed::Decode(b) = claim(&state, cat(&state), 1, &Want::Engine3(with.clone()), raw_probe(), &[]).unwrap() else { panic!() };
         let mut image = engine3_image().clone_for_test();
-        image.made_by = MadeBy::Engine3 { settings: with, clipped: Arc::new(crate::plugins::edit::ClipMap { bits: vec![0; 8] }), no_sharpening: false };
+        image.made_by = MadeBy::Engine3 { settings: with, clipped: Arc::new(crate::plugins::edit::ClipMap { bits: vec![0; 8] }), no_sharpening: false, on_card: false };
         assert_eq!(publish(&b, cat(&state), 1, &token_of(&b, 1), Arc::new(image)), Published::Resident);
         let late = first(&a, &state, &root, 1, &file);
         assert!(late.token.is_none(), "the older open's draft is not announced");
@@ -1214,7 +1226,7 @@ mod tests {
         }
         assert!(with_resident(|r| r.draft_of(cat(&state), 1, a.job)).is_some());
         for want in [new3(), Want::Engine3(crate::develop::engine3::new_settings()), Want::Engine2, Want::New { engine3: false }] {
-            assert!(with_resident(|r| r.find_photo(cat(&state), 1, &want)).is_none(), "{want:?}: a render outside the session took a draft");
+            assert!(with_resident(|r| r.find_photo(cat(&state), 1, &want, For::Screen)).is_none(), "{want:?}: a render outside the session took a draft");
         }
 
         // A step to photo 2, whose neighbours are 1 and 4: a decode claim, not an adoption.

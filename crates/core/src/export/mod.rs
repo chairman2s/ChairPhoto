@@ -793,7 +793,7 @@ fn develop_unedited(item: &ResolvedItem) -> Result<image::DynamicImage, String> 
     use crate::develop::{new_edit, offline, Want};
     let want = Want::New { engine3: item.new_edit.engine == 3 };
     let budget = crate::develop::cache::DEFAULT_BUDGET_GB * 1024 * 1024 * 1024;
-    let (token, image) = offline::working_image_for(item.catalog, item.photo_id, &item.original, &want, budget)?;
+    let (token, image) = offline::working_image_for(crate::develop::For::File, item.catalog, item.photo_id, &item.original, &want, budget)?;
     let record = new_edit::record(&item.original, &image, item.new_edit.camera_look.as_deref());
     render_working(item.photo_id, token, image, &record)
 }
@@ -864,7 +864,7 @@ fn export_from_raw(
 ) -> Result<image::DynamicImage, String> {
     let budget = crate::develop::cache::DEFAULT_BUDGET_GB * 1024 * 1024 * 1024;
     let want = crate::develop::Want::for_record(edit_json)?.with_frames(|| burst.to_vec());
-    let (token, image) = crate::develop::offline::working_image_for(catalog, photo_id, original, &want, budget)?;
+    let (token, image) = crate::develop::offline::working_image_for(crate::develop::For::File, catalog, photo_id, original, &want, budget)?;
     render_working(photo_id, token, image, edit_json)
 }
 
@@ -1148,6 +1148,9 @@ fn replace_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     }
     result
 }
+
+#[cfg(all(test, feature = "edit", feature = "raw"))]
+mod lens_once;
 
 #[cfg(test)]
 mod tests {
@@ -1542,7 +1545,7 @@ mod engine2_export_tests {
         let json = r#"{"engine":2,"frame":2,"display":"camera.2","cameraEv":-0.3,"tone":{"contrast":0.2}}"#;
         let _ = crate::plugins::edit::parity::take();
         let img = super::decode_export_source(path, crate::app::CatalogIdentity::unopened(1), 424242, json, true, &[]).unwrap();
-        let (token, image) = crate::develop::offline::working_image_for(crate::app::CatalogIdentity::unopened(1), 424242, path, &crate::develop::Want::Engine2, 0).unwrap();
+        let (token, image) = crate::develop::offline::working_image_for(crate::develop::For::File, crate::app::CatalogIdentity::unopened(1), 424242, path, &crate::develop::Want::Engine2, 0).unwrap();
         let _ = token;
         assert_eq!((img.width(), img.height()), image.size(crate::framing::Framing::Camera), "full size");
         let tally = crate::plugins::edit::parity::take();

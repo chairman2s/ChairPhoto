@@ -55,6 +55,7 @@ smarttags = ["chairphoto-core/smarttags"]
 smarttags-cuda = ["smarttags", "chairphoto-core/smarttags-cuda"]
 slideshow = ["chairphoto-core/slideshow"]
 raw = ["chairphoto-core/raw"]
+raw-gpu = ["raw", "chairphoto-core/raw-gpu"]
 # ChairFrame publishing (`modules::chairframe`). See docs/chairframe.md.
 chairframe = ["chairphoto-core/chairframe"]
 # Living-room review (`modules::living_room`): a review of photos on the TV, with guests joining

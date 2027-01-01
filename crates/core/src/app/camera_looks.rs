@@ -98,19 +98,20 @@ fn ensure_schema(conn: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
-/// The learned look of the camera that took `photo_id`, packed. `None` until there is one.
+/// The learned look of the camera that took `photo_id`, packed. `None` until there is one that
+/// fits the newest engine revision's colours ([`crate::raw::look_fits`]).
 pub fn of_photo(c: &Catalog, photo_id: i64) -> Option<String> {
     // Without the table (nothing learned here yet) the query fails, which is the same answer.
     c.conn()
         .query_row(
-            "SELECT l.look FROM photos p JOIN cameralook__looks l
+            "SELECT l.look, l.rev, l.model FROM photos p JOIN cameralook__looks l
                ON l.make = COALESCE(p.camera_make, '') AND l.model = p.camera_model
              WHERE p.id = ?1",
             [photo_id],
-            |r| r.get(0),
+            |r| Ok((r.get::<_, Option<String>>(0)?, r.get(1)?, r.get::<_, String>(2)?)),
         )
         .ok()
-        .flatten()
+        .and_then(|(look, rev, model)| look.filter(|_| crate::raw::look_fits(&model, rev)))
 }
 
 /// The bodies with a learned look and the photos that taught each, for Preferences.
@@ -189,7 +190,7 @@ fn spread(ids: &[i64]) -> Vec<i64> {
 
 /// One photo as a teacher: its RAW, small and linear, matched with its camera's JPEG.
 fn matched(path: &Path, abort: &AtomicBool) -> Result<Matched, String> {
-    let crate::raw::RawMosaic { mut mosaic, info, .. } = crate::raw::decode_mosaic(path, abort).map_err(|e| e.to_string())?;
+    let crate::raw::RawMosaic { mut mosaic, info, .. } = crate::raw::decode_mosaic(path, abort, chairphoto_rawdev::REVISION).map_err(|e| e.to_string())?;
     highlights::rebuild(&mut mosaic);
     let small = ingest::reduced(&mosaic)?;
     let light = colour::light(mosaic.wb);
@@ -533,6 +534,21 @@ mod tests {
         assert_eq!((done, read.len()), (vec![Learned { camera: "Sony A".into(), photos: 6 }], 6));
         assert_eq!(look_of(&state, "B-000.ARW").as_deref(), Some("kept"));
         assert_eq!(learn_mixed(&state, 0).1, Vec::<String>::new());
+    }
+
+    /// A look continues from the camera's colour matrix. Where revision 11 has another one for a
+    /// body, a look learned before waits for the next learning, and new edits start from the
+    /// general look until then.
+    #[test]
+    fn a_look_learned_on_another_matrix_is_not_handed_out() {
+        let (_dir, state) = setup("matrix", &[("ILCE-7RM6", 5), ("ILCE-7M4", 5)]);
+        run(&state, &teach).unwrap();
+        assert!(look_of(&state, "ILCE-7RM6-000.ARW").is_some());
+        with(&state, |c| c.conn().execute("UPDATE cameralook__looks SET rev = 10", [])).unwrap();
+        assert_eq!(look_of(&state, "ILCE-7RM6-000.ARW"), None);
+        assert!(look_of(&state, "ILCE-7M4-000.ARW").is_some(), "its matrix is the same");
+        run(&state, &teach).unwrap();
+        assert!(look_of(&state, "ILCE-7RM6-000.ARW").is_some());
     }
 
     #[test]

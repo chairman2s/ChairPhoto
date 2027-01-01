@@ -27,8 +27,9 @@ pub(crate) fn frames_as(state: &AppState, catalog: CatalogIdentity, edit_json: &
     frames
 }
 
-/// How a frame's sensor data is read: [`crate::raw::decode_mosaic`], but for tests.
-pub(crate) type Read<'a> = dyn Fn(&Path, &AtomicBool) -> Result<RawMosaic, MosaicError> + 'a;
+/// How a frame's sensor data is read for an engine revision: [`crate::raw::decode_mosaic`], but
+/// for tests.
+pub(crate) type Read<'a> = dyn Fn(&Path, &AtomicBool, u32) -> Result<RawMosaic, MosaicError> + 'a;
 
 /// A burst merged just now.
 pub(crate) struct Made {
@@ -43,7 +44,7 @@ pub(crate) struct Made {
 pub(crate) fn develop(
     paths: &[PathBuf],
     reference: Option<usize>,
-    denoise: f32,
+    settings: &RawSettings,
     abort: &AtomicBool,
     read: &Read,
     step: &dyn Fn(usize),
@@ -56,7 +57,7 @@ pub(crate) fn develop(
             return Err(stopped());
         }
         step(i);
-        let RawMosaic { mosaic, info, optics } = read(path, abort)?;
+        let RawMosaic { mosaic, info, optics } = read(path, abort, settings.rev)?;
         let clipped = ingest::pack_bits(&ingest::clipped(&mosaic.data, mosaic.width, mosaic.height));
         if i == 0 {
             // Now the size is known, and only one frame is in memory.
@@ -68,7 +69,7 @@ pub(crate) fn develop(
     }
     step(paths.len());
     let stop = || abort.load(Ordering::Relaxed);
-    let options = chairphoto_rawdev::Options { denoise };
+    let options = engine3::options(settings);
     let made = chairphoto_rawdev::develop_burst_measured(frames, reference, &options, &lenses, &stop)
         .map_err(|e| if stop() { stopped() } else { MosaicError::Unsupported(e) })?;
     let (info, clipped) = about.swap_remove(made.report.reference);
@@ -84,7 +85,7 @@ pub(crate) fn again(path: &Path, settings: &RawSettings, frames: &[FrameAt], abo
         the_same(frame, &places, abort)
     });
     let files = files.collect::<Result<Vec<_>, _>>().map_err(MosaicError::Failed)?;
-    Ok(develop(&files, Some(0), settings.denoise, abort, read, &|_| {})?.decode)
+    Ok(develop(&files, Some(0), settings, abort, read, &|_| {})?.decode)
 }
 
 /// The first of `places` that holds `frame`'s file as it was.
@@ -171,7 +172,7 @@ mod tests {
         files.sort();
         let idle = AtomicBool::new(false);
         let t = std::time::Instant::now();
-        let made = develop(&files, None, 1.0, &idle, &crate::raw::decode_mosaic, &|_| {}).unwrap_or_else(|e| panic!("{e}"));
+        let made = develop(&files, None, &engine3::new_settings(), &idle, &crate::raw::decode_mosaic, &|_| {}).unwrap_or_else(|e| panic!("{e}"));
         let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
         let peak = status.lines().find_map(|l| l.strip_prefix("VmHWM:")).unwrap_or("unknown").trim();
         let pixels = made.decode.info.width as usize * made.decode.info.height as usize;
@@ -179,7 +180,7 @@ mod tests {
         println!("{} frames of {:.1} MP in {:.1?}, peak {peak}, asked {asked} kB; {:?}", files.len(), pixels as f64 / 1e6, t.elapsed(), made.report);
         let again: Vec<_> = made.needed.iter().map(|&i| files[i].clone()).collect();
         if again.len() > 1 {
-            let again = develop(&again, Some(0), 1.0, &idle, &crate::raw::decode_mosaic, &|_| {}).unwrap_or_else(|e| panic!("{e}"));
+            let again = develop(&again, Some(0), &engine3::new_settings(), &idle, &crate::raw::decode_mosaic, &|_| {}).unwrap_or_else(|e| panic!("{e}"));
             assert!(again.decode.half == made.decode.half && again.decode.clipped == made.decode.clipped, "another picture");
             assert_eq!(again.decode.capture, made.decode.capture);
         }

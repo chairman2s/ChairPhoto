@@ -16,7 +16,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         frames.push(dump::read_mosaic(&mut BufReader::new(File::open(f)?))?);
     }
     let t = std::time::Instant::now();
-    let (picture, report) = develop_burst(&frames, Some(0), &Options { denoise: denoise.parse()? })?;
+    let (picture, report) = develop_burst(&frames, Some(0), &Options { denoise: denoise.parse()?, ..Default::default() })?;
     println!("{:.3}\n{report:?}", t.elapsed().as_secs_f64());
     dump::write_linear(&mut BufWriter::new(File::create(output)?), &picture)?;
     Ok(())

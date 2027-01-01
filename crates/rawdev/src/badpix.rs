@@ -59,12 +59,10 @@ fn noise(m: &Mosaic) -> (f32, f32) {
     let step = (m.width * m.height / 400_000).max(1) | 1;
     let mut bins: Vec<Vec<f32>> = vec![Vec::new(); BINS];
     let (mut lev, w, h) = (vec![0f64; BINS], m.width, m.height);
-    let mut i = 4 * w + 4;
-    while i < w * (h - 4) {
+    let look = |i: usize| -> Option<(usize, f32, f32)> {
         let (x, y) = (i % w, i / w);
-        i += step;
         if x < 4 || x >= w - 4 {
-            continue;
+            return None;
         }
         let v = m.data[y * w + x];
         let near = same.at(x, y);
@@ -74,12 +72,18 @@ fn noise(m: &Mosaic) -> (f32, f32) {
         }
         let mean = (n[0] + n[1] + n[2] + n[3]) * 0.25;
         if !(mean < 0.9) || !v.is_finite() {
-            continue;
+            return None;
         }
         let b = ((mean.max(0.0).sqrt() * BINS as f32) as usize).min(BINS - 1);
         // Var(v - mean of four) = 1.25 sigma².
-        bins[b].push((v - mean).abs());
-        lev[b] += mean.max(0.0) as f64;
+        Some((b, (v - mean).abs(), mean.max(0.0)))
+    };
+    // Reaching all over the frame takes the time, so all threads do that; added up in order.
+    let (first, end) = (4 * w + 4, w * (h - 4));
+    let looks: Vec<_> = (0..end.saturating_sub(first).div_ceil(step)).into_par_iter().with_min_len(1 << 10).filter_map(|k| look(first + k * step)).collect();
+    for (b, off, mean) in looks {
+        bins[b].push(off);
+        lev[b] += mean as f64;
     }
     let mut pts: Vec<(f64, f64, f64)> = Vec::new();
     for (b, mut d) in bins.into_iter().enumerate() {

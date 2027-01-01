@@ -24,28 +24,39 @@
 //! it is on the record beside the settings and not in the cache key.
 
 use super::cache::{self, CacheKey, FloatDecode};
+use super::{card, turn, For};
 use crate::develop_source::{FrameAt, RawSettings, Sharpen};
 use crate::framing::Frames;
 use crate::plugins::edit::{ClipMap, MadeBy, WorkingImage};
 use crate::raw::MosaicError;
 use chairphoto_rawdev::{half, ingest, sharpen, Linear};
-use image::{DynamicImage, GrayImage, Rgb32FImage};
+use image::Rgb32FImage;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use std::time::Duration;
 
+/// The engine revision a new edit is developed with: the newest. A saved version keeps the one
+/// it was made with, and [`check`] takes every revision the engine still draws.
+pub const NEW_REVISION: u32 = chairphoto_rawdev::REVISION;
+
 /// What a new edit is developed with.
 pub fn new_settings() -> RawSettings {
-    RawSettings { rev: chairphoto_rawdev::REVISION, denoise: 1.0, burst: Vec::new(), sharpen: Some(Sharpen::AUTOMATIC) }
+    RawSettings { rev: NEW_REVISION, denoise: 1.0, burst: Vec::new(), sharpen: Some(Sharpen::AUTOMATIC) }
+}
+
+/// What the engine is asked for `settings`: their noise reduction, drawn as their revision drew.
+pub(super) fn options(settings: &RawSettings) -> chairphoto_rawdev::Options {
+    chairphoto_rawdev::Options { denoise: settings.denoise, revision: settings.rev }
 }
 
 /// Refuse settings this build would not draw as they were saved.
 pub fn check(settings: &RawSettings) -> Result<(), String> {
-    if settings.rev != chairphoto_rawdev::REVISION {
+    if !chairphoto_rawdev::draws(settings.rev) {
         return Err(format!(
-            "version made by RAW engine revision {}; this build has revision {}",
+            "version made by RAW engine revision {}; this build draws revisions {} to {}",
             settings.rev,
+            chairphoto_rawdev::OLDEST,
             chairphoto_rawdev::REVISION
         ));
     }
@@ -90,34 +101,55 @@ fn wait_for<'a>(lock: &'a Mutex<()>, abort: &AtomicBool) -> Result<MutexGuard<'a
     }
 }
 
-/// What the last develop took, in milliseconds; 0 before the first.
+/// What the last develop took, in milliseconds, and whether a graphics card did the heavy part
+/// ([`ON_CARD`]); 0 before the first.
 static LAST_TOOK: AtomicU64 = AtomicU64::new(0);
+const ON_CARD: u64 = 1 << 63;
 
 /// Beyond this a neighbour is not developed ahead: every core would work through photos the
 /// user may never open.
 const AHEAD: Duration = Duration::from_secs(4);
+/// The same with a graphics card, which leaves most cores free most of the time. (67 megapixels
+/// took 5.3 s with an RTX 3080, unpacking included.)
+const AHEAD_ON_CARD: Duration = Duration::from_secs(10);
 
 /// Whether to prepare the file at `path` before it is asked for: when that is a read from the
 /// cache, or the last develop was quick. Before the first one nobody knows, so no. A burst takes
 /// longer than any single frame said.
 pub(super) fn worth_ahead(root: &Path, path: &Path, settings: &RawSettings) -> bool {
-    let took = Duration::from_millis(LAST_TOOK.load(Ordering::Relaxed));
-    (settings.burst.is_empty() && quick(took)) || cached(root, path, settings)
+    (settings.burst.is_empty() && quick(LAST_TOOK.load(Ordering::Relaxed))) || cached(root, path, settings, For::Screen)
 }
 
 /// Whether [`load`] finds the file at `path` in the cache.
-pub(super) fn cached(root: &Path, path: &Path, settings: &RawSettings) -> bool {
-    CacheKey::for_file(path).is_some_and(|k| cache::has_float_in(root, &k, settings))
+pub(super) fn cached(root: &Path, path: &Path, settings: &RawSettings, what: For) -> bool {
+    CacheKey::for_file(path).is_some_and(|k| drawn_by(what).iter().any(|on_card| cache::has_float_in(root, &k, settings, *on_card)))
 }
 
-fn quick(took: Duration) -> bool {
-    !took.is_zero() && took <= AHEAD
+/// Which pictures will do, the first choice first: the processor's, for the screen a graphics
+/// card's as well.
+fn drawn_by(what: For) -> &'static [bool] {
+    match what {
+        For::Screen if card::in_use() => &[false, true],
+        For::Screen | For::File => &[false],
+    }
+}
+
+/// What [`LAST_TOOK`] keeps of a develop.
+fn told_time(took: Duration, on_card: bool) -> u64 {
+    took.as_millis().max(1) as u64 | if on_card { ON_CARD } else { 0 }
+}
+
+fn quick(last: u64) -> bool {
+    let (took, on_card) = (Duration::from_millis(last & !ON_CARD), last & ON_CARD != 0);
+    !took.is_zero() && took <= if on_card { AHEAD_ON_CARD } else { AHEAD }
 }
 
 /// The working image of the file at `path` with `settings`, from the cache or developed now — a
 /// merged burst from `frames`. `read` unpacks a file (`raw::decode_mosaic`, or a caller that
 /// already has this file's sensor data: the session, which made its draft from it).
+#[allow(clippy::too_many_arguments)]
 pub(super) fn load(
+    what: For,
     root: &Path,
     path: &Path,
     settings: &RawSettings,
@@ -129,12 +161,20 @@ pub(super) fn load(
     check(settings).map_err(MosaicError::Unsupported)?;
     let key = CacheKey::for_file(path);
     let from_cache = || -> Result<Option<WorkingImage>, MosaicError> {
-        let Some(key) = key.as_ref().filter(|k| cache::has_float_in(root, k, settings)) else { return Ok(None) };
-        let _one = wait_for(&FINISHING, abort)?;
-        if abort.load(Ordering::Relaxed) {
-            return Err(aborted());
+        let Some(key) = &key else { return Ok(None) };
+        for on_card in drawn_by(what) {
+            if !cache::has_float_in(root, key, settings, *on_card) {
+                continue;
+            }
+            let _one = wait_for(&FINISHING, abort)?;
+            if abort.load(Ordering::Relaxed) {
+                return Err(aborted());
+            }
+            if let Some(d) = cache::read_float_in(root, key, settings, *on_card) {
+                return Ok(Some(image_from(d, settings)));
+            }
         }
-        Ok(cache::read_float_in(root, key, settings).map(|d| image_from(d, settings)))
+        Ok(None)
     };
     if let Some(image) = from_cache()? {
         return Ok((image, "cache"));
@@ -146,22 +186,27 @@ pub(super) fn load(
     }
     let t = std::time::Instant::now();
     let d = if settings.burst.is_empty() {
-        let d = develop(path, settings, abort, read)?;
-        LAST_TOOK.store(t.elapsed().as_millis().max(1) as u64, Ordering::Relaxed);
+        let d = develop(what, path, settings, abort, read)?;
+        LAST_TOOK.store(told_time(t.elapsed(), d.on_card), Ordering::Relaxed);
         d
     } else {
         super::burst::again(path, settings, frames, abort, read)?
     };
-    // Even when nobody waits for it any more: the work is done, and whoever asked instead may
-    // want this picture with another amount of sharpening.
-    if let Some(key) = &key {
-        remember(root, key, settings, &d, cache_budget_bytes);
-    }
-    let _one = wait_for(&FINISHING, abort)?;
-    if abort.load(Ordering::Relaxed) {
-        return Err(aborted());
-    }
-    Ok((image_from(d, settings), "engine 3"))
+    let from = if d.on_card { "engine 3 on the graphics card" } else { "engine 3" };
+    std::thread::scope(|s| {
+        // The file is written while the picture is finished, so that nobody waits for the disk
+        // unless it is the slower of the two. Also when nobody waits for the picture any more:
+        // the work is done, and whoever asked instead may want it with another amount of
+        // sharpening. `TURN` is held until it is written, or that one would develop it again.
+        if let Some(key) = &key {
+            s.spawn(|| remember(root, key, settings, &d, cache_budget_bytes));
+        }
+        let _one = wait_for(&FINISHING, abort)?;
+        if abort.load(Ordering::Relaxed) {
+            return Err(aborted());
+        }
+        Ok((image_of(&d, settings), from))
+    })
 }
 
 /// Put a develop into the cache.
@@ -175,21 +220,33 @@ pub(crate) fn remember(root: &Path, key: &CacheKey, settings: &RawSettings, d: &
     cache::trim_in(root, crate::raw::decoder_version(), cache_budget_bytes);
 }
 
-fn develop(path: &Path, settings: &RawSettings, abort: &AtomicBool, read: &super::burst::Read) -> Result<FloatDecode, MosaicError> {
-    let crate::raw::RawMosaic { mosaic, info, optics } = read(path, abort)?;
+fn develop(what: For, path: &Path, settings: &RawSettings, abort: &AtomicBool, read: &super::burst::Read) -> Result<FloatDecode, MosaicError> {
+    let crate::raw::RawMosaic { mosaic, mut info, optics } = read(path, abort, settings.rev)?;
     if abort.load(Ordering::Relaxed) {
         return Err(MosaicError::Failed("decode aborted before develop".into()));
     }
     let clipped = ingest::pack_bits(&ingest::clipped(&mosaic.data, mosaic.width, mosaic.height));
-    let options = chairphoto_rawdev::Options { denoise: settings.denoise };
+    let options = options(settings);
     let stop = || abort.load(Ordering::Relaxed);
-    let (picture, capture) = chairphoto_rawdev::develop_measured(&mosaic, &options, optics, &stop)
+    let chairphoto_rawdev::Told { picture, capture, moved, on_card } = card::develop(what, &mosaic, &options, optics, &stop)
         .map_err(|e| if stop() { aborted() } else { MosaicError::Unsupported(e) })?;
     drop(mosaic);
-    decode_of(info, clipped, picture, capture)
+    told(&mut info, &moved);
+    Ok(FloatDecode { on_card, ..decode_of(info, clipped, picture, capture)? })
 }
 
-/// The engine's picture as the cache keeps it.
+/// What the develop did to the colours, written into the lens tables that travel with its
+/// picture (the decode cache keeps them, the stage and an export read them): what the engine
+/// moved a colour towards green is no longer the camera's table's to move. A draft keeps the
+/// camera's tables as they are: nothing is moved in it. Nor in a merged burst.
+fn told(info: &mut crate::raw::PictureInfo, moved: &chairphoto_rawdev::fringe::Moved) {
+    if let Some(lens) = &mut info.lens {
+        let done = |part: &Option<chairphoto_rawdev::fringe::Part>| part.map_or(0.0, |p| p.share as f32);
+        lens.already_on_green(done(&moved.red), done(&moved.blue));
+    }
+}
+
+/// The engine's picture as the cache keeps it, made on the processor.
 pub(super) fn decode_of(
     info: crate::raw::PictureInfo,
     clipped: Vec<u8>,
@@ -201,45 +258,56 @@ pub(super) fn decode_of(
     {
         return Err(MosaicError::Failed("the RAW engine returned a picture of another size".into()));
     }
-    Ok(FloatDecode { info, half: half::pack(&picture.rgb), clipped, capture: Some(capture) })
+    Ok(FloatDecode { info, half: half::pack(&picture.rgb), clipped, capture: Some(capture), on_card: false })
 }
 
 /// The picture as the pipeline takes it, sharpened as `settings` say and turned for display.
 ///
 /// Settings that sharpen come with a decode that was measured for it: a fresh develop is, and the
 /// cache gives no other ([`cache::read_float_in`]).
-pub(crate) fn image_from(d: FloatDecode, settings: &RawSettings) -> WorkingImage {
-    let FloatDecode { info, half, clipped, capture } = d;
+pub(crate) fn image_from(mut d: FloatDecode, settings: &RawSettings) -> WorkingImage {
+    let rgb = half::unpack(&std::mem::take(&mut d.half));
+    finished(&d, rgb, settings)
+}
+
+/// [`image_from`] of a decode somebody else still needs.
+fn image_of(d: &FloatDecode, settings: &RawSettings) -> WorkingImage {
+    finished(d, half::unpack(&d.half), settings)
+}
+
+fn finished(d: &FloatDecode, rgb: Vec<f32>, settings: &RawSettings) -> WorkingImage {
+    let FloatDecode { info, clipped, capture, on_card, .. } = d;
     let (w, h) = (info.width, info.height);
-    let mut picture = Linear { width: w as usize, height: h as usize, rgb: half::unpack(&half) };
-    drop(half);
+    let mut picture = Linear { width: w as usize, height: h as usize, rgb };
     if let Some(s) = settings.sharpen {
-        sharpen::run(&mut picture, &capture.expect("measured"), s.amount as f32 / Sharpen::AUTOMATIC.amount as f32);
+        sharpen::run(&mut picture, capture.as_ref().expect("measured"), s.amount as f32 / Sharpen::AUTOMATIC.amount as f32);
     }
-    let linear = Rgb32FImage::from_raw(w, h, picture.rgb).expect("length checked by develop and the cache");
-    let flags = GrayImage::from_raw(w, h, ingest::unpack_bits(&clipped, w as usize * h as usize)).expect("one flag per pixel");
-    let (mut linear, mut flags) = (DynamicImage::ImageRgb32F(linear), DynamicImage::ImageLuma8(flags));
-    linear.apply_orientation(info.orientation);
-    flags.apply_orientation(info.orientation);
-    let area = linear.into_rgb32f();
+    let flags = ingest::unpack_bits(clipped, w as usize * h as usize);
+    assert_eq!((picture.rgb.len(), flags.len()), (w as usize * h as usize * 3, w as usize * h as usize), "checked by develop and the cache");
+    let ((area, flags), (w, h)) = (
+        rayon::join(|| turn::turned::<_, 3>(picture.rgb, (w, h), info.orientation), || turn::turned::<_, 1>(flags, (w, h), info.orientation)),
+        turn::size_of((w, h), info.orientation),
+    );
+    let area = Rgb32FImage::from_raw(w, h, area).expect("as many values as before");
     WorkingImage {
         // `raw::decode_mosaic` reads the camera's rectangle and nothing else.
         frames: Frames::whole(area.width(), area.height()),
         area,
         made_by: MadeBy::Engine3 {
             settings: settings.clone(),
-            clipped: Arc::new(ClipMap { bits: ingest::pack_bits(flags.into_luma8().as_raw()) }),
+            clipped: Arc::new(ClipMap { bits: ingest::pack_bits(&flags) }),
             // `Capture::NONE`, or as good as. Unknown (an old cache file) is not "no".
             no_sharpening: capture.is_some_and(|c| !(c.radius > 0.0)),
+            on_card: *on_card,
         },
         cam_mul: info.cam_mul,
         pre_mul: info.pre_mul,
         rgb_cam: info.rgb_cam,
-        wbct: info.wbct,
+        wbct: info.wbct.clone(),
         decoder: crate::raw::decoder_version(),
         camera_ev: None,
         camera_look: None,
-        lens: info.lens,
+        lens: info.lens.clone(),
     }
 }
 
@@ -268,7 +336,7 @@ pub(super) mod tests {
         let (w, h) = (5u32, 3u32);
         let flags: Vec<u8> = (0..w * h).map(|i| (i == 4) as u8).collect(); // top right
         let rgb: Vec<f32> = (0..w * h).flat_map(|i| if i == 4 { [3.0, -0.5, 1.0] } else { [0.25; 3] }).collect();
-        let d = FloatDecode { info: info(w, h, Orientation::Rotate90), half: half::pack(&rgb), clipped: ingest::pack_bits(&flags), capture: Some(sharpen::Capture::NONE) };
+        let d = FloatDecode { info: info(w, h, Orientation::Rotate90), half: half::pack(&rgb), clipped: ingest::pack_bits(&flags), capture: Some(sharpen::Capture::NONE), on_card: false };
         let img = image_from(d, &new_settings());
         assert_eq!((img.area.dimensions(), img.engine()), ((3, 5), 3));
         // A quarter turn clockwise takes the top right to the bottom right.
@@ -279,11 +347,44 @@ pub(super) mod tests {
         assert_eq!(marked, [(2, 4)]);
     }
 
+    /// What the engine moved a colour is taken out of the camera's table, and the table goes
+    /// where the picture goes: into the image, and through the decode cache.
+    #[test]
+    fn what_the_engine_moved_is_not_left_to_the_cameras_table() {
+        use chairphoto_rawdev::fringe::{Law, Moved, Part};
+        let table = |v: f32| crate::lens::Radial { knots: vec![0.0, 1.0], values: vec![1.0, v] };
+        let camera = crate::lens::LensCorrection { source: "test".into(), distortion: Some(table(1.02)), chromatic: Some([table(1.0004), table(0.9996)]), ..Default::default() };
+        let part = |share: f64| Some(Part { law: Law { a: 1.0, b: 0.0 }, share });
+        let after = |moved: Moved| {
+            let mut i = PictureInfo { lens: Some(camera.clone()), ..info(4, 4, Orientation::NoTransforms) };
+            told(&mut i, &moved);
+            i
+        };
+        assert_eq!(after(Moved::default()).lens, Some(camera.clone()), "nothing moved: the camera's tables as they are");
+        let red = after(Moved { red: part(1.0), blue: None });
+        assert_eq!(red.lens.as_ref().unwrap().chromatic, Some([table(1.0), table(0.9996)]));
+        assert_eq!(red.lens.as_ref().unwrap().distortion, camera.distortion);
+        let both = after(Moved { red: part(0.5), blue: part(0.5) }).lens.unwrap().chromatic.unwrap();
+        assert!((both[0].values[1] - 1.0002).abs() < 1e-6 && (both[1].values[1] - 0.9998).abs() < 1e-6, "{both:?}");
+
+        let d = FloatDecode { info: red.clone(), half: half::pack(&[0.5; 48]), clipped: ingest::pack_bits(&[0; 16]), capture: Some(sharpen::Capture::NONE), on_card: false };
+        let dir = crate::test_support::TestTmpDir::new("engine3-moved-lens");
+        let file = dir.join("a.raw");
+        std::fs::write(&file, b"raw").unwrap();
+        let key = cache::CacheKey::for_file(&file).unwrap();
+        cache::write_float_in(&dir, &key, &new_settings(), &d).unwrap();
+        let back = cache::read_float_in(&dir, &key, &new_settings(), false).expect("a hit");
+        assert_eq!(back.info.lens, red.lens);
+        assert_eq!(image_from(back, &new_settings()).lens, red.lens);
+    }
+
     #[test]
     fn a_neighbour_is_developed_ahead_only_when_that_is_quick() {
-        assert!(!quick(Duration::ZERO), "not known yet");
-        assert!(quick(Duration::from_millis(900)));
-        assert!(!quick(Duration::from_secs(5)));
+        assert!(!quick(0), "not known yet");
+        let after = |ms, on_card| quick(told_time(Duration::from_millis(ms), on_card));
+        assert!(after(0, false) && after(900, false) && after(4000, false) && !after(4001, false) && !after(5000, false));
+        // With a card most cores are free meanwhile.
+        assert!(after(5300, true) && !after(10_001, true));
     }
 
     #[test]
@@ -291,6 +392,13 @@ pub(super) mod tests {
         assert!(check(&new_settings()).is_ok());
         let next = RawSettings { rev: chairphoto_rawdev::REVISION + 1, ..new_settings() };
         assert!(check(&next).unwrap_err().contains("revision"));
+        // Every revision new edits ever used stays drawable, as itself; the test versions
+        // before them do not.
+        let first = RawSettings { rev: 10, ..new_settings() };
+        assert!(check(&first).is_ok());
+        assert_eq!(options(&first).revision, 10, "drawn by its own revision, not by the newest");
+        assert_eq!(options(&new_settings()).revision, NEW_REVISION);
+        assert!(check(&RawSettings { rev: 9, ..new_settings() }).unwrap_err().contains("revision 9"));
         assert!(check(&RawSettings { denoise: f32::NAN, ..new_settings() }).is_err());
         let sharpened = |amount, method| RawSettings { sharpen: Some(Sharpen { amount, method }), ..new_settings() };
         assert!(check(&sharpened(1, Sharpen::METHOD)).is_ok());
@@ -303,7 +411,7 @@ pub(super) mod tests {
     }
 
     /// A Bayer frame with edges, noise and a corner beyond the sensor's ceiling, on its side.
-    fn frame(_: &Path, _: &AtomicBool) -> Result<crate::raw::RawMosaic, MosaicError> {
+    fn frame(_: &Path, _: &AtomicBool, _: u32) -> Result<crate::raw::RawMosaic, MosaicError> {
         const W: usize = 160;
         const H: usize = 128;
         let cfa = chairphoto_rawdev::Cfa::Bayer([0, 1, 1, 2]);
@@ -339,20 +447,20 @@ pub(super) mod tests {
         let file = dir.join("a.ARW");
         std::fs::write(&file, b"stands for a RAW").unwrap();
         let key = CacheKey::for_file(&file).unwrap();
-        let fresh = develop(&file, &with(100), &idle, &frame).unwrap_or_else(|e| panic!("{e}"));
+        let fresh = develop(For::File, &file, &with(100), &idle, &frame).unwrap_or_else(|e| panic!("{e}"));
         remember(&dir, &key, &with(100), &fresh, 1 << 30);
         // Made again when the cache has lost it, at whatever amount; and the aperture counts.
-        let again = develop(&file, &with(40), &idle, &frame).unwrap_or_else(|e| panic!("{e}"));
+        let again = develop(For::File, &file, &with(40), &idle, &frame).unwrap_or_else(|e| panic!("{e}"));
         assert!(again.half == fresh.half && again.capture == fresh.capture);
-        let no_lens = |p: &Path, a: &AtomicBool| frame(p, a).map(|f| crate::raw::RawMosaic { optics: None, ..f });
-        let blind = develop(&file, &with(100), &idle, &no_lens).unwrap_or_else(|e| panic!("{e}"));
+        let no_lens = |p: &Path, a: &AtomicBool, rev: u32| frame(p, a, rev).map(|f| crate::raw::RawMosaic { optics: None, ..f });
+        let blind = develop(For::File, &file, &with(100), &idle, &no_lens).unwrap_or_else(|e| panic!("{e}"));
         assert!(blind.half == fresh.half && blind.capture.unwrap().radius < fresh.capture.unwrap().radius);
         let mut seen = Vec::new();
         for percent in [0, 40, 100] {
             let settings = with(percent);
             let made = image_from(fresh.clone(), &settings);
             // The file is no RAW: a develop would fail.
-            let (kept, from) = load(&dir, &file, &settings, &[], &idle, 1 << 30, &crate::raw::decode_mosaic).unwrap_or_else(|e| panic!("{percent}: {e}"));
+            let (kept, from) = load(For::File, &dir, &file, &settings, &[], &idle, 1 << 30, &crate::raw::decode_mosaic).unwrap_or_else(|e| panic!("{percent}: {e}"));
             assert_eq!(from, "cache");
             assert!(kept.area == made.area, "{percent}: the cache gives other pixels");
             for image in [&kept, &made] {
@@ -362,28 +470,143 @@ pub(super) mod tests {
             assert!(!seen.contains(&made.area), "{percent} looks like another amount");
             seen.push(made.area);
         }
-        let crate::raw::RawMosaic { mosaic, info, .. } = frame(&file, &idle).unwrap_or_else(|e| panic!("{e}"));
-        let before = chairphoto_rawdev::develop(&mosaic, &chairphoto_rawdev::Options { denoise: 0.0 }).unwrap();
-        let before = FloatDecode { info, half: half::pack(&before.rgb), clipped: fresh.clipped.clone(), capture: None };
+        let crate::raw::RawMosaic { mosaic, info, .. } = frame(&file, &idle, NEW_REVISION).unwrap_or_else(|e| panic!("{e}"));
+        let before = chairphoto_rawdev::develop(&mosaic, &chairphoto_rawdev::Options { denoise: 0.0, ..Default::default() }).unwrap();
+        let before = FloatDecode { info, half: half::pack(&before.rgb), clipped: fresh.clipped.clone(), capture: None, on_card: false };
         assert!(image_from(before.clone(), &with(0)).area == seen[0], "off is not off");
 
         // As that build cached it: still served to a version without sharpening, while one with
         // it is developed again (which fails here).
         remember(&dir, &key, &with(0), &before, 1 << 30);
-        let (kept, from) = load(&dir, &file, &with(0), &[], &idle, 1 << 30, &crate::raw::decode_mosaic).unwrap_or_else(|e| panic!("{e}"));
+        let (kept, from) = load(For::File, &dir, &file, &with(0), &[], &idle, 1 << 30, &crate::raw::decode_mosaic).unwrap_or_else(|e| panic!("{e}"));
         assert!(from == "cache" && kept.area == seen[0]);
-        assert!(!cached(&dir, &file, &with(40)));
-        assert!(load(&dir, &file, &with(40), &[], &idle, 1 << 30, &crate::raw::decode_mosaic).is_err());
+        assert!(!cached(&dir, &file, &with(40), For::File));
+        assert!(load(For::File, &dir, &file, &with(40), &[], &idle, 1 << 30, &crate::raw::decode_mosaic).is_err());
     }
 
     #[test]
     fn a_picture_that_is_not_sharpened_says_so_and_stays_as_it_is() {
         let idle = AtomicBool::new(false);
-        let mut d = develop(Path::new("x"), &with(100), &idle, &frame).unwrap_or_else(|e| panic!("{e}"));
+        let mut d = develop(For::File, Path::new("x"), &with(100), &idle, &frame).unwrap_or_else(|e| panic!("{e}"));
         d.capture = Some(sharpen::Capture::NONE); // an X-Trans frame's
         let images = [0, 100].map(|percent| image_from(d.clone(), &with(percent)));
         assert!(images[0].area == images[1].area);
         assert!(images.iter().all(|i| matches!(i.made_by, MadeBy::Engine3 { no_sharpening: true, .. })));
+    }
+
+    /// A frame large enough for the engine to see that its red was drawn larger than green and
+    /// its blue smaller, from a camera whose own table says so too.
+    #[cfg(feature = "raw-gpu")]
+    fn spread_frame(_: &Path, _: &AtomicBool, _: u32) -> Result<crate::raw::RawMosaic, MosaicError> {
+        const W: usize = 1800;
+        const H: usize = 1600;
+        let cfa = chairphoto_rawdev::Cfa::Bayer([0, 1, 1, 2]);
+        let (cx, cy) = ((W as f32 - 1.0) / 2.0, (H as f32 - 1.0) / 2.0);
+        // Soft blobs some 30 pixels across.
+        let light = |x: f32, y: f32| {
+            let (u, v) = (0.019 * x + 0.007 * y, 0.0163 * y - 0.0057 * x);
+            let cell = (u.floor() as i32 * 31 + v.floor() as i32 * 17).rem_euclid(7) as f32 / 7.0;
+            let (fu, fv) = (u - u.floor() - 0.5, v - v.floor() - 0.5);
+            0.08 + 0.5 * (1.0 - (fu * fu + fv * fv) * 5.0).clamp(0.0, 1.0) * (0.4 + 0.6 * cell)
+        };
+        let value = |p: usize| {
+            let (x, y) = (p % W, p / W);
+            let c = cfa.at(x, y);
+            let size = [1.0 / 1.0015, 1.0, 1.0 / 0.999][c];
+            light(cx + (x as f32 - cx) * size, cy + (y as f32 - cy) * size) / [2.0, 1.0, 1.5][c]
+        };
+        let small = frame(Path::new(""), &AtomicBool::new(false), 0)?;
+        let mosaic = chairphoto_rawdev::Mosaic { width: W, height: H, data: (0..W * H).map(value).collect(), ..small.mosaic };
+        let table = |v: f32| crate::lens::Radial { knots: vec![0.0, 1.0], values: vec![1.0, v] };
+        let lens = crate::lens::LensCorrection { source: "test".into(), chromatic: Some([table(1.0015), table(0.999)]), ..Default::default() };
+        Ok(crate::raw::RawMosaic { mosaic, info: PictureInfo { lens: Some(lens), ..info(W as u32, H as u32, Orientation::NoTransforms) }, ..small })
+    }
+
+    /// What the engine moved leaves the camera's table alike whichever made the picture, so a
+    /// fringe is not corrected twice on a graphics card's picture either, nor on one that comes
+    /// from the cache; revision 10 moves nothing and leaves the table whole.
+    #[cfg(feature = "raw-gpu")]
+    #[test]
+    fn a_graphics_cards_picture_carries_the_same_lens_tables() {
+        let test = "a_graphics_cards_picture_carries_the_same_lens_tables";
+        let idle = AtomicBool::new(false);
+        let dir = crate::test_support::TestTmpDir::new("engine3-card-lens");
+        let file = dir.join("a.ARW");
+        std::fs::write(&file, b"stands for a RAW").unwrap();
+        let camera = spread_frame(&file, &idle, 0).unwrap_or_else(|e| panic!("{e}")).info.lens.unwrap().chromatic.unwrap();
+        let left = |image: &WorkingImage| image.lens.as_ref().unwrap().chromatic.clone().unwrap().map(|t| t.values[1]);
+        card::with_a_card(test, || {
+            for rev in [10, 11] {
+                let settings = RawSettings { rev, ..new_settings() };
+                let load = |what: For| load(what, &dir, &file, &settings, &[], &idle, 1 << 30, &spread_frame).unwrap_or_else(|e| panic!("{e}"));
+                let (drawn, from) = load(For::Screen);
+                assert_eq!(from, "engine 3 on the graphics card");
+                let (again, from) = load(For::Screen);
+                assert_eq!((from, left(&again)), ("cache", left(&drawn)));
+                let (alone, from) = load(For::File);
+                assert_eq!(from, "engine 3");
+                let (card, alone, whole) = (left(&drawn), left(&alone), [camera[0].values[1], camera[1].values[1]]);
+                println!("{rev}: {card:?} on the card, {alone:?} on the processor");
+                for ((card, alone), whole) in card.into_iter().zip(alone).zip(whole) {
+                    assert!((card - alone).abs() < 1e-6, "{card} {alone}");
+                    if rev == 10 {
+                        assert_eq!(card, whole);
+                    } else {
+                        assert!((card - 1.0).abs() < 0.6 * (whole - 1.0).abs(), "{card}: the engine moved part of it already");
+                    }
+                }
+            }
+        });
+    }
+
+    /// The screen may show what a graphics card drew, again from the cache too; a file is written
+    /// from the processor's picture, to the bit, whatever lies in the cache; and once that is
+    /// there the screen shows it as well. After two faults nobody asks the card.
+    #[cfg(feature = "raw-gpu")]
+    #[test]
+    fn a_file_never_holds_what_a_graphics_card_drew() {
+        let test = "a_file_never_holds_what_a_graphics_card_drew";
+        let idle = AtomicBool::new(false);
+        let dir = crate::test_support::TestTmpDir::new("engine3-card");
+        let file = dir.join("a.ARW");
+        std::fs::write(&file, b"stands for a RAW").unwrap();
+        let settings = new_settings();
+        let load = |what: For| {
+            let (image, from) = load(what, &dir, &file, &settings, &[], &idle, 1 << 30, &frame).unwrap_or_else(|e| panic!("{e}"));
+            let MadeBy::Engine3 { on_card, .. } = image.made_by else { panic!() };
+            assert!(what.takes(&image));
+            (image.area, on_card, from)
+        };
+        let alone = image_from(develop(For::File, &file, &settings, &idle, &frame).unwrap_or_else(|e| panic!("{e}")), &settings).area;
+        card::with_a_card(test, || {
+            let (drawn, on_card, from) = load(For::Screen);
+            assert_eq!((on_card, from), (true, "engine 3 on the graphics card"));
+            let worst = drawn.as_raw().iter().zip(alone.as_raw()).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+            assert!(worst < 1e-3, "{worst}");
+            let (again, on_card, from) = load(For::Screen);
+            assert!(again == drawn && on_card && from == "cache");
+            assert!(cached(&dir, &file, &settings, For::Screen) && !cached(&dir, &file, &settings, For::File));
+
+            let (exported, on_card, from) = load(For::File);
+            assert!(exported == alone && !on_card && from == "engine 3");
+            for what in [For::File, For::Screen] {
+                let (shown, on_card, from) = load(what);
+                assert!(shown == alone && !on_card && from == "cache", "{what:?}");
+            }
+        });
+        card::with_a_card(test, || {
+            for (fault, off) in [(1, false), (2, true)] {
+                card::break_it();
+                let d = develop(For::Screen, &file, &settings, &idle, &frame).unwrap_or_else(|e| panic!("{e}"));
+                assert!(!d.on_card && image_from(d, &settings).area == alone, "the processor's");
+                assert_eq!(card::faults(), (off, fault));
+            }
+            assert!(!card::in_use());
+            let d = develop(For::Screen, &file, &settings, &idle, &frame).unwrap_or_else(|e| panic!("{e}"));
+            assert!(!d.on_card);
+        });
+        let d = develop(For::Screen, &file, &settings, &idle, &frame).unwrap_or_else(|e| panic!("{e}"));
+        assert!(!d.on_card, "without a card");
     }
 
     /// Real RAWs, one after another, with a decode cache of the test's own.
@@ -446,7 +669,7 @@ pub(super) mod tests {
             let (sharp, from) = load(path, &Want::Engine3(with(100))).unwrap();
             let took = t.elapsed();
             assert_eq!(from, "cache", "{name}");
-            let d = develop(path, &with(100), &idle, &crate::raw::decode_mosaic).unwrap_or_else(|e| panic!("{e}"));
+            let d = develop(For::File, path, &with(100), &idle, &crate::raw::decode_mosaic).unwrap_or_else(|e| panic!("{e}"));
             println!("{name}: sharpened from the cache in {took:.2?}, radius {:.3}", d.capture.unwrap().radius);
             assert!(image_from(d, &with(100)).area == sharp.area, "{name}: sharpened, a new develop gives other pixels");
         });

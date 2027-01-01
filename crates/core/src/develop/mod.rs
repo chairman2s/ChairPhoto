@@ -39,12 +39,14 @@
 
 pub mod burst;
 pub mod cache;
+mod card;
 pub mod draft;
 pub mod engine3;
 pub mod look;
 pub(crate) mod new_edit;
 pub mod offline;
 pub mod session;
+mod turn;
 #[cfg(test)]
 mod camera_fit;
 
@@ -54,6 +56,24 @@ use crate::app::CatalogIdentity;
 use crate::develop_source::{FrameAt, RawSettings};
 use crate::plugins::edit::{MadeBy, SourceToken, WorkingImage};
 use std::sync::{Arc, Mutex};
+
+/// What a picture is made for. A graphics card's pictures cannot be told from the processor's by
+/// eye, but their last bits differ from card to card. So the screen takes either, and a file is
+/// always written from the processor's: the same edit gives the same file on every computer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum For {
+    /// Something to look at.
+    Screen,
+    /// An export, a share, a print: whatever leaves the app.
+    File,
+}
+
+impl For {
+    /// Whether `image` may be used for it.
+    fn takes(self, image: &WorkingImage) -> bool {
+        self == For::Screen || !matches!(image.made_by, MadeBy::Engine3 { on_card: true, .. })
+    }
+}
 
 /// Which working image a render or an open needs.
 #[derive(Clone, Debug, PartialEq)]
@@ -191,10 +211,10 @@ impl ResidentSet {
     /// (a render outside the session reuses the session's decode rather than loading its own).
     /// Another catalog's
     /// photo with this id is not it (#259).
-    pub fn find_photo(&self, catalog: CatalogIdentity, photo_id: i64, want: &Want) -> Option<(SourceToken, Arc<WorkingImage>)> {
+    pub fn find_photo(&self, catalog: CatalogIdentity, photo_id: i64, want: &Want, what: For) -> Option<(SourceToken, Arc<WorkingImage>)> {
         self.images
             .iter()
-            .find(|r| r.catalog == catalog && matches!(r.token, SourceToken::Working { photo_id: p, .. } if p == photo_id) && want.fits(&r.image))
+            .find(|r| r.catalog == catalog && matches!(r.token, SourceToken::Working { photo_id: p, .. } if p == photo_id) && want.fits(&r.image) && what.takes(&r.image))
             .map(|r| (r.token.clone(), r.image.clone()))
     }
 
@@ -725,8 +745,8 @@ mod tests {
         let mut set = ResidentSet::new(usize::MAX);
         let a_token = SourceToken::Working { photo_id: 5, generation: 7 };
         assert!(set.insert(a, a_token.clone(), img(37, 23)));
-        assert_eq!(set.find_photo(a, 5, &Want::Engine2).map(|(t, _)| t), Some(a_token.clone()), "A finds its own");
-        assert!(set.find_photo(b, 5, &Want::Engine2).is_none(), "B's photo 5 is another photo");
+        assert_eq!(set.find_photo(a, 5, &Want::Engine2, For::Screen).map(|(t, _)| t), Some(a_token.clone()), "A finds its own");
+        assert!(set.find_photo(b, 5, &Want::Engine2, For::Screen).is_none(), "B's photo 5 is another photo");
 
         assert!(set.retain_rekey(b, &[5], 8).is_empty(), "B's claim adopts nothing");
         assert!(set.is_empty(), "and A's image is dropped with the rest");
@@ -757,7 +777,7 @@ mod tests {
         let settings = engine3::new_settings();
         let two = by(MadeBy::Engine2 { instead: None });
         let fell_back = by(MadeBy::Engine2 { instead: Some("not a mosaic".into()) });
-        let three = by(MadeBy::Engine3 { settings: settings.clone(), clipped: Arc::new(ClipMap { bits: vec![0; 2] }), no_sharpening: false });
+        let three = by(MadeBy::Engine3 { settings: settings.clone(), clipped: Arc::new(ClipMap { bits: vec![0; 2] }), no_sharpening: false, on_card: false });
         let new = |n: u32| Want::for_open(None, n);
         let saved = |json: &str| Want::for_open(Some(json), 3);
         let e3 = serde_json::json!({ "engine": 3, "raw": settings }).to_string();
@@ -776,9 +796,17 @@ mod tests {
         let token = |p: i64| SourceToken::Working { photo_id: p, generation: 1 };
         set.insert(cat(), token(1), two.clone());
         set.insert(cat(), token(2), two);
-        assert!(set.find_photo(cat(), 1, &saved(&e3)).is_none());
+        assert!(set.find_photo(cat(), 1, &saved(&e3), For::Screen).is_none());
         set.drop_unfit(cat(), 1, &saved(&e3));
         assert_eq!(set.retain_rekey(cat(), &[1, 2], 2), [2], "photo 1's needs a decode");
+
+        // What a graphics card drew fits the version, and only a screen may have it.
+        let drawn = by(MadeBy::Engine3 { settings, clipped: Arc::new(ClipMap { bits: vec![0; 2] }), no_sharpening: false, on_card: true });
+        set.insert(cat(), token(3), drawn);
+        assert!(set.find_photo(cat(), 3, &saved(&e3), For::Screen).is_some());
+        assert!(set.find_photo(cat(), 3, &saved(&e3), For::File).is_none());
+        set.insert(cat(), token(4), three);
+        assert!(set.find_photo(cat(), 4, &saved(&e3), For::File).is_some());
     }
 
     #[test]

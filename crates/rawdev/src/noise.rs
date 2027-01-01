@@ -108,12 +108,12 @@ impl Samples {
         // Asked only of blocks that hold noise and nothing else: any texture grows with the
         // distance at which photosites are compared, and would pass for shared noise.
         // All colours of a block are judged together, so that luck in one does not choose it.
-        let mut at: std::collections::BTreeMap<u32, [f32; 4]> = Default::default();
+        let mut at = vec![[0f32; 4]; m.width.div_ceil(BLOCK) * m.height.div_ceil(BLOCK)];
         for (c, (near, far)) in near.iter().zip(&far).enumerate() {
             for (set, k) in [(near, 1), (far, 2)] {
                 for b in set {
                     let noise = model.variance(c, b.mean).max(1e-14);
-                    let t = at.entry(b.place).or_default();
+                    let t = &mut at[b.place as usize];
                     t[k] += b.var / noise;
                     if k == 1 {
                         t[0] += b.all / noise;
@@ -123,8 +123,8 @@ impl Samples {
             }
         }
         // Three colours, near and far.
-        let mut flat: Vec<[f32; 4]> = at.into_values().filter(|t| t[3] == 6.0).collect();
-        flat.sort_by(|a, b| a[0].total_cmp(&b[0]));
+        let mut flat: Vec<[f32; 4]> = at.into_iter().filter(|t| t[3] == 6.0).collect();
+        flat.par_sort_by(|a, b| a[0].total_cmp(&b[0]));
         // Where a camera smoothed its RAW hard, neighbours differ by little of the noise and even
         // a flat block looks rough beside that; but then all of them equally so, which texture
         // never is: the flattest tenth of real ones differ by half and more.
@@ -138,7 +138,7 @@ impl Samples {
         }
         // The middle one: beside an edge the wider comparison reaches across it.
         let mut ratio: Vec<f32> = flat.iter().map(|b| b[2] / b[1].max(1e-20)).collect();
-        ratio.sort_by(f32::total_cmp);
+        ratio.par_sort_by(f32::total_cmp);
         let smoothed = if ratio.len() >= 24 { (ratio[ratio.len() / 2] - 1.0).max(0.0) } else { 0.0 };
         Samples { points, smoothed }
     }
@@ -282,24 +282,23 @@ fn blocks(m: &Mosaic, reach: isize, floor: f32) -> [Vec<Block>; 3] {
 
 /// Blocks sorted into groups of like brightness, one variance each.
 fn grouped(set: &[Vec<Block>; 3], model: Option<&NoiseModel>) -> Vec<(usize, f32, f32, f32)> {
-    let mut points = Vec::new();
-    for (c, blocks) in set.iter().enumerate() {
+    // The colours side by side, and so are the groups: each is on its own.
+    let of = |(c, blocks): (usize, &Vec<Block>)| {
         let mut order: Vec<&Block> = blocks.iter().collect();
-        order.sort_by(|a, b| a.mean.total_cmp(&b.mean));
+        order.par_sort_by(|a, b| a.mean.total_cmp(&b.mean));
         let size = (order.len() / 32).max(60);
-        for group in order.chunks(size) {
+        let one = |group: &[&Block]| {
             if group.len() < 24 {
-                continue;
+                return None;
             }
             let mean = group.iter().map(|b| b.mean).sum::<f32>() / group.len() as f32;
             let expected = |x: f32| model.map_or(1.0, |m| m.variance(c, x).max(1e-14));
             let mut r: Vec<(f32, f32)> = group.iter().map(|b| (b.var / expected(b.mean), b.dof)).collect();
-            if let Some(level) = flat_level(&mut r) {
-                points.push((c, mean, level * expected(mean), group.len() as f32));
-            }
-        }
-    }
-    points
+            flat_level(&mut r).map(|level| (c, mean, level * expected(mean), group.len() as f32))
+        };
+        order.par_chunks(size).filter_map(one).collect::<Vec<_>>()
+    };
+    set.par_iter().enumerate().map(of).collect::<Vec<_>>().concat()
 }
 
 /// The variance of the flat blocks among `(variance, degrees of freedom)`, when an unknown part

@@ -503,7 +503,8 @@ engine**, which forks "<name> (RAW)" with the framing copied and tone and look r
 ### Engine 3: ChairPhoto's own RAW development
 
 `crates/rawdev` (`chairphoto-rawdev`) turns sensor data into a scene-linear picture. It is
-pure code — no file access, no dependency but rayon, the same bytes for any thread count —
+pure code — no file access, no dependency but rayon (and wgpu in a build that may use
+[the graphics card](#on-the-graphics-card)), the same bytes for any thread count —
 and is compiled with the `raw` feature. Everything after the working image (exposure, white
 balance, look, geometry, export) is engine 2's pipeline, with one more display transform
 (["The camera's look"](#the-cameras-look)); the
@@ -533,13 +534,100 @@ same pixels give the same picture
   (`develop_source::RawSettings`): `rev`, the engine's revision, `denoise` when it is not
   1, `sharpen`, the capture sharpening when there is any (below), and `burst`, the frames a
   merged burst was made from. A working image renders only the record with its exact settings. A
-  key this build does not know, or another revision, is an error with a reason. **Every push that changes the pixels
+  key this build does not know, or a revision it does not draw, is an error with a reason. **Every push that changes the pixels
   engine 3 makes from an unchanged file bumps `chairphoto_rawdev::REVISION`** — the decode
   cache is keyed by it as well, so without a bump an old picture would pass for the new
-  engine's. **Revision 10 is the first that new edits use by default, so it must stay
-  drawable**: a later revision keeps its code beside the new one's, and `engine3::check` takes
-  both. `crates/rawdev/tests/revision.rs` holds what revision 10 draws. Revisions 1 to 9 were
-  test versions; a version saved with one is refused with the reason.
+  engine's. **Revision 10 was the first that new edits used by default, so it and every later
+  one stay drawable**: the engine keeps each one's code, chosen by `Options::revision`, which
+  the core fills from the record (`engine3::options`); `engine3::check` takes
+  `chairphoto_rawdev::OLDEST` to `REVISION`. New edits get `engine3::NEW_REVISION`, the newest.
+  `crates/rawdev/tests/revision.rs` holds what each draws (`revision_10.txt`,
+  `revision_11.txt`): a new revision adds a file and a test, and changes neither of the old.
+  Revisions 1 to 9 were test versions; a version saved with one is refused with the reason.
+- **Revision 11** puts right three faults, on Bayer frames only (X-Trans pictures
+  are revision 10's, byte for byte), each read off the frame itself:
+  - *The two greens* (`rawdev/green.rs`). On some bodies the green photosites beside red read
+    brighter than those beside blue (a Canon 7D: 2.3 % at ISO 100), which leaves a weave over
+    smooth areas. One number per frame, from blocks that are neither dark nor clipped, taken
+    out only when it is at least 0.3 % and most blocks agree on its direction. Frames of a
+    burst each get their own.
+  - *Violet dots on the edge of something blown* (`rawdev/highlights.rs`, `rebuild_as`). A
+    clipped photosite was rebuilt from its unclipped neighbours alone, which on a hard edge are
+    the dark side: green stayed at its ceiling between a red and a blue at their higher ones.
+    Clipped neighbours now count for the light their ceiling proves. In nine sunlit A7R VI files
+    0.4 to 1.4 % of the clipped spots were violet, and 0.05 to 0.8 % are now.
+  - *Colour fringes towards the corners* (`rawdev/fringe.rs`). A lens draws red and blue at
+    slightly other sizes than green. How far is measured per tile and fitted as one law of the
+    radius; red is then moved onto green before the demosaic. A tile's colour is first
+    brought to green's contrast, and its shift is what it then shows more than green over
+    the mean of the two slopes, so a subject with more contrast in red than in green reads
+    the same; a tile where the two show different things (correlation under 0.5) does not
+    count. Slopes and values are read through the same small smoothing (1 4 1 across the
+    difference, and both ways for the values): a plain difference over two pixels beside
+    point values read every shift a fifth too far (1.14 to 1.23 times shifts given to five
+    photos' own green; 0.95 to 1.06 times now), and a Canon 7D frame moved by that reading
+    ended on green's other side. **Blue is moved by half of its reading,
+    and only where red is moved**: the frame reads blue one to four times as far out as the
+    developed picture shows it (its outline is softer than green's, which is not a mere
+    displacement), and red moved alone turns a soft purple seam into a harder blue one.
+    How much is done falls off instead of switching: in full where the tiles scatter by
+    0.21 px round the law, nothing from 0.33 px (photos mostly out of focus, few
+    edges), both 0.2 px wider for each pixel that the law's typical shift is beyond one (a
+    28-200 mm zoom at 200 mm drew red 2 to 4 px outside green; 1300 tiles read it to
+    0.47 px); in full with 200 tiles of detail and 40 of them in the outer part, nothing with
+    100 and 20; in full up to a noise of 0.004 (green's standard deviation at a tenth of white),
+    nothing from 0.008, because the denoiser draws a noisy frame's colours together where it
+    finds detail (the same scene read 0.94 px at ISO 100 and 0.42 px at ISO 25600). Nothing
+    is done where the law moves nothing by 0.5 px (a phone's lens, moved by its reading,
+    got thin cyan edges) or anything further than 0.3 % of the way from the centre to a
+    corner, at clipped photosites or values that are no numbers, or within the radius where
+    the shift is under 0.1 px. **Single frames only**: a merged burst reads its colours from
+    the frames again and is not corrected. The frame's centre is taken for the lens's, so a
+    strongly decentred crop or a shifted lens is corrected less well or not at all.
+    **No place is moved further than its own tile reads** (`fringe::Caps`): the law is one
+    curve about the frame's centre and a lens is not that regular. In one corner of an
+    A7R VI frame (APS-C crop) the law said 0.73 px where the tiles read 0.2, and dense
+    ripples lying on each other came out teal and reddish that revision 10 drew grey. The
+    move round a tile with detail is held to its reading plus half the tiles' scatter round
+    the law, and is nothing where the tile reads the other way; between the tiles' middles
+    the limit runs evenly, and a tile without detail holds nothing back. The law, and so
+    whether a frame is corrected at all, is as before. The camera's table (below) is still
+    reduced by one share for the frame, so with the *Lens* switch on a place held back here
+    keeps what the engine left of its fringe.
+    It costs some 5 % of a develop on one thread (24 MP: 0.4 s beside 9 s): photosites are
+    worked out eight at a time where their sources lie side by side (`fringe::runs`, AVX2,
+    bit for bit the one-by-one path's values, which `runs_of_photosites_come_out_as_one_by_one`
+    holds).
+  - *The camera's own table.* The develop says what it moved (`rawdev::develop_told`,
+    `fringe::Moved`: each colour's law and the share of its way it is taken to have gone),
+    and `engine3::told` takes that share out of the camera's red and blue scales in the lens
+    tables that travel with the picture (`LensCorrection::already_on_green`), so the *Lens*
+    switch does not correct the same fringe a second time. The tables go where the picture
+    goes: the decode cache, the stage and an export. A draft and a merged burst are not
+    moved and keep the camera's tables as they are.
+    `export::lens_once` takes a real RAW named in `CHAIRPHOTO_LENS_RAW` through the export's
+    own path in revisions 10 and 11 with the switch off and on, and reads red against green
+    in each picture (an A7C frame at 200 mm: 4.91 left alone, 0.94 by the camera's table,
+    -0.28 by the engine, -0.63 with both; corrected twice it would read near -4).
+  No lens or camera table is used by the engine, and nothing is read from maker notes.
+- **What the decoder gets wrong** (`raw/known.rs`, from revision 11; `raw::decode_mosaic` takes
+  the revision it reads for, so a version of revision 10 is still read as LibRaw states it):
+  - *Sony's lossy ARW 6* ("Compressed RAW 2": Compressed and Compressed HQ of the A7R VI, the A7 V
+    and later). LibRaw states white as 39002, the end of its decoding curve; Compressed clips at
+    32766. So blown highlights were not recognised as clipped, and were left magenta: in a
+    full-frame test photo 82 % of the clipped spots, against 3 % in the lossless file of the
+    same scene; with the right level 5 %. Compressed HQ records up to about 0.25 stops more
+    than the other modes, but where it clips differs across the frame, so what lies above the
+    common level is rebuilt like the rest.
+  - *The A7R VI's colour matrix.* Our LibRaw has no row for `ILCE-7RM6` and matches by the
+    beginning of the name, which gives the A7R's of 2013. It reads the camera's own 2500 to
+    8500 K presets as 2211 to 5566 K. The A7 V's row is used instead. LibRaw snapshot 202611
+    has a row for the body; measured on 18 photos it was further from the camera's JPEGs than
+    the A7 V's (mean CIEDE2000 2.79 and 2.39 with the general look, 2.89 for the old row). A
+    learned look absorbs most of any of them: with one, all three came within 0.05 of each other.
+  - **A look belongs to the matrix it was learned with**: one learned for such a body before is
+    not handed out (`raw::look_fits`); the next learning replaces it.
+  Engine 2 still draws from what LibRaw states, because its saved versions carry no revision.
 - **Not clipped.** Colours outside sRGB have negative channels and rebuilt highlights are above
   1; exposure, white balance and geometry keep them, and the display transform brings them into
   range. So a value of 1 does not mean the sensor clipped: *◩ Clipping* reads a one-bit map
@@ -561,13 +649,90 @@ same pixels give the same picture
   Darkroom shows the camera's preview at once and its badge says it is preparing. Opening another
   photo stops the running develop between two blocks (`chairphoto_rawdev::develop_unless`), and a
   neighbour is prepared ahead only if it is in the cache or the last develop took at most
-  4 seconds (`engine3::worth_ahead`).
+  4 seconds, 10 when a graphics card did the heavy part (`engine3::worth_ahead`).
   A version seen elsewhere (Library loupe, Duel, export) is developed on its own
   (`develop/offline.rs`), gives way to the Darkroom's photo, and does not hold up other pictures
   (`image_pool::while_waiting`). A thumbnail never starts a develop: the grid shows the camera's
   until the version was opened or exported on this computer.
 - **Reserved.** A neural stage has its place described in `develop/engine3.rs`. It adds a field
   to `RawSettings`, so it is stamped on the version and versions saved before it stay as they are.
+
+#### On the graphics card
+
+With the Cargo feature `raw-gpu` (off by default) engine 3 can develop on a graphics card, through
+Vulkan (`rawdev/gpu/`, `develop/card.rs`). **The processor's picture stays the measure of what a
+version looks like**; a card only gets to it sooner.
+
+- **What runs there**: the denoiser as a whole (the scale where noise is even, look-alike patches,
+  the network, brightness and colour held to the sensor's) and the demosaic net, with the weights
+  the processor uses. The frame goes there once and comes back once clean, because red and blue are
+  moved onto green on the processor (it goes there again only where they were); from the demosaic
+  only the two colours each photosite lacks come back, straight into the finished picture. The
+  rest, sharpening included, stays on the processor, and so do merged bursts.
+- **Look-alike patches in turns.** Whether a patch needs a group depends on what the ones before it
+  cover, so the card searches the patches of the first turn, the processor sees which others are
+  still needed (`Turns` in `denoise/patches.rs`), and only those are searched. 32 bands of the
+  picture are one part, and two parts are under way at once.
+- **Side by side**: pictures of 4 MB and more cross in blocks, one filled or emptied while the card
+  copies another; the picture's memory is made ready while the card denoises; the blur is measured
+  while the test photo below is drawn.
+- **Every revision** is drawn there, as `Options::revision` says. What revision 11 added (the two
+  greens evened, blown edges, red and blue moved onto green) runs on the processor before, between and
+  after the card's stages, by the same code. Red and blue are moved by what the frame reads after the
+  card's denoiser, so that reading differs in its last digits, and what is told of it
+  (`fringe::Moved`) is always of the picture that is given: the camera's lens table is reduced by it
+  as for a picture of the processor's.
+  The shift reads green along the flatter of two directions (`fringe::green_everywhere`). Where both
+  are equally flat the last digit decides, so a few single values in a photo come out several levels
+  apart, either as right as the other.
+- **Not the same bytes.** A card adds in another order, and two makes of card round differently. So
+  who wants the picture decides who draws it (`develop::For`):
+  - `For::Screen` (Darkroom, loupe, thumbnails) may be given a card's picture;
+  - `For::File` (exports and every other file that leaves) is always drawn by the processor, and never
+    takes a card's picture from memory or from the cache. An export of a photo that only a card has
+    drawn therefore develops it once more.
+
+  In the decode cache a card's picture has a key of its own (`|card` and `gpu::REVISION`); a
+  screen that finds both takes the processor's. The *look* that a new edit starts with is written into
+  its record, so both pictures are rendered by the same one.
+- **Trust** (`Gpu::prove`). Before a card is used it develops a small made-up photo by
+  each revision, and after every picture that revision's again. More than 1 level of 255 off
+  anywhere, or 0.01 in the mean, is a fault.
+- **Bayer only.** X-Trans frames stay on the processor (`card::develop`). The first real card asked,
+  an RTX 3080, drew the Bayer test photo right by both revisions but the X-Trans one up to 5 levels
+  off (0.092 in the mean); why is not known, and lavapipe does not show it.
+- **Faults.** Any error, a lost device, too little memory, no answer in 20 seconds, a value that is
+  no number, a failed proof: the photo at hand is developed on the processor from the start, and
+  only the log says so. After the first fault the card is opened anew, after the second it
+  is left alone until the app starts again.
+- **Crashes.** A driver can end the process. Looking for a card and every use of one run under the
+  crash marker `raw-gpu`; its subject is the card, its driver and `gpu::REVISION`, so a new driver
+  or new programs get a fresh chance.
+- **The desktop stays usable**: work is handed over in pieces meant to take about 12 ms, two ahead at
+  most; their size follows the time the last ones took.
+- **Opening it** takes place at the first develop, on a thread of its own. A develop waits at most
+  2 seconds for it and then goes to the processor.
+- **Memory** grows with the photo; `raw_gpu` below prints it. A card with too little of it, or
+  without buffers of 8 bytes per pixel in one piece, is a fault like any other.
+- `CHAIRPHOTO_RAW_GPU=off` in the environment never asks for a card. There is no setting for it yet.
+- **Changing the programs**: bump `gpu::REVISION` when a card draws other pixels. Whatever changes on
+  the processor changes in the WGSL too; `rawdev/gpu/*`'s tests compare each stage with it.
+
+**Trying a computer's card**: this prints the time of each stage, the memory, how far the picture
+lies from the processor's, and *IT WORKS* or *IT DOES NOT WORK* with the reason. It also shows where
+the time goes (`rawdev/gpu/look.rs`), from one develop more that is not among the timed ones: the
+processor's steps, its copies and waits, each program's time by the card's own clock, and the times
+in which the card had nothing to do:
+
+```bash
+cargo run --release -p chairphoto-core --features raw-gpu --example raw_gpu -- PHOTO.ARW
+```
+
+It draws with the newest revision, as a new edit does; `--revision 10` with that one.
+
+Tests need no card: Mesa's lavapipe plays one (they are `SKIPPED` without it). It shows that the
+picture is right and nothing about speed. The one real card measured so far, an RTX 3080 beside a
+12-core processor, at `gpu::REVISION` 1: 3.7 s for a 67 MP photo at ISO 12800, 6.9 s on the processor.
 
 #### Merging a burst
 

@@ -2,6 +2,7 @@
 //! Prints the engine's own seconds (reading and writing excluded); with a `sharpen` amount above
 //! 0 also the sharpening's share of them and the radius it measured, with the help of the
 //! f-number and the pixel pitch in micrometres where given.
+//! `RAWDEV_REVISION=10` in the environment draws that revision in place of the newest.
 
 use chairphoto_rawdev::{develop, develop_measured, dump, sharpen, Options};
 use std::fs::File;
@@ -13,6 +14,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err("usage: rawdev IN.cpm OUT.cpl [denoise] [sharpen] [f-number pitch]".into());
     };
     let mut options = Options::default();
+    if let Ok(r) = std::env::var("RAWDEV_REVISION") {
+        options.revision = r.parse()?;
+    }
     if let Some(d) = rest.first() {
         options.denoise = d.parse()?;
     }

@@ -3,7 +3,9 @@
 //! while the card searches and draws: the card finds the groups of the patches of the first
 //! turn, the processor sees from them which others are still needed (few), the card finds
 //! those, and makes the groups. The picture is done some rows at a time, one part's account
-//! kept while the card works on another's.
+//! kept while the card works on another's. A row is written once nothing more is added to it, and
+//! no group looks at it after that: only the sums of the rows at hand are kept, and the second
+//! pass takes the place of the first.
 
 use super::device::{Answer, Gpu, Program, Room, Work};
 use crate::denoise::patches::{self, bands, steps_within, Grid, Turns, BAND};
@@ -37,6 +39,15 @@ struct Size {
 }
 const FIRST: Size = Size { patch: 4, keep: 48, reach: 11, stride: 3 };
 const AGAIN: Size = Size { patch: 6, keep: 72, reach: 13, stride: 4 };
+
+/// Memory both passes work in: what is in the groups, the blocks' answers, and the sums of the
+/// rows at hand, with how many rows that is.
+struct Bench {
+    members: Room,
+    blocks: Room,
+    total: Room,
+    ring: usize,
+}
 
 /// Ways to make the groups. The picture is the same; which is the soonest only a card can tell.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -83,16 +94,34 @@ impl Gpu {
         let clean = self.room(w * h)?;
         let whole = vec![f32::MAX; w.div_ceil(CELL) * h.div_ceil(CELL)];
         let shown = self.give(if g.seen.is_empty() { &whole } else { &g.seen })?;
-        self.pass::<{ FIRST.patch }>(work, &FIRST, own, own, &shown, &clean, g)?;
+        let bench = self.bench(g)?;
+        self.pass::<{ FIRST.patch }>(work, &FIRST, own, own, &shown, &clean, &bench, g)?;
         if g.twice() {
-            self.pass::<{ AGAIN.patch }>(work, &AGAIN, own, &clean, &shown, &clean, g)?;
+            self.pass::<{ AGAIN.patch }>(work, &AGAIN, own, &clean, &shown, &clean, &bench, g)?;
         }
         Some(clean)
     }
 
-    /// One pass over the picture `own`, guided by `guide`, into `clean`.
+    fn bench(&self, g: &Grid) -> Option<Bench> {
+        let (w, h) = (g.width, g.height);
+        let of = |size: &Size| {
+            let near = steps_within(g.steps, size.reach);
+            let r = near.iter().map(|s| s.0).max().unwrap_or(0) as usize;
+            let foot = 3 * size.stride + 2 * r + size.patch;
+            let [across, down] = [w, h].map(|n| (n - size.patch).div_ceil(size.stride) + 1);
+            let blocks = across.div_ceil(BLOCK) * down.div_ceil(BLOCK);
+            [across * down * near.len().div_ceil(32), blocks * foot * foot * 2, TOGETHER * BAND * size.stride + foot + r]
+        };
+        let (first, again) = (of(&FIRST), of(&AGAIN));
+        let most: [usize; 3] = std::array::from_fn(|i| if g.twice() { first[i].max(again[i]) } else { first[i] });
+        let ring = most[2].min(h);
+        Some(Bench { members: self.room(most[0])?, blocks: self.room(most[1].min(ROOM / 4))?, total: self.room(w * ring * 2)?, ring })
+    }
+
+    /// One pass over the picture `own`, guided by `guide`, into `clean`, which may be `guide`.
     #[allow(clippy::too_many_arguments)]
-    fn pass<const P: usize>(&self, work: &mut Work, size: &Size, own: &Buffer, guide: &Buffer, shown: &Buffer, clean: &Buffer, g: &Grid) -> Option<()> {
+    fn pass<const P: usize>(&self, work: &mut Work, size: &Size, own: &Buffer, guide: &Buffer, shown: &Buffer, clean: &Buffer, bench: &Bench, g: &Grid) -> Option<()> {
+        let Bench { members, blocks, total, ring } = bench;
         let (w, h) = (g.width, g.height);
         let Size { patch, keep, reach, stride } = *size;
         let again = patch == AGAIN.patch;
@@ -119,7 +148,6 @@ impl Gpu {
         let (across, down) = (xs.len(), all.iter().map(Vec::len).sum::<usize>());
         let flat: Vec<i32> = near.iter().flat_map(|(x, y)| [*x as i32, *y as i32]).collect();
         let steps = self.give(&flat)?;
-        let members = self.room(across * down * words)?;
         let program = Program { key: &search_key, entry: "search", source: &search };
         // The blocks that have groups, by the number of their job.
         let (wide, high) = (across.div_ceil(BLOCK), down.div_ceil(BLOCK));
@@ -131,25 +159,27 @@ impl Gpu {
         let which = self.give(&which)?;
         let foot = 3 * stride + 2 * r + patch;
         let slots = ROOM / (8 * foot * foot);
-        // As large in both passes, unless the picture is small.
-        let blocks = self.room((wide * high * foot * foot * 2).min(ROOM / 4))?;
-        let total = self.room(w * h * 2)?;
         // Counted from the program: the covariance, the filter, and what each photosite gathers.
         let n = patch * patch;
         let each = (keep * n * n + n * n * n * 2 + keep * n * n * 2) as f64;
         let solve = Program { key: &solve_key, entry: "groups", source: &solve };
         let sums = |entry| Program { key: &sums_key, entry, source: &sums };
-        let part = |y: usize, slot: usize, slots: usize| [w, h, y, wide, high, slot, slots, usize::from(again), w.div_ceil(CELL)].map(|v| v as u32);
+        let part = |y: usize, last: usize, slot: usize, slots: usize| [w, h, y, wide, high, slot, slots, usize::from(again), w.div_ceil(CELL), last, *ring].map(|v| v as u32);
         // The picture in rows of whole programs' groups.
         let rows = |work: &mut Work, entry: &'static str, from: usize, to: usize, slot: [usize; 2], buffers: &[(u32, &Buffer)]| -> Option<()> {
-            for y in (from / 8 * 8..to).step_by(1024) {
+            for y in (from..to).step_by(1024) {
                 let n = 1024.min(to - y);
-                work.run(sums(entry), &part(y, slot[0], slot[1]), buffers, [w.div_ceil(8) as u32, n.div_ceil(8) as u32, 1], 40.0 * (w * n) as f64)?;
+                work.run(sums(entry), &part(y, y + n, slot[0], slot[1]), buffers, [w.div_ceil(8) as u32, n.div_ceil(8) as u32, 1], 40.0 * (w * n) as f64)?;
             }
             Some(())
         };
+        let ended = [(3, &**total), (5, own), (6, shown), (7, clean)];
         // Jobs are counted through the whole picture, so that a block of another part is no one's.
         let mut before = 0;
+        // The first row that blocks of this row of blocks and of later ones reach, and the first
+        // that is not written yet.
+        let reached = |row: usize| (row * BLOCK * stride).min(h - patch).saturating_sub(r);
+        let mut written = 0;
         let parts: Vec<&[Vec<usize>]> = all.chunks(TOGETHER).collect();
         let keeper = Keeper { gpu: self, g, again, near: &near, stride, xs: &xs, parts: &parts, words, wide, high };
         std::thread::scope(|s| {
@@ -169,12 +199,13 @@ impl Gpu {
                     let numbers = [w, h, across, first, some].map(|v| v as u32);
                     // Each distance, and about a dozen times each candidate to choose among them.
                     let cost = (some * near.len() * (patch * patch * 3 + 40)) as f64;
-                    work.run(program, &numbers, &[(1, guide), (2, &steps), (3, &members), (4, &asked), (5, &told)], [some.div_ceil(64) as u32, 1, 1], cost)?;
+                    work.run(program, &numbers, &[(1, guide), (2, &steps), (3, members), (4, &asked), (5, &told)], [some.div_ceil(64) as u32, 1, 1], cost)?;
                 }
                 work.ask(&told, list.len() * words)
             };
             while let Some(Groups { from_row, needed, jobs, mut job_of }) = line.first(work, &mut ask)? {
                 let count = jobs.len() / 4;
+                let next_part = from_row + TOGETHER * BAND / BLOCK;
                 job_of.iter_mut().filter(|j| **j > 0).for_each(|j| *j += before as u32);
                 self.give_at(&of_block, from_row * wide, &job_of)?;
                 let (list, order) = (self.give(&jobs)?, self.give(&needed)?);
@@ -190,22 +221,30 @@ impl Gpu {
                             here += 1;
                         }
                         let numbers = [w as u32, h as u32, across as u32, job as u32, slot as u32, 1f32.to_bits()];
-                        let buffers = [(1, guide), (2, own), (3, &steps), (4, &members), (5, &which), (6, &list), (7, &order), (8, &blocks)];
+                        let buffers = [(1, guide), (2, own), (3, &steps), (4, members), (5, &which), (6, &list), (7, &order), (8, blocks)];
                         work.run(solve, &numbers, &buffers, [here as u32, 1, 1], refs as f64 * each)?;
                         line.on(work, &mut ask)?;
                         job += here;
                     }
                     // The rows these blocks reach.
-                    let row = |job: usize| jobs[job * 4 + 1] as usize * BLOCK * stride;
-                    let from = row(slot).min(h - patch).saturating_sub(r);
-                    let to = (row(slot + some - 1) + foot).min(h);
-                    rows(work, "add", from, to, [before + slot, some], &[(1, &blocks), (2, &of_block), (3, &total)])?;
+                    let row = |job: usize| jobs[job * 4 + 1] as usize;
+                    let to = (row(slot + some - 1) * BLOCK * stride + foot).min(h);
+                    rows(work, "add", reached(row(slot)), to, [before + slot, some], &[(1, blocks), (2, &of_block), (3, total)])?;
+                    if slot + some < count {
+                        let next = reached(row(slot + some));
+                        rows(work, "end", written, next, [0, 0], &ended)?;
+                        written = next;
+                    }
+                }
+                if next_part < high {
+                    rows(work, "end", written, reached(next_part), [0, 0], &ended)?;
+                    written = reached(next_part);
                 }
                 before += count;
             }
             Some(())
         })?;
-        rows(work, "end", 0, h, [0, 0], &[(4, &total), (5, own), (6, shown), (7, clean)])?;
+        rows(work, "end", written, h, [0, 0], &ended)?;
         // So that its memory can serve what comes next.
         work.send()
     }
@@ -462,6 +501,26 @@ mod tests {
             let asked = std::sync::atomic::AtomicUsize::new(0);
             let some = within(&|| asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= after);
             assert!(some.is_none() || some == beside, "{after}: {:?}", gpu.fault());
+        }
+    }
+
+    /// The sums are kept of a few rows only, and the second pass writes over the first: over
+    /// several parts it is still the processor's picture, also where patches reach from one part
+    /// into the next.
+    #[test]
+    fn a_picture_of_several_parts_is_whole() {
+        let Some(gpu) = card("a_picture_of_several_parts_is_whole") else { return };
+        // Parts of 768 rows in the first pass and of 1024 in the second, and some left over.
+        let (w, h) = (90, 2205);
+        let noise = normals(w * h, 4);
+        let noisy: Vec<f32> = (0..w * h).map(|i| 20.0 + 6.0 * ((i % w) as f32 * 0.5).sin() * ((i / w) as f32 * 0.3).cos() + noise[i]).collect();
+        for cfa in [Cfa::Bayer([0, 1, 1, 2]), XTRANS] {
+            let g = Grid { width: w, height: h, steps: lattice(&cfa), shared: 1.0, seen: Vec::new(), network: Vec::new(), stop: &|| false };
+            let (here, there) = (patches::denoise(&noisy, &g), gpu.patches(&noisy, &g).unwrap());
+            let off: Vec<f32> = here.iter().zip(&there).map(|(a, b)| (a - b).abs()).collect();
+            let (worst, mean) = (off.iter().copied().fold(0f32, f32::max), off.iter().sum::<f32>() / off.len() as f32);
+            println!("{:?}: at most {worst:e}, mean {mean:e} of the noise", g.steps);
+            assert!(worst < 0.3 && mean < 2e-5, "{worst} {mean}");
         }
     }
 

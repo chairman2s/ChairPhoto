@@ -8,7 +8,7 @@
 // photosite's eight neighbours of its colour) and AROUND (how far its surroundings reach for
 // the mean of each colour).
 //
-// What `lift`, `hold`, `shares` and `deepen` make takes the place of what they look at, all around
+// What `lift`, `hold` and `deepen` make takes the place of what they look at, all around
 // each photosite, so they write it beside first: row n.y of the picture is row 0 of their `made`.
 
 const N = 4096.0;
@@ -61,6 +61,9 @@ struct Numbers {
 @group(0) @binding(4) var<storage, read> clean: array<f32>;
 // The picture at hand, read and written.
 @group(0) @binding(5) var<storage, read_write> made: array<f32>;
+// How much of the network's goes into the mixture, in steps of 1/65535: two photosites of a row in
+// one number, and a row's last one alone where it has no other.
+@group(0) @binding(6) var<storage, read_write> parts: array<u32>;
 // Eight numbers a cell.
 @group(0) @binding(7) var<storage, read> cells: array<vec4f>;
 @group(0) @binding(8) var<storage, read_write> sums: array<vec4f>;
@@ -73,7 +76,7 @@ struct Numbers {
 // By cell of 12: how strongly noise is seen, then how far a network is let in.
 @group(0) @binding(15) var<storage, read> seen: array<f32>;
 @group(0) @binding(16) var<storage, read_write> asks: array<u32>;
-@group(0) @binding(17) var<storage, read> share: array<f32>;
+@group(0) @binding(17) var<storage, read> share: array<u32>;
 @group(0) @binding(18) var<storage, read> there: array<f32>;
 
 fn colour(p: vec2u) -> u32 {
@@ -614,8 +617,9 @@ fn deepen(@builtin(global_invocation_id) id: vec3u) {
 
 // ── The network's part ──
 
-// From `clean`, the patches' picture in linear light, to `light`: how much of the network's
-// goes into the mixture.
+var<workgroup> part: array<f32, 256>;
+
+// From `clean`, the patches' picture: how much of the network's goes into the mixture.
 @compute @workgroup_size(16, 16)
 fn shares(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) own: vec3u, @builtin(local_invocation_index) lane: u32) {
     let first = vec2u(group.x * 16u, group.y * 16u + n.y);
@@ -629,13 +633,22 @@ fn shares(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) own
     }
     let p = first + own.xy;
     let mean = mean_around(p, own.xy, lane, 6u);
-    if p.x >= n.w || p.y >= n.h {
-        return;
+    var v = 0.0;
+    if p.x < n.w && p.y < n.h {
+        let cell = p.y / CELL * n.cw + p.x / CELL;
+        let heavy = 1.0 + 0.3 * ramp(seen[cell], 12.0, 18.0);
+        let clear = mean / sqrt(variance(colour(p), mean));
+        v = min(clearness(clear, 0.7, 16.0), 0.5) * heavy * seen[n.cw * n.ch + cell];
     }
-    let cell = p.y / CELL * n.cw + p.x / CELL;
-    let heavy = 1.0 + 0.3 * ramp(seen[cell], 12.0, 18.0);
-    let clear = mean / sqrt(variance(colour(p), mean));
-    made[(p.y - n.y) * n.w + p.x] = min(clearness(clear, 0.7, 16.0), 0.5) * heavy * seen[n.cw * n.ch + cell];
+    part[lane] = v;
+    workgroupBarrier();
+    if p.x < n.w && p.y < n.h && p.x % 2u == 0u {
+        parts[p.y * ((n.w + 1u) / 2u) + p.x / 2u] = pack2x16unorm(vec2f(part[lane], part[lane + 1u]));
+    }
+}
+
+fn share_of(p: vec2u) -> f32 {
+    return unpack2x16unorm(share[p.y * ((n.w + 1u) / 2u) + p.x / 2u])[p.x % 2u];
 }
 
 // Whether any photosite of a cell of 12, counted in the network's pattern, asks for it.
@@ -649,7 +662,7 @@ fn ask(@builtin(global_invocation_id) id: vec3u) {
     for (var i = 0u; i < CELL * CELL; i++) {
         // Left of the frame and above it the numbers are huge.
         let p = cell * CELL + vec2u(i % CELL, i / CELL) - n.shift;
-        if p.x < n.w && p.y < n.h && share[p.y * n.w + p.x] > 0.0 {
+        if p.x < n.w && p.y < n.h && share_of(p) > 0.0 {
             any_here = 1u;
         }
     }
@@ -661,8 +674,9 @@ fn join(@builtin(global_invocation_id) id: vec3u) {
     let p = vec2u(id.x, id.y + n.y);
     if p.x < n.w && p.y < n.h {
         let at = p.y * n.w + p.x;
-        if share[at] > 0.0 {
-            made[at] += (there[at] - made[at]) * share[at];
+        let k = share_of(p);
+        if k > 0.0 {
+            made[at] += (there[at] - made[at]) * k;
         }
     }
 }

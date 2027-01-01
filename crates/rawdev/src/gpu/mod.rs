@@ -10,7 +10,7 @@
 
 /// Counted up when the programs change so that a card draws other pixels, or so that one that
 /// failed deserves another try. Part of the decode cache's key for pictures drawn by a card.
-pub const REVISION: u32 = 3;
+pub const REVISION: u32 = 4;
 
 #[cfg(feature = "gpu")]
 mod compare;

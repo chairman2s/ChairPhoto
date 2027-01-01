@@ -288,7 +288,7 @@ impl Gpu {
             tables: self.give(knots)?,
             seen: self.give(&[&g.seen[..], &g.network[..]].concat())?,
         };
-        // At most four pictures of this size are there at once, and little besides.
+        // At most three pictures of this size and a half are there at once, and little besides.
         let stable = frame.stable(&mut work)?;
         work.ends("brightness and colour")?;
         let clean = self.patches_in(&mut work, &stable, g)?;
@@ -299,14 +299,14 @@ impl Gpu {
         let made = stable;
         let share = match net {
             Some(_) => {
-                frame.in_place(&mut work, "shares", n, 16, 160, &[(2, &frame.tables), (4, &clean), (15, &frame.seen)], &clean)?;
-                Some(clean)
+                let share = self.space(w.div_ceil(2) * h)?;
+                frame.over(&mut work, "shares", n, frame.size, ROWS, 16, 160, &[(2, &frame.tables), (4, &clean), (6, &share), (15, &frame.seen)])?;
+                Some(share)
             }
-            None => {
-                drop(clean);
-                None
-            }
+            None => None,
         };
+        drop(clean);
+        work.rest()?;
         frame.even(&mut work, &made)?;
         frame.quiet(&mut work, &made)?;
         if let Some((net, share)) = net.zip(share) {
@@ -354,6 +354,7 @@ impl Gpu {
             }
         }
         work.ends("brightness and colour")?;
+        drop(frame);
         work.rest()?;
         Some(Held { picture: made })
     }

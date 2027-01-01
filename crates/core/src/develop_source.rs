@@ -18,6 +18,14 @@ pub fn new_edit_engine(stored: Option<&str>) -> u32 {
     }
 }
 
+/// The revision of engine 3 that new edits are made with; none in a build without the engine.
+pub fn newest_revision() -> Option<u32> {
+    #[cfg(all(feature = "raw", feature = "edit"))]
+    return Some(crate::develop::engine3::NEW_REVISION);
+    #[cfg(not(all(feature = "raw", feature = "edit")))]
+    None
+}
+
 /// How engine 3 developed a picture: the `raw` block of an engine-3 record. Everything that
 /// decides the working image's pixels is here, so a saved version can always be told apart
 /// from what the engine would make today; a block this build does not fully know is refused,

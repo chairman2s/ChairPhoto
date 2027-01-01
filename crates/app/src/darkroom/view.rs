@@ -14,7 +14,7 @@
 //! over the frame; the proof sheet and duel (`crate::loupe`) over the whole view.
 
 use crate::shell::style::{RADIUS_CONTROL, RADIUS_PANEL, TEXT_BODY, TEXT_META};
-use super::session::{Darkroom, Sharpening};
+use super::session::{Darkroom, DeleteOld, Sharpening};
 use super::stage::FrameTier;
 use crate::image_store::ImageState;
 use crate::shell::style::Colors;
@@ -667,6 +667,30 @@ impl DarkroomView {
         bar.into_any_element()
     }
 
+    /// "Delete old versions" was clicked: what goes, by name, and the two answers.
+    fn render_delete_old(&self, asked: &DeleteOld, colors: Colors) -> AnyElement {
+        let names = asked.names.iter().map(|n| format!("“{n}”")).collect::<Vec<_>>().join(", ");
+        let (yes, no) = (self.darkroom.clone(), self.darkroom.clone());
+        div()
+            .id("dk-delete-ask")
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(8.))
+            .px(px(12.))
+            .py(px(6.))
+            .border_b_1()
+            .border_color(colors.line)
+            .text_size(TEXT_META)
+            .child(div().min_w_0().child(format!("Delete {names}? The upgraded copies stay, and so does your photo. This can't be undone.")))
+            .child(clickable(chip("dk-delete-yes", "Delete", true, colors).text_color(colors.danger), true, move |_, _, cx| {
+                yes.update(cx, |d, cx| d.delete_old_versions(cx))
+            }))
+            .child(clickable(chip("dk-delete-no", "Keep them", true, colors), true, move |_, _, cx| no.update(cx, |d, cx| d.ask_delete_old(false, cx))))
+            .test_support()
+            .into_any_element()
+    }
+
     fn render_stage(&self, d: &Darkroom, colors: Colors, cx: &Context<Self>) -> AnyElement {
         // The stage's size is known only at layout: when it changes (the first frame, a
         // window resize), lay the picture out again.
@@ -1229,6 +1253,7 @@ impl Render for DarkroomView {
         let bar = self.render_bar(d, colors, cx);
         let error = d.error.clone();
         let stage = self.render_stage(d, colors, cx);
+        let delete_old = d.open.as_ref().and_then(|o| o.delete_asked.as_ref()).map(|asked| self.render_delete_old(asked, colors));
         let strip = self.render_tone_strip(d, colors, cx);
         let actions = self.render_actions(d, colors, cx);
         let film = self.render_filmstrip(d, start, &shown, total, colors, cx);
@@ -1253,6 +1278,7 @@ impl Render for DarkroomView {
             .children(error.map(|e| {
                 div().id("dk-error").px(px(12.)).py(px(4.)).bg(colors.danger).text_color(colors.onaccent).text_size(TEXT_META).child(e).test_support()
             }))
+            .children(delete_old)
             .child(
                 div()
                     .flex()

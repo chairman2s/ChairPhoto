@@ -38,6 +38,8 @@ use std::time::Duration;
 mod first_picture;
 #[cfg(feature = "raw")]
 mod sharpening;
+#[cfg(feature = "raw")]
+mod upgrade;
 
 struct Rig {
     app: App,

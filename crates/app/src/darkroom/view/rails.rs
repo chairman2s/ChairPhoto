@@ -640,6 +640,27 @@ impl DarkroomView {
                 cx.listener(|this, _, window, cx| this.start_naming(window, cx)),
             ));
         }
+        if open.upgrading.is_some() {
+            out.push(div().id("dk-upgrading").text_size(TEXT_META).text_color(colors.dim).child("Upgrading…").test_support().into_any_element());
+        } else if let Some(newest) = d.upgrade_offered() {
+            let (dk, can) = (self.darkroom.clone(), !open.busy());
+            out.push(clickable(
+                chip("dk-upgrade", format!("Upgrade to engine 3.{newest}"), can, colors).tooltip(crate::shell::title_bar::tooltip(
+                    "Copy this version and its settings to the newest RAW engine. The old version stays as it is.",
+                )),
+                can,
+                move |_, _, cx| dk.update(cx, |d, cx| d.upgrade_version(cx)),
+            ));
+        }
+        if open.delete_asked.is_none() && d.old_versions().is_some() {
+            let dk = self.darkroom.clone();
+            out.push(clickable(
+                chip("dk-delete-old", "Delete old versions", true, colors)
+                    .tooltip(crate::shell::title_bar::tooltip("Delete this photo's versions that you have upgraded. You are asked first.")),
+                true,
+                move |_, _, cx| dk.update(cx, |d, cx| d.ask_delete_old(true, cx)),
+            ));
+        }
         if let Some(n) = &d.notice {
             out.push(div().id("dk-notice").text_size(TEXT_META).text_color(colors.ok).child(n.clone()).test_support().into_any_element());
         }

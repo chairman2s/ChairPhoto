@@ -429,6 +429,20 @@ impl Catalog {
         })
     }
 
+    /// Delete several versions of one photo, all or none: [`Self::delete_version`] for each.
+    /// An id that is another photo's or gone is an error, and nothing is deleted.
+    pub fn delete_versions(&self, photo_id: i64, version_ids: &[i64]) -> Result<()> {
+        atomically(&self.conn, || {
+            for &id in version_ids {
+                if self.version_photo_id(id)? != photo_id {
+                    return Err(CatalogError::Validation("the version belongs to another photo".into()));
+                }
+                self.delete_version(id)?;
+            }
+            Ok(())
+        })
+    }
+
     /// Bring every photo's face up to date (the #252 migration: versions were changed before
     /// faces followed them). Faces already current are left alone.
     pub(crate) fn refresh_all_faces(&self) -> Result<()> {
@@ -832,6 +846,19 @@ mod face_tests {
         assert_eq!(face(&c, p), None);
         c.set_cover_pin(p, CoverPin::Auto).unwrap();
         assert!(face(&c, p).is_some());
+    }
+
+    #[test]
+    fn several_versions_go_together_or_not_at_all() {
+        let (c, _dir, p) = catalog("delete-several");
+        let [v1, v2, v3] = ["V1", "V2", "V3"].map(|n| c.create_version(p, n).unwrap());
+        let left = || c.list_versions(p).unwrap().iter().map(|v| v.id).collect::<Vec<_>>();
+        assert!(c.delete_versions(p, &[v1, v3 + 1]).is_err(), "one is gone");
+        assert!(c.delete_versions(p + 1, &[v1]).is_err(), "another photo's");
+        assert_eq!(left(), [v1, v2, v3]);
+        c.set_cover_version(p, Some(v1)).unwrap();
+        c.delete_versions(p, &[v1, v2]).unwrap();
+        assert_eq!((left(), face(&c, p), c.cover_pin(p).unwrap()), (vec![v3], Some(v3), CoverPin::Auto));
     }
 
     #[test]

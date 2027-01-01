@@ -1,4 +1,6 @@
 // What the denoising network reads of a frame, and what becomes of its answer.
+//
+// `mean`, `sum` and `weight` hold the rows at hand only: row y is their row y % ring.
 
 struct Numbers {
     w: i32,
@@ -14,6 +16,9 @@ struct Numbers {
     range: f32,
     // Whether each photosite has a noise of its own.
     unit: u32,
+    // The row after the last one done here; the rows of `mean`, `sum` and `weight`.
+    last: i32,
+    ring: i32,
 }
 @group(0) @binding(0) var<uniform> n: Numbers;
 
@@ -27,7 +32,7 @@ struct Numbers {
 @compute @workgroup_size(8, 8)
 fn local_mean(@builtin(global_invocation_id) id: vec3u) {
     let p = vec2i(id.xy) + vec2i(0, n.y);
-    if p.x >= n.w || p.y >= n.h {
+    if p.x >= n.w || p.y >= n.last {
         return;
     }
     let list = u32(p.y % 6 * 6 + p.x % 6) * 82u;
@@ -40,7 +45,7 @@ fn local_mean(@builtin(global_invocation_id) id: vec3u) {
             count += 1.0;
         }
     }
-    mean[p.y * n.w + p.x] = sum / count;
+    mean[p.y % n.ring * n.w + p.x] = sum / count;
 }
 
 // --- a tile of the frame as the network reads it
@@ -71,15 +76,17 @@ fn fetch(@builtin(global_invocation_id) id: vec3u) {
     }
     for (var i = 0u; i < CELL * CELL; i++) {
         let p = vec2i(n.x, n.y) + vec2i(id.xy * CELL + vec2u(i % CELL, i / CELL));
-        let at = repeated(p.y, n.h) * n.w + repeated(p.x, n.w);
+        let q = vec2i(repeated(p.x, n.w), repeated(p.y, n.h));
+        let at = q.y * n.w + q.x;
+        let mean = means[q.y % n.ring * n.w + q.x];
         var range = n.range;
         if n.unit != 0u {
             range /= units[at];
         }
-        let noise = clamp((stable[at] - means[at]) / 4.0, -4.0, 4.0);
+        let noise = clamp((stable[at] - mean) / 4.0, -4.0, 4.0);
         v[i / 4u][i % 4u] = noise;
         let j = CELL * CELL + i;
-        v[j / 4u][j % 4u] = min(means[at] / range, 1.2);
+        v[j / 4u][j % 4u] = min(mean / range, 1.2);
         if i == 0u {
             v[CELL * CELL / 2u][0] = 4.0 / range;
         }
@@ -112,21 +119,19 @@ fn join(@builtin(global_invocation_id) id: vec3u) {
     let own = id.y % CELL * CELL + id.x % CELL;
     let first = ((n.tile * line + id.y / CELL + 1u) * line + id.x / CELL + 1u) * (CELL * CELL / 4u) + own / 4u;
     let k = ramp(i32(id.x)) * ramp(i32(id.y));
-    let at = p.y * n.w + p.x;
+    let at = p.y % n.ring * n.w + p.x;
     sum[at] += k * answer[first][own % 4u];
     weight[at] += k;
 }
 
-@group(0) @binding(10) var<storage, read> summed: array<f32>;
-@group(0) @binding(11) var<storage, read> weighed: array<f32>;
-@group(0) @binding(12) var<storage, read_write> clean: array<f32>;
-
+// The clean picture takes the place of the sums.
 @compute @workgroup_size(8, 8)
 fn end(@builtin(global_invocation_id) id: vec3u) {
     let p = vec2i(id.xy) + vec2i(0, n.y);
-    if p.x >= n.w || p.y >= n.h {
+    if p.x >= n.w || p.y >= n.last {
         return;
     }
-    let at = p.y * n.w + p.x;
-    clean[at] = stable[at] - summed[at] / max(weighed[at], 1e-6);
+    let at = p.y % n.ring * n.w + p.x;
+    sum[at] = stable[p.y * n.w + p.x] - sum[at] / max(weight[at], 1e-6);
+    weight[at] = 0.0;
 }

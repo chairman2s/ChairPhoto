@@ -1,16 +1,40 @@
 //! The denoising network ([`crate::denoise::small`]) on the card: the same tiles, weights and
-//! seams, several tiles side by side.
+//! seams, several tiles side by side. Of what lies between the frame and the answer only the
+//! rows of one row of tiles are kept.
 
 use super::device::{Gpu, Program, Room, Work};
 use crate::denoise::layers::Conv;
 use crate::denoise::small::{Input, Small, Tiles, SHARED, TILE, TRIM};
 use crate::Cfa;
+use std::ops::Range;
 use wgpu::Buffer;
 
-/// Tiles worked on together, so that the smallest maps still fill a large card.
-const TOGETHER: usize = 8;
+/// Tiles worked on together, so that the smallest maps still fill a large card: some 200 threads
+/// for each thousand photosites across it. Their maps take 32 MB each.
+const TOGETHER: usize = 4;
 /// Rows of the frame one run of a program covers.
 const ROWS: usize = 1024;
+/// Clean rows that [`Gpu::clean_in`] hands on at once at most, and how many of those before are
+/// still there then.
+pub(super) const DONE: usize = 256;
+pub(super) const KEPT: usize = 16;
+
+/// Some clean rows: row `y` is row `y % ring` of `of`.
+pub(super) struct Clean<'a> {
+    pub rows: Range<usize>,
+    pub of: &'a Buffer,
+    pub ring: usize,
+}
+
+/// The stretches `rows` lie in among `ring` of them: the first of each, where it is, and how many.
+fn stretches(rows: Range<usize>, ring: usize) -> impl Iterator<Item = [usize; 3]> {
+    let mut at = rows.start;
+    std::iter::from_fn(move || {
+        let n = (rows.end.saturating_sub(at)).min(ring - at % ring);
+        at += n;
+        (n > 0).then(|| [at - n, (at - n) % ring, n])
+    })
+}
 
 /// A convolution's weights as `network.wgsl` reads them.
 struct Weights {
@@ -69,7 +93,7 @@ pub(super) struct Begun {
     halve: [Weights; 2],
     double: [Weights; 2],
     blocks: Vec<Vec<[Weights; 2]>>,
-    mean: Room,
+    near: Room,
 }
 
 /// Fours of numbers the network reads of a cell.
@@ -84,20 +108,34 @@ fn source(net: &Small) -> String {
     format!("{numbers}{more}{}", include_str!("tiles.wgsl"))
 }
 
-fn numbers(net: &Small, f: &Input, period: usize, [x, y]: [isize; 2], tile: usize) -> [u32; 9] {
-    let unit = u32::from(f.unit.is_some());
-    [f.width as u32, f.height as u32, x as i32 as u32, y as i32 as u32, tile as u32, (TILE / net.cell()) as u32, period as u32, f.range.to_bits(), unit]
+/// A frame, its network, and how many rows of it are kept.
+#[derive(Clone, Copy)]
+struct Scan<'a> {
+    net: &'a Small,
+    f: &'a Input<'a>,
+    period: usize,
+    ring: usize,
 }
 
-/// Run `entry` of `tiles.wgsl` for every photosite; `each` is about how many operations one takes.
-fn over_rows(net: &Small, f: &Input, period: usize, work: &mut Work, entry: &str, buffers: &[(u32, &Buffer)], each: f64) -> Option<()> {
-    let (w, h) = (f.width, f.height);
-    for y in (0..h).step_by(ROWS) {
-        let rows = ROWS.min(h - y);
-        let program = Program { key: &format!("tiles {}", net.cell()), entry, source: &|| source(net) };
-        work.run(program, &numbers(net, f, period, [0, y as isize], 0), buffers, [w.div_ceil(8) as u32, rows.div_ceil(8) as u32, 1], each * (w * rows) as f64)?;
+impl Scan<'_> {
+    /// For tile `tile` of the maps, which begins at `[x, y]`; or for the rows from `y` to `last`.
+    fn numbers(&self, [x, y]: [isize; 2], tile: usize, last: usize) -> [u32; 11] {
+        let Scan { net, f, period, ring } = *self;
+        let unit = u32::from(f.unit.is_some());
+        [f.width as u32, f.height as u32, x as i32 as u32, y as i32 as u32, tile as u32, (TILE / net.cell()) as u32, period as u32, f.range.to_bits(), unit, last as u32, ring as u32]
     }
-    Some(())
+
+    /// Run `entry` of `tiles.wgsl` for every photosite of `rows`; `each` is about how many
+    /// operations one takes.
+    fn over(&self, work: &mut Work, entry: &str, rows: Range<usize>, buffers: &[(u32, &Buffer)], each: f64) -> Option<()> {
+        let w = self.f.width;
+        for y in rows.clone().step_by(ROWS) {
+            let n = ROWS.min(rows.end - y);
+            let program = Program { key: &format!("tiles {}", self.net.cell()), entry, source: &|| source(self.net) };
+            work.run(program, &self.numbers([0, y as isize], 0, y + n), buffers, [w.div_ceil(8) as u32, n.div_ceil(8) as u32, 1], each * (w * n) as f64)?;
+        }
+        Some(())
+    }
 }
 
 impl Gpu {
@@ -114,15 +152,18 @@ impl Gpu {
 
     fn clean_from(&self, net: &Small, f: &Input, tiles: &Tiles, work: &mut Work) -> Option<Vec<f32>> {
         let stable = self.give(f.stable)?;
-        let begun = self.begun(net, f, &stable, work)?;
-        let made = self.clean_in(net, f, &stable, begun, tiles, work)?;
-        work.take(&made, f.width * f.height)
+        let begun = self.begun(net, &f.cfa)?;
+        let w = f.width;
+        let made = self.space(w * f.height)?;
+        self.clean_in(net, f, &stable, begun, tiles, work, |work, c| {
+            stretches(c.rows, c.ring).try_for_each(|[row, at, n]| work.copy((c.of, at * w), (&made, row * w), n * w))
+        })?;
+        work.take(&made, w * f.height)
     }
 
-    /// What [`Gpu::clean_in`] needs of a picture and of the network whichever tiles it is to do:
-    /// for the time in which those are still being looked for.
-    pub(super) fn begun(&self, net: &Small, f: &Input, stable: &Buffer, work: &mut Work) -> Option<Begun> {
-        let (w, h) = (f.width, f.height);
+    /// What [`Gpu::clean_in`] needs of the network whichever tiles it is to do: for the time in
+    /// which those are still being looked for.
+    pub(super) fn begun(&self, net: &Small, cfa: &Cfa) -> Option<Begun> {
         let layers = net.layers();
         let head = Weights::new(self, layers.head, 1)?;
         let tail = Weights::new(self, layers.tail, 1)?;
@@ -134,23 +175,24 @@ impl Gpu {
             blocks.push(pairs.into_iter().map(two).collect::<Option<_>>()?);
         }
 
-        let mean = self.room(w * h)?;
-        let near = self.give(&near(&f.cfa))?;
-        over_rows(net, f, 1, work, "local_mean", &[(1, stable), (2, &mean), (3, &near)], 200.0)?;
-        Some(Begun { head, tail, halve, double, blocks, mean })
+        Some(Begun { head, tail, halve, double, blocks, near: self.give(&near(cfa))? })
     }
 
-    /// [`Gpu::clean`] of a picture that is on the card, and stays there; `f.stable` and
-    /// `f.share` are not looked at.
-    pub(super) fn clean_in(&self, net: &Small, f: &Input, stable: &Buffer, begun: Begun, tiles: &Tiles, work: &mut Work) -> Option<Room> {
+    /// [`Gpu::clean`] of a picture that is on the card, row after row: `done` gets every row once,
+    /// in their order and at most [`DONE`] at a time, with [`KEPT`] before them. From then on
+    /// `stable` is looked at below them only, so that what becomes of them may take its place.
+    /// `f.stable` and `f.share` are not looked at.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn clean_in(&self, net: &Small, f: &Input, stable: &Buffer, begun: Begun, tiles: &Tiles, work: &mut Work, mut done: impl FnMut(&mut Work, Clean) -> Option<()>) -> Option<()> {
         let (w, h, cell) = (f.width, f.height, net.cell());
         let (n, inputs) = (TILE / cell, inputs(net));
-        let Begun { head, tail, halve, double, blocks, mean } = begun;
+        let Begun { head, tail, halve, double, blocks, near } = begun;
         let unit = self.give(f.unit.unwrap_or(&[1.0]))?;
         let source = || source(net);
         let key = format!("tiles {cell}");
         let program = |entry| Program { key: &key, entry, source: &source };
-        let numbers = |x: isize, y: isize, tile: usize| numbers(net, f, tiles.period, [x, y], tile);
+        let scan = Scan { net, f, period: tiles.period, ring: (TILE + KEPT).min(h) };
+        let numbers = |x: isize, y: isize, tile: usize| scan.numbers([x, y], tile, h);
 
         let together = TOGETHER.min(tiles.at.len());
         let map = |side: usize, fours: usize| self.room(together * (side + 2) * (side + 2) * fours * 4);
@@ -159,39 +201,60 @@ impl Gpu {
         let at = [map(n, head.fours[1])?, map(n / 2, halve[0].fours[1])?, map(n / 4, halve[1].fours[1])?];
         // Between the two halves of a block.
         let between = [map(n, head.fours[1])?, map(n / 2, halve[0].fours[1])?, map(n / 4, halve[1].fours[1])?];
-        let (sum, weight) = (self.room(w * h)?, self.room(w * h)?);
-        let whole = TILE.div_ceil(8) as u32;
-        for some in tiles.at.chunks(together) {
-            for (i, t) in some.iter().enumerate() {
-                let buffers = [(1, stable), (4, &mean), (5, &unit), (6, &input)];
-                work.run(program("fetch"), &numbers(t.0, t.1, i), &buffers, [n.div_ceil(8) as u32, n.div_ceil(8) as u32, 1], 20.0 * (TILE * TILE) as f64)?;
+        let [mean, sum, weight] = [self.room(w * scan.ring)?, self.room(w * scan.ring)?, self.room(w * scan.ring)?];
+        // The first row that is not handed on yet.
+        let mut next = 0;
+        let mut finish = |work: &mut Work, to: usize| -> Option<()> {
+            while next < to {
+                let rows = next..(next + DONE).min(to);
+                next = rows.end;
+                scan.over(work, "end", rows.clone(), &[(1, stable), (8, &sum), (9, &weight)], 4.0)?;
+                // Nobody looks at the ones further up again: the sums of others take their place.
+                let over = rows.start.saturating_sub(KEPT)..rows.end.saturating_sub(KEPT);
+                done(work, Clean { rows, of: &sum, ring: scan.ring })?;
+                stretches(over, scan.ring).try_for_each(|[_, at, n]| work.clear(&sum, at * w, n * w))?;
             }
-            let k = some.len();
-            let all = |work: &mut Work, blocks: &[[Weights; 2]], l: usize| -> Option<()> {
-                for [a, b] in blocks {
-                    a.run(work, "cut", n >> l, k, &at[l], &between[l])?;
-                    b.run(work, "add", n >> l, k, &between[l], &at[l])?;
+            Some(())
+        };
+        let whole = TILE.div_ceil(8) as u32;
+        // How far down there is a mean.
+        let mut known = 0;
+        for row in tiles.at.chunk_by(|a, b| a.1 == b.1) {
+            let (top, bottom) = (row[0].1.max(0) as usize, ((row[0].1 + TILE as isize) as usize).min(h));
+            finish(work, top)?;
+            scan.over(work, "local_mean", top.max(known)..bottom, &[(1, stable), (2, &mean), (3, &near)], 200.0)?;
+            known = bottom;
+            for some in row.chunks(together) {
+                for (i, t) in some.iter().enumerate() {
+                    let buffers = [(1, stable), (4, &mean), (5, &unit), (6, &input)];
+                    work.run(program("fetch"), &numbers(t.0, t.1, i), &buffers, [n.div_ceil(8) as u32, n.div_ceil(8) as u32, 1], 20.0 * (TILE * TILE) as f64)?;
                 }
-                Some(())
-            };
-            head.run(work, "cut", n, k, &input, &at[0])?;
-            all(work, &blocks[0], 0)?;
-            halve[0].run(work, "halve", n, k, &at[0], &at[1])?;
-            all(work, &blocks[1], 1)?;
-            halve[1].run(work, "halve", n / 2, k, &at[1], &at[2])?;
-            all(work, &blocks[2], 2)?;
-            double[0].run(work, "double", n / 4, k, &at[2], &at[1])?;
-            all(work, &blocks[3], 1)?;
-            double[1].run(work, "double", n / 2, k, &at[1], &at[0])?;
-            all(work, &blocks[4], 0)?;
-            tail.run(work, "same", n, k, &at[0], &answer)?;
-            // One after the other: neighbours write to the same photosites.
-            for (i, t) in some.iter().enumerate() {
-                work.run(program("join"), &numbers(t.0, t.1, i), &[(7, &answer), (8, &sum), (9, &weight)], [whole, whole, 1], 20.0 * (TILE * TILE) as f64)?;
+                let k = some.len();
+                let all = |work: &mut Work, blocks: &[[Weights; 2]], l: usize| -> Option<()> {
+                    for [a, b] in blocks {
+                        a.run(work, "cut", n >> l, k, &at[l], &between[l])?;
+                        b.run(work, "add", n >> l, k, &between[l], &at[l])?;
+                    }
+                    Some(())
+                };
+                head.run(work, "cut", n, k, &input, &at[0])?;
+                all(work, &blocks[0], 0)?;
+                halve[0].run(work, "halve", n, k, &at[0], &at[1])?;
+                all(work, &blocks[1], 1)?;
+                halve[1].run(work, "halve", n / 2, k, &at[1], &at[2])?;
+                all(work, &blocks[2], 2)?;
+                double[0].run(work, "double", n / 4, k, &at[2], &at[1])?;
+                all(work, &blocks[3], 1)?;
+                double[1].run(work, "double", n / 2, k, &at[1], &at[0])?;
+                all(work, &blocks[4], 0)?;
+                tail.run(work, "same", n, k, &at[0], &answer)?;
+                // One after the other: neighbours write to the same photosites.
+                for (i, t) in some.iter().enumerate() {
+                    work.run(program("join"), &numbers(t.0, t.1, i), &[(7, &answer), (8, &sum), (9, &weight)], [whole, whole, 1], 20.0 * (TILE * TILE) as f64)?;
+                }
             }
         }
-        over_rows(net, f, tiles.period, work, "end", &[(1, stable), (10, &sum), (11, &weight), (12, &mean)], 4.0)?;
-        Some(mean)
+        finish(work, h)
     }
 }
 
@@ -252,5 +315,28 @@ mod tests {
         let net = built_in(&Cfa::Bayer([0, 1, 1, 2])).unwrap();
         let f = Input { width: w, height: h, cfa: Cfa::Bayer([0, 1, 1, 2]), stable: &stable, range: 180.0, unit: None, share: &all, stop: &|| true };
         assert!(gpu.clean(net, &f).is_none() && gpu.fault().is_none());
+    }
+
+    /// Of sums and means only one row of tiles is kept: over several, and where none is asked for
+    /// between two of them, the clean picture is still the processor's.
+    #[test]
+    fn rows_of_tiles_follow_each_other() {
+        let Some(gpu) = card("rows_of_tiles_follow_each_other") else { return };
+        // Tiles begin every 672 rows: five rows of them, the middle one left out.
+        let (w, h) = (60, 3000);
+        let noise = normals(w * h, 6);
+        let stable: Vec<f32> = (0..w * h).map(|i| 30.0 + 9.0 * ((i % w) as f32 * 0.21).sin() * ((i / w) as f32 * 0.13).sin() + noise[i]).collect();
+        let share: Vec<f32> = (0..w * h).map(|i| f32::from(!(700..2700).contains(&(i / w)))).collect();
+        let cfa = Cfa::Bayer([0, 1, 1, 2]);
+        let net = built_in(&cfa).unwrap();
+        let f = Input { width: w, height: h, cfa, stable: &stable, range: 180.0, unit: None, share: &share, stop: &|| false };
+        let tiles = net.tiles(&f).unwrap();
+        let rows: Vec<isize> = tiles.at.iter().map(|t| t.1).collect();
+        assert!(rows.len() > 2 && rows.windows(2).any(|r| r[1] - r[0] > TILE as isize), "{rows:?}");
+        let (here, there) = (net.clean(&f).unwrap(), gpu.clean(net, &f).unwrap());
+        let off = |i: usize| if share[i] > 0.0 { (here[i] - there[i]).abs() } else { 0.0 };
+        let worst = (0..w * h).map(off).fold(0f32, f32::max);
+        println!("{worst:e} of the noise");
+        assert!(worst < 2e-3, "{worst}");
     }
 }

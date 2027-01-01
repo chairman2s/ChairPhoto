@@ -413,6 +413,11 @@ impl Gpu {
         self.queue.submit(zero.into_iter().chain(work))
     }
 
+    /// [`Gpu::room`] for what is written before it is read: whatever was there is there.
+    pub(super) fn space(&self, len: usize) -> Option<Room> {
+        self.room_or_spare(len, false)
+    }
+
     /// [`Gpu::room`]; `zero`: whether it matters what is in it.
     fn room_or_spare(&self, len: usize, zero: bool) -> Option<Room> {
         let bytes = (len.max(4) * 4) as u64;
@@ -754,6 +759,23 @@ impl Work<'_> {
         gpu.sound()
     }
 
+    /// Copy `len` numbers of `from`, from its number `at` on, into `to` from its number `there` on.
+    pub(crate) fn copy(&mut self, (from, at): (&Buffer, usize), (to, there): (&Buffer, usize), len: usize) -> Option<()> {
+        let [at, there, len] = [at, there, len].map(|n| 4 * n as u64);
+        let open = self.open();
+        open.pass = None;
+        open.encoder.copy_buffer_to_buffer(from, at, to, there, len);
+        self.gpu.sound()
+    }
+
+    /// Make `len` numbers of `of` zero, from its number `at` on.
+    pub(crate) fn clear(&mut self, of: &Buffer, at: usize, len: usize) -> Option<()> {
+        let open = self.open();
+        open.pass = None;
+        open.encoder.clear_buffer(of, 4 * at as u64, Some(4 * len as u64));
+        self.gpu.sound()
+    }
+
     /// Hand the piece over, and wait while the card has enough to do. `None` once the picture is
     /// not wanted any more or the card failed.
     pub(crate) fn send(&mut self) -> Option<()> {
@@ -846,6 +868,14 @@ impl Work<'_> {
             Some(last) => last.ends = Some(stage),
             None => self.gpu.keep_lap(stage, std::mem::replace(&mut self.since, Instant::now()).elapsed()),
         }
+        Some(())
+    }
+
+    /// Wait until all of it is done, and give back to the system the memory that it needs no
+    /// more: where the next step needs much of another size.
+    pub(crate) fn rest(&mut self) -> Option<()> {
+        self.finish()?;
+        self.gpu.rest();
         Some(())
     }
 

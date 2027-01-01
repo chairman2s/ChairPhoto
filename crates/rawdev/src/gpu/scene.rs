@@ -3,6 +3,7 @@
 //! picture: how strongly noise is seen, which patches need a group, which tiles the network.
 
 use super::device::{Gpu, Program, Room, Work};
+use super::network::{Clean, DONE, KEPT};
 use super::Held;
 use crate::denoise::patches::Grid;
 use crate::denoise::small::{Input, Small};
@@ -10,6 +11,7 @@ use crate::denoise::vst::Tables;
 use crate::denoise::{even, CELL};
 use crate::noise::NoiseModel;
 use crate::{Cfa, Mosaic};
+use std::ops::Range;
 use std::time::Instant;
 use wgpu::Buffer;
 
@@ -18,6 +20,9 @@ const SIDE: usize = 6;
 /// Rows of photosites and rows of cells in one run of a program.
 const ROWS: usize = 1024;
 const LINES: usize = 512;
+/// Rows that are made beside a picture before they take their place in it, a multiple of every
+/// program's group.
+const STRIP: usize = 256;
 /// How far the averages of `tint` reach, in cells, widest first.
 const REACH: [usize; 6] = [16, 8, 4, 2, 1, 0];
 
@@ -30,6 +35,44 @@ struct Numbers {
     reach: usize,
     down: bool,
     widest: bool,
+    /// Rows `clean` holds; 0: all.
+    ring: usize,
+}
+
+/// A picture that becomes another which is made of it. Who makes some rows looks at those around
+/// them as they were, so they are made beside it, and take their place once the next are made.
+struct Behind<'a> {
+    into: &'a Buffer,
+    across: usize,
+    beside: [Room; 2],
+    /// The rows that are still beside, and how often there were any.
+    last: Range<usize>,
+    turn: usize,
+}
+
+impl<'a> Behind<'a> {
+    /// At most `rows` at a time.
+    fn new(gpu: &Gpu, into: &'a Buffer, across: usize, rows: usize) -> Option<Self> {
+        Some(Behind { into, across, beside: [gpu.space(across * rows)?, gpu.space(across * rows)?], last: 0..0, turn: 0 })
+    }
+
+    /// The next `rows`: `make` writes the work down that puts them into the memory it is given.
+    fn next(&mut self, work: &mut Work, rows: Range<usize>, make: impl FnOnce(&mut Work, &Buffer) -> Option<()>) -> Option<()> {
+        make(work, &self.beside[self.turn % 2])?;
+        self.take_place(work)?;
+        self.last = rows;
+        self.turn += 1;
+        Some(())
+    }
+
+    /// The rows made last take their place.
+    fn take_place(&mut self, work: &mut Work) -> Option<()> {
+        let rows = std::mem::take(&mut self.last);
+        if rows.is_empty() {
+            return Some(());
+        }
+        work.copy((&self.beside[(self.turn + 1) % 2], 0), (self.into, rows.start * self.across), rows.len() * self.across)
+    }
 }
 
 /// What stays the same for a whole picture.
@@ -39,6 +82,8 @@ struct Frame<'a> {
     /// Whole cells of [`SIDE`] across and down.
     fine: [usize; 2],
     places: usize,
+    /// How far `hold` and `lift` look.
+    around: usize,
     most: f32,
     mix: f32,
     kin: f32,
@@ -60,7 +105,7 @@ impl Frame<'_> {
         let [cw, ch] = n.cells;
         let mut out = vec![whole(self.size[0]), whole(self.size[1]), whole(n.y), whole(cw), whole(ch), whole(self.fine[0]), whole(self.fine[1]), u32::from(n.averaged)];
         out.extend([self.most, self.mix, self.kin, self.model.prnu, self.model.spread()].map(f32::to_bits));
-        out.extend([whole(n.reach), u32::from(n.down), u32::from(n.widest), whole(self.shift[0]), whole(self.shift[1]), whole(self.asked), 0]);
+        out.extend([whole(n.reach), u32::from(n.down), u32::from(n.widest), whole(self.shift[0]), whole(self.shift[1]), whole(self.asked), whole(if n.ring == 0 { self.size[1] } else { n.ring })]);
         let [first, last, top] = [0, 1, 2].map(|k| [0, 1, 2].map(|c| self.ends[c][k]));
         for v in [self.model.read, self.model.gain, first, last, top] {
             out.extend(v.map(f32::to_bits));
@@ -73,13 +118,27 @@ impl Frame<'_> {
     /// `each` is about how many operations a place takes.
     #[allow(clippy::too_many_arguments)]
     fn over(&self, work: &mut Work, entry: &str, n: Numbers, [w, h]: [usize; 2], lines: usize, side: usize, each: usize, buffers: &[(u32, &Buffer)]) -> Option<()> {
+        (0..h).step_by(lines).try_for_each(|y| self.rows(work, entry, Numbers { y, ..n }, [w, lines.min(h - y)], side, each, buffers))
+    }
+
+    /// [`Frame::over`] for `rows` rows from `n.y` on, in one run.
+    #[allow(clippy::too_many_arguments)]
+    fn rows(&self, work: &mut Work, entry: &str, n: Numbers, [w, rows]: [usize; 2], side: usize, each: usize, buffers: &[(u32, &Buffer)]) -> Option<()> {
         let source = || format!("{}{}", self.head, include_str!("scene.wgsl"));
-        for y in (0..h).step_by(lines) {
-            let rows = lines.min(h - y);
-            let groups = [w.div_ceil(side) as u32, rows.div_ceil(side) as u32, 1];
-            work.run(Program { key: &self.key, entry, source: &source }, &self.numbers(&Numbers { y, ..n }), buffers, groups, (each * w * rows) as f64)?;
+        let groups = [w.div_ceil(side) as u32, rows.div_ceil(side) as u32, 1];
+        work.run(Program { key: &self.key, entry, source: &source }, &self.numbers(&n), buffers, groups, (each * w * rows) as f64)
+    }
+
+    /// Run `entry` for every photosite; what it makes, its binding 5, takes the place of `picture`.
+    #[allow(clippy::too_many_arguments)]
+    fn in_place(&self, work: &mut Work, entry: &str, n: Numbers, side: usize, each: usize, buffers: &[(u32, &Buffer)], picture: &Buffer) -> Option<()> {
+        let [w, h] = self.size;
+        let mut behind = Behind::new(self.gpu, picture, w, STRIP)?;
+        for y in (0..h).step_by(STRIP) {
+            let rows = STRIP.min(h - y);
+            behind.next(work, y..y + rows, |work, made| self.rows(work, entry, Numbers { y, ..n }, [w, rows], side, each, &[buffers, &[(5, made)]].concat()))?;
         }
-        Some(())
+        behind.take_place(work)
     }
 
     /// For every photosite.
@@ -107,28 +166,31 @@ impl Frame<'_> {
         Some(())
     }
 
-    /// `Scene::hold` and `even::even`: the picture `clean` on the stabilised scale in linear
-    /// light, bound to the sensor's. The second buffer is `clean` in linear light alone.
-    fn hold(&self, work: &mut Work, stable: &Buffer, clean: &Buffer, averaged: bool) -> Option<[Room; 2]> {
+    /// The frame on the scale where its noise is even.
+    fn stable(&self, work: &mut Work) -> Option<Room> {
+        let stable = self.gpu.space(self.size[0] * self.size[1])?;
+        self.each(work, "steady", 15, &[(1, &self.data), (2, &self.tables), (5, &stable)])?;
+        self.in_place(work, "lift", Numbers::default(), 8, 20, &[(3, &stable)], &stable)?;
+        Some(stable)
+    }
+
+    /// `even::even`: what `made` misses the sensor by in the mean, taken out.
+    fn even(&self, work: &mut Work, made: &Buffer) -> Option<()> {
         let gpu = self.gpu;
-        let [w, h] = self.size;
-        let (made, light) = (gpu.room(w * h)?, gpu.room(w * h)?);
         let coarse = self.coarse();
-        let n = Numbers { cells: coarse, averaged, ..Default::default() };
-        self.over(work, "hold", n, self.size, ROWS, 16, 80, &[(1, &self.data), (2, &self.tables), (3, stable), (4, clean), (5, &made), (6, &light)])?;
+        let n = Numbers { cells: coarse, ..Default::default() };
         {
             let [sums, along, wide] = self.rooms(coarse[0] * coarse[1] * 8)?;
-            self.over(work, "count", n, coarse, LINES, 8, 20 * CELL * CELL, &[(1, &self.data), (5, &made), (8, &sums)])?;
+            self.over(work, "count", n, coarse, LINES, 8, 20 * CELL * CELL, &[(1, &self.data), (5, made), (8, &sums)])?;
             self.averages(work, coarse, 2, &sums, &along, &wide)?;
-            self.each(work, "settle", 30, &[(5, &made), (7, &wide)])?;
+            self.each(work, "settle", 30, &[(5, made), (7, &wide)])?;
         }
         let cells = self.fine[0] * self.fine[1];
         let (level, miss, fix) = (gpu.room(cells * 4)?, gpu.room(cells * self.places * 3)?, gpu.room(cells * self.places)?);
-        self.cells(work, "weigh", 15 * SIDE * SIDE, &[(5, &made), (10, &level)])?;
-        self.cells(work, "compare", 50 * SIDE * SIDE, &[(1, &self.data), (5, &made), (9, &level), (12, &miss)])?;
+        self.cells(work, "weigh", 15 * SIDE * SIDE, &[(5, made), (10, &level)])?;
+        self.cells(work, "compare", 50 * SIDE * SIDE, &[(1, &self.data), (5, made), (9, &level), (12, &miss)])?;
         self.cells(work, "judge", 60 * self.places, &[(9, &level), (11, &miss), (14, &fix), (15, &self.seen)])?;
-        self.each(work, "mend", 25, &[(5, &made), (13, &fix)])?;
-        Some([made, light])
+        self.each(work, "mend", 25, &[(5, made), (13, &fix)])
     }
 
     fn rooms<const K: usize>(&self, len: usize) -> Option<[Room; K]> {
@@ -136,12 +198,12 @@ impl Frame<'_> {
         made.try_into().ok()
     }
 
-    /// `tint::quiet`: `made` with its wide colour noise taken out, in a buffer of its own.
-    fn quiet(&self, work: &mut Work, made: Room) -> Option<Room> {
+    /// `tint::quiet`: the wide colour noise of `made` taken out.
+    fn quiet(&self, work: &mut Work, made: &Buffer) -> Option<()> {
         let cells = self.fine[0] * self.fine[1];
         let [tones, kept] = self.rooms(cells * 4)?;
         let [own, along, wide] = self.rooms(cells * 8)?;
-        self.cells(work, "tones", 15 * SIDE * SIDE, &[(5, &made), (8, &own), (10, &tones)])?;
+        self.cells(work, "tones", 15 * SIDE * SIDE, &[(5, made), (8, &own), (10, &tones)])?;
         for reach in REACH {
             let mut around = &own;
             if reach > 0 {
@@ -151,10 +213,9 @@ impl Frame<'_> {
             let n = Numbers { cells: self.fine, reach, widest: reach == REACH[0], ..Default::default() };
             self.over(work, "keep", n, self.fine, LINES, 8, 60, &[(7, around), (10, &kept)])?;
         }
-        let there = self.gpu.room(self.size[0] * self.size[1])?;
-        self.each(work, "tint", 40, &[(5, &made), (6, &there), (9, &tones), (19, &kept)])?;
-        self.each(work, "deepen", 150, &[(5, &made), (7, &own), (9, &tones), (18, &there), (19, &kept)])?;
-        Some(made)
+        self.each(work, "tint", 40, &[(5, made), (9, &tones), (19, &kept)])?;
+        let n = Numbers { cells: self.coarse(), ..Default::default() };
+        self.in_place(work, "deepen", n, 8, 150, &[(7, &own), (9, &tones), (18, made), (19, &kept)], made)
     }
 }
 
@@ -213,6 +274,7 @@ impl Gpu {
             size: [w, h],
             fine: [w / SIDE, h / SIDE],
             places,
+            around: g.steps.iter().map(|s| s.1.unsigned_abs()).sum::<usize>().max(3),
             most: 2.0 * g.shared,
             mix,
             kin: g.shared,
@@ -226,48 +288,73 @@ impl Gpu {
             tables: self.give(knots)?,
             seen: self.give(&[&g.seen[..], &g.network[..]].concat())?,
         };
-        let stable = {
-            let [raw, stable] = frame.rooms(w * h)?;
-            frame.each(&mut work, "steady", 15, &[(1, &frame.data), (2, &frame.tables), (5, &raw)])?;
-            frame.each(&mut work, "lift", 20, &[(3, &raw), (5, &stable)])?;
-            stable
-        };
+        // At most four pictures of this size are there at once, and little besides.
+        let stable = frame.stable(&mut work)?;
         work.ends("brightness and colour")?;
         let clean = self.patches_in(&mut work, &stable, g)?;
         work.ends("patches")?;
-        let [made, light] = frame.hold(&mut work, &stable, &clean, true)?;
-        drop(clean);
-        let made = frame.quiet(&mut work, made)?;
-        if let Some(net) = net {
-            let share = self.room(w * h)?;
-            let n = Numbers { cells: frame.coarse(), ..Default::default() };
-            frame.over(&mut work, "shares", n, frame.size, ROWS, 16, 60, &[(4, &light), (6, &share), (15, &frame.seen)])?;
-            drop(light);
+        work.rest()?;
+        let n = Numbers { cells: frame.coarse(), averaged: true, ..Default::default() };
+        frame.in_place(&mut work, "hold", n, 16, 80, &[(1, &frame.data), (2, &frame.tables), (3, &stable), (4, &clean)], &stable)?;
+        let made = stable;
+        let share = match net {
+            Some(_) => {
+                frame.in_place(&mut work, "shares", n, 16, 160, &[(2, &frame.tables), (4, &clean), (15, &frame.seen)], &clean)?;
+                Some(clean)
+            }
+            None => {
+                drop(clean);
+                None
+            }
+        };
+        frame.even(&mut work, &made)?;
+        frame.quiet(&mut work, &made)?;
+        if let Some((net, share)) = net.zip(share) {
             let blocks = [frame.asked, (h + origin.1).div_ceil(CELL)];
             let asks = self.room(blocks[0] * blocks[1])?;
             frame.over(&mut work, "ask", Default::default(), blocks, LINES, 8, 4 * CELL * CELL, &[(16, &asks), (17, &share)])?;
-            let input = Input { width: w, height: h, cfa: m.cfa, stable: &[], range, unit: None, share: &[], stop: g.stop };
-            let begun = self.begun(net, &input, &stable, &mut work)?;
-            let asks: Vec<u32> = work.take(&asks, blocks[0] * blocks[1])?;
+            let asks = work.ask::<u32>(&asks, blocks[0] * blocks[1])?;
+            work.rest()?;
+            // While the processor looks for the tiles. Made once more: it was in the way meanwhile.
+            let stable = frame.stable(&mut work)?;
+            work.send()?;
+            let begun = self.begun(net, &m.cfa)?;
+            let asks = work.answer(asks)?;
             work.ends("brightness and colour")?;
             // A tile begins and ends with a cell of the network's pattern.
             let tiles = net.tiles_where(&m.cfa, [w, h], |xs, ys| {
-                let within = |r: std::ops::Range<usize>, o: usize| (r.start + o) / CELL..(r.end + o).div_ceil(CELL);
+                let within = |r: Range<usize>, o: usize| (r.start + o) / CELL..(r.end + o).div_ceil(CELL);
                 let xs = within(xs, origin.0);
                 within(ys, origin.1).any(|y| asks[y * blocks[0]..][xs.clone()].iter().any(|a| *a > 0))
             });
             if let Some(tiles) = tiles {
-                // This is where a picture takes the most memory.
-                self.rest();
-                let clean = self.clean_in(net, &input, &stable, begun, &tiles, &mut work)?;
+                let input = Input { width: w, height: h, cfa: m.cfa, stable: &[], range, unit: None, share: &[], stop: g.stop };
+                {
+                    // Held to the sensor as they come, the clean rows take the place of the noisy.
+                    let mut behind = Behind::new(self, &stable, w, DONE + KEPT)?;
+                    let mut held = 0;
+                    self.clean_in(net, &input, &stable, begun, &tiles, &mut work, |work, Clean { rows, of, ring }| {
+                        // The ones below the last are not clean yet.
+                        let end = if rows.end == h { h } else { rows.end.saturating_sub(frame.around).max(held) };
+                        let some = std::mem::replace(&mut held, end)..end;
+                        if some.is_empty() {
+                            return Some(());
+                        }
+                        let n = Numbers { y: some.start, cells: frame.coarse(), ring, ..Default::default() };
+                        let buffers = [(1, &*frame.data), (2, &frame.tables), (3, &stable), (4, of)];
+                        behind.next(work, some.clone(), |work, made| frame.rows(work, "hold", n, [w, some.len()], 16, 80, &[&buffers[..], &[(5, made)]].concat()))
+                    })?;
+                    behind.take_place(&mut work)?;
+                }
                 work.ends("network")?;
-                let [there, _] = frame.hold(&mut work, &stable, &clean, false)?;
+                work.rest()?;
+                let there = stable;
+                frame.even(&mut work, &there)?;
                 frame.each(&mut work, "join", 4, &[(5, &made), (17, &share), (18, &there)])?;
             }
         }
         work.ends("brightness and colour")?;
-        work.finish()?;
-        self.rest();
+        work.rest()?;
         Some(Held { picture: made })
     }
 

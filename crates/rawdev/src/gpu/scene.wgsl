@@ -7,6 +7,9 @@
 // colour's photosites in 6x6), KINDS (how many kinds a colour has), NEAR (the steps to a
 // photosite's eight neighbours of its colour) and AROUND (how far its surroundings reach for
 // the mean of each colour).
+//
+// What `lift`, `hold`, `shares` and `deepen` make takes the place of what they look at, all around
+// each photosite, so they write it beside first: row n.y of the picture is row 0 of their `made`.
 
 const N = 4096.0;
 const TOP = 1.5;
@@ -40,9 +43,10 @@ struct Numbers {
     widest: u32,
     // How far into the network's pattern the frame begins.
     shift: vec2u,
-    // How many cells `asked` has across, and nothing.
+    // How many cells `asked` has across.
     asked: u32,
-    unused: u32,
+    // How many rows of `clean` there are: row y is its row y % ring.
+    ring: u32,
     // By colour: the noise at black and its growth, the curve's slope at both ends and its top.
     read: vec4f,
     gain: vec4f,
@@ -57,7 +61,6 @@ struct Numbers {
 @group(0) @binding(4) var<storage, read> clean: array<f32>;
 // The picture at hand, read and written.
 @group(0) @binding(5) var<storage, read_write> made: array<f32>;
-@group(0) @binding(6) var<storage, read_write> light: array<f32>;
 // Eight numbers a cell.
 @group(0) @binding(7) var<storage, read> cells: array<vec4f>;
 @group(0) @binding(8) var<storage, read_write> sums: array<vec4f>;
@@ -180,7 +183,7 @@ fn lift(@builtin(global_invocation_id) id: vec3u) {
             v = max(v, least - 3.0);
         }
     }
-    made[at] = v;
+    made[(p.y - n.y) * n.w + p.x] = v;
 }
 
 // A square of 16 photosites with all that its means look at: 3 around it, or 6.
@@ -223,7 +226,7 @@ fn hold(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) own: 
         // Left of the frame and above it the numbers are huge.
         if q.x < n.w && q.y < n.h {
             let at = q.y * n.w + q.x;
-            let e = stable[at] - clean[at];
+            let e = stable[at] - clean[q.y % n.ring * n.w + q.x];
             v = min(e * e, 16.0);
         }
         held[i] = v;
@@ -235,27 +238,27 @@ fn hold(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) own: 
     }
     let at = p.y * n.w + p.x;
     let c = colour(p);
+    let found = clean[p.y % n.ring * n.w + p.x];
     var to: f32;
     if n.averaged == 1u {
-        to = from_mean(c, clean[at]);
+        to = from_mean(c, found);
     } else {
-        to = straight(c, clean[at]);
+        to = straight(c, found);
     }
     var back = 0.0;
     if off > n.most {
         back = 1.0 - n.most / off;
     }
     var way = (1.0 - back) * n.mix;
-    let moved = (clean[at] - stable[at]) * (1.0 - back);
+    let moved = (found - stable[at]) * (1.0 - back);
     if abs(moved) > 3.0 {
         let range = around(p);
-        if clean[at] < range.x - 2.0 || clean[at] > range.y + 2.0 {
+        if found < range.x - 2.0 || found > range.y + 2.0 {
             way *= limit(moved) / moved;
         }
     }
     let v = data[at];
-    made[at] = v + (to - v) * way;
-    light[at] = to;
+    made[(p.y - n.y) * n.w + p.x] = v + (to - v) * way;
 }
 
 // By colour what the picture misses the sensor by, capped, and how many photosites that is.
@@ -560,7 +563,7 @@ fn tint(@builtin(global_invocation_id) id: vec3u) {
     for (var i = 0u; i < 4u; i++) {
         v[i] = dark(at[i]) * (kept[at[i]][c] - levels[at[i]][c]);
     }
-    light[p.y * n.w + p.x] = made[p.y * n.w + p.x] + mix(mix(v.x, v.y, s.f.x), mix(v.z, v.w, s.f.x), s.f.y);
+    made[p.y * n.w + p.x] += mix(mix(v.x, v.y, s.f.x), mix(v.z, v.w, s.f.x), s.f.y);
 }
 
 // Where the signal is lost in its noise the areas give the colour, and only brightness is drawn
@@ -571,7 +574,7 @@ fn deepen(@builtin(global_invocation_id) id: vec3u) {
     if p.x >= n.w || p.y >= n.h {
         return;
     }
-    let own = p.y * n.w + p.x;
+    let own = (p.y - n.y) * n.w + p.x;
     let s = spot(p);
     let at = vec4u(s.at, s.at + 1u, s.at + n.sw, s.at + n.sw + 1u);
     var to = array<vec4f, 4>();
@@ -583,7 +586,7 @@ fn deepen(@builtin(global_invocation_id) id: vec3u) {
         floors[i] = cells[at[i] * 2u + 1u].w;
     }
     let k = mix(mix(deep.x, deep.y, s.f.x), mix(deep.z, deep.w, s.f.x), s.f.y);
-    let v = there[own];
+    let v = there[p.y * n.w + p.x];
     if k <= 0.0 {
         made[own] = v;
         return;
@@ -620,7 +623,7 @@ fn shares(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) own
         let q = first + vec2u(i % 28u, i / 28u) - 6u;
         var v = 0.0;
         if q.x < n.w && q.y < n.h {
-            v = clean[q.y * n.w + q.x];
+            v = from_mean(colour(q), clean[q.y * n.w + q.x]);
         }
         held[i] = v;
     }
@@ -632,7 +635,7 @@ fn shares(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) own
     let cell = p.y / CELL * n.cw + p.x / CELL;
     let heavy = 1.0 + 0.3 * ramp(seen[cell], 12.0, 18.0);
     let clear = mean / sqrt(variance(colour(p), mean));
-    light[p.y * n.w + p.x] = min(clearness(clear, 0.7, 16.0), 0.5) * heavy * seen[n.cw * n.ch + cell];
+    made[(p.y - n.y) * n.w + p.x] = min(clearness(clear, 0.7, 16.0), 0.5) * heavy * seen[n.cw * n.ch + cell];
 }
 
 // Whether any photosite of a cell of 12, counted in the network's pattern, asks for it.

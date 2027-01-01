@@ -18,8 +18,10 @@ use wgpu::{Buffer, BufferUsages, ComputePass, ComputePipeline, Features, MapMode
 /// Memory one group of threads must be able to share: what the patches' largest program takes.
 /// Every desktop card since 2016 has it; WebGPU promises only half.
 const SHARED: u32 = 32 << 10;
-/// Pieces of work handed over and not yet done. Two keep the card busy while the next is written.
+/// Pieces of work handed over and not yet done. Two keep the card busy while the next is written;
+/// of small ones as many as hold no more work than two, up to [`SMALL`].
 const AHEAD: usize = 2;
+const SMALL: usize = 16;
 /// What a piece of work should take. The desktop is drawn between two pieces, by the same card.
 const PIECE: Duration = Duration::from_millis(12);
 /// Operations in the first piece, before anything is known of the card, and in the smallest.
@@ -520,6 +522,11 @@ impl Gpu {
         Some(p)
     }
 
+    /// Operations that take about [`PIECE`], as far as is known.
+    pub(super) fn pace(&self) -> f64 {
+        *locked(&self.pace)
+    }
+
     /// Begin a stage; `stop` is asked whenever a piece is handed over.
     pub(crate) fn work<'a>(&'a self, stop: crate::Stop<'a>) -> Work<'a> {
         Work { gpu: self, stop, open: None, sent: VecDeque::new(), ahead: 0, over: 0, done: Instant::now(), since: Instant::now() }
@@ -600,6 +607,7 @@ pub(crate) struct Answer<T> {
     /// The piece they come with.
     piece: usize,
     told: std::sync::mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>,
+    came: Option<Result<(), wgpu::BufferAsyncError>>,
     len: usize,
     kind: std::marker::PhantomData<T>,
 }
@@ -693,7 +701,8 @@ impl Work<'_> {
             locked(&gpu.look).pieces += 1;
             gpu.spend(Kind::Write, since);
         }
-        while self.sent.len() > AHEAD {
+        let most = AHEAD as f64 * *locked(&gpu.pace);
+        while self.sent.len() > SMALL || self.sent.len() > AHEAD && self.sent.iter().map(|p| p.cost).sum::<f64>() > most {
             self.first_done()?;
         }
         gpu.sound()?;
@@ -756,6 +765,14 @@ impl Work<'_> {
         Some(())
     }
 
+    /// Whether an answer is there already.
+    pub(crate) fn ready<T>(&self, a: &mut Answer<T>) -> bool {
+        if a.came.is_none() {
+            a.came = a.told.try_recv().ok();
+        }
+        a.here.is_none() || a.came.is_some()
+    }
+
     /// Ask for the first `len` numbers of a buffer as they are once everything before is done,
     /// and go on.
     pub(crate) fn ask<T>(&mut self, from: &Buffer, len: usize) -> Option<Answer<T>> {
@@ -775,16 +792,16 @@ impl Work<'_> {
             });
             here = Some(b);
         }
-        Some(Answer { here, piece: self.ahead, told, len, kind: Default::default() })
+        Some(Answer { here, piece: self.ahead, told, came: None, len, kind: Default::default() })
     }
 
     /// The numbers that were asked for.
-    pub(crate) fn answer<T: bytemuck::AnyBitPattern>(&mut self, a: Answer<T>) -> Option<Vec<T>> {
-        let Some(here) = a.here else { return Some(Vec::new()) };
-        while self.over < a.piece {
+    pub(crate) fn answer<T: bytemuck::AnyBitPattern>(&mut self, mut a: Answer<T>) -> Option<Vec<T>> {
+        while !self.ready(&mut a) && self.over < a.piece {
             self.first_done()?;
         }
-        match heard(&a.told) {
+        let Some(here) = a.here else { return Some(Vec::new()) };
+        match a.came.map_or_else(|| heard(&a.told), Ok) {
             Ok(Ok(())) => {}
             other => {
                 self.gpu.fail(format!("the answer cannot be read: {other:?}"));

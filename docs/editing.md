@@ -635,8 +635,9 @@ same pixels give the same picture
   range. So a value of 1 does not mean the sensor clipped: *◩ Clipping* reads a one-bit map
   made from the sensor data (`edit::ClipMap`).
 - **Cache.** Half floats of the unsharpened picture, the clip map and what sharpening needs, in a directory of their own beside engine 2's
-  (`rawfe1-…`; `develop::cache`), under the same size limit. A fresh develop goes through the
-  same half floats, so it equals the cache hit after it.
+  (`rawfe1-…`; `develop::cache`), under the same size limit. A fresh develop is rounded to the
+  same half floats (`half::pack_and_round`, in one pass with making them), so it equals the cache
+  hit after it.
   Settings that only say how much to sharpen are not part of the key.
 - **Which image a photo opens with** (`develop::Want`): the shown version's engine and settings;
   for the Original or an engine-1 version, what new edits use; for a preloaded neighbour, its

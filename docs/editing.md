@@ -519,6 +519,8 @@ same pixels give the same picture
   as-shot white balance and LibRaw's camera matrix. Orientation is applied to the finished
   picture. The rectangle is engine 2's frame 2, by the same rule (`raw::camera_rect`; see
   *Frame* above), so engine 1's exports, new engine-2 versions and engine 3 all show one frame.
+  Of two kinds of Sony file LibRaw only opens the file, and the values are unpacked on every core
+  (*Unpacking on every core*, below).
   **An engine-2 version on frame 1 does not**, on bodies with margins (Canon and some Fujifilm
   files): its crop, masks and spots must not be carried to an engine-3 version without mapping
   them. Nothing carries them today: a copy of a version keeps its engine and its frame, and
@@ -965,6 +967,30 @@ which LibRaw decodes at about 20 ms a megapixel on one thread whatever the compi
 (`-march=native` and `x86-64-v3` measured: no faster) and whether it reads the file or a
 buffer in memory. `normalize` takes 51 ms for 24 MP on one thread and 19 ms on three
 (`rawdev`'s `ingest_speed` example).
+
+**Unpacking on every core** (`raw/own.rs`, `rawdev/unpack/`). LibRaw decodes a file on one
+core, and for a 67 MP A7R VI file that was nearly all of `decode_mosaic`: 1.4 to 2.1 s of 1.5 to
+2.3 s, beside 0.07 to 0.12 s in `normalize` and a few milliseconds each for opening, the
+orientation and the lens tables. Two kinds of Sony file are made of parts that do not need each
+other, and are unpacked here: **lossless compressed** (`lossless.rs`, tiles of lossless JPEG) and
+the lossy **ARW 6** (`arw6.rs`, *Compressed* and *Compressed HQ*, records of a wavelet). LibRaw
+still opens the file under the crash marker, names the decoder it would take, and gives the sizes,
+black level, white and colours. Only if the file's own tags say the same, and every part of its
+data is as the decoder knows it, do the values come from here; anything else, damage included,
+goes to LibRaw as before. So a new kind of file costs time, never a wrong picture. ARW 6 tiles
+whose height is a whole number of 16 rows are coded another way, which no test file has, and are
+LibRaw's. `unpack_speed` (an example of the core) times both on any file and compares them; on
+four threads of a busy machine, three rounds (January 2027):
+
+| A7R VI file | LibRaw | now |
+|---|---|---|
+| 67 MP, ARW 6 | 1.55 to 2.6 s | 0.27 to 0.44 s |
+| 67 MP, lossless | 1.4 to 1.6 s | 0.29 to 0.40 s |
+| 29 MP (APS-C), ARW 6 | 0.75 to 1.1 s | 0.08 to 0.20 s |
+| 29 MP (APS-C), lossless | 0.59 to 0.76 s | 0.09 to 0.17 s |
+
+With `CHAIRPHOTO_RAW_CORPUS` the tests of `raw/own.rs` compare every file with what LibRaw makes of
+it, to the bit, and then damaged copies of it.
 
 In the app (a dev build drawing with a software GPU) the first frame of a stage costs more
 than the draft: a cold Sony's draft is on screen 1.4 s after the click and its picture after

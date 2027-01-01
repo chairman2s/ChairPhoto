@@ -1,5 +1,6 @@
 //! The RAW engine (engine 3): one or more frames of sensor data in, one scene-linear picture
 //! out. Pure code: the caller unpacks the file and owns threads, cancellation and caching.
+//! ([`unpack`] is two decoders for that caller; the engine does not use them.)
 //!
 //! Stages, in order: bad pixels → noise model → burst merge → highlight rebuild → denoise →
 //! demosaic → sharpen → colour. `develop` runs them for one frame, up to the demosaic; [`sharpen`]
@@ -29,6 +30,7 @@ pub mod sharpen;
 #[cfg(test)]
 mod testing;
 pub mod types;
+pub mod unpack;
 mod wide;
 
 pub use types::{Cfa, Linear, Mosaic};

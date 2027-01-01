@@ -63,6 +63,11 @@ and `LICENSE.LGPL` next to ChairPhoto's own license (`packaging/PKGBUILD`), and 
 bundled parts (dcraw, DCB/FBDD, X3F, Adobe DNG SDK pieces) are covered by that
 `COPYRIGHT` file.
 
+The RAW engine's decoder of Sony's ARW 6 (`crates/rawdev/src/unpack/arw6.rs`, with the table in
+`arw6_curve.rs`) is derived from LibRaw's `src/decoders/sony_arw6.cpp`, Copyright 2026 LibRaw LLC
+and Copyright (C) 2026 Jiang Yaogeng, under the same LGPL-2.1 option and section 3. It is part of
+every build that has LibRaw, whose notices cover it.
+
 The RAW engine's denoiser carries the weights of two small networks
 (`crates/rawdev/denoise_bayer.bin`, `denoise_xtrans.bin`), trained for ChairPhoto on **RawNIND**, the Raw Natural
 Image Noise Dataset by Benoit Brummer and Christophe De Vleeschouwer

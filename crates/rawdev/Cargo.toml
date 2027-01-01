@@ -9,9 +9,9 @@ license = "GPL-3.0-only"
 readme = "../../README.md"
 edition = "2021"
 
-# Pure image code: no file formats, no LibRaw, no catalog, no UI. The core unpacks the RAW
-# (LibRaw, under its crash marker) and hands this crate the sensor values, so the engine can
-# be built, tested and scored in seconds on its own.
+# Pure code: no files, no LibRaw, no catalog, no UI. The core unpacks the RAW (LibRaw, under its
+# crash marker, or for two kinds of Sony data `unpack`, which takes bytes) and hands the engine
+# the sensor values, so it can be built, tested and scored in seconds on its own.
 [lib]
 name = "chairphoto_rawdev"
 

@@ -57,6 +57,17 @@ use crate::develop_source::{FrameAt, RawSettings};
 use crate::plugins::edit::{MadeBy, SourceToken, WorkingImage};
 use std::sync::{Arc, Mutex};
 
+/// Get the graphics card ready in the background, when new edits of the open catalog are drawn
+/// by engine 3: so that the first photo opened does not go without it.
+#[cfg(feature = "raw-gpu")]
+pub fn get_card_ready(state: &crate::app::AppState) {
+    use crate::develop_source::{new_edit_engine, NEW_EDIT_ENGINE_KEY};
+    let chosen = crate::app::with_catalog(state, |c| c.get_setting(NEW_EDIT_ENGINE_KEY));
+    if chosen.is_ok_and(|c| new_edit_engine(c.as_deref()) == 3) {
+        card::get_ready();
+    }
+}
+
 /// What a picture is made for. A graphics card's pictures cannot be told from the processor's by
 /// eye, but their last bits differ from card to card. So the screen takes either, and a file is
 /// always written from the processor's: the same edit gives the same file on every computer.

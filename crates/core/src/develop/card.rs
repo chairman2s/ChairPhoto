@@ -1,8 +1,10 @@
 //! The graphics card engine 3 develops on, where there is one it can trust
 //! (docs/editing.md "On the graphics card").
 //!
-//! It is looked for at the first develop, on a thread of its own: the first programs a driver
-//! compiles can take seconds, and then the processor makes that one picture. Before it is used
+//! It is got ready when the app has started ([`super::get_card_ready`]), else at the first develop,
+//! on a thread of its own: after an update the driver compiles our programs for seconds (7.8 on an
+//! RTX 3080 with a photo opening beside it), and a develop that comes too early is the processor's.
+//! Before it is used
 //! it develops a small known photo as the processor does, by each revision of the engine, and
 //! again after every picture. Whatever goes wrong, the picture at hand is made on the processor
 //! and nobody hears of it but the log; after the second time the card is left alone until the app
@@ -19,7 +21,7 @@ use chairphoto_rawdev::{develop_told, sharpen, Mosaic, Options, Stop, Told};
 #[cfg(not(feature = "raw-gpu"))]
 pub(super) use without::{develop, in_use};
 #[cfg(feature = "raw-gpu")]
-pub(super) use with::{develop, in_use};
+pub(super) use with::{develop, get_ready, in_use};
 
 #[cfg(not(feature = "raw-gpu"))]
 mod without {
@@ -122,10 +124,14 @@ mod with {
         }
     }
 
-    /// The card, once it is ready; `None` while the processor has to do.
-    fn ready() -> Option<Arc<Gpu>> {
-        let pick = pick()?;
-        let mut now = state();
+    /// Begin to open the card, unless that was done before; does not wait.
+    pub fn get_ready() {
+        if let Some(pick) = pick() {
+            begin(&mut state(), pick);
+        }
+    }
+
+    fn begin(now: &mut (State, u32), pick: Pick) {
         if matches!(now.0, State::Unasked) {
             now.0 = State::Opening;
             let begun = std::thread::Builder::new().name("raw-gpu-open".into()).spawn(move || {
@@ -147,6 +153,13 @@ mod with {
                 now.0 = State::Off;
             }
         }
+    }
+
+    /// The card, once it is ready; `None` while the processor has to do.
+    fn ready() -> Option<Arc<Gpu>> {
+        let pick = pick()?;
+        let mut now = state();
+        begin(&mut now, pick);
         let waited = STATE.1.wait_timeout_while(now, PATIENCE, |s| matches!(s.0, State::Opening));
         match &waited.unwrap_or_else(|e| e.into_inner()).0 .0 {
             State::Ready(gpu) => Some(gpu.clone()),
@@ -228,6 +241,24 @@ mod with {
         /// Give the card a fault that the next develop meets.
         pub(in crate::develop) fn break_it() {
             opened().expect("still in use").lose();
+        }
+
+        /// Getting the card ready answers at once, and the first develop after it finds it there.
+        #[test]
+        fn a_card_got_ready_before_is_there_for_the_first_develop() {
+            with_a_card("a_card_got_ready_before_is_there_for_the_first_develop", || {
+                *state() = (State::Unasked, 0);
+                let t = Instant::now();
+                get_ready();
+                assert!(t.elapsed() < Duration::from_secs(1) && !matches!(state().0, State::Unasked));
+                let card = opened().expect("it was asked for");
+                // Asked again, it is the same one.
+                get_ready();
+                assert!(matches!(&state().0, State::Ready(now) if Arc::ptr_eq(now, &card)));
+                *state() = (State::Off, 0);
+                get_ready();
+                assert!(matches!(state().0, State::Off), "a card that is left alone stays so");
+            });
         }
 
         /// An X-Trans frame for the screen is the processor's, and no fault of the card.

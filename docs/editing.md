@@ -723,8 +723,10 @@ version looks like**; a card only gets to it sooner.
 - **The desktop stays usable**: work is handed over in pieces meant to take about 12 ms, two ahead at
   most, or more small ones that are no more work than two; their size follows the time the last
   ones took.
-- **Opening it** takes place at the first develop, on a thread of its own. A develop waits at most
-  2 seconds for it and then goes to the processor.
+- **Opening it** begins when the app has started, if new edits are engine 3's, else at the first
+  develop; on a thread of its own. After an update of ChairPhoto or the driver it takes seconds,
+  otherwise about half a one. A develop waits at most 2 seconds for it and then goes to the
+  processor.
 - **Memory** grows with the photo; `raw_gpu` below prints it. A card with too little of it, or
   without buffers of 8 bytes per pixel in one piece, is a fault like any other.
 - `CHAIRPHOTO_RAW_GPU=off` in the environment never asks for a card. There is no setting for it yet.

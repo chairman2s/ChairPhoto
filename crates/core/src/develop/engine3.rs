@@ -225,7 +225,7 @@ fn develop(what: For, path: &Path, settings: &RawSettings, abort: &AtomicBool, r
     if abort.load(Ordering::Relaxed) {
         return Err(MosaicError::Failed("decode aborted before develop".into()));
     }
-    let clipped = ingest::pack_bits(&ingest::clipped(&mosaic.data, mosaic.width, mosaic.height));
+    let clipped = ingest::clip_bits(&mosaic.data, mosaic.width, mosaic.height);
     let options = options(settings);
     let stop = || abort.load(Ordering::Relaxed);
     let chairphoto_rawdev::Told { picture, capture, moved, on_card } = card::develop(what, &mosaic, &options, optics, &stop)

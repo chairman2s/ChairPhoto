@@ -14,11 +14,13 @@
 //! draws, as it does for a new edit.
 //!
 //! After the times it shows where they go, from one more develop with the card's own clock read
-//! around every program: that one is slower than the others.
+//! around every program: that one is slower than the others. And for each photo it tries the ways
+//! there are to run the program that takes the longest (`gpu::WAYS`): which is the soonest only a
+//! real card can tell.
 
 use chairphoto_core::raw::decode_mosaic;
-use chairphoto_rawdev::gpu::{apart, name_of, Apart, Gpu, Look, Pick, KINDS};
-use chairphoto_rawdev::{develop_told, develop_told_on, fringe, sharpen, Cfa, Mosaic, Options, OLDEST, REVISION};
+use chairphoto_rawdev::gpu::{apart, name_of, Apart, Gpu, Look, Pick, Way, KINDS, WAYS};
+use chairphoto_rawdev::{develop_told, develop_told_on, fringe, sharpen, Cfa, Linear, Mosaic, Options, OLDEST, REVISION};
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
@@ -147,6 +149,10 @@ fn try_one(gpu: &Gpu, name: &str, frame: &Mosaic, optics: Option<sharpen::Optics
     println!("  (counted: {:.0} thousand million operations on the card, {:.0} MB to it, {:.0} MB back; at most {:.0} MB of its memory at once)", work.operations / 1e9, work.there as f64 / 1e6, work.back as f64 / 1e6, work.memory as f64 / 1e6);
     println!("  {:<34}{:8.1} ms, {:.1} times as long", "whole develop on the processor", ms(alone), alone.as_secs_f64() / card.as_secs_f64());
     show(&look, slow);
+    let first = picture.as_ref().ok_or("nothing was developed")?;
+    let ways = ways(gpu, frame, &options, optics, &first.picture);
+    gpu.go(Way::default());
+    ways?;
     let (mut a, mut b) = plain.zip(picture).ok_or("nothing was developed")?;
     let t = Instant::now();
     sharpen::run(&mut a.picture, &a.capture, 1.0);
@@ -164,6 +170,47 @@ fn try_one(gpu: &Gpu, name: &str, frame: &Mosaic, optics: Option<sharpen::Optics
     // right either way, and a few levels apart.
     if most > 24 || more > 1e-5 || mean > 0.01 {
         return Err(format!("the picture of {name} lies too far from the processor's"));
+    }
+    Ok(())
+}
+
+/// Develop the same in every way the groups can be made, in turns, so that no way has a warmer
+/// card; `usual` is the picture of the way that is taken.
+fn ways(gpu: &Gpu, frame: &Mosaic, options: &Options, optics: Option<sharpen::Optics>, usual: &Linear) -> Result<(), String> {
+    println!("  The ways to make the groups (whole develop, best of {ROUNDS}; the program by the card's clock, best of 2):");
+    let mut best = WAYS.map(|_| (Duration::MAX, Duration::MAX));
+    let software = gpu.is_software();
+    for round in 0..if software { 1 } else { ROUNDS + 2 } {
+        // With the clock in the first two rounds: they also have the programs translated.
+        let watch = round < 2;
+        for (way, (whole, program)) in WAYS.into_iter().zip(&mut best) {
+            gpu.go(way);
+            gpu.watch(watch);
+            let t = Instant::now();
+            let there = develop_told_on(gpu, frame, options, optics, &|| false);
+            let took = t.elapsed();
+            gpu.watch(false);
+            let there = there?;
+            let look = gpu.look();
+            (gpu.laps(), gpu.moved());
+            if !there.on_card {
+                return Err(gpu.fault().unwrap_or_else(|| "the processor made the picture".into()));
+            }
+            if watch {
+                let own = format!("{}: ", way.name());
+                *program = look.programs().iter().filter(|p| p.0.starts_with(&own)).map(|p| p.1).sum::<Duration>().min(*program);
+                let Apart { most, mean, more, .. } = apart(usual, &there.picture, frame.wb, 0.0);
+                if most > 24 || more > 1e-5 || mean > 0.01 {
+                    return Err(format!("{way:?} gives another picture: {most} levels at most, {mean:.6} in the mean"));
+                }
+            }
+            if !watch || software {
+                *whole = took.min(*whole);
+            }
+        }
+    }
+    for (way, (whole, program)) in WAYS.into_iter().zip(best) {
+        println!("    {:>18.1} ms whole, {:.1} ms the program  {way:?}{}", ms(whole), ms(program), if way == Way::default() { ", the one taken" } else { "" });
     }
     Ok(())
 }

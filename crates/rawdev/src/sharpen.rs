@@ -329,11 +329,23 @@ pub fn run(picture: &mut Linear, about: &Capture, amount: f32) {
     y.par_chunks_mut(w).zip(cut.par_chunks_mut(w)).zip(picture.rgb.par_chunks(w * 3)).for_each(|((y, cut), rgb)| set_aside(rgb, &about.full, y, cut));
     let source = Source { y: &y, cut: &cut, w, h };
     let blur = Blur::new(about.radius);
-    picture.rgb.par_chunks_mut(w * 3 * TILE).enumerate().for_each_init(Room::default, |room, (row, rgb)| {
-        for x0 in (0..w).step_by(TILE) {
-            tile(room, &source, about, &blur, amount, [x0, row * TILE], rgb);
+    // A tile at a time, not a strip of them: with more than a few cores the last strips would
+    // keep some busy while the others wait.
+    let mut tiles: Vec<([usize; 2], Vec<&mut [f32]>)> = picture.rgb.par_chunks_mut(w * 3 * TILE).enumerate().flat_map_iter(|(row, rgb)| strip_of_tiles(row * TILE, rgb, w)).collect();
+    tiles.par_iter_mut().for_each_init(Room::default, |room, (at, rows)| tile(room, &source, about, &blur, amount, *at, rows));
+}
+
+/// The tiles of the rows `rgb` of a picture `w` wide, of which the first is row `y0`: where each
+/// begins, and its part of every row.
+fn strip_of_tiles(y0: usize, rgb: &mut [f32], w: usize) -> Vec<([usize; 2], Vec<&mut [f32]>)> {
+    let rows = rgb.len() / (w * 3);
+    let mut tiles: Vec<_> = (0..w).step_by(TILE).map(|x0| ([x0, y0], Vec::with_capacity(rows))).collect();
+    for row in rgb.chunks_exact_mut(w * 3) {
+        for (tile, part) in tiles.iter_mut().zip(row.chunks_mut(TILE * 3)) {
+            tile.1.push(part);
         }
-    });
+    }
+    tiles
 }
 
 /// The brightness of a row of pixels, 0 where it is not a number, and whether each is cut:
@@ -357,10 +369,10 @@ wide!(fn set_aside(rgb: &[f32], full: &[[f32; 3]; 3], y: &mut [f32], cut: &mut [
 /// One tile, at the widest the processor has: no step of it fuses or reorders, so the bits
 /// are the same at any width.
 #[inline(always)]
-fn tile_all(room: &mut Room, s: &Source<'_>, about: &Capture, blur: &Blur, amount: f32, at: [usize; 2], rgb: &mut [f32]) {
-    room.tile(s, about, blur, amount, at, rgb);
+fn tile_all(room: &mut Room, s: &Source<'_>, about: &Capture, blur: &Blur, amount: f32, at: [usize; 2], rows: &mut [&mut [f32]]) {
+    room.tile(s, about, blur, amount, at, rows);
 }
-wide!(fn tile(room: &mut Room, s: &Source<'_>, about: &Capture, blur: &Blur, amount: f32, at: [usize; 2], rgb: &mut [f32]) = tile_all);
+wide!(fn tile(room: &mut Room, s: &Source<'_>, about: &Capture, blur: &Blur, amount: f32, at: [usize; 2], rows: &mut [&mut [f32]]) = tile_all);
 
 struct Source<'a> {
     y: &'a [f32],
@@ -385,7 +397,7 @@ struct Room {
 
 impl Room {
     #[inline(always)]
-    fn tile(&mut self, s: &Source, about: &Capture, blur: &Blur, amount: f32, [x0, y0]: [usize; 2], rgb: &mut [f32]) {
+    fn tile(&mut self, s: &Source, about: &Capture, blur: &Blur, amount: f32, [x0, y0]: [usize; 2], rows: &mut [&mut [f32]]) {
         let (tw, th) = (TILE.min(s.w - x0), TILE.min(s.h - y0));
         let (w, h) = (tw + 2 * PAD, th + 2 * PAD);
         for v in [&mut self.y, &mut self.cut, &mut self.a, &mut self.b, &mut self.c, &mut self.x, &mut self.trust] {
@@ -420,8 +432,7 @@ impl Room {
         }
         let lift = self.lucy(about, blur, w, h);
         let part = &mut self.line[..tw];
-        for y in 0..th {
-            let row = &mut rgb[(y * s.w + x0) * 3..(y * s.w + x0 + tw) * 3];
+        for (y, row) in rows.iter_mut().enumerate() {
             let first = (y + PAD) * w + PAD;
             let trust = &self.trust[first..first + tw];
             let (old, x) = (&self.y[first..first + tw], &self.x[first..first + tw]);
@@ -1009,6 +1020,26 @@ mod tests {
         let flat = blurred(64, 64, 0.5, |_, _| 0.3);
         assert_eq!(of(&flat, None), USUAL);
         assert!((of(&flat, optics(8.0, 5.97)) - 0.68).abs() < 0.01);
+    }
+
+    /// Every value of the picture is in one tile, at its place there.
+    #[test]
+    fn the_tiles_make_up_the_picture() {
+        for (w, h) in [(1, 1), (TILE, TILE), (TILE + 1, 2 * TILE - 1), (3 * TILE - 5, 7)] {
+            let mut rgb: Vec<f32> = (0..w * h * 3).map(|i| i as f32).collect();
+            let mut seen = 0;
+            for (row, strip) in rgb.chunks_mut(w * 3 * TILE).enumerate() {
+                for ([x0, y0], rows) in strip_of_tiles(row * TILE, strip, w) {
+                    assert_eq!(rows.len(), TILE.min(h - y0));
+                    for (y, part) in rows.iter().enumerate() {
+                        assert_eq!(part.len(), 3 * TILE.min(w - x0));
+                        assert!(part.iter().enumerate().all(|(i, v)| *v == (((y0 + y) * w + x0) * 3 + i) as f32), "{w}x{h}: tile {x0}, {y0}");
+                        seen += part.len();
+                    }
+                }
+            }
+            assert_eq!(seen, w * h * 3);
+        }
     }
 
     /// Squares are worked on one by one and must not show: the picture moved by 50 pixels comes

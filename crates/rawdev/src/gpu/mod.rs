@@ -44,8 +44,14 @@ pub(crate) struct Held {
     pub(super) picture: device::Room,
 }
 
+#[cfg(feature = "gpu")]
+pub(crate) use demosaic::Strips;
+
 #[cfg(not(feature = "gpu"))]
 pub(crate) enum Held {}
+
+#[cfg(not(feature = "gpu"))]
+pub(crate) enum Strips {}
 
 /// A graphics card, of which this build knows none.
 #[cfg(not(feature = "gpu"))]
@@ -86,7 +92,20 @@ impl Gpu {
         match *self {}
     }
 
-    pub(crate) fn picture(&self, _: &crate::Mosaic, _: Option<Held>, _: &[[f32; 3]; 3], _: Vec<f32>, _: crate::Stop) -> Option<crate::Linear> {
+    pub(crate) fn picture(&self, _: &crate::Mosaic, _: Option<Strips>, _: &[[f32; 3]; 3], _: Vec<f32>, _: crate::Stop) -> Option<crate::Linear> {
+        match *self {}
+    }
+
+    #[allow(clippy::option_option)]
+    pub(crate) fn strips(&self, _: &crate::Mosaic, _: Held) -> Option<Option<Strips>> {
+        match *self {}
+    }
+
+    pub(crate) fn meanwhile<T>(&self, _: &mut Strips, _: crate::Stop, _: impl FnOnce() -> T) -> Option<T> {
+        match *self {}
+    }
+
+    pub(crate) fn anew(&self, _: &mut Strips, _: &crate::Mosaic) -> Option<()> {
         match *self {}
     }
 

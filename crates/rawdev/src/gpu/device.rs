@@ -527,6 +527,15 @@ impl Gpu {
         *locked(&self.pace)
     }
 
+    /// Go on where another has left.
+    pub(crate) fn go_on<'a>(&'a self, left: Option<Left>, stop: crate::Stop<'a>) -> Work<'a> {
+        let work = self.work(stop);
+        match left {
+            Some(Left { sent, ahead, over, done }) => Work { sent, ahead, over, done, ..work },
+            None => work,
+        }
+    }
+
     /// Begin a stage; `stop` is asked whenever a piece is handed over.
     pub(crate) fn work<'a>(&'a self, stop: crate::Stop<'a>) -> Work<'a> {
         Work { gpu: self, stop, open: None, sent: VecDeque::new(), ahead: 0, over: 0, done: Instant::now(), since: Instant::now() }
@@ -599,6 +608,14 @@ struct Piece {
     stamps: Option<(Buffer, Vec<String>)>,
     /// The stage that ends with it.
     ends: Option<&'static str>,
+}
+
+/// The pieces that [`Work::leave`] left to [`Gpu::go_on`].
+pub(crate) struct Left {
+    sent: VecDeque<Piece>,
+    ahead: usize,
+    over: usize,
+    done: Instant,
 }
 
 /// Numbers on their way back: [`Work::answer`] waits for them.
@@ -754,6 +771,12 @@ impl Work<'_> {
         self.gpu.sound()
     }
 
+    /// Hand over what is open, for somebody else to go on from there.
+    pub(crate) fn leave(mut self) -> Option<Left> {
+        self.send()?;
+        Some(Left { sent: self.sent, ahead: self.ahead, over: self.over, done: self.done })
+    }
+
     /// A stage ends with what is written so far; its time is known once the card has done that.
     pub(crate) fn ends(&mut self, stage: &'static str) -> Option<()> {
         self.send()?;
@@ -818,7 +841,20 @@ impl Work<'_> {
     /// Go through the first `len` numbers of a buffer, once everything before is done: `each`
     /// has them in their order, `block` at a time (as many of those as fit in [`BLOCK`]) with the
     /// place of the first. While it looks at some the card copies the next.
-    pub(crate) fn read<T: bytemuck::AnyBitPattern>(&mut self, from: &Buffer, len: usize, block: usize, mut each: impl FnMut(usize, &[T])) -> Option<()> {
+    pub(crate) fn read<T: bytemuck::AnyBitPattern>(&mut self, from: &Buffer, len: usize, block: usize, each: impl FnMut(usize, &[T])) -> Option<()> {
+        self.read_made(from, len, block, |_, _| Some(()), each)
+    }
+
+    /// [`Work::read`] of what is still to be made: `make` writes the work down that makes the
+    /// first so many numbers, unless it has before.
+    pub(crate) fn read_made<T: bytemuck::AnyBitPattern>(
+        &mut self,
+        from: &Buffer,
+        len: usize,
+        block: usize,
+        mut make: impl FnMut(&mut Self, usize) -> Option<()>,
+        mut each: impl FnMut(usize, &[T]),
+    ) -> Option<()> {
         const { assert!(size_of::<T>() == 4) };
         let gpu = self.gpu;
         let some = BLOCK / 4 / block * block;
@@ -828,21 +864,23 @@ impl Work<'_> {
         }
         self.send()?;
         let mut shelf = gpu.shelf(BACK)?;
-        let mut sent: VecDeque<(Buffer, wgpu::SubmissionIndex, usize)> = VecDeque::new();
+        let mut sent: VecDeque<(Buffer, wgpu::SubmissionIndex, usize, usize)> = VecDeque::new();
         let mut asked = 0;
         loop {
             while asked < len && !shelf.is_empty() {
+                make(self, (asked + some).min(len))?;
+                self.send()?;
                 let here = shelf.pop()?;
                 let mut e = gpu.device.create_command_encoder(&Default::default());
                 e.copy_buffer_to_buffer(from, 4 * asked as u64, &here, 0, 4 * some.min(len - asked) as u64);
-                sent.push_back((here, gpu.submit(Some(e.finish())), asked));
+                sent.push_back((here, gpu.submit(Some(e.finish())), asked, self.ahead));
                 asked += some;
             }
             // What was handed over before them is done before them.
-            while !self.sent.is_empty() {
+            let Some((here, index, first, before)) = sent.pop_front() else { break };
+            while self.over < before {
                 self.first_done()?;
             }
-            let Some((here, index, first)) = sent.pop_front() else { break };
             gpu.wait(index)?;
             gpu.map(&here, MapMode::Read)?;
             let since = Instant::now();

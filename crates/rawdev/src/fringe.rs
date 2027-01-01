@@ -514,11 +514,10 @@ fn green_row_all(all: &mut [f32], here: &[f32], rows: [&[f32]; 4]) {
 }
 wide!(green_row, green_row_all, (all: &mut [f32], here: &[f32], rows: [&[f32]; 4]));
 
-/// Green at every photosite: where the filter is red or blue, from the two neighbours along
-/// the flatter direction, bent by the photosite's own colour (Hamilton and Adams).
-fn green_everywhere(m: &Mosaic) -> Vec<f32> {
+/// Green at every photosite, into `out`: where the filter is red or blue, from the two
+/// neighbours along the flatter direction, bent by the photosite's own colour (Hamilton and Adams).
+fn green_everywhere(m: &Mosaic, out: &mut [f32]) {
     let (w, h) = (m.width, m.height);
-    let mut out = vec![0f32; w * h];
     out.par_chunks_mut(w).enumerate().for_each_init(Vec::new, |all: &mut Vec<f32>, (y, out)| {
         let row = |dy: isize| &m.data[mirror(y as isize + dy, h) * w..][..w];
         let (far_up, up, here, down, far_down) = (row(-2), row(-1), row(0), row(1), row(2));
@@ -554,7 +553,6 @@ fn green_everywhere(m: &Mosaic) -> Vec<f32> {
             }
         }
     });
-    out
 }
 
 /// Shifts below [`NOTHING`] pixels are not made at all, and grow to their full size at
@@ -733,8 +731,8 @@ mod runs {
 }
 
 /// Move the colour at `(px, py)` by `law`, so that it lies on `green`. `room` is memory to
-/// work in, kept from one colour to the next.
-fn shift(m: &mut Mosaic, green: &[f32], (px, py): (usize, usize), law: Law, caps: &Caps, room: &mut [Vec<f32>; 2], runs: bool) {
+/// work in, half as long as `green`; what is in it does not matter.
+fn shift(m: &mut Mosaic, green: &[f32], (px, py): (usize, usize), law: Law, caps: &Caps, room: &mut [f32], runs: bool) {
     let (w, h) = (m.width, m.height);
     let (pw, ph) = ((w - px).div_ceil(2), (h - py).div_ceil(2));
     // Places are counted in 32 bits below; no sensor has two thousand million photosites.
@@ -750,9 +748,8 @@ fn shift(m: &mut Mosaic, green: &[f32], (px, py): (usize, usize), law: Law, caps
         moved_row(sx, sy, [px as f32, cx, (py + 2 * j) as f32 - cy, a, b]);
         caps.hold(py + 2 * j, px, sx, sy);
     };
-    let [over, new] = room;
-    sized(over, pw * ph);
-    sized(new, pw * ph);
+    let (over, new) = room.split_at_mut(pw * ph);
+    let new = &mut new[..pw * ph];
     // What each photosite of the colour holds more than the green of the place its light came
     // from.
     over.par_chunks_mut(pw).enumerate().for_each_init(
@@ -921,29 +918,56 @@ pub fn calm(noise: &crate::noise::NoiseModel) -> f64 {
     ((LOUD - sigma) / (LOUD - QUIET)).clamp(0.0, 1.0)
 }
 
+/// What [`align`] is to move: for red, and where there is anything to do for blue, the
+/// place of the colour in the pattern, the law and how much of it is held back where.
+pub(crate) struct Plan {
+    red: Colour,
+    blue: Option<Colour>,
+}
+
+type Colour = ((usize, usize), Part, Caps);
+
 /// Move red, and with it blue, onto green where the frame says clearly that they lie apart;
 /// `calm` (1 = a clean frame, see [`calm`]) scales what is done. Returns what was moved.
 ///
 /// Blue is moved only where red is, and by [`BLUE`] of its reading: where red is moved alone
 /// and both lay outside green, a soft purple seam turns into a harder blue one.
 pub fn align(m: &mut Mosaic, calm: f64) -> Moved {
-    let Some([red_at, blue_at]) = places(m) else { return Moved::default() };
+    plan(m, calm).map_or_else(Moved::default, |p| p.carry_out(m, &mut Vec::new()))
+}
+
+/// The first half of [`align`], which only reads the frame; `None` where nothing is to move.
+pub(crate) fn plan(m: &Mosaic, calm: f64) -> Option<Plan> {
+    let [red_at, blue_at] = places(m)?;
     let mut kept = Room::default();
     let read = tiles(m, red_at, &mut kept);
-    let Some((red, scatter)) = scattered(&read, calm, half(m)) else { return Moved::default() };
+    let (red, scatter) = scattered(&read, calm, half(m))?;
     let red_caps = caps(m, &read, red.law, scatter);
     let read = tiles(m, blue_at, &mut kept);
     let blue = scattered(&read, calm, half(m)).map(|(p, scatter)| {
         let part = Part { law: Law { a: BLUE * p.law.a, b: BLUE * p.law.b }, ..p };
-        (part, caps(m, &read, part.law, scatter))
+        (blue_at, part, caps(m, &read, part.law, scatter))
     });
-    let green = green_everywhere(m);
-    let mut room = [Vec::new(), Vec::new()];
-    shift(m, &green, red_at, red.law, &red_caps, &mut room, has_runs());
-    if let Some((blue, caps)) = &blue {
-        shift(m, &green, blue_at, blue.law, caps, &mut room, has_runs());
+    Some(Plan { red: (red_at, red, red_caps), blue })
+}
+
+impl Plan {
+    /// The second half. `memory` is used to work in and made long enough; what is in it does not
+    /// matter.
+    pub(crate) fn carry_out(&self, m: &mut Mosaic, memory: &mut Vec<f32>) -> Moved {
+        let n = m.data.len();
+        // Green, and twice a colour's photosites.
+        let most = n + 2 * m.width.div_ceil(2) * m.height.div_ceil(2);
+        if memory.len() < most {
+            *memory = vec![0f32; most];
+        }
+        let (green, room) = memory.split_at_mut(n);
+        green_everywhere(m, green);
+        for (at, part, caps) in [Some(&self.red), self.blue.as_ref()].into_iter().flatten() {
+            shift(m, green, *at, part.law, caps, room, has_runs());
+        }
+        Moved { red: Some(self.red.1), blue: self.blue.as_ref().map(|b| b.1) }
     }
-    Moved { red: Some(red), blue: blue.map(|(part, _)| part) }
 }
 
 #[cfg(test)]
@@ -1158,9 +1182,10 @@ pub(crate) mod tests {
             for (n, v) in [(5 * w + 7, f32::NAN), (300 * w + 100, f32::NAN), (301 * w + 101, f32::INFINITY), (200 * w + 301, 0.97), (202 * w + 304, -0.0)] {
                 m.data[n] = v;
             }
-            let green = green_everywhere(&m);
+            let mut green = vec![0f32; w * h];
+            green_everywhere(&m, &mut green);
             let moved = |runs: bool| {
-                let (mut m, mut room) = (m.clone(), [Vec::new(), Vec::new()]);
+                let (mut m, mut room) = (m.clone(), vec![f32::NAN; 2 * w.div_ceil(2) * h.div_ceil(2)]);
                 for at in places(&m).unwrap() {
                     shift(&mut m, &green, at, law, &Caps { share: Vec::new(), across: 0, down: 0 }, &mut room, runs);
                 }

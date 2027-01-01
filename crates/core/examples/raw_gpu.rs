@@ -179,8 +179,8 @@ fn try_one(gpu: &Gpu, name: &str, frame: &Mosaic, optics: Option<sharpen::Optics
     Ok(())
 }
 
-/// Develop the same in every way the groups can be made, in turns, so that no way has a warmer
-/// card; `usual` is the picture of the way that is taken.
+/// Develop the same in every way the groups can be made, in turns and in another order each
+/// round, so that no way has a warmer card; `usual` is the picture of the way that is taken.
 fn ways(gpu: &Gpu, frame: &Mosaic, options: &Options, optics: Option<sharpen::Optics>, usual: &Linear) -> Result<(), String> {
     println!("  The ways to make the groups (whole develop, best of {ROUNDS}; the program by the card's clock, best of 2):");
     let mut best = WAYS.map(|_| (Duration::MAX, Duration::MAX));
@@ -188,7 +188,11 @@ fn ways(gpu: &Gpu, frame: &Mosaic, options: &Options, optics: Option<sharpen::Op
     for round in 0..if software { 1 } else { ROUNDS + 2 } {
         // With the clock in the first two rounds: they also have the programs translated.
         let watch = round < 2;
-        for (way, (whole, program)) in WAYS.into_iter().zip(&mut best) {
+        for turn in 0..WAYS.len() {
+            // Each is once first, once in the middle and once last of every three rounds: the
+            // last one of a round was ahead wherever it always was the same.
+            let at = (round + (WAYS.len() - 1) * turn) % WAYS.len();
+            let (way, (whole, program)) = (WAYS[at], &mut best[at]);
             gpu.go(way);
             gpu.watch(watch);
             let t = Instant::now();

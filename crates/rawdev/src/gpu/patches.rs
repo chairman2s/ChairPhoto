@@ -19,6 +19,8 @@ use wgpu::Buffer;
 const BLOCK: usize = 4;
 /// Memory for the blocks' answers; they are added to the picture whenever it is full.
 const ROOM: usize = 128 << 20;
+/// The same where memory is scarce.
+const ROOM_TIGHT: usize = 32 << 20;
 /// Blocks in one run of the program at most.
 const JOBS: usize = 1 << 15;
 /// Reference patches one run of the search takes, in groups of 64 threads.
@@ -47,6 +49,8 @@ struct Bench {
     blocks: Room,
     total: Room,
     ring: usize,
+    /// Bytes in `blocks` at most.
+    room: usize,
 }
 
 /// Ways to make the groups. The picture is the same; which is the soonest only a card can tell.
@@ -115,13 +119,14 @@ impl Gpu {
         let (first, again) = (of(&FIRST), of(&AGAIN));
         let most: [usize; 3] = std::array::from_fn(|i| if g.twice() { first[i].max(again[i]) } else { first[i] });
         let ring = most[2].min(h);
-        Some(Bench { members: self.room(most[0])?, blocks: self.room(most[1].min(ROOM / 4))?, total: self.room(w * ring * 2)?, ring })
+        let room = if self.tight() { ROOM_TIGHT } else { ROOM };
+        Some(Bench { members: self.room(most[0])?, blocks: self.room(most[1].min(room / 4))?, total: self.room(w * ring * 2)?, ring, room })
     }
 
     /// One pass over the picture `own`, guided by `guide`, into `clean`, which may be `guide`.
     #[allow(clippy::too_many_arguments)]
     fn pass<const P: usize>(&self, work: &mut Work, size: &Size, own: &Buffer, guide: &Buffer, shown: &Buffer, clean: &Buffer, bench: &Bench, g: &Grid) -> Option<()> {
-        let Bench { members, blocks, total, ring } = bench;
+        let Bench { members, blocks, total, ring, room } = bench;
         let (w, h) = (g.width, g.height);
         let Size { patch, keep, reach, stride } = *size;
         let again = patch == AGAIN.patch;
@@ -158,7 +163,7 @@ impl Gpu {
         }
         let which = self.give(&which)?;
         let foot = 3 * stride + 2 * r + patch;
-        let slots = ROOM / (8 * foot * foot);
+        let slots = room / (8 * foot * foot);
         // Counted from the program: the covariance, the filter, and what each photosite gathers.
         let n = patch * patch;
         let each = (keep * n * n + n * n * n * 2 + keep * n * n * 2) as f64;

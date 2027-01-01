@@ -194,7 +194,7 @@ impl Gpu {
         let scan = Scan { net, f, period: tiles.period, ring: (TILE + KEPT).min(h) };
         let numbers = |x: isize, y: isize, tile: usize| scan.numbers([x, y], tile, h);
 
-        let together = TOGETHER.min(tiles.at.len());
+        let together = if self.tight() { 1 } else { TOGETHER.min(tiles.at.len()) };
         let map = |side: usize, fours: usize| self.room(together * (side + 2) * (side + 2) * fours * 4);
         let input = map(n, inputs)?;
         let answer = map(n, cell * cell / 4)?;

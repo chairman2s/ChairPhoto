@@ -58,11 +58,16 @@ fn ms(d: Duration) -> f64 {
     d.as_secs_f64() * 1e3
 }
 
+/// Why the processor made a picture.
+fn why(gpu: &Gpu) -> String {
+    gpu.fault().or_else(|| gpu.lacked()).unwrap_or_else(|| "the processor made the picture".into())
+}
+
 fn run(files: &[String], revision: u32, pick: Pick, wide: bool) -> Result<(), String> {
     println!("Graphics card: {}", name_of(pick).ok_or("Vulkan names no graphics card. On NVIDIA the driver's Vulkan part must be installed (try `vulkaninfo --summary`).")?);
     let t = Instant::now();
     let gpu = Gpu::open(pick)?;
-    gpu.prove(&Cfa::Bayer([0, 1, 1, 2]), revision).ok_or_else(|| format!("the small test photo failed: {}", gpu.fault().unwrap_or_default()))?;
+    gpu.prove(&Cfa::Bayer([0, 1, 1, 2]), revision).ok_or_else(|| format!("the small test photo failed: {}", why(&gpu)))?;
     println!("Ready after {:.0} ms, a test photo included (the first time ever takes longest).", ms(t.elapsed()));
     println!("RAW engine revision {revision}.");
     println!("Processor: {} threads.", std::thread::available_parallelism().map_or(1, |n| n.get()));
@@ -100,14 +105,14 @@ fn try_one(gpu: &Gpu, name: &str, frame: &Mosaic, optics: Option<sharpen::Optics
     let options = Options::of(revision);
     println!("\n{name}: {} x {}, {:.1} megapixels, {}", frame.width, frame.height, (frame.width * frame.height) as f64 / 1e6, frame.camera);
     let mut best: Option<(Duration, Vec<(&'static str, Duration)>)> = None;
-    let mut picture = None;
+    let (mut picture, mut lacked) = (None, None);
     let (mut work, mut taken) = (gpu.moved(), gpu.taken());
     for _ in 0..if gpu.is_software() { 1 } else { ROUNDS } {
         let t = Instant::now();
         let there = develop_told_on(gpu, frame, &options, optics, &|| false)?;
         let took = t.elapsed();
         if !there.on_card {
-            return Err(gpu.fault().unwrap_or_else(|| "the processor made the picture".into()));
+            return Err(why(gpu));
         }
         // A stage that comes back between others is one stage.
         let mut laps: Vec<(&str, Duration)> = Vec::new();
@@ -122,6 +127,7 @@ fn try_one(gpu: &Gpu, name: &str, frame: &Mosaic, optics: Option<sharpen::Optics
             best = Some((took, laps));
         }
         picture = Some(there);
+        lacked = gpu.lacked();
     }
     let (card, laps) = best.ok_or("nothing was developed")?;
     gpu.watch(true);
@@ -132,7 +138,7 @@ fn try_one(gpu: &Gpu, name: &str, frame: &Mosaic, optics: Option<sharpen::Optics
     let look = gpu.look();
     (gpu.laps(), gpu.moved(), gpu.taken());
     if !watched?.on_card {
-        return Err(gpu.fault().unwrap_or_else(|| "the processor made the picture".into()));
+        return Err(why(gpu));
     }
     let mut alone = Duration::MAX;
     let mut plain = None;
@@ -147,11 +153,14 @@ fn try_one(gpu: &Gpu, name: &str, frame: &Mosaic, optics: Option<sharpen::Optics
     println!("  {:<34}{:8.1} ms", "the other steps, on the processor", ms(card.saturating_sub(laps.iter().map(|l| l.1).sum())));
     println!("  {:<34}{:8.1} ms", "whole develop with the card", ms(card));
     println!("  (counted: {:.0} thousand million operations on the card, {:.0} MB to it, {:.0} MB back)", work.operations / 1e9, work.there as f64 / 1e6, work.back as f64 / 1e6);
+    if let Some(less) = lacked {
+        println!("  The memory was scarce, so the photo was drawn with less of it, which takes longer: {less}");
+    }
     println!("  The most of the card's memory at once, as we count it and as the allocator had it from the system (the driver takes more for itself, which neither sees):");
     for t in &taken {
         println!("  {:>43.0} MB, {:.0} MB  {}", t.counted as f64 / 1e6, t.reserved as f64 / 1e6, t.stage);
     }
-    println!("  {:>43.0} MB, {:.0} MB  in all", taken.iter().map(|t| t.counted).max().unwrap_or(0) as f64 / 1e6, work.memory as f64 / 1e6);
+    println!("  {:>43.0} MB, {:.0} MB  in all", taken.iter().map(|t| t.counted).max().unwrap_or(0) as f64 / 1e6, taken.iter().map(|t| t.reserved).max().unwrap_or(0) as f64 / 1e6);
     println!("  {:<34}{:8.1} ms, {:.1} times as long", "whole develop on the processor", ms(alone), alone.as_secs_f64() / card.as_secs_f64());
     show(&look, slow);
     let first = picture.as_ref().ok_or("nothing was developed")?;
@@ -203,7 +212,7 @@ fn ways(gpu: &Gpu, frame: &Mosaic, options: &Options, optics: Option<sharpen::Op
             let look = gpu.look();
             (gpu.laps(), gpu.moved(), gpu.taken());
             if !there.on_card {
-                return Err(gpu.fault().unwrap_or_else(|| "the processor made the picture".into()));
+                return Err(why(gpu));
             }
             if watch {
                 let own = format!("{}: ", way.name());

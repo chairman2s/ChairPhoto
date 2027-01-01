@@ -682,7 +682,11 @@ version looks like**; a card only gets to it sooner.
   filter's next direction; they give the same picture within the limits below. `Way::default()` is
   taken; `raw_gpu` below times all three, since which is the soonest depends on the card.
 - **Memory serves again** within a picture (`device.rs`, `Spares`): what one step lets go the next
-  one gets, but only for work begun after everything that used it was handed over.
+  one gets, but only for work begun after everything that used it was handed over. Before a step
+  that needs much of another size it goes back to the system (`Work::rest`).
+- **Few whole pictures at once.** A step that makes one picture out of another writes some rows
+  beside it, which then take their place in it (`scene.rs`, `Behind`). The sums of the patches, and the
+  network's means, sums and weights, are kept of the rows at hand only.
 - **Side by side**: pictures of 4 MB and more cross in blocks, one filled or emptied while the card
   copies another; the picture's memory is made ready while the card denoises; the blur is measured
   while the test photo below is drawn. The card begins the demosaic while the processor still reads
@@ -713,7 +717,7 @@ version looks like**; a card only gets to it sooner.
 - **Bayer only.** X-Trans frames stay on the processor (`card::develop`). The first real card asked,
   an RTX 3080, drew the Bayer test photo right by both revisions but the X-Trans one up to 5 levels
   off (0.092 in the mean); why is not known, and lavapipe does not show it.
-- **Faults.** Any error, a lost device, too little memory, no answer in 20 seconds, a value that is
+- **Faults.** Any error, a lost device, no answer in 20 seconds, a value that is
   no number, a failed proof: the photo at hand is developed on the processor from the start, and
   only the log says so. After the first fault the card is opened anew, after the second it
   is left alone until the app starts again.
@@ -727,8 +731,19 @@ version looks like**; a card only gets to it sooner.
   develop; on a thread of its own. After an update of ChairPhoto or the driver it takes seconds,
   otherwise about half a one. A develop waits at most 2 seconds for it and then goes to the
   processor.
-- **Memory** grows with the photo; `raw_gpu` below prints it. A card with too little of it, or
-  without buffers of 8 bytes per pixel in one piece, is a fault like any other.
+- **Memory** grows with the photo; `raw_gpu` below prints the most of each stage, as we count it and
+  as the allocator has it from the system. A 67 MP photo takes 1.26 GB counted and 1.30 GB reserved
+  (lavapipe, its limit on buffer sizes lifted); the driver's own share comes on top.
+- **Too little memory is no fault** (`rawdev/gpu/memory.rs`), since the desktop and other programs
+  use the same. All that is spare goes back and the photo is tried once more in smaller parts, with
+  what is not needed at the moment in the main memory (1.03 GB for the same photo). If there is no
+  room for that either, the processor makes this one photo. From then on every photo first asks for
+  all it will need at once and gives it back: where that is refused nothing is begun, so no photo
+  is made in vain before the processor makes it, and the first one there is room for is the
+  card's again. None of it counts towards leaving the card alone. Only if the driver loses the
+  device for want of memory, or there is none left to open it, does the app wait a minute
+  (`card.rs`, `PAUSE`) before it asks anew. One photo is on the card at a time. A card without
+  buffers of 8 bytes per pixel in one piece leaves such a photo to the processor.
 - `CHAIRPHOTO_RAW_GPU=off` in the environment never asks for a card. There is no setting for it yet.
 - **Changing the programs**: bump `gpu::REVISION` when a card draws other pixels. Whatever changes on
   the processor changes in the WGSL too; `rawdev/gpu/*`'s tests compare each stage with it.
@@ -748,7 +763,9 @@ It draws with the newest revision, as a new edit does; `--revision 10` with that
 Tests need no card: Mesa's lavapipe plays one (they are `SKIPPED` without it). It shows that the
 picture is right and nothing about speed. The one real card measured so far, an RTX 3080 beside a
 12-core processor, at `gpu::REVISION` 2: 2.6 s for a 67 MP photo at ISO 12800 (6.9 s on the
-processor) and 1.8 to 2.4 s at ISO 100 (3.5 to 5.1 s). Revision 3 has not been timed on it yet.
+processor) and 1.8 to 2.4 s at ISO 100 (3.5 to 5.1 s). At revision 3: 1.7 to 1.8 s at ISO 12800 and 1.2
+to 1.5 s at ISO 100, with at most 2.9 GB reserved. Revision 4, which needs less memory, has not been
+timed on it yet.
 
 #### Merging a burst
 

@@ -143,33 +143,36 @@ pub fn develop_told(frame: &Mosaic, options: &Options, optics: Option<sharpen::O
 /// [`develop_told`] with the slow stages on a graphics card. Once anything goes wrong with the
 /// card the whole picture is made on the processor instead, so none is ever half the one and
 /// half the other, and what is told is of the picture that is given. Close to the
-/// processor's, not the same bits: see [`gpu`].
+/// processor's, not the same bits: see [`gpu`]. Where the card has too little free memory it is
+/// the processor's picture too, and the card is none the worse ([`gpu::Gpu::lacked`]).
 pub fn develop_told_on(gpu: &gpu::Gpu, frame: &Mosaic, options: &Options, optics: Option<sharpen::Optics>, stop: Stop) -> Result<Told, String> {
     options.check()?;
-    if gpu.fault().is_none() {
+    let attempt = || {
         // The times are kept for one picture only.
         gpu.laps();
         gpu.begin();
         let drawn = gpu.guarded(|| draw(frame, options, Some(gpu), stop));
         gpu.rest();
-        if let (Some(drawn), None) = (drawn, gpu.fault()) {
-            let drawn = drawn?;
-            // Asked each time, right after the work: a card can go wrong at any moment. The
-            // processor finishes meanwhile.
-            let prove = || gpu.prove(&frame.cfa, options.revision).is_some();
-            let since = std::time::Instant::now();
-            let (made, took, proved) = std::thread::scope(|s| {
-                let proof = std::thread::Builder::new().spawn_scoped(s, prove);
-                let made = gpu.guarded(|| drawn.told(options, optics, true));
-                (made, since.elapsed(), proof.map_or_else(|_| prove(), |p| p.join().unwrap_or(false)))
-            });
-            gpu.step("blur measured", since, took);
-            if let (Some(made), true, None) = (made, proved, gpu.fault()) {
-                return Ok(made);
-            }
-        }
-    }
-    develop_told(frame, options, optics, stop)
+        gpu.sound()?;
+        let drawn = match drawn? {
+            Ok(drawn) => drawn,
+            Err(why) => return Some(Err(why)),
+        };
+        // Asked each time, right after the work: a card can go wrong at any moment. The
+        // processor finishes meanwhile.
+        let prove = || gpu.prove(&frame.cfa, options.revision).is_some();
+        let since = std::time::Instant::now();
+        let (made, took, proved) = std::thread::scope(|s| {
+            let proof = std::thread::Builder::new().spawn_scoped(s, prove);
+            let made = gpu.guarded(|| drawn.told(options, optics, true));
+            (made, since.elapsed(), proof.map_or_else(|_| prove(), |p| p.join().unwrap_or(false)))
+        });
+        gpu.step("blur measured", since, took);
+        gpu.sound()?;
+        made.filter(|_| proved).map(Ok)
+    };
+    let made = if gpu.fault().is_none() { gpu.within([frame.width, frame.height], stop, attempt) } else { None };
+    made.unwrap_or_else(|| develop_told(frame, options, optics, stop))
 }
 
 fn told_on(frame: &Mosaic, options: &Options, optics: Option<sharpen::Optics>, gpu: Option<&gpu::Gpu>, stop: Stop) -> Result<Told, String> {

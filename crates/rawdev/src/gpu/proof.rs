@@ -20,8 +20,7 @@ const MEAN: f64 = 0.01;
 /// A small photo with what the stages go by: a slope, an edge, texture down to the pixel, a
 /// blown spot, whose edge on Bayer the revisions draw each in their way, and noise as
 /// at a high ISO, stronger towards the dark side.
-fn photo(cfa: Cfa) -> Mosaic {
-    let (w, h) = SIDES;
+pub(super) fn photo(cfa: Cfa, (w, h): (usize, usize)) -> Mosaic {
     let wb = [2.0, 1.0, 1.5];
     let mut seed = 0x9e37_79b9_7f4a_7c15u64;
     let mut dice = move || {
@@ -59,7 +58,7 @@ pub(super) struct Proof {
 
 impl Proof {
     pub(super) fn new(cfa: Cfa, revision: u32) -> Option<Proof> {
-        let photo = photo(cfa);
+        let photo = photo(cfa, SIDES);
         let picture = develop_told(&photo, &Options::of(revision), None, &|| false).ok()?.picture;
         Some(Proof { photo, picture })
     }
@@ -133,7 +132,7 @@ mod tests {
             println!("{apart:?} {:?}", gpu.fault());
             assert!(apart.is_some_and(|a| a.most <= 1));
             assert_eq!(gpu.laps().iter().map(|l| l.0).collect::<Vec<_>>(), ["test photo"]);
-            let photo = photo(cfa);
+            let photo = photo(cfa, SIDES);
             let there = develop_told_on(&gpu, &photo, &Options::of(revision), None, &|| false).unwrap();
             assert!(there.on_card);
             let stages: Vec<_> = gpu.laps().iter().map(|l| l.0).collect();
@@ -187,7 +186,7 @@ mod tests {
     #[test]
     fn a_broken_card_gives_the_processors_picture() {
         let test = "a_broken_card_gives_the_processors_picture";
-        let photo = photo(CFAS[0]);
+        let photo = photo(CFAS[0], SIDES);
         let options = Options::default();
         let whole = develop_told(&photo, &options, None, &|| false).unwrap();
         let wrong = |gpu: &Gpu| {
@@ -216,7 +215,7 @@ mod tests {
     #[test]
     fn a_develop_on_a_card_stops() {
         let Some(gpu) = own("a_develop_on_a_card_stops") else { return };
-        let photo = photo(CFAS[0]);
+        let photo = photo(CFAS[0], SIDES);
         let asked = std::sync::atomic::AtomicUsize::new(0);
         for after in [0, 3, 9, 20] {
             asked.store(0, std::sync::atomic::Ordering::Relaxed);

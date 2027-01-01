@@ -94,7 +94,8 @@ struct Frame<'a> {
     ends: [[f32; 3]; 3],
     key: String,
     head: String,
-    data: Room,
+    /// Not there while nothing looks at it and memory is scarce.
+    data: Option<Room>,
     tables: Room,
     seen: Room,
 }
@@ -166,10 +167,14 @@ impl Frame<'_> {
         Some(())
     }
 
+    fn data(&self) -> Option<&Buffer> {
+        self.data.as_deref()
+    }
+
     /// The frame on the scale where its noise is even.
     fn stable(&self, work: &mut Work) -> Option<Room> {
         let stable = self.gpu.space(self.size[0] * self.size[1])?;
-        self.each(work, "steady", 15, &[(1, &self.data), (2, &self.tables), (5, &stable)])?;
+        self.each(work, "steady", 15, &[(1, self.data()?), (2, &self.tables), (5, &stable)])?;
         self.in_place(work, "lift", Numbers::default(), 8, 20, &[(3, &stable)], &stable)?;
         Some(stable)
     }
@@ -181,14 +186,14 @@ impl Frame<'_> {
         let n = Numbers { cells: coarse, ..Default::default() };
         {
             let [sums, along, wide] = self.rooms(coarse[0] * coarse[1] * 8)?;
-            self.over(work, "count", n, coarse, LINES, 8, 20 * CELL * CELL, &[(1, &self.data), (5, made), (8, &sums)])?;
+            self.over(work, "count", n, coarse, LINES, 8, 20 * CELL * CELL, &[(1, self.data()?), (5, made), (8, &sums)])?;
             self.averages(work, coarse, 2, &sums, &along, &wide)?;
             self.each(work, "settle", 30, &[(5, made), (7, &wide)])?;
         }
         let cells = self.fine[0] * self.fine[1];
         let (level, miss, fix) = (gpu.room(cells * 4)?, gpu.room(cells * self.places * 3)?, gpu.room(cells * self.places)?);
         self.cells(work, "weigh", 15 * SIDE * SIDE, &[(5, made), (10, &level)])?;
-        self.cells(work, "compare", 50 * SIDE * SIDE, &[(1, &self.data), (5, made), (9, &level), (12, &miss)])?;
+        self.cells(work, "compare", 50 * SIDE * SIDE, &[(1, self.data()?), (5, made), (9, &level), (12, &miss)])?;
         self.cells(work, "judge", 60 * self.places, &[(9, &level), (11, &miss), (14, &fix), (15, &self.seen)])?;
         self.each(work, "mend", 25, &[(5, made), (13, &fix)])
     }
@@ -269,7 +274,7 @@ impl Gpu {
         let (head, places) = pattern(&m.cfa, g);
         let (knots, ends) = tables.numbers();
         let origin = net.and_then(|n| n.origin(&m.cfa)).unwrap_or((0, 0));
-        let frame = Frame {
+        let mut frame = Frame {
             gpu: self,
             size: [w, h],
             fine: [w / SIDE, h / SIDE],
@@ -284,19 +289,27 @@ impl Gpu {
             ends,
             key: format!("scene {:?}", m.cfa),
             head,
-            data: self.give(&m.data)?,
+            data: Some(self.give(&m.data)?),
             tables: self.give(knots)?,
             seen: self.give(&[&g.seen[..], &g.network[..]].concat())?,
         };
         // At most three pictures of this size and a half are there at once, and little besides.
         let stable = frame.stable(&mut work)?;
         work.ends("brightness and colour")?;
+        let tight = self.tight();
+        if tight {
+            frame.data = None;
+            work.rest()?;
+        }
         let clean = self.patches_in(&mut work, &stable, g)?;
         work.ends("patches")?;
         work.rest()?;
+        if tight {
+            frame.data = Some(self.give(&m.data)?);
+        }
         let n = Numbers { cells: frame.coarse(), averaged: true, ..Default::default() };
-        frame.in_place(&mut work, "hold", n, 16, 80, &[(1, &frame.data), (2, &frame.tables), (3, &stable), (4, &clean)], &stable)?;
-        let made = stable;
+        frame.in_place(&mut work, "hold", n, 16, 80, &[(1, frame.data()?), (2, &frame.tables), (3, &stable), (4, &clean)], &stable)?;
+        let mut made = stable;
         let share = match net {
             Some(_) => {
                 let share = self.space(w.div_ceil(2) * h)?;
@@ -328,6 +341,12 @@ impl Gpu {
                 within(ys, origin.1).any(|y| asks[y * blocks[0]..][xs.clone()].iter().any(|a| *a > 0))
             });
             if let Some(tiles) = tiles {
+                let away = if tight { Some(work.take::<f32>(&made, w * h)?) } else { None };
+                if away.is_some() {
+                    // Next to nothing in its place.
+                    made = self.space(1)?;
+                    work.rest()?;
+                }
                 let input = Input { width: w, height: h, cfa: m.cfa, stable: &[], range, unit: None, share: &[], stop: g.stop };
                 {
                     // Held to the sensor as they come, the clean rows take the place of the noisy.
@@ -341,7 +360,7 @@ impl Gpu {
                             return Some(());
                         }
                         let n = Numbers { y: some.start, cells: frame.coarse(), ring, ..Default::default() };
-                        let buffers = [(1, &*frame.data), (2, &frame.tables), (3, &stable), (4, of)];
+                        let buffers = [(1, frame.data()?), (2, &frame.tables), (3, &stable), (4, of)];
                         behind.next(work, some.clone(), |work, made| frame.rows(work, "hold", n, [w, some.len()], 16, 80, &[&buffers[..], &[(5, made)]].concat()))
                     })?;
                     behind.take_place(&mut work)?;
@@ -350,6 +369,10 @@ impl Gpu {
                 work.rest()?;
                 let there = stable;
                 frame.even(&mut work, &there)?;
+                if let Some(away) = away {
+                    work.rest()?;
+                    made = self.give(&away)?;
+                }
                 frame.each(&mut work, "join", 4, &[(5, &made), (17, &share), (18, &there)])?;
             }
         }

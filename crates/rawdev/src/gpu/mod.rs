@@ -21,6 +21,8 @@ mod device;
 #[cfg(feature = "gpu")]
 mod look;
 #[cfg(feature = "gpu")]
+mod memory;
+#[cfg(feature = "gpu")]
 mod network;
 #[cfg(feature = "gpu")]
 mod patches;
@@ -32,7 +34,7 @@ mod scene;
 #[cfg(feature = "gpu")]
 pub use compare::{apart, Apart};
 #[cfg(feature = "gpu")]
-pub use device::{name_of, Gpu, Moved, Pick, Taken};
+pub use device::{name_of, of_memory, Gpu, Moved, Pick, Taken};
 #[cfg(feature = "gpu")]
 pub use look::{Kind, Look, Stretch, KINDS};
 #[cfg(feature = "gpu")]
@@ -73,6 +75,14 @@ impl Gpu {
     }
 
     pub(crate) fn rest(&self) {
+        match *self {}
+    }
+
+    pub(crate) fn sound(&self) -> Option<()> {
+        match *self {}
+    }
+
+    pub(crate) fn within<T>(&self, _: [usize; 2], _: crate::Stop, _: impl FnMut() -> Option<T>) -> Option<T> {
         match *self {}
     }
 

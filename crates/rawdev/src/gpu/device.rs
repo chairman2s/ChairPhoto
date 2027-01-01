@@ -9,7 +9,7 @@ use super::patches::Way;
 use rayon::prelude::*;
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
@@ -82,6 +82,16 @@ pub struct Gpu {
     fault: Arc<Mutex<Option<String>>>,
     laps: Mutex<Vec<(&'static str, Duration)>>,
     taken: Mutex<Vec<Taken>>,
+    /// The picture at hand found no memory; nothing more is written down for it. See
+    /// [`Gpu::within`], as for the next four: why the last one was not made here; whether the
+    /// last one found too little; whether the one at hand is to do with less; the one at hand.
+    short: Arc<AtomicBool>,
+    lack: Mutex<Option<String>>,
+    scarce: AtomicBool,
+    tight: AtomicBool,
+    pub(super) turn: Mutex<()>,
+    /// Bytes there may be on the card at once: for tests, and to try what becomes of too few.
+    limit: AtomicU64,
     moved: Mutex<Moved>,
     /// Operations that take about [`PIECE`].
     pace: Mutex<f64>,
@@ -205,6 +215,12 @@ fn allowed(i: &wgpu::AdapterInfo, pick: Pick) -> bool {
     pick == Pick::Any || rank(i.device_type) < 3
 }
 
+/// Whether what went wrong is that the card's memory ran out.
+pub fn of_memory(why: &str) -> bool {
+    let why = why.to_lowercase();
+    ["out of memory", "not enough memory"].iter().any(|t| why.contains(t))
+}
+
 /// What the card tells of work that is done. Another thread may be the one it told, and that one
 /// passes it on a moment after everybody can see that the work is done.
 fn heard<T>(told: &std::sync::mpsc::Receiver<T>) -> Result<T, std::sync::mpsc::RecvTimeoutError> {
@@ -236,10 +252,23 @@ impl Gpu {
                 locked(&fault).get_or_insert(why);
             }
         };
-        let (error, lost) = (keep(&fault), keep(&fault));
-        device.on_uncaptured_error(Arc::new(move |e: wgpu::Error| error(e.to_string())));
-        device.set_device_lost_callback(move |why, text| lost(format!("the graphics card was lost ({why:?}) {text}")));
-        Ok(Gpu { device, queue, info, programs: Default::default(), fault, laps: Default::default(), taken: Default::default(), moved: Default::default(), pace: Mutex::new(FIRST), proofs: Default::default(), hangs: AtomicBool::new(false), look: Default::default(), watched: AtomicBool::new(false), way: Default::default(), spares: Default::default(), shelves: Default::default() })
+        let (error, lost) = (keep(&fault), fault.clone());
+        let short = Arc::new(AtomicBool::new(false));
+        let found = short.clone();
+        device.on_uncaptured_error(Arc::new(move |e: wgpu::Error| match e {
+            wgpu::Error::OutOfMemory { .. } => found.store(true, Ordering::Relaxed),
+            // Without the memory whatever was to use it is refused too.
+            _ if found.load(Ordering::Relaxed) => {}
+            e => error(e.to_string()),
+        }));
+        device.set_device_lost_callback(move |why, text| {
+            let why = format!("the graphics card was lost ({why:?}) {text}");
+            let mut first = locked(&lost);
+            if first.is_none() || of_memory(&why) {
+                *first = Some(why);
+            }
+        });
+        Ok(Gpu { device, queue, info, programs: Default::default(), fault, laps: Default::default(), taken: Default::default(), short, lack: Default::default(), scarce: AtomicBool::new(false), tight: AtomicBool::new(false), turn: Default::default(), limit: AtomicU64::new(u64::MAX), moved: Default::default(), pace: Mutex::new(FIRST), proofs: Default::default(), hangs: AtomicBool::new(false), look: Default::default(), watched: AtomicBool::new(false), way: Default::default(), spares: Default::default(), shelves: Default::default() })
     }
 
     /// The device and its driver.
@@ -262,18 +291,80 @@ impl Gpu {
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
             Ok(v) => Some(v),
             Err(_) => {
-                self.fail("the work for the graphics card broke off");
+                self.broken("the work for the graphics card broke off");
                 None
             }
         }
     }
 
+    /// Something is wrong, unless it is so for want of memory.
     pub(crate) fn fail(&self, why: impl Into<String>) {
+        if !self.short.load(Ordering::Relaxed) {
+            self.broken(why);
+        }
+    }
+
+    fn broken(&self, why: impl Into<String>) {
         locked(&self.fault).get_or_insert(why.into());
     }
 
-    fn sound(&self) -> Option<()> {
-        locked(&self.fault).is_none().then_some(())
+    /// `None` where the picture at hand cannot go on: for a fault, or for want of memory.
+    pub(crate) fn sound(&self) -> Option<()> {
+        (!self.short.load(Ordering::Relaxed) && locked(&self.fault).is_none()).then_some(())
+    }
+
+    /// Why the last picture was not made here although nothing is wrong with the card, or why it
+    /// had to do with less memory.
+    pub fn lacked(&self) -> Option<String> {
+        locked(&self.lack).clone()
+    }
+
+    pub(super) fn lack(&self, why: String) {
+        *locked(&self.lack) = Some(why);
+    }
+
+    pub(super) fn forget_lack(&self) {
+        *locked(&self.lack) = None;
+    }
+
+    /// Whether the picture at hand found no memory; it is over then.
+    pub(super) fn ran_short(&self) -> bool {
+        self.short.swap(false, Ordering::Relaxed)
+    }
+
+    pub(super) fn scarce(&self) -> bool {
+        self.scarce.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn be_scarce(&self, scarce: bool) {
+        self.scarce.store(scarce, Ordering::Relaxed);
+    }
+
+    /// Whether the picture at hand is to do with less memory: in smaller parts, and with what is
+    /// not needed at the moment in the main memory. That takes longer.
+    pub(super) fn tight(&self) -> bool {
+        self.tight.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn be_tight(&self, tight: bool) {
+        self.tight.store(tight, Ordering::Relaxed);
+    }
+
+    /// Have no more than `bytes` bytes on the card at once from now on, as if others had the rest: to
+    /// try what becomes of a picture that needs more.
+    pub fn limit(&self, bytes: u64) {
+        self.limit.store(bytes, Ordering::Relaxed);
+    }
+
+    /// Bytes that are on the card for us, in use or not.
+    pub(super) fn held(&self) -> u64 {
+        locked(&self.spares).held
+    }
+
+    /// Bytes the card gives in one piece.
+    pub(super) fn piece(&self) -> u64 {
+        let limits = self.device.limits();
+        limits.max_storage_buffer_binding_size.min(limits.max_buffer_size)
     }
 
     /// The time each stage of the last picture took, from handing its data over to having
@@ -293,6 +384,18 @@ impl Gpu {
 
     pub(super) fn keep_taken(&self, t: Vec<Taken>) {
         *locked(&self.taken) = t;
+    }
+
+    /// Run `f`, whose memory is no picture's.
+    pub(super) fn uncounted(&self, f: impl FnOnce()) {
+        let before = |s: &Spares| (s.most, s.reserved);
+        let (kept, memory) = (before(&locked(&self.spares)), locked(&self.moved).memory);
+        f();
+        {
+            let mut s = locked(&self.spares);
+            (s.most, s.reserved) = kept;
+        }
+        locked(&self.moved).memory = memory;
     }
 
     /// A stage asks for no more: note the most it had, and begin to count for the next.
@@ -401,6 +504,39 @@ impl Gpu {
         locked(&self.spares).rest();
     }
 
+    /// All that nobody uses, the memory to copy through too, and once it is given back: what it
+    /// was used for may still be under way.
+    pub(super) fn give_back(&self) {
+        for shelf in &self.shelves {
+            let gone: u64 = locked(shelf).drain(..).map(|b| b.size()).sum();
+            locked(&self.spares).held -= gone;
+        }
+        self.rest();
+        self.hears(None);
+    }
+
+    /// New memory on the card; where there is none, all that is spare goes back first.
+    fn fresh(&self, size: u64, usage: BufferUsages) -> Option<Buffer> {
+        for again in [false, true] {
+            if again {
+                self.give_back();
+            }
+            if self.held().saturating_add(size) > self.limit.load(Ordering::Relaxed) {
+                continue;
+            }
+            let scope = self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+            let b = self.device.create_buffer(&wgpu::BufferDescriptor { label: None, size, usage, mapped_at_creation: false });
+            if let Some(None) = now(scope.pop()) {
+                self.sound()?;
+                self.count(size);
+                return Some(b);
+            }
+        }
+        self.lack(format!("the graphics card has too little free memory: {:.0} MB more were asked for beside {:.0} MB", size as f64 / 1e6, self.held() as f64 / 1e6));
+        self.short.store(true, Ordering::Relaxed);
+        None
+    }
+
     /// Hand work over, after what is to be zero before it. Until both are handed over nobody gets
     /// to see that there is nothing left to make zero: they would fill it, and lose that.
     fn submit(&self, work: Option<wgpu::CommandBuffer>) -> wgpu::SubmissionIndex {
@@ -421,7 +557,7 @@ impl Gpu {
     /// [`Gpu::room`]; `zero`: whether it matters what is in it.
     fn room_or_spare(&self, len: usize, zero: bool) -> Option<Room> {
         let bytes = (len.max(4) * 4) as u64;
-        let most = self.device.limits().max_storage_buffer_binding_size.min(self.device.limits().max_buffer_size);
+        let most = self.piece();
         if bytes > most {
             self.fail(format!("the picture needs {bytes} bytes in one piece, the card gives {most}"));
         }
@@ -437,10 +573,7 @@ impl Gpu {
             }
             None => {
                 let usage = BufferUsages::STORAGE | BufferUsages::COPY_SRC | BufferUsages::COPY_DST;
-                let b = self.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: bytes, usage, mapped_at_creation: false });
-                self.sound()?;
-                self.count(bytes);
-                b
+                self.fresh(bytes, usage)?
             }
         };
         self.spend(Kind::Room, since);
@@ -513,8 +646,13 @@ impl Gpu {
         let mut shelf = std::mem::take(&mut *locked(&self.shelves[way]));
         let usage = if way == THERE { BufferUsages::MAP_WRITE | BufferUsages::COPY_SRC } else { BufferUsages::MAP_READ | BufferUsages::COPY_DST };
         while shelf.len() < BLOCKS {
-            shelf.push(self.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: BLOCK as u64, usage, mapped_at_creation: false }));
-            self.count(BLOCK as u64);
+            match self.fresh(BLOCK as u64, usage) {
+                Some(b) => shelf.push(b),
+                None => {
+                    self.shelve(way, shelf.drain(..));
+                    return None;
+                }
+            }
         }
         self.sound().map(|()| shelf)
     }
@@ -557,7 +695,7 @@ impl Gpu {
         let timeout = Some(if self.is_software() { PATIENCE_SOFT } else { PATIENCE });
         if let Err(e) = self.device.poll(wgpu::PollType::Wait { submission_index, timeout }) {
             self.hangs.store(true, Ordering::Relaxed);
-            self.fail(format!("the graphics card stopped answering: {e}"));
+            self.broken(format!("the graphics card stopped answering: {e}"));
         }
     }
 

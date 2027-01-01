@@ -1,10 +1,15 @@
-//! The groups of look-alike patches ([`crate::denoise::patches`]) on the card. The search goes
-//! first, for every reference patch; the processor replays from its answer which of them need a
-//! group; the card then makes those.
+//! The groups of look-alike patches ([`crate::denoise::patches`]) on the card. Which patches need
+//! a group depends on what the ones before them cover, so the processor keeps that account
+//! while the card searches and draws: the card finds the groups of the patches of the first
+//! turn, the processor sees from them which others are still needed (few), the card finds
+//! those, and makes the groups. The picture is done some rows at a time, one part's account
+//! kept while the card works on another's.
 
-use super::device::{Gpu, Program, Work};
-use crate::denoise::patches::{self, steps_within, turns, Grid};
+use super::device::{Answer, Gpu, Program, Work};
+use crate::denoise::patches::{self, bands, steps_within, Grid, Turns, BAND};
 use crate::denoise::CELL;
+use rayon::prelude::*;
+use std::collections::VecDeque;
 use wgpu::Buffer;
 
 /// Reference patches along a block, whose groups one group of threads makes.
@@ -13,6 +18,11 @@ const BLOCK: usize = 4;
 const ROOM: usize = 128 << 20;
 /// Blocks in one run of the program.
 const JOBS: usize = 256;
+/// Reference patches one run of the search takes, in groups of 64 threads.
+const SEARCHED: usize = 64 * 256;
+/// Bands of the picture done together, and how many such parts are searched ahead.
+const TOGETHER: usize = 32;
+const PARTS: usize = 2;
 
 /// The two sizes of [`patches::denoise`].
 #[derive(Clone, Copy)]
@@ -48,16 +58,16 @@ impl Gpu {
         let clean = self.room(w * h)?;
         let whole = vec![f32::MAX; w.div_ceil(CELL) * h.div_ceil(CELL)];
         let shown = self.give(if g.seen.is_empty() { &whole } else { &g.seen })?;
-        self.pass(work, &FIRST, own, own, &shown, &clean, g)?;
+        self.pass::<{ FIRST.patch }>(work, &FIRST, own, own, &shown, &clean, g)?;
         if g.twice() {
-            self.pass(work, &AGAIN, own, &clean, &shown, &clean, g)?;
+            self.pass::<{ AGAIN.patch }>(work, &AGAIN, own, &clean, &shown, &clean, g)?;
         }
         Some(clean)
     }
 
     /// One pass over the picture `own`, guided by `guide`, into `clean`.
     #[allow(clippy::too_many_arguments)]
-    fn pass(&self, work: &mut Work, size: &Size, own: &Buffer, guide: &Buffer, shown: &Buffer, clean: &Buffer, g: &Grid) -> Option<()> {
+    fn pass<const P: usize>(&self, work: &mut Work, size: &Size, own: &Buffer, guide: &Buffer, shown: &Buffer, clean: &Buffer, g: &Grid) -> Option<()> {
         let (w, h) = (g.width, g.height);
         let Size { patch, keep, reach, stride } = *size;
         let again = patch == AGAIN.patch;
@@ -75,44 +85,47 @@ impl Gpu {
         let key = |what: &str| format!("{what} {patch} {step}");
         let (search_key, solve_key, sums_key) = (key("match"), key("groups"), key("sums"));
 
-        let refs = |n: usize| (n - patch).div_ceil(stride) + 1;
-        let (across, down) = (refs(w), refs(h));
+        let (xs, all) = bands::<P>(g, stride);
+        let (across, down) = (xs.len(), all.iter().map(Vec::len).sum::<usize>());
         let flat: Vec<i32> = near.iter().flat_map(|(x, y)| [*x as i32, *y as i32]).collect();
         let steps = self.give(&flat)?;
         let members = self.room(across * down * words)?;
         let program = Program { key: &search_key, entry: "search", source: &search };
-        for row in (0..down).step_by(8) {
-            let numbers = [w, h, across, down, row].map(|v| v as u32);
-            let cost = (across * 8 * near.len() * patch * patch * 3) as f64;
-            work.run(program, &numbers, &[(1, guide), (2, &steps), (3, &members)], [across.div_ceil(8) as u32, 1, 1], cost)?;
-        }
-        let bits: Vec<u32> = work.take(&members, across * down * words)?;
-        let lists = if again { turns::<6>(g, true, &near, stride, &bits) } else { turns::<4>(g, false, &near, stride, &bits) };
-        drop(bits);
+        // Let the card find the groups that the bands of a part ask for.
+        let ask = |work: &mut Work, part: &[Turns<P>]| -> Option<Answer<u32>> {
+            let list: Vec<u32> = part.iter().flat_map(|t| &t.asked).copied().collect();
+            let told = self.room(list.len() * words)?;
+            let asked = self.give(&list)?;
+            for first in (0..list.len()).step_by(SEARCHED) {
+                let some = SEARCHED.min(list.len() - first);
+                let numbers = [w, h, across, first, some].map(|v| v as u32);
+                // Each distance, and about a dozen times each candidate to choose among them.
+                let cost = (some * near.len() * (patch * patch * 3 + 40)) as f64;
+                work.run(program, &numbers, &[(1, guide), (2, &steps), (3, &members), (4, &asked), (5, &told)], [some.div_ceil(64) as u32, 1, 1], cost)?;
+            }
+            work.ask(&told, list.len() * words)
+        };
+        // Which of them get one, band by band.
+        let choose = |part: &mut [Turns<P>], bits: Vec<u32>| -> Vec<Vec<u32>> {
+            let since = std::time::Instant::now();
+            let mut left = &bits[..];
+            let own = |t: &Turns<P>| left.split_off(..t.asked.len() * words).unwrap_or_default();
+            let each: Vec<_> = part.iter().map(own).collect();
+            let chosen = part.par_iter_mut().zip(each).map(|(t, own)| t.go(own)).collect();
+            self.step("patches chosen", since, since.elapsed());
+            chosen
+        };
 
-        // The blocks that have groups, and their references in a row.
+        // The blocks that have groups, by the number of their job.
         let (wide, high) = (across.div_ceil(BLOCK), down.div_ceil(BLOCK));
-        let mut of_block = vec![Vec::new(); wide * high];
-        for me in lists.into_iter().flatten() {
-            let (x, y) = (me as usize % across, me as usize / across);
-            of_block[y / BLOCK * wide + x / BLOCK].push(me);
-        }
-        let (mut jobs, mut needed) = (Vec::<u32>::new(), Vec::<u32>::new());
-        let mut job_of = vec![0u32; wide * high];
-        for (b, own) in of_block.iter().enumerate().filter(|(_, own)| !own.is_empty()) {
-            jobs.extend([b % wide, b / wide, needed.len(), own.len()].map(|v| v as u32));
-            needed.extend(own);
-            job_of[b] = jobs.len() as u32 / 4;
-        }
-        let count = jobs.len() / 4;
+        let of_block = self.room(wide * high)?;
         let mut which = vec![0u32; (2 * r + 1) * (2 * r + 1)];
         for (i, (x, y)) in near.iter().enumerate() {
             which[(y + r as isize) as usize * (2 * r + 1) + (x + r as isize) as usize] = i as u32 + 1;
         }
         let which = self.give(&which)?;
-        let (list, order, of_block) = (self.give(&jobs)?, self.give(&needed)?, self.give(&job_of)?);
         let foot = 3 * stride + 2 * r + patch;
-        let slots = (ROOM / (8 * foot * foot)).min(count).max(1);
+        let slots = ROOM / (8 * foot * foot);
         let blocks = self.room(slots * foot * foot * 2)?;
         let total = self.room(w * h * 2)?;
         // Counted from the program: the covariance, the filter, and what each photosite gathers.
@@ -129,20 +142,66 @@ impl Gpu {
             }
             Some(())
         };
-        for slot in (0..count).step_by(slots) {
-            let some = slots.min(count - slot);
-            for job in (slot..slot + some).step_by(JOBS) {
-                let here = JOBS.min(slot + some - job);
-                let refs: u32 = jobs[job * 4..(job + here) * 4].chunks_exact(4).map(|j| j[3]).sum();
-                let numbers = [w as u32, h as u32, across as u32, job as u32, slot as u32, 1f32.to_bits()];
-                let buffers = [(1, guide), (2, own), (3, &steps), (4, &members), (5, &which), (6, &list), (7, &order), (8, &blocks)];
-                work.run(solve, &numbers, &buffers, [here as u32, 1, 1], refs as f64 * each)?;
+        // Jobs are counted through the whole picture, so that a block of another part is no one's.
+        let mut before = 0;
+        let mut parts = all.chunks(TOGETHER).enumerate();
+        let mut ahead = VecDeque::new();
+        loop {
+            while ahead.len() < PARTS {
+                let Some((i, part)) = parts.next() else { break };
+                let part: Vec<Turns<P>> = part.par_iter().map(|rows| Turns::new(g, again, &near, stride, &xs, rows)).collect();
+                let asked = ask(work, &part)?;
+                ahead.push_back((i, part, asked));
             }
-            // The rows these blocks reach.
-            let row = |job: usize| jobs[job * 4 + 1] as usize * BLOCK * stride;
-            let from = row(slot).min(h - patch).saturating_sub(r);
-            let to = (row(slot + some - 1) + foot).min(h);
-            rows(work, "add", from, to, [slot, some], &[(1, &blocks), (2, &of_block), (3, &total)])?;
+            let Some((i, mut part, asked)) = ahead.pop_front() else { break };
+            let bits = work.answer(asked)?;
+            let chosen = choose(&mut part, bits);
+            let asked = ask(work, &part)?;
+            let bits = work.answer(asked)?;
+            let more = choose(&mut part, bits);
+            drop(part);
+
+            // A band's blocks one after the other, and a block's patches in the order of their turns.
+            let block = |me: u32| me as usize / across / BLOCK * wide + me as usize % across / BLOCK;
+            let sorted: Vec<Vec<u32>> = chosen
+                .into_par_iter()
+                .zip(more)
+                .map(|(mut own, more)| {
+                    own.extend(more);
+                    own.sort_by_key(|me| block(*me));
+                    own
+                })
+                .collect();
+            let needed = sorted.concat();
+            let (from_row, to_row) = (i * TOGETHER * BAND / BLOCK, ((i + 1) * TOGETHER * BAND / BLOCK).min(high));
+            let mut job_of = vec![0u32; wide * (to_row - from_row)];
+            let mut jobs = Vec::<u32>::new();
+            let mut first = 0;
+            for own in needed.chunk_by(|a, b| block(*a) == block(*b)) {
+                let b = block(own[0]);
+                jobs.extend([b % wide, b / wide, first, own.len()].map(|v| v as u32));
+                first += own.len();
+                job_of[b - from_row * wide] = (before + jobs.len() / 4) as u32;
+            }
+            let count = jobs.len() / 4;
+            self.give_at(&of_block, from_row * wide, &job_of)?;
+            let (list, order) = (self.give(&jobs)?, self.give(&needed)?);
+            for slot in (0..count).step_by(slots) {
+                let some = slots.min(count - slot);
+                for job in (slot..slot + some).step_by(JOBS) {
+                    let here = JOBS.min(slot + some - job);
+                    let refs: u32 = jobs[job * 4..(job + here) * 4].chunks_exact(4).map(|j| j[3]).sum();
+                    let numbers = [w as u32, h as u32, across as u32, job as u32, slot as u32, 1f32.to_bits()];
+                    let buffers = [(1, guide), (2, own), (3, &steps), (4, &members), (5, &which), (6, &list), (7, &order), (8, &blocks)];
+                    work.run(solve, &numbers, &buffers, [here as u32, 1, 1], refs as f64 * each)?;
+                }
+                // The rows these blocks reach.
+                let row = |job: usize| jobs[job * 4 + 1] as usize * BLOCK * stride;
+                let from = row(slot).min(h - patch).saturating_sub(r);
+                let to = (row(slot + some - 1) + foot).min(h);
+                rows(work, "add", from, to, [before + slot, some], &[(1, &blocks), (2, &of_block), (3, &total)])?;
+            }
+            before += count;
         }
         rows(work, "end", 0, h, [0, 0], &[(4, &total), (5, own), (6, shown), (7, clean)])
     }

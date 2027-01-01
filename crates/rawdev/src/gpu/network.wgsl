@@ -21,44 +21,65 @@ fn four(a: mat4x4f, b: mat4x4f, c: mat4x4f, p: vec4f, q: vec4f, r: vec4f) -> vec
     return a * p + b * q + c * r;
 }
 
-// Four pixels of a row and four of their channels at a time: the weights are read once for the
-// four, and what the pixels' windows share is read once as well.
-fn window(id: vec3u) -> array<vec4f, 4> {
+// Two rows of four pixels, and four of their channels, at a time: the weights are read once for
+// the eight, and what the pixels' windows share is read once as well.
+fn window(id: vec3u) -> array<vec4f, 8> {
     let o = id.z % CO;
     let line = n.w + 2u;
-    let start = ((id.z / CO * (n.h + 2u) + id.y) * line + 4u * id.x) * CI;
+    let start = ((id.z / CO * (n.h + 2u) + 2u * id.y) * line + 4u * id.x) * CI;
     var a = bias[o];
     var b = a;
     var c = a;
     var d = a;
+    var e = a;
+    var f = a;
+    var g = a;
+    var h = a;
     for (var i = 0u; i < CI; i++) {
+        let first = start + i;
+        var p0 = source[first];
+        var p1 = source[first + CI];
+        var p2 = source[first + 2u * CI];
+        var p3 = source[first + 3u * CI];
+        var p4 = source[first + 4u * CI];
+        var p5 = source[first + 5u * CI];
         for (var y = 0u; y < 3u; y++) {
-            let at = start + y * line * CI + i;
             let k = ((o * CI + i) * 3u + y) * 3u;
             let k0 = weights[k];
             let k1 = weights[k + 1u];
             let k2 = weights[k + 2u];
-            let p0 = source[at];
-            let p1 = source[at + CI];
-            let p2 = source[at + 2u * CI];
-            let p3 = source[at + 3u * CI];
-            let p4 = source[at + 4u * CI];
-            let p5 = source[at + 5u * CI];
             a += four(k0, k1, k2, p0, p1, p2);
             b += four(k0, k1, k2, p1, p2, p3);
             c += four(k0, k1, k2, p2, p3, p4);
             d += four(k0, k1, k2, p3, p4, p5);
+            // The row below, which is the upper one's next.
+            let at = first + (y + 1u) * line * CI;
+            p0 = source[at];
+            p1 = source[at + CI];
+            p2 = source[at + 2u * CI];
+            p3 = source[at + 3u * CI];
+            p4 = source[at + 4u * CI];
+            p5 = source[at + 5u * CI];
+            e += four(k0, k1, k2, p0, p1, p2);
+            f += four(k0, k1, k2, p1, p2, p3);
+            g += four(k0, k1, k2, p2, p3, p4);
+            h += four(k0, k1, k2, p3, p4, p5);
         }
     }
-    return array<vec4f, 4>(a, b, c, d);
+    return array<vec4f, 8>(a, b, c, d, e, f, g, h);
 }
 
+// The place of the first of the eight; the second row's lie `below()` further.
 fn place(id: vec3u) -> u32 {
-    return ((id.z / CO * (n.h + 2u) + id.y + 1u) * (n.w + 2u) + 4u * id.x + 1u) * CO + id.z % CO;
+    return ((id.z / CO * (n.h + 2u) + 2u * id.y + 1u) * (n.w + 2u) + 4u * id.x + 1u) * CO + id.z % CO;
+}
+
+fn below() -> u32 {
+    return (n.w + 2u) * CO;
 }
 
 fn outside(id: vec3u) -> bool {
-    return 4u * id.x >= n.w || id.y >= n.h || id.z >= n.tiles * CO;
+    return 4u * id.x >= n.w || 2u * id.y >= n.h || id.z >= n.tiles * CO;
 }
 
 // 3x3, then what is below zero is cut.
@@ -69,10 +90,15 @@ fn cut(@builtin(global_invocation_id) id: vec3u) {
     }
     let v = window(id);
     let at = place(id);
+    let next = at + below();
     result[at] = max(v[0], vec4f());
     result[at + CO] = max(v[1], vec4f());
     result[at + 2u * CO] = max(v[2], vec4f());
     result[at + 3u * CO] = max(v[3], vec4f());
+    result[next] = max(v[4], vec4f());
+    result[next + CO] = max(v[5], vec4f());
+    result[next + 2u * CO] = max(v[6], vec4f());
+    result[next + 3u * CO] = max(v[7], vec4f());
 }
 
 // 3x3, as it is.
@@ -83,10 +109,15 @@ fn same(@builtin(global_invocation_id) id: vec3u) {
     }
     let v = window(id);
     let at = place(id);
+    let next = at + below();
     result[at] = v[0];
     result[at + CO] = v[1];
     result[at + 2u * CO] = v[2];
     result[at + 3u * CO] = v[3];
+    result[next] = v[4];
+    result[next + CO] = v[5];
+    result[next + 2u * CO] = v[6];
+    result[next + 3u * CO] = v[7];
 }
 
 // 3x3, added to what is there.
@@ -97,10 +128,15 @@ fn add(@builtin(global_invocation_id) id: vec3u) {
     }
     let v = window(id);
     let at = place(id);
+    let next = at + below();
     result[at] += v[0];
     result[at + CO] += v[1];
     result[at + 2u * CO] += v[2];
     result[at + 3u * CO] += v[3];
+    result[next] += v[4];
+    result[next + CO] += v[5];
+    result[next + 2u * CO] += v[6];
+    result[next + 3u * CO] += v[7];
 }
 
 // 2x2 pixels become one.

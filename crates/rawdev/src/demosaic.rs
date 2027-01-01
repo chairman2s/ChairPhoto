@@ -13,8 +13,7 @@
 //! light, which shows where noise drowns the signal; [`crate::level`] puts that right.
 
 use crate::conv::{Pass, Weights, BLOCK};
-use crate::gpu::Gpu;
-use crate::{level, Cfa, Linear, Mosaic, Stop};
+use crate::{level, Cfa, Linear, Mosaic};
 use rayon::prelude::*;
 use std::sync::OnceLock;
 
@@ -50,7 +49,7 @@ fn mixed_all([r, g, b]: [&[f32]; 3], k: &[[f32; 3]; 3], row: &mut [f32]) {
         o[2] = k[2][0] * r[x] + k[2][1] * g[x] + k[2][2] * b[x];
     }
 }
-crate::wide::wide!(fn mixed(rgb: [&[f32]; 3], k: &[[f32; 3]; 3], row: &mut [f32]) = mixed_all);
+crate::wide::wide!(pub(crate) fn mixed(rgb: [&[f32]; 3], k: &[[f32; 3]; 3], row: &mut [f32]) = mixed_all);
 
 /// Interpolate a frame. Never fails: a filter pattern the nets do not know, or a sliver of a
 /// frame, is averaged from its neighbours instead.
@@ -58,15 +57,6 @@ pub fn interpolate(m: &Mosaic) -> Planes {
     let mut out = fill_in(m);
     level::hold(m, &mut out);
     out
-}
-
-/// [`interpolate`], the net on a graphics card where there is one; `None` once that fails or
-/// `stop` says so.
-pub(crate) fn interpolate_on(m: &Mosaic, gpu: Option<&Gpu>, stop: Stop) -> Option<Planes> {
-    let Some(gpu) = gpu else { return Some(interpolate(m)) };
-    let mut out = gpu.fill_in(m, stop)?;
-    level::hold(m, &mut out);
-    Some(out)
 }
 
 /// [`interpolate`] without the correction for strong noise.

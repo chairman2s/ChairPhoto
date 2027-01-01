@@ -3,6 +3,7 @@
 //! picture: how strongly noise is seen, which patches need a group, which tiles the network.
 
 use super::device::{Gpu, Program, Work};
+use super::Held;
 use crate::denoise::patches::Grid;
 use crate::denoise::small::{Input, Small};
 use crate::denoise::vst::Tables;
@@ -198,10 +199,10 @@ impl Gpu {
         m.width >= 64 && m.height >= 64 && m.data.par_iter().with_min_len(1 << 16).all(|v| v.is_finite())
     }
 
-    /// What [`crate::denoise::run_on`] makes of a single frame, all of it on the card; `None`
+    /// What [`crate::denoise::run_over`] makes of a single frame, all of it on the card; `None`
     /// once it fails or `g.stop` says so. `range`: the stabilised value of white in green.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn denoise(&self, m: &Mosaic, model: &NoiseModel, tables: &Tables, range: f32, mix: f32, g: &Grid, net: Option<&Small>) -> Option<Vec<f32>> {
+    pub(crate) fn denoise(&self, m: &Mosaic, model: &NoiseModel, tables: &Tables, range: f32, mix: f32, g: &Grid, net: Option<&Small>) -> Option<Held> {
         let mut since = Instant::now();
         let mut lap = |work: &mut Work, stage| {
             work.finish()?;
@@ -267,15 +268,22 @@ impl Gpu {
                 frame.each(&mut work, "join", 4, &[(5, &made), (17, &share), (18, &there)])?;
             }
         }
-        let out = work.take(&made, w * h)?;
         lap(&mut work, "brightness and colour")?;
-        Some(out)
+        Some(Held { picture: made })
+    }
+
+    /// Read a picture that is on the card into `out`.
+    pub(crate) fn fetch(&self, held: &Held, out: &mut [f32], stop: crate::Stop) -> Option<()> {
+        let since = Instant::now();
+        self.work(stop).take_into(&held.picture, out)?;
+        self.lap("brightness and colour", since);
+        Some(())
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::denoise::{run_on, Guess, Noise};
+    use crate::denoise::{run_over, Guess, Noise};
     use crate::gpu::tests::card;
     use crate::noise::tests::{normals, XTRANS};
     use crate::noise::NoiseModel;
@@ -302,7 +310,10 @@ mod tests {
                     })
                     .collect();
                 let m = Mosaic { width: w, height: h, data, cfa, wb: [2.0, 1.0, 1.5], cam_to_srgb: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], iso: None, camera: String::new() };
-                let run = |gpu| run_on(&m, &Noise::frame(model), strength, Guess::BuiltIn, gpu, &|| false);
+                let run = |gpu| {
+                    let mut m = m.clone();
+                    run_over(&mut m, &Noise::frame(model), strength, Guess::BuiltIn, gpu, &|| false).map(|_| m)
+                };
                 let (here, there) = (run(None).unwrap(), run(Some(&gpu)));
                 assert_eq!(gpu.fault(), None);
                 let there = there.unwrap();

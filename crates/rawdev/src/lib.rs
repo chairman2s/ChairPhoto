@@ -105,7 +105,7 @@ pub fn develop_unless(frame: &Mosaic, options: &Options, stop: Stop) -> Result<L
     frame.check()?;
     options.check()?;
     let mut frame = copy(frame);
-    prepare(&mut frame, options);
+    prepare(&mut frame, options, None);
     let model = (options.denoise > 0.0).then(|| noise::NoiseModel::measure(&frame));
     Ok(finish(&mut frame, model.map(denoise::Noise::frame), options, ALONE, stop)?.to_linear(&frame.cam_to_srgb))
 }
@@ -147,11 +147,21 @@ pub fn develop_told_on(gpu: &gpu::Gpu, frame: &Mosaic, options: &Options, optics
     if gpu.fault().is_none() {
         // The times are kept for one picture only.
         gpu.laps();
-        let made = gpu.guarded(|| told_on(frame, options, optics, Some(gpu), stop));
-        if let (Some(made), None) = (made, gpu.fault()) {
-            let made = made?;
-            // Asked each time, right after the work: a card can go wrong at any moment.
-            if gpu.prove(&frame.cfa, options.revision).is_some() {
+        gpu.begin();
+        let drawn = gpu.guarded(|| draw(frame, options, Some(gpu), stop));
+        if let (Some(drawn), None) = (drawn, gpu.fault()) {
+            let drawn = drawn?;
+            // Asked each time, right after the work: a card can go wrong at any moment. The
+            // processor finishes meanwhile.
+            let prove = || gpu.prove(&frame.cfa, options.revision).is_some();
+            let since = std::time::Instant::now();
+            let (made, took, proved) = std::thread::scope(|s| {
+                let proof = std::thread::Builder::new().spawn_scoped(s, prove);
+                let made = gpu.guarded(|| drawn.told(options, optics, true));
+                (made, since.elapsed(), proof.map_or_else(|_| prove(), |p| p.join().unwrap_or(false)))
+            });
+            gpu.step("blur measured", since, took);
+            if let (Some(made), true, None) = (made, proved, gpu.fault()) {
                 return Ok(made);
             }
         }
@@ -160,17 +170,60 @@ pub fn develop_told_on(gpu: &gpu::Gpu, frame: &Mosaic, options: &Options, optics
 }
 
 fn told_on(frame: &Mosaic, options: &Options, optics: Option<sharpen::Optics>, gpu: Option<&gpu::Gpu>, stop: Stop) -> Result<Told, String> {
+    Ok(draw(frame, options, gpu, stop)?.told(options, optics, gpu.is_some()))
+}
+
+/// A picture, and what is still to be told of it.
+struct Drawn {
+    picture: Linear,
+    moved: fringe::Moved,
+    frame: Mosaic,
+    model: noise::NoiseModel,
+    ceilings: [f32; 3],
+}
+
+impl Drawn {
+    fn told(self, options: &Options, optics: Option<sharpen::Optics>, on_card: bool) -> Told {
+        let Drawn { picture, moved, frame, model, ceilings } = self;
+        let capture = sharpen::Capture::with(&frame, &model, ceilings, sharpen::left(options.denoise), &picture, optics);
+        Told { picture, capture, moved, on_card }
+    }
+}
+
+fn draw(frame: &Mosaic, options: &Options, gpu: Option<&gpu::Gpu>, stop: Stop) -> Result<Drawn, String> {
     frame.check()?;
     options.check()?;
-    let mut frame = copy(frame);
-    prepare(&mut frame, options);
-    let model = noise::NoiseModel::measure(&frame);
-    let ceilings = highlights::ceilings(&frame);
+    let mut frame = told(gpu, "copy of the frame", || copy(frame));
+    prepare(&mut frame, options, gpu);
+    let ceilings = told(gpu, "ceilings found", || highlights::ceilings(&frame));
+    let (model, new) = rayon::join(
+        || told(gpu, "noise measured", || noise::NoiseModel::measure(&frame)),
+        || told(gpu, "highlights rebuilt", || highlights::rebuilt(&frame, ceilings, options.revision)),
+    );
+    // Before the denoiser: it finds each filter's ceiling by the pile of values at it, which
+    // smoothing would spread.
+    highlights::put(&mut frame, &new);
+    drop(new);
     let noise = (options.denoise > 0.0).then(|| denoise::Noise::frame(model));
-    let (planes, moved) = finish_told(&mut frame, noise, options, ALONE, gpu, stop)?;
-    let picture = planes.to_linear(&frame.cam_to_srgb);
-    let capture = sharpen::Capture::with(&frame, &model, ceilings, sharpen::left(options.denoise), &picture, optics);
-    Ok(Told { picture, capture, moved, on_card: gpu.is_some() })
+    // The picture's memory is new, and the computer clears it as it is first written to: with
+    // a card at work the processor has time for that before it is needed.
+    let size = 3 * frame.data.len();
+    let room = gpu.and_then(|_| std::thread::Builder::new().spawn(move || cleared(size)).ok());
+    let (moved, there) = ready(&mut frame, noise, options, ALONE, gpu, stop)?;
+    let k = &frame.cam_to_srgb;
+    let picture = match gpu {
+        Some(gpu) => gpu.picture(&frame, there, k, room.and_then(|r| r.join().ok()).unwrap_or_default(), stop).ok_or(STOPPED)?,
+        None => demosaic::interpolate(&frame).to_linear(k),
+    };
+    Ok(Drawn { picture, moved, frame, model, ceilings })
+}
+
+/// `n` zeros in memory that is truly there: untouched, it would be handed out piece by piece.
+fn cleared(n: usize) -> Vec<f32> {
+    let mut room = vec![0f32; n];
+    // One number of each page.
+    room.iter_mut().step_by(1024).for_each(|v| *std::hint::black_box(v) = 0.0);
+    room
 }
 
 /// The frame to work on: a copy, made by all threads together.
@@ -180,12 +233,22 @@ fn copy(frame: &Mosaic) -> Mosaic {
     Mosaic { data, camera: frame.camera.clone(), ..*frame }
 }
 
-fn prepare(frame: &mut Mosaic, options: &Options) {
-    badpix::repair(frame);
+fn prepare(frame: &mut Mosaic, options: &Options, gpu: Option<&gpu::Gpu>) {
+    told(gpu, "bad photosites repaired", || badpix::repair(frame));
     if options.revision >= 11 {
-        green::even(frame);
+        told(gpu, "greens evened", || green::even(frame));
     }
-    black::settle(std::slice::from_mut(frame));
+    told(gpu, "black settled", || black::settle(std::slice::from_mut(frame)));
+}
+
+/// Run a step of the processor's; whoever tries out a card is told how long it took.
+fn told<T>(gpu: Option<&gpu::Gpu>, what: &str, step: impl FnOnce() -> T) -> T {
+    let since = std::time::Instant::now();
+    let made = step();
+    if let Some(gpu) = gpu {
+        gpu.step(what, since, since.elapsed());
+    }
+    made
 }
 
 /// Develop a burst to one scene-linear picture, framed as `reference` (the sharpest frame when
@@ -271,27 +334,29 @@ pub(crate) const MERGED: bool = false;
 
 /// The stages a single frame and a merged burst share: highlights, denoise, demosaic.
 pub(crate) fn finish(frame: &mut Mosaic, noise: Option<denoise::Noise>, options: &Options, alone: bool, stop: Stop) -> Result<demosaic::Planes, String> {
-    finish_told(frame, noise, options, alone, None, stop).map(|(planes, _)| planes)
+    // Before the denoiser, as in [`draw`].
+    highlights::rebuild_as(frame, options.revision);
+    ready(frame, noise, options, alone, None, stop)?;
+    Ok(demosaic::interpolate(frame))
 }
 
-/// [`finish`], and which colours were moved onto green on the way; with the slow stages on a
-/// graphics card, where there is one.
-fn finish_told(
+/// [`finish`] from the denoiser up to the demosaic, and which colours were moved onto green on the
+/// way; with the slow stages on a graphics card, where there is one. The frame as it then is may
+/// be there still.
+fn ready(
     frame: &mut Mosaic,
     noise: Option<denoise::Noise>,
     options: &Options,
     alone: bool,
     gpu: Option<&gpu::Gpu>,
     stop: Stop,
-) -> Result<(demosaic::Planes, fringe::Moved), String> {
-    // Before the denoiser: it finds each filter's ceiling by the pile of values at it, which
-    // smoothing would spread.
-    highlights::rebuild_as(frame, options.revision);
+) -> Result<(fringe::Moved, Option<gpu::Held>), String> {
     // The denoiser is what a noisy frame's colours cannot be trusted after; without it they
     // are as the lens drew them.
     let calm = noise.as_ref().map_or(1.0, |n| fringe::calm(&n.model));
+    let mut there = None;
     if let Some(n) = noise {
-        *frame = denoise::run_on(frame, &n, options.denoise, Default::default(), gpu, stop).ok_or(STOPPED)?;
+        there = denoise::run_over(frame, &n, options.denoise, Default::default(), gpu, stop).ok_or(STOPPED)?;
     }
     if stop() {
         return Err(STOPPED.into());
@@ -300,9 +365,12 @@ fn finish_told(
     if alone && options.revision >= 11 {
         // After the denoiser, which takes each photosite's noise as the sensor made it, and
         // before the demosaic, which expects the three colours to show an edge in one place.
-        moved = fringe::align(frame, calm);
+        moved = told(gpu, "colours moved onto green", || fringe::align(frame, calm));
     }
-    Ok((demosaic::interpolate_on(frame, gpu, stop).ok_or(STOPPED)?, moved))
+    if moved != fringe::Moved::default() {
+        there = None;
+    }
+    Ok((moved, there))
 }
 
 #[cfg(test)]

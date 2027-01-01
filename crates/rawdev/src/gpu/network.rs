@@ -8,7 +8,7 @@ use crate::Cfa;
 use wgpu::Buffer;
 
 /// Tiles worked on together, so that the smallest maps still fill a large card.
-const TOGETHER: usize = 4;
+const TOGETHER: usize = 8;
 /// Rows of the frame one run of a program covers.
 const ROWS: usize = 256;
 
@@ -49,13 +49,13 @@ impl Weights {
     fn run(&self, work: &mut Work, entry: &str, side: usize, tiles: usize, from: &Buffer, to: &Buffer) -> Option<()> {
         let [ci, co] = self.fours;
         let source = || format!("const CI = {ci}u;\nconst CO = {co}u;\n{}", include_str!("network.wgsl"));
-        // Pixels written, and the window each is made from.
-        let (across, down, taps, wide) = match entry {
-            "halve" => (side / 2, side / 2, 4, 1),
-            "double" => (2 * side, 2 * side, 1, 1),
-            _ => (side, side, 9, 4),
+        // Pixels written, the window each is made from, and how many one thread does.
+        let (across, down, taps, [wide, high]) = match entry {
+            "halve" => (side / 2, side / 2, 4, [1, 1]),
+            "double" => (2 * side, 2 * side, 1, [1, 1]),
+            _ => (side, side, 9, [4, 2]),
         };
-        let groups = [(across / wide).div_ceil(4) as u32, down.div_ceil(4) as u32, (tiles * co).div_ceil(4) as u32];
+        let groups = [across.div_ceil(4 * wide) as u32, down.div_ceil(4 * high) as u32, (tiles * co).div_ceil(4) as u32];
         let cost = 2.0 * (across * down * tiles * taps * self.inputs * 4 * co) as f64;
         let program = Program { key: &self.key, entry, source: &source };
         work.run(program, &[side as u32, side as u32, tiles as u32], &[(1, from), (2, to), (3, &self.weights), (4, &self.bias)], groups, cost)

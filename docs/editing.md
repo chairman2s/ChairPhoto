@@ -665,8 +665,17 @@ version looks like**; a card only gets to it sooner.
 
 - **What runs there**: the denoiser as a whole (the scale where noise is even, look-alike patches,
   the network, brightness and colour held to the sensor's) and the demosaic net, with the weights
-  the processor uses. The frame goes to the card twice and comes back twice. The rest, sharpening
-  included, stays on the processor, and so do merged bursts.
+  the processor uses. The frame goes there once and comes back once clean, because red and blue are
+  moved onto green on the processor (it goes there again only where they were); from the demosaic
+  only the two colours each photosite lacks come back, straight into the finished picture. The
+  rest, sharpening included, stays on the processor, and so do merged bursts.
+- **Look-alike patches in turns.** Whether a patch needs a group depends on what the ones before it
+  cover, so the card searches the patches of the first turn, the processor sees which others are
+  still needed (`Turns` in `denoise/patches.rs`), and only those are searched. 32 bands of the
+  picture are one part, and two parts are under way at once.
+- **Side by side**: pictures of 4 MB and more cross in blocks, one filled or emptied while the card
+  copies another; the picture's memory is made ready while the card denoises; the blur is measured
+  while the test photo below is drawn.
 - **Every revision** is drawn there, as `Options::revision` says. What revision 11 added (the two
   greens evened, blown edges, red and blue moved onto green) runs on the processor before, between and
   after the card's stages, by the same code. Red and blue are moved by what the frame reads after the
@@ -710,7 +719,10 @@ version looks like**; a card only gets to it sooner.
   the processor changes in the WGSL too; `rawdev/gpu/*`'s tests compare each stage with it.
 
 **Trying a computer's card**: this prints the time of each stage, the memory, how far the picture
-lies from the processor's, and *IT WORKS* or *IT DOES NOT WORK* with the reason:
+lies from the processor's, and *IT WORKS* or *IT DOES NOT WORK* with the reason. It also shows where
+the time goes (`rawdev/gpu/look.rs`), from one develop more that is not among the timed ones: the
+processor's steps, its copies and waits, each program's time by the card's own clock, and the times
+in which the card had nothing to do:
 
 ```bash
 cargo run --release -p chairphoto-core --features raw-gpu --example raw_gpu -- PHOTO.ARW
@@ -719,7 +731,8 @@ cargo run --release -p chairphoto-core --features raw-gpu --example raw_gpu -- P
 It draws with the newest revision, as a new edit does; `--revision 10` with that one.
 
 Tests need no card: Mesa's lavapipe plays one (they are `SKIPPED` without it). It shows that the
-picture is right and nothing about speed. No speed on a real card has been measured yet.
+picture is right and nothing about speed. The one real card measured so far, an RTX 3080 beside a
+12-core processor, at `gpu::REVISION` 1: 3.7 s for a 67 MP photo at ISO 12800, 6.9 s on the processor.
 
 #### Merging a burst
 

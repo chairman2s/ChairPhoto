@@ -83,11 +83,13 @@ impl Gpu {
             self.fail("the processor could not develop the test photo");
             return None;
         };
-        let (laps, moved, since) = (self.laps(), self.moved(), std::time::Instant::now());
+        let (laps, moved, look, since) = (self.laps(), self.moved(), self.look(), std::time::Instant::now());
         let there = self.guarded(|| crate::told_on(&proof.photo, &Options::of(revision), None, Some(self), &|| false));
         // Its stages and its work are nobody's; the time counts, for whoever waits for a picture.
         self.laps();
         self.keep_moved(moved);
+        self.keep_look(look);
+        self.step("the test photo", since, since.elapsed());
         laps.into_iter().for_each(|(stage, took)| self.keep_lap(stage, took));
         self.lap("test photo", since);
         let picture = match there? {

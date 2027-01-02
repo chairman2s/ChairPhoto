@@ -25,7 +25,7 @@
 //! it is on the record beside the settings and not in the cache key.
 
 use super::cache::{self, CacheKey, FloatDecode};
-use super::{card, turn, For};
+use super::{card, kept, turn, For};
 use crate::develop_source::{FrameAt, RawSettings, Sharpen};
 use crate::framing::Frames;
 use crate::plugins::edit::{ClipMap, MadeBy, WorkingImage};
@@ -88,6 +88,22 @@ static TURN: Mutex<()> = Mutex::new(());
 /// that was superseded while sharpening does not hold a second one in memory. Taken after `TURN`.
 static FINISHING: Mutex<()> = Mutex::new(());
 
+/// The picture asked for last.
+static ASKED: Mutex<Option<(CacheKey, RawSettings)>> = Mutex::new(None);
+
+/// Whether to stop finishing a picture that its caller no longer waits for: once another is
+/// asked for. Until then it is finished, and kept ([`kept`]): whoever asks for it again, as the
+/// Darkroom does that steps to the neighbour being made ahead, has it sooner than from the start.
+fn overtaken(key: Option<&CacheKey>, settings: &RawSettings, abort: &AtomicBool) -> bool {
+    abort.load(Ordering::Relaxed) && {
+        !is_asked(&ASKED.lock().unwrap_or_else(|e| e.into_inner()), key, settings)
+    }
+}
+
+fn is_asked(asked: &Option<(CacheKey, RawSettings)>, key: Option<&CacheKey>, settings: &RawSettings) -> bool {
+    asked.as_ref().is_some_and(|(k, s)| Some(k) == key && s == settings)
+}
+
 fn aborted() -> MosaicError {
     MosaicError::Failed("decode aborted".into())
 }
@@ -99,7 +115,7 @@ fn wait_for<'a>(lock: &'a Mutex<()>, abort: &AtomicBool) -> Result<MutexGuard<'a
             Ok(g) => return Ok(g),
             Err(TryLockError::Poisoned(e)) => return Ok(e.into_inner()),
             Err(TryLockError::WouldBlock) if abort.load(Ordering::Relaxed) => return Err(aborted()),
-            Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(15)),
+            Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(5)),
         }
     }
 }
@@ -163,29 +179,50 @@ pub(super) fn load(
 ) -> Result<(WorkingImage, &'static str), MosaicError> {
     check(settings).map_err(MosaicError::Unsupported)?;
     let key = CacheKey::for_file(path);
-    let from_cache = || -> Result<Option<WorkingImage>, MosaicError> {
+    *ASKED.lock().unwrap_or_else(|e| e.into_inner()) = key.clone().map(|k| (k, settings.clone()));
+    let overtaken = || overtaken(key.as_ref(), settings, abort);
+    let in_memory = || key.as_ref().and_then(|key| drawn_by(what).iter().find_map(|on_card| kept::find(key, settings, *on_card)));
+    let from_cache = || -> Result<Option<(WorkingImage, &'static str)>, MosaicError> {
         let Some(key) = &key else { return Ok(None) };
+        if let Some(image) = in_memory() {
+            return Ok(Some((image, "memory")));
+        }
         for on_card in drawn_by(what) {
             if !cache::has_float_in(root, key, settings, *on_card) {
                 continue;
             }
+            let t = std::time::Instant::now();
             let _one = wait_for(&FINISHING, abort)?;
             if abort.load(Ordering::Relaxed) {
                 return Err(aborted());
             }
-            if let Some(d) = cache::read_float_in(root, key, settings, *on_card) {
-                return Ok(Some(image_from(d, settings)));
+            // Whoever finished one just now may have finished this one.
+            if let Some(image) = in_memory() {
+                return Ok(Some((image, "memory")));
+            }
+            let t_waited = t.elapsed();
+            if let Some((d, rgb)) = cache::read_unpacked_in(root, key, settings, *on_card, &overtaken) {
+                let t_read = t.elapsed();
+                let image = finished(&d, rgb, settings, &overtaken).ok_or_else(aborted)?;
+                eprintln!("develop: from the cache: waited {t_waited:.0?}, read {:.0?}, sharpened and turned {:.0?}", t_read - t_waited, t.elapsed() - t_read);
+                if what == For::Screen {
+                    kept::keep(key, settings, *on_card, &image);
+                }
+                return Ok(Some((image, "cache")));
+            }
+            if overtaken() {
+                return Err(aborted());
             }
         }
         Ok(None)
     };
-    if let Some(image) = from_cache()? {
-        return Ok((image, "cache"));
+    if let Some(found) = from_cache()? {
+        return Ok(found);
     }
     let _turn = wait_for(&TURN, abort)?;
     // Whoever had the turn may have developed this very file.
-    if let Some(image) = from_cache()? {
-        return Ok((image, "cache"));
+    if let Some(found) = from_cache()? {
+        return Ok(found);
     }
     let t = std::time::Instant::now();
     let (d, rgb) = if settings.burst.is_empty() {
@@ -215,7 +252,11 @@ pub(super) fn load(
         if abort.load(Ordering::Relaxed) {
             return Err(aborted());
         }
-        Ok((finished(&d, rgb.unwrap_or_else(|| half::unpack(&d.half)), settings), from))
+        let image = finished(&d, rgb.unwrap_or_else(|| half::unpack(&d.half)), settings, &overtaken).ok_or_else(aborted)?;
+        if let (Some(key), For::Screen) = (&key, what) {
+            kept::keep(key, settings, d.on_card, &image);
+        }
+        Ok((image, from))
     })
 }
 
@@ -232,6 +273,15 @@ pub(super) fn worth_picking() -> bool {
 pub(super) fn cached_bytes(root: &Path, path: &Path, settings: &RawSettings) -> Option<u64> {
     let key = CacheKey::for_file(path)?;
     drawn_by(For::Screen).iter().find_map(|on_card| cache::float_bytes_in(root, &key, settings, *on_card).filter(|_| cache::has_float_in(root, &key, settings, *on_card)))
+}
+
+/// Load the picture of the file at `path` from the cache into memory, where there is room for it
+/// without another having to go. It has `pixels`.
+pub(super) fn bring(root: &Path, path: &Path, settings: &RawSettings, pixels: u64, abort: &AtomicBool, cache_budget_bytes: u64) {
+    // Three floats a pixel; the clip map adds a hundredth.
+    if kept::has_room(pixels * 13) && cached(root, path, settings, For::Screen) {
+        let _ = load(For::Screen, root, path, settings, &[], abort, cache_budget_bytes, &|_, _, _| Err(aborted()));
+    }
 }
 
 /// Develop the file at `path` into the cache for the screen, and no further: nobody waits for
@@ -310,20 +360,23 @@ pub(super) fn decode_of(
 /// The picture as the pipeline takes it, sharpened as `settings` say and turned for display.
 ///
 /// Settings that sharpen come with a decode that was measured for it: a fresh develop is, and the
-/// cache gives no other ([`cache::read_float_in`]).
+/// cache gives no other ([`cache::read_unpacked_in`]).
 pub(crate) fn image_from(mut d: FloatDecode, settings: &RawSettings) -> WorkingImage {
     let rgb = half::unpack(&std::mem::take(&mut d.half));
-    finished(&d, rgb, settings)
+    finished(&d, rgb, settings, &|| false).expect("nobody stops it")
 }
 
 /// [`image_from`] of a decode somebody else still needs, whose `half` is unpacked already:
-/// `rgb`.
-fn finished(d: &FloatDecode, rgb: Vec<f32>, settings: &RawSettings) -> WorkingImage {
+/// `rgb`. `None` once `stop` says so.
+fn finished(d: &FloatDecode, rgb: Vec<f32>, settings: &RawSettings, stop: &(dyn Fn() -> bool + Sync)) -> Option<WorkingImage> {
     let FloatDecode { info, clipped, capture, on_card, .. } = d;
     let (w, h) = (info.width, info.height);
     let mut picture = Linear { width: w as usize, height: h as usize, rgb };
     if let Some(s) = settings.sharpen {
-        sharpen::run(&mut picture, capture.as_ref().expect("measured"), s.amount as f32 / Sharpen::AUTOMATIC.amount as f32);
+        let amount = s.amount as f32 / Sharpen::AUTOMATIC.amount as f32;
+        if !sharpen::run_until(&mut picture, capture.as_ref().expect("measured"), amount, stop) {
+            return None;
+        }
     }
     assert_eq!(picture.rgb.len(), w as usize * h as usize * 3, "checked by develop and the cache");
     let ((area, clipped), (w, h)) = (
@@ -331,10 +384,10 @@ fn finished(d: &FloatDecode, rgb: Vec<f32>, settings: &RawSettings) -> WorkingIm
         turn::size_of((w, h), info.orientation),
     );
     let area = Rgb32FImage::from_raw(w, h, area).expect("as many values as before");
-    WorkingImage {
+    Some(WorkingImage {
         // `raw::decode_mosaic` reads the camera's rectangle and nothing else.
         frames: Frames::whole(area.width(), area.height()),
-        area,
+        area: Arc::new(area),
         made_by: MadeBy::Engine3 {
             settings: settings.clone(),
             clipped: Arc::new(ClipMap { bits: clipped }),
@@ -350,7 +403,7 @@ fn finished(d: &FloatDecode, rgb: Vec<f32>, settings: &RawSettings) -> WorkingIm
         camera_ev: None,
         camera_look: None,
         lens: info.lens.clone(),
-    }
+    })
 }
 
 /// The clip map `bits` of a picture of `(w, h)`, turned with it.
@@ -555,9 +608,99 @@ pub(super) mod tests {
         let unread = |_: &Path, _: &AtomicBool, _: u32| panic!("it is in the cache");
         fill(&dir, &file, &settings, &idle, 1 << 30, &unread).unwrap_or_else(|e| panic!("{e}"));
         let (image, from) = load(For::Screen, &dir, &file, &settings, &[], &idle, 1 << 30, &unread).unwrap_or_else(|e| panic!("{e}"));
+        // Brought into memory as well, the open does not even read it.
+        kept::tests::allow(&dir);
+        let in_memory = || kept::find(&CacheKey::for_file(&file).unwrap(), &settings, false);
+        bring(&dir, &file, &settings, u64::MAX / 13, &idle, 1 << 30);
+        assert!(in_memory().is_none(), "no room for so large a one");
+        bring(&dir, &file, &settings, 160 * 128, &idle, 1 << 30);
+        assert!(in_memory().is_some_and(|i| i.area == image.area));
         let other = crate::test_support::TestTmpDir::new("engine3-pick-open");
         let (opened, _) = load(For::Screen, &other, &file, &settings, &[], &idle, 1 << 30, &frame).unwrap_or_else(|e| panic!("{e}"));
         assert!(from == "cache" && image.area == opened.area);
+    }
+
+    /// The second time it is the same picture, and its pixels are not made again. What a graphics
+    /// card drew never answers for a file.
+    #[test]
+    fn a_loaded_picture_comes_from_memory_the_next_time() {
+        let dir = crate::test_support::TestTmpDir::new("engine3-kept");
+        kept::tests::allow(&dir);
+        let file = dir.join("a.ARW");
+        std::fs::write(&file, b"stands for a RAW").unwrap();
+        let (idle, settings) = (AtomicBool::new(false), new_settings());
+        let get = |what| load(what, &dir, &file, &settings, &[], &idle, 1 << 30, &frame).unwrap_or_else(|e| panic!("{e}"));
+        let (made, from) = get(For::File);
+        assert_eq!(from, "engine 3");
+        let (read, from) = get(For::Screen);
+        assert!(from == "cache" && read.area == made.area, "a file's is not kept: exports come by the hundred");
+        for what in [For::Screen, For::File] {
+            let (kept, from) = get(what);
+            assert!(from == "memory" && Arc::ptr_eq(&kept.area, &read.area));
+        }
+        let key = CacheKey::for_file(&file).unwrap();
+        let other = RawSettings { denoise: 0.5, ..settings.clone() };
+        kept::keep(&key, &other, true, &read);
+        let refuse = |_: &Path, _: &AtomicBool, _: u32| Err(aborted());
+        assert!(load(For::File, &dir, &file, &other, &[], &idle, 1 << 30, &refuse).is_err(), "only a graphics card's is there");
+    }
+
+    /// Nobody waits for it: it is finished as long as nothing else was asked for, and dropped
+    /// halfway once something is.
+    #[test]
+    fn a_picture_nobody_waits_for_is_finished_until_another_is_asked_for() {
+        let dir = crate::test_support::TestTmpDir::new("engine3-overtaken");
+        let keys = ["a.ARW", "b.ARW"].map(|name| {
+            std::fs::write(dir.join(name), name).unwrap();
+            CacheKey::for_file(&dir.join(name)).unwrap()
+        });
+        let settings = new_settings();
+        let idle = AtomicBool::new(false);
+        let d = develop(For::File, Path::new("x"), &settings, &idle, &frame).unwrap_or_else(|e| panic!("{e}"));
+        cache::write_float_in(&dir, &keys[0], &settings, &d).unwrap();
+        let asked = Some((keys[0].clone(), settings.clone()));
+        assert!(is_asked(&asked, Some(&keys[0]), &settings));
+        assert!(!is_asked(&asked, Some(&keys[1]), &settings) && !is_asked(&asked, None, &settings));
+        assert!(!is_asked(&asked, Some(&keys[0]), &settings.unsharpened()));
+        assert!(!overtaken(Some(&keys[0]), &settings, &idle), "somebody waits for it");
+        let (read, rgb) = cache::read_unpacked_in(&dir, &keys[0], &settings, false, &|| false).expect("a hit");
+        assert!(finished(&read, rgb.clone(), &settings, &|| false).is_some());
+        assert!(finished(&read, rgb, &settings, &|| true).is_none());
+        assert!(cache::read_unpacked_in(&dir, &keys[0], &settings, false, &|| true).is_none());
+    }
+
+    /// What opening a picture that is in the cache takes, at 67 megapixels and on its side.
+    /// `cargo test --release -p chairphoto-core --lib cached_open_speed -- --ignored --nocapture`
+    #[test]
+    #[ignore = "prints times"]
+    fn cached_open_speed() {
+        const W: usize = 9984;
+        const H: usize = 6656;
+        let dir = crate::test_support::TestTmpDir::new("engine3-open-speed");
+        kept::tests::allow(&dir);
+        let file = dir.join("a.ARW");
+        std::fs::write(&file, b"stands for a RAW").unwrap();
+        let (key, settings, idle) = (CacheKey::for_file(&file).unwrap(), new_settings(), AtomicBool::new(false));
+        let rgb: Vec<f32> = (0..W * H * 3).into_par_iter().map(|i| 0.2 + 0.1 * ((i / 3 % W / 9 + i / 3 / W / 11) % 2) as f32 + (i % 7) as f32 * 1e-3).collect();
+        let small = develop(For::File, &file, &settings, &idle, &frame).unwrap_or_else(|e| panic!("{e}"));
+        let d = FloatDecode { info: info(W as u32, H as u32, Orientation::Rotate270), half: half::pack(&rgb), clipped: vec![0; (W * H).div_ceil(8)], capture: small.capture, on_card: false };
+        drop(rgb);
+        cache::write_float_in(&dir, &key, &settings, &d).unwrap();
+        drop(d);
+        for _ in 0..4 {
+            let mut took = [Duration::ZERO; 3];
+            let t = std::time::Instant::now();
+            drop(image_from(cache::read_float_in(&dir, &key, &settings, false).unwrap(), &settings));
+            took[0] = t.elapsed();
+            kept::clear();
+            for took in &mut took[1..] {
+                let t = std::time::Instant::now();
+                drop(load(For::Screen, &dir, &file, &settings, &[], &idle, 1 << 30, &frame).unwrap_or_else(|e| panic!("{e}")));
+                *took = t.elapsed();
+            }
+            println!("OPEN one step after the other {:.0?}, as it is {:.0?}, from memory {:.1?}", took[0], took[1], took[2]);
+        }
+        kept::clear();
     }
 
     /// One develop serves every amount: from the cache as from the develop itself, bit for bit.

@@ -42,6 +42,7 @@ pub mod cache;
 mod card;
 pub mod draft;
 pub mod engine3;
+mod kept;
 pub mod look;
 pub(crate) mod new_edit;
 pub mod offline;
@@ -331,6 +332,12 @@ pub(crate) fn release_all() {
     offline::clear();
 }
 
+/// [`release_all`] for a catalog switch: nothing of the old catalog stays in memory.
+pub(crate) fn forget_all() {
+    release_all();
+    kept::clear();
+}
+
 /// How many bytes the resident images hold right now — the number a "did it clean up"
 /// check reads.
 pub fn resident_bytes() -> usize {
@@ -381,7 +388,7 @@ pub(crate) fn test_image(w: u32, h: u32) -> Arc<WorkingImage> {
     use crate::framing::Frames;
     Arc::new(WorkingImage {
         frames: Frames::whole(w, h),
-        area: image::Rgb32FImage::new(w, h),
+        area: Arc::new(image::Rgb32FImage::new(w, h)),
         made_by: crate::plugins::edit::MadeBy::Engine2 { instead: None },
         cam_mul: [1.0; 4],
         pre_mul: [1.0; 4],

@@ -446,7 +446,13 @@ engine**, which forks "<name> (RAW)" with the framing copied and tone and look r
   set** holds the open photo and its preloaded neighbours in memory (4 GB budget; the open
   photo is never evicted for a neighbour). One **offline** image (`develop::offline`) serves
   engine-2 renders outside Develop — the Library loupe, cover thumbnails, exports — loaded
-  one at a time and kept 60 s. The **framed-base cache** keeps four geometry-applied bases,
+  one at a time and kept 60 s. Engine 3's **finished pictures** (`develop::kept`) stay in
+  memory after that for 15 minutes from their last use, so that a photo just left, seen large in
+  the Library, or picked and made ahead opens at once: at most a quarter of the memory that is
+  free and never more than 8 GB (ten 67-megapixel photos), least recently used first out. It is
+  looked at every 5 s and shrinks when other programs need the memory, and a catalog switch
+  empties it. Its pixels are shared with the resident and the offline image, not copied. What
+  an export loads is not kept. The **framed-base cache** keeps four geometry-applied bases,
   linear ones only up to 2560 px. **Cover** thumbnails cache on disk per file and look.
 - **Camera match.** When a working image is prepared it is measured against its own camera
   JPEG (`linear::camera_match_ev`), and a new engine-2 record stores that offset as
@@ -988,6 +994,8 @@ with the white balance, the lens data and the look the picture will have.
   - Picks not opened yet may fill three quarters of the cache, about 37 such photos of the
     default 20 GB. The ones after that get their draft only, so that a long cull does not push
     its own first picks out.
+  - The first ones are also finished and wait in memory, as long as nothing else has to go for
+    them (`engine3::bring`); not on battery.
   - The queue is the running app's: picks made before it started are not looked up. Off in
     Preferences, Darkroom ("Prepare the photos you pick, while you pause",
     `develop.preparePicks`).

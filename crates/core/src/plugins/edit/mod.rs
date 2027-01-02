@@ -1203,7 +1203,7 @@ fn tests_support_working(w: u32, h: u32) -> WorkingImage {
     use crate::framing::Frames;
     WorkingImage {
         frames: Frames::whole(w, h),
-        area: Rgb32FImage::from_fn(w, h, |x, y| image::Rgb([x as f32 / w as f32, y as f32 / h as f32, 0.3])),
+        area: std::sync::Arc::new(Rgb32FImage::from_fn(w, h, |x, y| image::Rgb([x as f32 / w as f32, y as f32 / h as f32, 0.3]))),
         made_by: MadeBy::Engine2 { instead: None },
         cam_mul: [1.0; 4],
         pre_mul: [1.0; 4],
@@ -1325,7 +1325,7 @@ mod tests {
         });
         std::sync::Arc::new(WorkingImage {
             frames: Frames::whole(64, 48),
-            area: linear,
+            area: std::sync::Arc::new(linear),
             made_by: MadeBy::Engine2 { instead: None },
             cam_mul: [1.0; 4],
             pre_mul: [1.0; 4],
@@ -1519,7 +1519,7 @@ mod tests {
     #[cfg(feature = "raw")]
     fn unclamped_values_pass_through_every_stage() {
         let mut img = synthetic_working(6.0).clone_for_test();
-        for (i, p) in img.area.pixels_mut().enumerate() {
+        for (i, p) in std::sync::Arc::make_mut(&mut img.area).pixels_mut().enumerate() {
             if i % 5 == 0 {
                 p.0 = [-0.02, 0.3, -0.4];
             }
@@ -1610,7 +1610,7 @@ mod tests {
         let frames = Frames { camera: Rect { x: 0, y: 0, w: 72, h: 48 }, v1: Rect { x: 10, y: 6, w: 64, h: 45 } };
         let cut = |r: Rect, frames: Frames| {
             let mut img = synthetic_working(0.4).clone_for_test();
-            img.area = Rgb32FImage::from_fn(r.w, r.h, |x, y| px(r.x + x, r.y + y));
+            img.area = std::sync::Arc::new(Rgb32FImage::from_fn(r.w, r.h, |x, y| px(r.x + x, r.y + y)));
             img.frames = frames;
             #[cfg(feature = "raw")]
             {
@@ -1680,7 +1680,7 @@ mod tests {
     #[cfg(feature = "raw")]
     fn vignetted_working(level: f32) -> std::sync::Arc<WorkingImage> {
         let mut img = synthetic_working(0.4).clone_for_test();
-        img.area = Rgb32FImage::from_pixel(64, 48, image::Rgb([level; 3]));
+        img.area = std::sync::Arc::new(Rgb32FImage::from_pixel(64, 48, image::Rgb([level; 3])));
         img.lens = Some(crate::lens::LensCorrection {
             source: "test".into(),
             vignetting: Some(crate::lens::Radial { knots: vec![0.0, 1.0], values: vec![1.0, 2.0] }),
@@ -1878,13 +1878,13 @@ mod tests {
         let mut img = synthetic_working(0.4).clone_for_test();
         let (w, h) = (96u32, 64u32);
         // Sensor white in a block near the top-left corner, a ramp elsewhere.
-        img.area = Rgb32FImage::from_fn(w, h, |x, y| {
+        img.area = std::sync::Arc::new(Rgb32FImage::from_fn(w, h, |x, y| {
             if (6..14).contains(&x) && (6..12).contains(&y) {
                 image::Rgb([1.0; 3])
             } else {
                 image::Rgb([0.2 + x as f32 * 0.003; 3])
             }
-        });
+        }));
         img.frames = Frames::whole(w, h);
         img.lens = Some(warp_lens([1.0, 0.9], [1.0, 1.0], [1.0, 1.0]));
         let img = std::sync::Arc::new(img);

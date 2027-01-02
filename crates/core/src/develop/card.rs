@@ -21,9 +21,9 @@ use super::For;
 use chairphoto_rawdev::{develop_told, sharpen, Mosaic, Options, Stop, Told};
 
 #[cfg(not(feature = "raw-gpu"))]
-pub(super) use without::{develop, in_use};
+pub(super) use without::{develop, in_use, is_ready};
 #[cfg(feature = "raw-gpu")]
-pub(super) use with::{develop, get_ready, in_use};
+pub(super) use with::{develop, get_ready, in_use, is_ready};
 
 #[cfg(not(feature = "raw-gpu"))]
 mod without {
@@ -31,6 +31,11 @@ mod without {
 
     /// Whether pictures drawn by a card are wanted at all.
     pub fn in_use() -> bool {
+        false
+    }
+
+    /// Whether a card is there to draw with at once.
+    pub fn is_ready() -> bool {
         false
     }
 
@@ -170,6 +175,11 @@ mod with {
                 now.0 = State::Off;
             }
         }
+    }
+
+    /// Whether a card is there to draw with at once; asks for none.
+    pub fn is_ready() -> bool {
+        pick().is_some() && matches!(state().0, State::Ready(_))
     }
 
     /// The card, once it is ready; `None` while the processor has to do.

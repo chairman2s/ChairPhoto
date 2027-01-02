@@ -67,7 +67,7 @@ pub(crate) fn cache_budget_bytes(state: &AppState) -> u64 {
     prep_settings(state).cache_budget_bytes
 }
 
-fn prep_settings(state: &AppState) -> Prep {
+pub(super) fn prep_settings(state: &AppState) -> Prep {
     let get = |k: &str| -> Option<String> {
         let guard = state.catalog.lock().ok()?;
         guard.as_ref()?.get_setting(k).ok().flatten()
@@ -401,6 +401,7 @@ fn prepare(
     (neighbours, ahead): (Vec<ToPrepare>, Ahead),
     prep: Prep,
 ) {
+    let _works = super::offline::SessionWorks::begin();
     let generation = claim.job;
     let abort = claim.abort.clone();
     let aborted = || abort.load(Ordering::Relaxed);
@@ -618,14 +619,14 @@ pub(crate) fn first_picture(
 }
 
 /// A draft with its look, as [`drafted`] found or made it.
-struct Drafted {
-    image: WorkingImage,
+pub(super) struct Drafted {
+    pub(super) image: WorkingImage,
     /// The file's sensor data, when it was unpacked for it.
-    unpacked: Option<crate::raw::RawMosaic>,
+    pub(super) unpacked: Option<crate::raw::RawMosaic>,
     /// Where the draft came from, and whether its look was kept with it or measured now.
     how: (&'static str, &'static str),
     /// The cache got a file for it just now: its budget is due a check ([`trim`]).
-    wrote: bool,
+    pub(super) wrote: bool,
     /// Reading (the cache; or unpacking, with the camera's JPEG read beside it), making the
     /// draft, the look; and of the reading, the unpack and the camera's JPEG, each alone.
     took: [std::time::Duration; 5],
@@ -636,7 +637,7 @@ struct Drafted {
 /// sensor data and kept there with the look measured on it. `None` when there is none to be
 /// had, or `abort` was set on the way. Touches nothing but the cache: whose draft it is, and
 /// whether anyone may see it, is the caller's business.
-fn drafted(
+pub(super) fn drafted(
     root: &std::path::Path,
     path: &std::path::Path,
     settings: &crate::develop_source::RawSettings,
@@ -753,7 +754,7 @@ pub(crate) fn drafts_ahead(claim: &JobClaim<DevelopStatus>, root: &std::path::Pa
 
 /// Bring the RAW cache in `root` back under its budget after drafts were written to it: the
 /// decodes are trimmed as they are written, a draft is not.
-fn trim(root: &std::path::Path, prep: &Prep) {
+pub(super) fn trim(root: &std::path::Path, prep: &Prep) {
     super::cache::trim_in(root, crate::raw::decoder_version(), prep.cache_budget_bytes);
 }
 

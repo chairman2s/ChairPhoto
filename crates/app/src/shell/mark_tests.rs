@@ -67,6 +67,72 @@ fn cull(app: &App, cx: &mut TestAppContext) -> Entity<CullView> {
     app.wired.root.clone().unwrap().read_with(cx, |r, _| r.cull().cloned()).expect("the session opened")
 }
 
+// --- picks made ahead -----------------------------------------------------------------------
+
+/// A pick waits to be developed ahead, in the catalog it was read from; taken back with a mark
+/// or with undo it does not, and stars make no pick.
+#[cfg(all(feature = "raw", feature = "edit"))]
+#[gpui_kit::test]
+fn picks_wait_to_be_developed_ahead(cx: &mut TestAppContext) {
+    use std::time::Duration;
+    let (app, _dir, ids) = with_photos(3, "marks-picks-ahead", cx);
+    app.state.jobs.picks_queue.hold(Duration::from_secs(600));
+    let from = app.wired.shell.read_with(cx, |s, _| s.rows_from()).unwrap();
+    let waiting = |app: &App| -> Vec<i64> {
+        app.state.jobs.picks_queue.waiting().into_iter().map(|(catalog, id)| {
+            assert_eq!(catalog, from);
+            id
+        }).collect()
+    };
+    select(&app, &ids[..2], cx);
+    press(&app, "3", cx);
+    assert!(waiting(&app).is_empty(), "stars are no pick");
+    press(&app, "p", cx);
+    assert_eq!(picks(&app, &ids), [PickState::Pick, PickState::Pick, PickState::None]);
+    let mut both = waiting(&app);
+    both.sort();
+    assert_eq!(both, &ids[..2]);
+    app.wired.shell.update(cx, |s, cx| s.undo_marks(Direction::Undo, true, cx));
+    cx.run_until_parked();
+    assert!(waiting(&app).is_empty(), "undone");
+    app.wired.shell.update(cx, |s, cx| s.undo_marks(Direction::Redo, true, cx));
+    cx.run_until_parked();
+    assert_eq!(waiting(&app).len(), 2, "and redone");
+}
+
+/// A key, a click and a drag each stop what is made ahead, whoever handles them; moving the
+/// pointer does not.
+#[cfg(all(feature = "raw", feature = "edit"))]
+#[gpui_kit::test]
+fn whatever_the_person_does_stops_what_is_made_ahead(cx: &mut TestAppContext) {
+    use gpui_kit::{point, px, InputEvent as _, Modifiers, MouseButton, MouseMoveEvent};
+    use std::sync::atomic::Ordering;
+    let (app, _dir, ids) = with_photos(2, "marks-stop-ahead", cx);
+    app.state.jobs.picks_queue.hold(std::time::Duration::from_secs(600));
+    select(&app, &ids[..1], cx);
+    press(&app, "p", cx);
+    let made = |app: &App| app.state.jobs.picks.install_fresh().unwrap();
+    let stop = made(&app);
+    press(&app, "right", cx);
+    assert!(stop.load(Ordering::Relaxed), "a key that an action takes");
+    let stop = made(&app);
+    let moved = |pressed_button, cx: &mut TestAppContext| {
+        cx.update_window(app.window(), |_, window, cx| {
+            window.render_frame(cx);
+            let e = MouseMoveEvent { position: point(px(300.), px(300.)), pressed_button, modifiers: Modifiers::default() };
+            window.dispatch_event(e.to_platform_input(), cx);
+        })
+        .unwrap();
+    };
+    moved(None, cx);
+    assert!(!stop.load(Ordering::Relaxed), "only the pointer");
+    moved(Some(MouseButton::Left), cx);
+    assert!(stop.load(Ordering::Relaxed), "a drag");
+    let stop = made(&app);
+    click(&app, "bench-mark-name", cx);
+    assert!(stop.load(Ordering::Relaxed), "a click");
+}
+
 // --- what will be marked ------------------------------------------------------------------
 
 #[gpui_kit::test]

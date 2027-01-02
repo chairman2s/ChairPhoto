@@ -32,7 +32,7 @@
 //! the declaration order of [`JobRegistry`]: scan, face indexing, face matching, sharpness,
 //! pHash, trash, import, reconcile, Smart Tagging, identity repair, identity conflict
 //! resolution, burst analysis, export, bundle export, slideshow, LocalSend send, ChairFrame send, the living-room review, the Flickr,
-//! SmugMug and Instagram uploads, the cache warm-up, the import dialog's card scan, develop, the cameras' looks.
+//! SmugMug and Instagram uploads, the cache warm-up, the import dialog's card scan, develop, the cameras' looks, a burst merge, the picks made ahead.
 //!
 //! Every nested acquisition in the backend obeys it:
 //!
@@ -54,6 +54,7 @@
 //! | a ChairFrame send (`chairframe::SendJob::run`), removal, forget or move (`chairframe::remove`, `forget`, `server_moved`) | the one-send-at-a-time turn ([`JobRegistry::chairframe_turn`]) → catalog, per read or record: the turn is taken with no lock held, and nothing takes it while holding another |
 //! | `review::start` (a living-room review's start) | catalog → the review abort ([`AbortGeneration::install_fresh_numbered`]: a newer review ends the one before). The review's own mutexes (`review::server`) are leaves: none is held across the catalog lock, the recorder or a socket |
 //! | `uploads::claim_upload` (a Flickr/SmugMug upload or an Instagram post start) | catalog → that service's upload abort, joined ([`AbortGeneration::join_numbered`]), never tripped |
+//! | `develop::picks` (the claim for one photo) | catalog → the picks abort. Its queue's mutex is a leaf, never held across another lock |
 //! | [`AbortGeneration::install_fresh_if_owner`] (a card import committing to index) | the scan abort → the import abort |
 //! | [`AbortGeneration::install_fresh_if_newer`] (a burst-analysis worker's claim) | one abort, released before the catalog is read |
 //! | `exports::claim_export`, `exports::claim_bundle_export`, `cache::claim_cache`, `scans::claim_card_scan` | one abort, released before the catalog is read |
@@ -636,6 +637,16 @@ pub struct JobRegistry {
     /// carry the job id.
     #[cfg(all(feature = "raw", feature = "edit"))]
     pub burst_merge: AbortGeneration,
+    /// Developing the person's picks ahead (`develop::picks`): a fresh flag for every photo,
+    /// installed under the catalog lock. A catalog switch trips it, and so does whatever the
+    /// person does next; the photo is then begun again after the next pause. No status slot and
+    /// no events: it only fills the RAW cache.
+    #[cfg(all(feature = "raw", feature = "edit"))]
+    pub picks: AbortGeneration,
+    /// What waits for [`Self::picks`]. Not an abort generation: each photo in it names its
+    /// catalog, and one of a catalog that is no longer open is dropped when its turn comes.
+    #[cfg(all(feature = "raw", feature = "edit"))]
+    pub picks_queue: crate::develop::picks::Queue,
     /// The order of the develop session's opens and closes (`editing::DevelopOrder`, #225):
     /// a call made earlier never undoes one made later. Not an abort generation — a catalog
     /// switch neither reads nor resets it (it trips `develop` itself).
@@ -698,6 +709,10 @@ impl JobRegistry {
             camera_looks: _,
             #[cfg(all(feature = "raw", feature = "edit"))]
             burst_merge: _,
+            #[cfg(all(feature = "raw", feature = "edit"))]
+            picks: _,
+            #[cfg(all(feature = "raw", feature = "edit"))]
+            picks_queue: _,
             develop_order: _,
         } = self;
         let slots = SlotGuards {
@@ -762,6 +777,10 @@ impl JobRegistry {
             camera_looks,
             #[cfg(all(feature = "raw", feature = "edit"))]
             burst_merge,
+            #[cfg(all(feature = "raw", feature = "edit"))]
+            picks,
+            #[cfg(all(feature = "raw", feature = "edit"))]
+            picks_queue: _,
             develop_order: _,
         } = self;
         Ok(AbortGuards {
@@ -801,6 +820,8 @@ impl JobRegistry {
             camera_looks: camera_looks.lock()?,
             #[cfg(all(feature = "raw", feature = "edit"))]
             burst_merge: burst_merge.lock()?,
+            #[cfg(all(feature = "raw", feature = "edit"))]
+            picks: picks.lock()?,
         })
     }
 }
@@ -843,6 +864,8 @@ pub struct AbortGuards<'a> {
     camera_looks: MutexGuard<'a, Arc<AtomicBool>>,
     #[cfg(all(feature = "raw", feature = "edit"))]
     burst_merge: MutexGuard<'a, Arc<AtomicBool>>,
+    #[cfg(all(feature = "raw", feature = "edit"))]
+    picks: MutexGuard<'a, Arc<AtomicBool>>,
 }
 
 impl AbortGuards<'_> {
@@ -885,6 +908,8 @@ impl AbortGuards<'_> {
             camera_looks,
             #[cfg(all(feature = "raw", feature = "edit"))]
             burst_merge,
+            #[cfg(all(feature = "raw", feature = "edit"))]
+            picks,
         } = self;
         scan.store(true, Ordering::Relaxed);
         #[cfg(feature = "faces")]
@@ -923,6 +948,8 @@ impl AbortGuards<'_> {
         camera_looks.store(true, Ordering::Relaxed);
         #[cfg(all(feature = "raw", feature = "edit"))]
         burst_merge.store(true, Ordering::Relaxed);
+        #[cfg(all(feature = "raw", feature = "edit"))]
+        picks.store(true, Ordering::Relaxed);
     }
 
     /// Trip every installed generation and replace each with a fresh, un-tripped one,
@@ -982,6 +1009,8 @@ impl AbortGuards<'_> {
                 ref mut camera_looks,
             #[cfg(all(feature = "raw", feature = "edit"))]
                 ref mut burst_merge,
+            #[cfg(all(feature = "raw", feature = "edit"))]
+                ref mut picks,
         } = self;
         let fresh_scan = Arc::new(AtomicBool::new(false));
         **scan = fresh_scan.clone();
@@ -1030,6 +1059,7 @@ impl AbortGuards<'_> {
             **develop = Arc::new(AtomicBool::new(false));
             **camera_looks = Arc::new(AtomicBool::new(false));
             **burst_merge = Arc::new(AtomicBool::new(false));
+            **picks = Arc::new(AtomicBool::new(false));
         }
         fresh_scan
     }

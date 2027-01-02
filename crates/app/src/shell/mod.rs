@@ -7,6 +7,7 @@
 //! `RootView::render_*` method in its own file; [`actions`] are what the chrome dispatches.
 
 pub mod actions;
+pub mod active;
 pub mod bench;
 pub mod command_pill;
 pub mod find;

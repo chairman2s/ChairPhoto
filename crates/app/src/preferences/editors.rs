@@ -5,7 +5,7 @@
 //! switch with the last drag summary). The GlSpike probe is dropped (parity.md).
 //!
 //! Every key but `develop.newEditEngine` is React's: `editor.<key>.gui` / `.cli`, `editor.rapidraw.bin` / `.format`,
-//! `develop.decodeCacheGb`, `develop.preloadNeighbours`, `develop.wbSlider`,
+//! `develop.decodeCacheGb`, `develop.preloadNeighbours`, `develop.preparePicks`, `develop.wbSlider`,
 //! `metrics.exportParity`, `editor.renderTiming`, `editor.renderTiming.lastSummary`.
 //!
 //! A saved editor path, RapidRAW binary or format tells the model ([`AppModel::editors_changed`])
@@ -34,6 +34,8 @@ pub const DECODE_CACHE_GB_KEY: &str = "develop.decodeCacheGb";
 pub const DEFAULT_DECODE_CACHE_GB: f64 = 20.;
 /// Neighbour preload, default on (`develop::session::PRELOAD_KEY`).
 pub const PRELOAD_KEY: &str = "develop.preloadNeighbours";
+/// Picks prepared ahead, default on (`develop::picks::PICKS_KEY`).
+pub const PICKS_KEY: &str = "develop.preparePicks";
 /// The "export equals view" total the export commands keep (`commands::export`).
 pub const EXPORT_PARITY_KEY: &str = "metrics.exportParity";
 /// The dev render-timing switch and its last drag summary (`renderTiming.ts`).
@@ -316,6 +318,7 @@ fn learned_looks(_: &Scope) -> Option<String> {
 struct DarkroomRead {
     gb: f64,
     preload: bool,
+    picks: bool,
     wb: WbPrefer,
     engine: u32,
     looks: Option<String>,
@@ -329,6 +332,7 @@ pub struct DarkroomSection {
     pub gb: Entity<InputState>,
     /// `None` until read (the control is disabled meanwhile).
     pub preload: Option<bool>,
+    pub picks: Option<bool>,
     pub wb: Option<WbPrefer>,
     /// The engine new RAW edits are made with.
     pub engine: Option<u32>,
@@ -363,6 +367,7 @@ impl DarkroomSection {
                 DarkroomRead {
                     gb: parse_cache_gb(get(DECODE_CACHE_GB_KEY).as_deref()),
                     preload: get(PRELOAD_KEY).as_deref() != Some("0"),
+                    picks: get(PICKS_KEY).as_deref() != Some("0"),
                     wb: WbPrefer::from_setting(get(WB_SLIDER_KEY).as_deref()),
                     engine: new_edit_engine(get(NEW_EDIT_ENGINE_KEY).as_deref()),
                     looks: learned_looks(scope),
@@ -375,6 +380,7 @@ impl DarkroomSection {
                 s.gb.update(cx, |i, cx| i.set_value(r.gb.to_string(), window, cx));
                 s.gb_loaded = true;
                 s.preload = Some(r.preload);
+                s.picks = Some(r.picks);
                 s.wb = Some(r.wb);
                 s.engine = Some(r.engine);
                 s.looks = r.looks;
@@ -387,6 +393,7 @@ impl DarkroomSection {
             ctx,
             gb,
             preload: None,
+            picks: None,
             wb: None,
             engine: None,
             looks: None,
@@ -457,6 +464,10 @@ impl DarkroomSection {
 
     pub fn set_preload(&mut self, on: bool, cx: &mut Context<Self>) {
         self.store_flag(PRELOAD_KEY, on, |s| &mut s.preload, |v| v != Some("0"), cx);
+    }
+
+    pub fn set_picks(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.store_flag(PICKS_KEY, on, |s| &mut s.picks, |v| v != Some("0"), cx);
     }
 
     pub fn set_timing(&mut self, on: bool, cx: &mut Context<Self>) {
@@ -553,6 +564,13 @@ impl Render for DarkroomSection {
                     .checked(self.preload.unwrap_or(true))
                     .disabled(self.preload.is_none())
                     .on_change(cx.listener(|s, on: &bool, _, cx| s.set_preload(*on, cx))),
+            )
+            .child(
+                ui::checkbox("darkroom-picks", "Prepare the photos you pick, while you pause")
+                    .text_size(TEXT_BODY)
+                    .checked(self.picks.unwrap_or(true))
+                    .disabled(self.picks.is_none())
+                    .on_change(cx.listener(|s, on: &bool, _, cx| s.set_picks(*on, cx))),
             )
             .child(wb)
             .child(engine)

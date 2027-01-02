@@ -45,6 +45,7 @@ pub mod engine3;
 pub mod look;
 pub(crate) mod new_edit;
 pub mod offline;
+pub mod picks;
 pub mod session;
 mod turn;
 #[cfg(test)]

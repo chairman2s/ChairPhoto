@@ -366,6 +366,21 @@ pub struct ScopeInfo {
 /// (App.tsx's `applyToSelection`), so the two surfaces cannot drift apart.
 pub use chairphoto_core::catalog::CullingMark as Mark;
 
+/// Tell the core which photos `changes` made picks, and which are none any more: picks are
+/// developed ahead while the person pauses (`develop::picks`).
+fn tell_picks(app: &chairphoto_core::app::AppState, from: CatalogIdentity, changes: &[chairphoto_core::catalog::MarkChange]) {
+    let picks: Vec<(i64, bool)> = changes
+        .iter()
+        .filter_map(|c| match c.after {
+            Mark::Pick(p) => Some((c.photo_id, p == chairphoto_core::catalog::PickState::Pick)),
+            _ => None,
+        })
+        .collect();
+    if !picks.is_empty() {
+        chairphoto_core::app::editing::picks_changed(app, from, &picks);
+    }
+}
+
 /// What the bench's marking controls act on ([`ShellState::marking`]).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Marking {
@@ -1502,7 +1517,11 @@ impl ShellState {
             }
             let asked = writes.len();
             let write =
-                cx.background_executor().spawn(async move { with_catalog_as(&state, from, |c| c.mark_photos(&writes)) });
+                cx.background_executor().spawn(async move {
+                    let changes = with_catalog_as(&state, from, |c| c.mark_photos(&writes))?;
+                    tell_picks(&state, from, &changes);
+                    Ok(changes)
+                });
             let result = write.await;
             // Recorded before anyone hears of it, so that an undo asked for next finds it.
             let mut line = None;
@@ -1638,7 +1657,12 @@ impl ShellState {
             let wanted = direction.oriented(changes.clone());
             let write = cx
                 .background_executor()
-                .spawn(async move { with_catalog_as(&state, from, |c| c.restore_marks(&wanted)) });
+                .spawn(async move {
+                    let done = with_catalog_as(&state, from, |c| c.restore_marks(&wanted))?;
+                    let now: Vec<_> = done.restored.iter().cloned().map(|c| c.reversed()).collect();
+                    tell_picks(&state, from, &now);
+                    Ok::<_, String>(done)
+                });
             let result = write.await;
             this.update(cx, |s, cx| {
                 if s.catalog_generation != generation {

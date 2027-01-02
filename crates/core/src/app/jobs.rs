@@ -1155,7 +1155,7 @@ impl DetachGuards<'_> {
             // (#133). Wait for that test instead; see `develop::serial`.
             #[cfg(test)]
             let _serial = crate::develop::serial();
-            crate::develop::release_all();
+            crate::develop::forget_all();
         }
     }
 }

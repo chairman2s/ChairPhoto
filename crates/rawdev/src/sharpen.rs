@@ -318,9 +318,15 @@ fn luma(p: &[f32]) -> f32 {
 /// Sharpen a developed picture in place. `amount` 0 = not at all, the same bytes; 1 = the
 /// measured amount; up to 2 goes further, within the same limits.
 pub fn run(picture: &mut Linear, about: &Capture, amount: f32) {
+    run_until(picture, about, amount, &|| false);
+}
+
+/// [`run`], given up as soon as `stop` says so: `picture` is then of no use, and the answer
+/// `false`.
+pub fn run_until(picture: &mut Linear, about: &Capture, amount: f32, stop: &(dyn Fn() -> bool + Sync)) -> bool {
     let (w, h) = (picture.width, picture.height);
     if !(amount > 0.0) || !about.is_usable() || w == 0 || h == 0 || picture.rgb.len() != w * h * 3 {
-        return;
+        return true;
     }
     let amount = amount.min(2.0);
     // Neighbouring strips are changed at the same time, so what they read is set aside first.
@@ -332,7 +338,18 @@ pub fn run(picture: &mut Linear, about: &Capture, amount: f32) {
     // A tile at a time, not a strip of them: with more than a few cores the last strips would
     // keep some busy while the others wait.
     let mut tiles: Vec<([usize; 2], Vec<&mut [f32]>)> = picture.rgb.par_chunks_mut(w * 3 * TILE).enumerate().flat_map_iter(|(row, rgb)| strip_of_tiles(row * TILE, rgb, w)).collect();
-    tiles.par_iter_mut().for_each_init(Room::default, |room, (at, rows)| tile(room, &source, about, &blur, amount, *at, rows));
+    let tile_unless_stopped = |room: &mut Room, (at, rows): &mut ([usize; 2], Vec<&mut [f32]>)| {
+        if stop() {
+            return None;
+        }
+        tile(room, &source, about, &blur, amount, *at, rows);
+        Some(())
+    };
+    tiles.par_iter_mut().map_init(Room::default, tile_unless_stopped).while_some().count() == tiles_in(w, h)
+}
+
+fn tiles_in(w: usize, h: usize) -> usize {
+    w.div_ceil(TILE) * h.div_ceil(TILE)
 }
 
 /// The tiles of the rows `rgb` of a picture `w` wide, of which the first is row `y0`: where each
@@ -828,6 +845,19 @@ mod tests {
             // X-Trans is left alone.
             assert_eq!(p == picture, matches!(cfa, Cfa::XTrans(_)));
         }
+    }
+
+    #[test]
+    fn it_stops_when_told() {
+        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+        let (picture, about) = develop_measured(&boxes(CFAS[0]), &Options::default(), None, &|| false).unwrap();
+        let (mut a, mut b) = (picture.clone(), picture.clone());
+        run(&mut a, &about, 1.0);
+        assert!(run_until(&mut b, &about, 1.0, &|| false) && a == b);
+        assert!(!run_until(&mut b, &about, 1.0, &|| true));
+        let asked = AtomicUsize::new(0);
+        let last = tiles_in(picture.width, picture.height) - 1;
+        assert!(!run_until(&mut picture.clone(), &about, 1.0, &|| asked.fetch_add(1, Relaxed) == last), "at the last tile as well");
     }
 
     #[test]

@@ -134,7 +134,7 @@ mod tests {
         });
         Arc::new(WorkingImage {
             frames: crate::framing::Frames::whole(96, 64),
-            area: linear,
+            area: Arc::new(linear),
             made_by: crate::plugins::edit::MadeBy::Engine2 { instead: None },
             cam_mul: [1.0; 4],
             pre_mul: [1.0; 4],

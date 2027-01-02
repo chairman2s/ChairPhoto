@@ -941,7 +941,7 @@ pub fn working_image_from(d: crate::raw::LinearDecode) -> WorkingImage {
     let mut dynimg = DynamicImage::ImageRgb32F(img);
     dynimg.apply_orientation(d.orientation);
     WorkingImage {
-        area: dynimg.into_rgb32f(),
+        area: Arc::new(dynimg.into_rgb32f()),
         frames,
         made_by: MadeBy::Engine2 { instead: None },
         cam_mul: d.cam_mul,

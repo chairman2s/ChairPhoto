@@ -128,7 +128,7 @@ pub(crate) fn image_from(kept: &Kept, settings: &RawSettings) -> Option<WorkingI
     let area = linear.into_rgb32f();
     Some(WorkingImage {
         frames: Frames::whole(area.width(), area.height()),
-        area,
+        area: std::sync::Arc::new(area),
         made_by: MadeBy::Draft { settings: settings.clone() },
         cam_mul: info.cam_mul,
         pre_mul: info.pre_mul,

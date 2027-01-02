@@ -62,7 +62,8 @@ use crate::develop_source::{RawSettings, Sharpen};
 use crate::framing::{Frames, Rect};
 use crate::raw::{LinearDecode, PictureInfo};
 use chairphoto_rawdev::sharpen::Capture;
-use std::io::{BufWriter, Read, Write};
+use rayon::prelude::*;
+use std::io::{BufWriter, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 
 /// Bumped when the file format or the decode contract changes (the decode contract lives in
@@ -141,6 +142,11 @@ impl CacheKey {
         })
     }
 
+    #[cfg(test)]
+    pub(super) fn is_under(&self, dir: &Path) -> bool {
+        Path::new(&self.key).starts_with(dir)
+    }
+
     /// The same file developed by engine 3 with `settings`, however sharpened, on the processor
     /// or on a graphics card.
     fn developed_with(&self, settings: &RawSettings, on_card: bool) -> CacheKey {
@@ -215,14 +221,84 @@ pub(crate) fn read_in(root: &Path, key: &CacheKey) -> Option<LinearDecode> {
     Some(LinearDecode { width, height, frames: frames?, rgb16, orientation, cam_mul, pre_mul, rgb_cam, wbct, lens })
 }
 
-/// Engine 3's cached picture of `file` with `settings` — not sharpened yet — or `None` as for
-/// [`read`]. A file that cannot be sharpened as `settings` ask is a miss. `on_card`: the one a
-/// graphics card drew, which is another file.
+/// [`read_unpacked_in`] the plain way, and nothing unpacked.
+#[cfg(test)]
 pub(crate) fn read_float_in(root: &Path, file: &CacheKey, settings: &RawSettings, on_card: bool) -> Option<FloatDecode> {
     let key = file.developed_with(settings, on_card);
     let path = file_in(&float_dir_for(root, &key.decoder), &key);
-    let magics: &[_] = if settings.sharpen.is_some() { &[FLOAT_MAGIC] } else { &[FLOAT_MAGIC, FLOAT_MAGIC_1] };
-    let Body { info, samples: half, tail: mut clipped, .. } = read_file(&path, magics, &key)?;
+    let Body { info, samples, tail, .. } = read_file(&path, float_magics(settings), &key)?;
+    float_decode(info, samples, tail, settings, on_card)
+}
+
+/// Engine 3's cached picture of `file` with `settings` — not sharpened yet — or `None` as for
+/// [`read`]. A file that cannot be sharpened as `settings` ask is a miss. `on_card`: the one a
+/// graphics card drew, which is another file.
+///
+/// Its values are unpacked as they are read, a part on every core at a time; `half` is empty.
+/// `None` as well once `stop` says so.
+pub(crate) fn read_unpacked_in(root: &Path, file: &CacheKey, settings: &RawSettings, on_card: bool, stop: &(dyn Fn() -> bool + Sync)) -> Option<(FloatDecode, Vec<f32>)> {
+    let key = file.developed_with(settings, on_card);
+    let path = file_in(&float_dir_for(root, &key.decoder), &key);
+    let f = std::fs::File::open(&path).ok()?;
+    let len = f.metadata().ok()?.len();
+    let Head { info, samples, samples_at, tail, .. } = read_head(&mut std::io::BufReader::new(&f), float_magics(settings), &key, len)?;
+    let mut rgb = vec![0f32; samples];
+    rgb.par_chunks_mut(PART)
+        .enumerate()
+        .map_init(Vec::new, |half, (i, rgb)| {
+            if stop() {
+                return None;
+            }
+            if half.len() != rgb.len() {
+                *half = vec![0u16; rgb.len()]; // not `resize`: a loop in an unoptimized build
+            }
+            read_at(&f, half, samples_at + (i * PART * 2) as u64)?;
+            chairphoto_rawdev::half::unpack_into(rgb, half);
+            Some(())
+        })
+        .while_some()
+        .count()
+        .eq(&samples.div_ceil(PART))
+        .then_some(())?;
+    let mut rest = vec![0u8; tail];
+    let mut f = f;
+    f.seek(std::io::SeekFrom::Start(samples_at + samples as u64 * 2)).ok()?;
+    f.read_exact(&mut rest).ok()?;
+    used_now(&path);
+    Some((float_decode(info, Vec::new(), rest, settings, on_card)?, rgb))
+}
+
+/// Values read at a time by one core.
+const PART: usize = 1 << 19;
+
+/// `to.len()` little-endian `u16`s of `f` from byte `at` on, by any number of threads at once.
+fn read_at(f: &std::fs::File, to: &mut [u16], at: u64) -> Option<()> {
+    // SAFETY: as in [`read_u16s`].
+    let bytes = unsafe { std::slice::from_raw_parts_mut(to.as_mut_ptr().cast::<u8>(), to.len() * 2) };
+    #[cfg(unix)]
+    std::os::unix::fs::FileExt::read_exact_at(f, bytes, at).ok()?;
+    #[cfg(windows)]
+    {
+        let mut done = 0;
+        while done < bytes.len() {
+            match std::os::windows::fs::FileExt::seek_read(f, &mut bytes[done..], at + done as u64).ok()? {
+                0 => return None,
+                n => done += n,
+            }
+        }
+    }
+    if cfg!(target_endian = "big") {
+        to.iter_mut().for_each(|v| *v = u16::from_le(*v));
+    }
+    Some(())
+}
+
+fn float_magics(settings: &RawSettings) -> &'static [&'static [u8; 8]] {
+    if settings.sharpen.is_some() { &[FLOAT_MAGIC] } else { &[FLOAT_MAGIC, FLOAT_MAGIC_1] }
+}
+
+/// What follows the samples, taken apart; `None` when it cannot be sharpened as `settings` ask.
+fn float_decode(info: PictureInfo, half: Vec<u16>, mut clipped: Vec<u8>, settings: &RawSettings, on_card: bool) -> Option<FloatDecode> {
     let measured = clipped.split_off(clip_bytes(info.width as u64 * info.height as u64) as usize);
     let capture = capture_from(&measured);
     if settings.sharpen.is_some() && capture.is_none() {
@@ -231,7 +307,7 @@ pub(crate) fn read_float_in(root: &Path, file: &CacheKey, settings: &RawSettings
     Some(FloatDecode { info, half, clipped, capture, on_card })
 }
 
-/// Whether [`read_float_in`] has a file to read; it may still turn out damaged.
+/// Whether [`read_unpacked_in`] has a file to read; it may still turn out damaged.
 pub(crate) fn has_float_in(root: &Path, file: &CacheKey, settings: &RawSettings, on_card: bool) -> bool {
     let key = file.developed_with(settings, on_card);
     let Ok(mut f) = std::fs::File::open(file_in(&float_dir_for(root, &key.decoder), &key)) else { return false };
@@ -239,7 +315,7 @@ pub(crate) fn has_float_in(root: &Path, file: &CacheKey, settings: &RawSettings,
     settings.sharpen.is_none() || f.read_exact(&mut magic).is_ok() && &magic == FLOAT_MAGIC
 }
 
-/// How many bytes [`read_float_in`]'s file takes; `None` when there is none.
+/// How many bytes [`read_unpacked_in`]'s file takes; `None` when there is none.
 pub(crate) fn float_bytes_in(root: &Path, file: &CacheKey, settings: &RawSettings, on_card: bool) -> Option<u64> {
     let key = file.developed_with(settings, on_card);
     std::fs::metadata(file_in(&float_dir_for(root, &key.decoder), &key)).ok().map(|m| m.len())
@@ -319,14 +395,37 @@ fn read_file(path: &Path, magics: &[&[u8; 8]], key: &CacheKey) -> Option<Body> {
     let len = file.metadata().ok()?.len();
     let mut r = std::io::BufReader::with_capacity(1 << 20, file);
     let decoded = read_body(&mut r, magics, key, len)?;
-    // Least-recently-used: a hit counts as a use.
-    if let Ok(f) = std::fs::File::options().write(true).open(path) {
-        let _ = f.set_modified(std::time::SystemTime::now());
-    }
+    used_now(path);
     Some(decoded)
 }
 
+/// Least-recently-used: a hit counts as a use.
+fn used_now(path: &Path) {
+    if let Ok(f) = std::fs::File::options().write(true).open(path) {
+        let _ = f.set_modified(std::time::SystemTime::now());
+    }
+}
+
+/// What comes before the samples, and how much they and the rest take.
+struct Head {
+    info: PictureInfo,
+    frames: Option<Frames>,
+    /// Values, not bytes.
+    samples: usize,
+    samples_at: u64,
+    tail: usize,
+}
+
 fn read_body(r: &mut impl Read, magics: &[&[u8; 8]], key: &CacheKey, file_len: u64) -> Option<Body> {
+    let Head { info, frames, samples, tail, .. } = read_head(r, magics, key, file_len)?;
+    let samples = read_u16s(r, samples)?;
+    let mut rest = vec![0u8; tail];
+    r.read_exact(&mut rest).ok()?;
+    Some(Body { info, frames, samples, tail: rest })
+}
+
+/// `None` too when the file is not as long as it has to be.
+fn read_head(r: &mut impl Read, magics: &[&[u8; 8]], key: &CacheKey, file_len: u64) -> Option<Head> {
     let mut magic = [0u8; 8];
     r.read_exact(&mut magic).ok()?;
     if !magics.contains(&&magic) {
@@ -397,10 +496,8 @@ fn read_body(r: &mut impl Read, magics: &[&[u8; 8]], key: &CacheKey, file_len: u
     if header + n * 2 + tail != file_len {
         return None; // truncated or padded: not a file this writer produced
     }
-    let samples = read_u16s(r, n as usize)?;
-    let mut rest = vec![0u8; tail as usize];
-    r.read_exact(&mut rest).ok()?;
-    Some(Body { info: PictureInfo { width, height, orientation, cam_mul, pre_mul, rgb_cam, wbct, lens }, frames, samples, tail: rest })
+    let info = PictureInfo { width, height, orientation, cam_mul, pre_mul, rgb_cam, wbct, lens };
+    Some(Head { info, frames, samples: n as usize, samples_at: header, tail: tail as usize })
 }
 
 /// Read `n` little-endian `u16`s. On a little-endian machine the file's bytes already are
@@ -817,6 +914,30 @@ mod tests {
             capture: Some(measured()),
             on_card: false,
         }
+    }
+
+    /// Read on every core and unpacked on the way, it is what reading and then unpacking gives: a
+    /// picture of several parts, the last one short. A file cut short is a miss for both.
+    #[test]
+    fn a_float_decode_read_in_parts_is_the_same() {
+        let r = root("float-parts");
+        let k = key("/photos/a.ARW|1|2", "dec");
+        let settings = crate::develop::engine3::new_settings();
+        let mut d = floats(701, 603);
+        assert!(d.half.len() > 2 * PART && !d.half.len().is_multiple_of(PART));
+        d.half.iter_mut().enumerate().for_each(|(i, v)| *v = (i * 7919 % 0x7bff) as u16);
+        write_float_in(&r, &k, &settings, &d).unwrap();
+        let whole = read_float_in(&r, &k, &settings, false).expect("a hit");
+        let (parts, rgb) = read_unpacked_in(&r, &k, &settings, false, &|| false).expect("a hit");
+        assert!(rgb == chairphoto_rawdev::half::unpack(&d.half));
+        assert!(parts.half.is_empty() && whole.half == d.half);
+        assert_eq!((&parts.info, &parts.clipped, parts.capture), (&whole.info, &whole.clipped, whole.capture));
+        assert!(read_unpacked_in(&r, &k, &settings, false, &|| true).is_none(), "stopped");
+        let key = k.developed_with(&settings, false);
+        let path = file_in(&float_dir_for(&r, &key.decoder), &key);
+        std::fs::File::options().write(true).open(&path).unwrap().set_len(std::fs::metadata(&path).unwrap().len() - 1).unwrap();
+        assert!(read_unpacked_in(&r, &k, &settings, false, &|| false).is_none() && read_float_in(&r, &k, &settings, false).is_none());
+        std::fs::remove_dir_all(&r).ok();
     }
 
     /// Thirteen different numbers.

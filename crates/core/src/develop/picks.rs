@@ -8,6 +8,7 @@
 //! - It starts only while no Darkroom worker and no Library render or export develops, and any
 //!   of them stops it (`offline::Spare`).
 //! - Without a quick develop (`engine3::worth_picking`), or on battery, it makes the drafts only.
+//! - The first ones also wait in memory, finished, while there is room (`engine3::bring`).
 //! - Picks that wait to be opened may fill three quarters of the cache ([`has_room`]); after that
 //!   it makes drafts only. So a large cull never pushes its own first picks out.
 //!
@@ -261,12 +262,20 @@ fn make(state: &AppState, root: &Path, photo: &ToPrepare, stop: &AtomicBool, roo
     if draft.wrote {
         session::trim(root, &prep);
     }
+    let on_battery = on_battery(Path::new("/sys/class/power_supply"));
+    let crate::raw::RawSupport::Supported(frame) = crate::raw::probe(&photo.path) else { return Done::NoPicture };
+    let pixels = frame.width as u64 * frame.height as u64;
+    let bring = || {
+        if !on_battery {
+            engine3::bring(root, &photo.path, &settings, pixels, stop, budget);
+        }
+    };
     if let Some(bytes) = engine3::cached_bytes(root, &photo.path, &settings) {
+        bring();
         return Done::Picture(bytes);
     }
     // Three half floats a pixel; the clip map adds a fiftieth.
-    let crate::raw::RawSupport::Supported(frame) = crate::raw::probe(&photo.path) else { return Done::NoPicture };
-    if !engine3::worth_picking() || on_battery(Path::new("/sys/class/power_supply")) || !room(frame.width as u64 * frame.height as u64 * 6) {
+    if !engine3::worth_picking() || on_battery || !room(pixels * 6) {
         return Done::NoPicture;
     }
     // The develop takes what the draft was made from, once; the draft itself is not needed.
@@ -278,6 +287,7 @@ fn make(state: &AppState, root: &Path, photo: &ToPrepare, stop: &AtomicBool, roo
     };
     match engine3::fill(root, &photo.path, &settings, stop, budget, &read) {
         Ok(()) => {
+            bring();
             eprintln!("develop: pick {} made ahead in {:.2?}", photo.photo_id, t.elapsed());
             engine3::cached_bytes(root, &photo.path, &settings).map_or(Done::NoPicture, Done::Picture)
         }

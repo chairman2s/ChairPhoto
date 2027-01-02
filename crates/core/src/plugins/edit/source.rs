@@ -139,8 +139,10 @@ impl ClipMap {
 /// Engine 2's `area` can be a little larger than the picture: it holds both frames a record
 /// can be on (`crate::framing`). Engine 3's is the camera's rectangle, its only frame. Read the
 /// picture through [`picture`](Self::picture).
+#[derive(Clone)]
 pub struct WorkingImage {
-    pub area: Rgb32FImage,
+    /// Shared by the copies of this image, which so cost nothing.
+    pub area: std::sync::Arc<Rgb32FImage>,
     /// Where each frame lies in `area`.
     pub frames: Frames,
     pub made_by: MadeBy,
@@ -169,30 +171,17 @@ fn cut(area: &Rgb32FImage, r: Rect) -> Rgb32FImage {
 }
 
 impl WorkingImage {
-    /// A field-for-field copy, for tests that vary one field of a shared image.
+    /// A copy of a shared image, for tests that vary one field of it.
     #[cfg(test)]
     pub fn clone_for_test(&self) -> WorkingImage {
-        WorkingImage {
-            area: self.area.clone(),
-            frames: self.frames,
-            made_by: self.made_by.clone(),
-            cam_mul: self.cam_mul,
-            pre_mul: self.pre_mul,
-            rgb_cam: self.rgb_cam,
-            wbct: self.wbct.clone(),
-            decoder: self.decoder,
-            camera_ev: self.camera_ev,
-            camera_look: self.camera_look.clone(),
-            #[cfg(feature = "raw")]
-            lens: self.lens.clone(),
-        }
+        self.clone()
     }
 
     /// The picture on `framing`'s frame: what a record's geometry is measured against.
     pub fn picture(&self, framing: Framing) -> Cow<'_, Rgb32FImage> {
         let r = self.frames.of(framing);
         if r == Rect::whole(self.area.width(), self.area.height()) {
-            return Cow::Borrowed(&self.area);
+            return Cow::Borrowed(&*self.area);
         }
         Cow::Owned(cut(&self.area, r))
     }

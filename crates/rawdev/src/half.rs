@@ -68,6 +68,12 @@ pub fn unpack(v: &[u16]) -> Vec<f32> {
     out
 }
 
+/// [`unpack`] into `to`, on this thread.
+pub fn unpack_into(to: &mut [f32], from: &[u16]) {
+    assert_eq!(to.len(), from.len());
+    from_halves(to, from);
+}
+
 fn to_halves(to: &mut [u16], from: &[f32]) {
     #[cfg(target_arch = "x86_64")]
     if x86::there() {

@@ -71,7 +71,7 @@ pub const ENABLED_KEY: &str = "modules.enabled";
 /// - `editor` — external editors and RapidRaw (`editor.<key>.*`, `editor.rapidraw.*`),
 ///   `editor.renderTiming.lastShell`;
 /// - `develop` — the Darkroom (`develop.decodeCacheGb`, `develop.preloadNeighbours`,
-///   `develop.wbSlider`);
+///   `develop.preparePicks`, `develop.wbSlider`);
 /// - `basic-editor` — the Darkroom's presets (`basic-editor.presets`; the Basic Editor
 ///   folded into the Darkroom, #104);
 /// - `metrics` — `metrics.exportParity`;

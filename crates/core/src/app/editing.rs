@@ -163,6 +163,21 @@ fn record_to_prepare(state: &AppState, catalog: CatalogIdentity, photo_id: i64, 
     }
 }
 
+/// The learned look of the camera that took `photo_id`.
+#[cfg(all(feature = "raw", feature = "edit"))]
+fn learned_look(state: &AppState, catalog: CatalogIdentity, photo_id: i64) -> Option<String> {
+    with_catalog_as(state, catalog, |c| Ok(super::camera_looks::of_photo(c, photo_id))).ok().flatten()
+}
+
+/// What is needed to prepare a photo that is not open: its RAW, the record its Library face
+/// shows, its camera's look. `None` when it has no reachable RAW, or `catalog` is not open.
+#[cfg(all(feature = "raw", feature = "edit"))]
+pub(crate) fn to_prepare(state: &AppState, catalog: CatalogIdentity, photo_id: i64) -> Option<crate::develop::session::ToPrepare> {
+    let path = original_path(state, Some(catalog), photo_id).ok().filter(|p| crate::scanner::is_raw(p))?;
+    let (record, look) = (face_record(state, catalog, photo_id), learned_look(state, catalog, photo_id));
+    Some(crate::develop::session::ToPrepare { photo_id, path, record, look, asked: std::time::Instant::now() })
+}
+
 /// The Darkroom opened `photo_id`: claim the develop session and start preparing its
 /// working image, then — at lower priority, silently — its `neighbours` (N+1 first).
 /// Returns the state right now; changes arrive as `develop:source`. A neighbour that is not
@@ -211,15 +226,11 @@ pub fn develop_open(
     #[cfg(all(feature = "raw", feature = "edit"))]
     {
         use crate::develop::session::ToPrepare;
-        let look = move |state: &AppState, id: i64| with_catalog_as(state, catalog, |c| Ok(super::camera_looks::of_photo(c, id))).ok().flatten();
-        // A photo beside the open one: its RAW, the record its Library face shows, its camera's look.
-        let beside = move |state: &AppState, id: i64| -> Option<ToPrepare> {
-            let path = original_path(state, Some(catalog), id).ok().filter(|p| crate::scanner::is_raw(p))?;
-            Some(ToPrepare { photo_id: id, path, record: face_record(state, catalog, id), look: look(state, id), asked: std::time::Instant::now() })
-        };
+        let beside = move |state: &AppState, id: i64| to_prepare(state, catalog, id);
+        state.jobs.picks_queue.opened(catalog, photo_id);
         let neighbours: Vec<ToPrepare> = neighbours.iter().copied().filter(|&n| n != photo_id).filter_map(|n| beside(state, n)).collect();
         let record = record_to_prepare(state, catalog, photo_id, shown);
-        let photo = ToPrepare { photo_id, path, record, look: look(state, photo_id), asked };
+        let photo = ToPrepare { photo_id, path, record, look: learned_look(state, catalog, photo_id), asked };
         // Read when their turn comes, on the worker: an open answers before it reads ten photos.
         let ahead = crate::develop::session::Ahead {
             ids: around.ahead.iter().copied().filter(|n| *n != photo_id && !neighbours.iter().any(|p| p.photo_id == *n)).collect(),
@@ -236,6 +247,24 @@ pub fn develop_open(
         order.settle(ticket)?;
         Ok(probe)
     }
+}
+
+/// The person marked photos of catalog `from` as picks (`true`) or no longer as picks: picks are
+/// developed ahead while they pause (`develop::picks`). Cheap; nothing without `raw` + `edit`.
+pub fn picks_changed(state: &AppState, from: CatalogIdentity, changes: &[(i64, bool)]) {
+    #[cfg(all(feature = "raw", feature = "edit"))]
+    crate::develop::picks::changed(state, from, changes);
+    #[cfg(not(all(feature = "raw", feature = "edit")))]
+    let _ = (state, from, changes);
+}
+
+/// The person does something: what is made ahead of their picks stops until they pause. Cheap
+/// enough for every key and click on the UI thread.
+pub fn person_active(state: &AppState) {
+    #[cfg(all(feature = "raw", feature = "edit"))]
+    crate::develop::picks::person_active(state);
+    #[cfg(not(all(feature = "raw", feature = "edit")))]
+    let _ = state;
 }
 
 /// The develop source state right now for `photo_id` (a view re-attaching).

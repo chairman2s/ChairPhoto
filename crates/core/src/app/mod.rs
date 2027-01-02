@@ -136,6 +136,12 @@ impl AppState {
     pub fn set_events(&self, sink: Arc<dyn EventSink>) -> bool {
         self.events.set(sink).is_ok()
     }
+
+    /// The same state with no front end to tell: for a worker that has nothing to report and
+    /// may outlive the front end, which its sink would keep alive.
+    pub fn without_events(&self) -> AppState {
+        AppState { events: Arc::default(), ..self.clone() }
+    }
 }
 
 /// Background work sends through the state it already holds.

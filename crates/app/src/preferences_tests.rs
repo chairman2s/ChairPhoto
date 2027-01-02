@@ -708,6 +708,7 @@ fn editors_and_darkroom_save_reacts_keys(cx: &mut TestAppContext) {
     let app = start(cx);
     open_catalog(&app, &dir, cx);
     put_setting(&app, "develop.preloadNeighbours", "0");
+    put_setting(&app, "develop.preparePicks", "0");
     put_setting(&app, "metrics.exportParity", "{\"checked\":2,\"differing\":0}");
     put_setting(&app, "editor.renderTiming", "1");
     put_setting(&app, "editor.renderTiming.lastSummary", "p50 12 ms");
@@ -730,7 +731,7 @@ fn editors_and_darkroom_save_reacts_keys(cx: &mut TestAppContext) {
 
     d.read_with(cx, |d, cx| {
         assert_eq!(d.gb.read(cx).value(), "20", "the default size");
-        assert_eq!(d.preload, Some(false));
+        assert_eq!((d.preload, d.picks), (Some(false), Some(false)));
         assert_eq!(d.wb, Some(WbPrefer::Kelvin));
         assert_eq!(d.timing, Some(true));
         assert_eq!(d.last_summary, "p50 12 ms");
@@ -752,6 +753,9 @@ fn editors_and_darkroom_save_reacts_keys(cx: &mut TestAppContext) {
     d.update(cx, |d, cx| d.set_preload(true, cx));
     work(cx);
     assert_eq!(setting(&app, "develop.preloadNeighbours").as_deref(), Some("1"));
+    d.update(cx, |d, cx| d.set_picks(true, cx));
+    work(cx);
+    assert_eq!(setting(&app, "develop.preparePicks").as_deref(), Some("1"));
     d.update(cx, |d, cx| d.set_wb(WbPrefer::Relative, cx));
     work(cx);
     assert_eq!(setting(&app, "develop.wbSlider").as_deref(), Some("relative"));

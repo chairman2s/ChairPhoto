@@ -125,6 +125,8 @@ pub struct RootView {
     pub(crate) confirm_serial: u64,
     resize: Option<Resize>,
     _observers: [Subscription; 10],
+    /// The person's keys, for what the core makes ahead (`shell::active`).
+    _active: Subscription,
     /// Develop takes the keys when it opens (its arrows step the filmstrip) and hands them
     /// back to the grid when the Library returns — on the change of surface only, never on
     /// another shell notify, so an input in a side column or a dialog keeps its focus.
@@ -168,6 +170,10 @@ impl RootView {
         });
         let compare = cx.new(|cx| CompareView::new(shell.clone(), images.clone(), cx));
         let catalog_epoch = model.read(cx).catalog_epoch;
+        let _active = {
+            let app = model.read(cx).state().clone();
+            crate::shell::active::keys(app, cx)
+        };
         #[cfg(feature = "edit")]
         let darkroom = {
             let pool: std::sync::Arc<dyn crate::image_store::Submit> = match model.read(cx).pool() {
@@ -317,6 +323,7 @@ impl RootView {
             confirm_serial: 0,
             resize: None,
             _observers,
+            _active,
             #[cfg(feature = "edit")]
             _develop_focus,
         }
@@ -782,6 +789,7 @@ impl Render for RootView {
             .flex_col()
             .bg(colors.canvas)
             .text_color(colors.txt)
+            .child(crate::shell::active::pointer(model.state().clone()))
             .child(title_bar)
             .child(body)
             .children(self.stacks.as_ref().map(|(dialog, _)| dialog.clone()))

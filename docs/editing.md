@@ -977,6 +977,20 @@ with the white balance, the lens data and the look the picture will have.
   waiting. Stepping through a shoot then finds each first picture in the cache. Nothing is
   made beside the open photo's develop: one neighbour's draft made meanwhile cost that
   develop 8 % (9.6 s to 10.4 s, three runs each way, 24 MP on three threads).
+- **Picks made ahead** (`develop::picks`): a photo marked as a pick is one the person means to
+  edit, so it is developed into the RAW cache before it is opened, draft first. Only picks, never
+  everything that was not rejected (the owner's choice: a 67-megapixel photo takes 400 MB).
+  - It starts 1.5 s after the last key, click, scroll or drag in the window (`shell/active.rs`),
+    and the next one stops it; the photo is begun again at the next pause. It gives way in the
+    same way to the Darkroom's worker and to renders and exports that develop (`offline::Spare`).
+  - Where a develop is not quick (the rule of `engine3::worth_ahead`, or no develop yet and no
+    graphics card ready) and on battery, only the draft is made.
+  - Picks not opened yet may fill three quarters of the cache, about 37 such photos of the
+    default 20 GB. The ones after that get their draft only, so that a long cull does not push
+    its own first picks out.
+  - The queue is the running app's: picks made before it started are not looked up. Off in
+    Preferences, Darkroom ("Prepare the photos you pick, while you pause",
+    `develop.preparePicks`).
 - **What it does not do**: no sharpening and nothing measured at full size. A merged burst has
   no draft (its picture is no single frame's), nor has an engine-1 or engine-2 version, nor a
   frame so small that it develops as quickly (`rawdev::draft::LEAST`): for those the camera's

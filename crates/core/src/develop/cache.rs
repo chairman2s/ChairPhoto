@@ -239,6 +239,12 @@ pub(crate) fn has_float_in(root: &Path, file: &CacheKey, settings: &RawSettings,
     settings.sharpen.is_none() || f.read_exact(&mut magic).is_ok() && &magic == FLOAT_MAGIC
 }
 
+/// How many bytes [`read_float_in`]'s file takes; `None` when there is none.
+pub(crate) fn float_bytes_in(root: &Path, file: &CacheKey, settings: &RawSettings, on_card: bool) -> Option<u64> {
+    let key = file.developed_with(settings, on_card);
+    std::fs::metadata(file_in(&float_dir_for(root, &key.decoder), &key)).ok().map(|m| m.len())
+}
+
 /// The cached draft of `file` for a develop with `settings`: its header (the draft's own width
 /// and height), half floats, and what its writer kept after them. `None` as for [`read`].
 pub(crate) fn read_draft_in(root: &Path, file: &CacheKey, settings: &RawSettings, long_side: usize) -> Option<(PictureInfo, Vec<u16>, Vec<u8>)> {

@@ -15,6 +15,8 @@
 //! (`DEVELOPING`), and the image pool has another worker meanwhile.
 //! The photo open in the Darkroom goes first: while the session loads one, an engine-3
 //! develop started here is stopped, and begun again afterwards ([`SessionLoad`]).
+//! Last of all come the person's picks made ahead (`super::picks`): they start only while
+//! nobody else has anything to develop, and stop for everyone ([`Spare`]).
 //!
 //! Lock order: `DEVELOPING`, `SLOT`. The session lookup (`RESIDENT`, a leaf) happens before this slot is taken,
 //! never under it.
@@ -58,9 +60,21 @@ static CLEARED: AtomicU64 = AtomicU64::new(0);
 struct Develops {
     session: usize,
     here: Option<Arc<AtomicBool>>,
+    /// Darkroom workers that are not done yet, what they make ahead included.
+    workers: usize,
+    /// The stop flag of the pick being made ahead.
+    spare: Option<Arc<AtomicBool>>,
 }
 
-static DEVELOPS: (Mutex<Develops>, Condvar) = (Mutex::new(Develops { session: 0, here: None }), Condvar::new());
+impl Develops {
+    fn stop_the_spare(&self) {
+        if let Some(stop) = &self.spare {
+            stop.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+static DEVELOPS: (Mutex<Develops>, Condvar) = (Mutex::new(Develops { session: 0, here: None, workers: 0, spare: None }), Condvar::new());
 
 fn develops() -> std::sync::MutexGuard<'static, Develops> {
     DEVELOPS.0.lock().unwrap_or_else(|e| e.into_inner())
@@ -87,13 +101,54 @@ impl Drop for SessionLoad {
     }
 }
 
+/// Held by a Darkroom worker from its start to its end.
+pub(super) struct SessionWorks(());
+
+impl SessionWorks {
+    pub(super) fn begin() -> SessionWorks {
+        let mut d = develops();
+        d.workers += 1;
+        d.stop_the_spare();
+        SessionWorks(())
+    }
+}
+
+impl Drop for SessionWorks {
+    fn drop(&mut self) {
+        develops().workers -= 1;
+    }
+}
+
+/// Held while a pick is made ahead, which whoever comes meanwhile stops.
+pub(super) struct Spare(());
+
+impl Spare {
+    /// `None` while somebody else has something to develop. One at a time.
+    pub(super) fn begin(stop: &Arc<AtomicBool>) -> Option<Spare> {
+        let mut d = develops();
+        if d.session > 0 || d.workers > 0 || d.here.is_some() || d.spare.is_some() {
+            return None;
+        }
+        d.spare = Some(stop.clone());
+        Some(Spare(()))
+    }
+}
+
+impl Drop for Spare {
+    fn drop(&mut self) {
+        develops().spare = None;
+    }
+}
+
 /// Run `develop` when no session load runs, again whenever one stopped it.
 fn after_the_session<T>(mut develop: impl FnMut(&AtomicBool) -> Result<T, String>) -> Result<T, String> {
     loop {
         let stop = Arc::new(AtomicBool::new(false));
         {
             let waited = DEVELOPS.1.wait_while(develops(), |d| d.session > 0);
-            waited.unwrap_or_else(|e| e.into_inner()).here = Some(stop.clone());
+            let mut d = waited.unwrap_or_else(|e| e.into_inner());
+            d.here = Some(stop.clone());
+            d.stop_the_spare();
         }
         let got = develop(&stop);
         develops().here = None;

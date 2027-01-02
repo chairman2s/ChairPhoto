@@ -219,6 +219,38 @@ pub(super) fn load(
     })
 }
 
+/// Whether a pick is developed ahead, and not only its draft made: as [`worth_ahead`], and also
+/// before the first develop when a graphics card is ready.
+pub(super) fn worth_picking() -> bool {
+    match LAST_TOOK.load(Ordering::Relaxed) {
+        0 => card::is_ready(),
+        last => quick(last),
+    }
+}
+
+/// How much the picture of the file at `path` takes in the cache, when it is there.
+pub(super) fn cached_bytes(root: &Path, path: &Path, settings: &RawSettings) -> Option<u64> {
+    let key = CacheKey::for_file(path)?;
+    drawn_by(For::Screen).iter().find_map(|on_card| cache::float_bytes_in(root, &key, settings, *on_card).filter(|_| cache::has_float_in(root, &key, settings, *on_card)))
+}
+
+/// Develop the file at `path` into the cache for the screen, and no further: nobody waits for
+/// the picture. One frame, not a burst.
+pub(super) fn fill(root: &Path, path: &Path, settings: &RawSettings, abort: &AtomicBool, cache_budget_bytes: u64, read: &super::burst::Read) -> Result<(), MosaicError> {
+    check(settings).map_err(MosaicError::Unsupported)?;
+    let key = CacheKey::for_file(path).ok_or_else(|| MosaicError::Failed(format!("cannot read {}", path.display())))?;
+    let _turn = wait_for(&TURN, abort)?;
+    if cached(root, path, settings, For::Screen) {
+        return Ok(());
+    }
+    let t = std::time::Instant::now();
+    let (d, rgb) = develop(For::Screen, path, settings, abort, read)?;
+    drop(rgb);
+    LAST_TOOK.store(told_time(t.elapsed(), d.on_card), Ordering::Relaxed);
+    remember(root, &key, settings, &d, cache_budget_bytes);
+    Ok(())
+}
+
 /// Put a develop into the cache.
 pub(crate) fn remember(root: &Path, key: &CacheKey, settings: &RawSettings, d: &FloatDecode, cache_budget_bytes: u64) {
     if cache_budget_bytes == 0 {
@@ -504,6 +536,28 @@ pub(super) mod tests {
 
     fn with(percent: u8) -> RawSettings {
         RawSettings { sharpen: Sharpen::of(percent), ..plain() }
+    }
+
+    /// What is made ahead of a pick is the very picture an open reads; one that is there is not
+    /// made again, and a stop leaves nothing.
+    #[test]
+    fn a_pick_made_ahead_is_what_the_open_reads() {
+        let idle = AtomicBool::new(false);
+        let dir = crate::test_support::TestTmpDir::new("engine3-pick");
+        let file = dir.join("a.ARW");
+        std::fs::write(&file, b"stands for a RAW").unwrap();
+        let settings = new_settings();
+        let stopped = AtomicBool::new(true);
+        assert!(fill(&dir, &file, &settings, &stopped, 1 << 30, &frame).is_err());
+        assert_eq!(cached_bytes(&dir, &file, &settings), None);
+        fill(&dir, &file, &settings, &idle, 1 << 30, &frame).unwrap_or_else(|e| panic!("{e}"));
+        assert!(cached_bytes(&dir, &file, &settings).unwrap() > 160 * 128 * 6);
+        let unread = |_: &Path, _: &AtomicBool, _: u32| panic!("it is in the cache");
+        fill(&dir, &file, &settings, &idle, 1 << 30, &unread).unwrap_or_else(|e| panic!("{e}"));
+        let (image, from) = load(For::Screen, &dir, &file, &settings, &[], &idle, 1 << 30, &unread).unwrap_or_else(|e| panic!("{e}"));
+        let other = crate::test_support::TestTmpDir::new("engine3-pick-open");
+        let (opened, _) = load(For::Screen, &other, &file, &settings, &[], &idle, 1 << 30, &frame).unwrap_or_else(|e| panic!("{e}"));
+        assert!(from == "cache" && image.area == opened.area);
     }
 
     /// One develop serves every amount: from the cache as from the develop itself, bit for bit.

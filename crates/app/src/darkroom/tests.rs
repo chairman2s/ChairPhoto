@@ -38,6 +38,8 @@ use std::time::Duration;
 mod first_picture;
 #[cfg(feature = "raw")]
 mod sharpening;
+#[cfg(feature = "raw")]
+mod upgrade;
 
 struct Rig {
     app: App,
@@ -283,6 +285,53 @@ fn a_slider_writes_the_record_and_asks_for_fast_then_full_frames(cx: &mut TestAp
     rig.render(cx);
     let slider = view.read_with(cx, |v, _| v.slider(Control::Tone(ToneKey::Ev)).clone());
     assert_eq!(slider.read_with(cx, |s, _| s.value().start()), 0.0);
+}
+
+/// A double-click as the mouse makes it, on the slider's knob and beside it: back to the default,
+/// though the knob keeps the mouse for its drag and the hand moves a little in the second click.
+#[gpui_kit::test]
+fn a_double_click_resets_a_slider_wherever_it_lands(cx: &mut TestAppContext) {
+    use gpui_kit::{point, px, InputEvent as _, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent};
+    let rig = rig("dk-double-click", 1, cx);
+    let (control, modifiers) = (Control::Tone(ToneKey::Ev), Modifiers::default());
+    let window = rig.app.window();
+    let double_click = |id: gpui_kit::SharedString, along: f32, cx: &mut TestAppContext| {
+        rig.render(cx);
+        for count in [1, 2] {
+            cx.update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                let row = window.find(id.clone()).bounds();
+                let at = point(row.origin.x + row.size.width * along, row.bottom() - px(15.));
+                let down = MouseDownEvent { button: MouseButton::Left, position: at, modifiers, click_count: count, first_mouse: false };
+                window.dispatch_event(MouseMoveEvent { position: at, modifiers, pressed_button: None }.to_platform_input(), cx);
+                window.dispatch_event(down.to_platform_input(), cx);
+            })
+            .unwrap();
+            cx.run_until_parked();
+            cx.update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                let row = window.find(id.clone()).bounds();
+                let at = point(row.origin.x + row.size.width * along + px(1.), row.bottom() - px(15.));
+                if count == 2 {
+                    window.dispatch_event(MouseMoveEvent { position: at, modifiers, pressed_button: Some(MouseButton::Left) }.to_platform_input(), cx);
+                }
+                window.dispatch_event(MouseUpEvent { button: MouseButton::Left, position: at, modifiers, click_count: count }.to_platform_input(), cx);
+            })
+            .unwrap();
+            cx.run_until_parked();
+        }
+    };
+    let (_, min, max, _) = control.def();
+    for off_the_knob in [0.0, 0.2] {
+        rig.slide(control, 1.0, cx);
+        assert_eq!(rig.working(cx)["tone"]["ev"], json!(1));
+        let knob = ((1.0 - min) / (max - min)) as f32;
+        double_click(control.id().into(), knob - off_the_knob, cx);
+        assert_eq!(rig.working(cx)["tone"]["ev"], json!(0), "{off_the_knob} from the knob");
+        rig.render(cx);
+        let slider = rig.view(cx).read_with(cx, |v, _| v.slider(control).clone());
+        assert_eq!(slider.read_with(cx, |s, _| s.value().start()), 0.0);
+    }
 }
 
 // --- the top bar holds still while rendering (#273) -------------------------------------------

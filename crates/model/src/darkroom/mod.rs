@@ -15,3 +15,4 @@ pub mod render_timing;
 pub mod spreads;
 pub mod stage_json;
 pub mod tone_strip;
+pub mod upgrade;

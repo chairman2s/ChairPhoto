@@ -546,6 +546,21 @@ same pixels give the same picture
   `crates/rawdev/tests/revision.rs` holds what each draws (`revision_10.txt`,
   `revision_11.txt`): a new revision adds a file and a test, and changes neither of the old.
   Revisions 1 to 9 were test versions; a version saved with one is refused with the reason.
+- **Upgrading a version** (owner decision 2027-01-01). A version is never moved to a newer engine
+  by itself, nor in place. "Upgrade to engine 3.11" under the photo, offered on a version made by engine 2
+  or an older revision of engine 3 while new edits use engine 3, writes a copy, "<name>
+  (engine 3.11)", and leaves the version as it was (`model/darkroom/upgrade.rs`,
+  `Darkroom::upgrade_version`).
+  - The copy has every setting, the noise reduction and the amount of sharpening included. Only
+    the camera's look (or engine 2's camera match) is measured again, because it belongs to the
+    engine's own colours. So the Original is shown until its draft is there, changes are refused
+    until then, and another version chosen or the photo left gives the upgrade up.
+  - A crop or perspective made on engine 2's frame 1 is left out (see *Sensor data* above), and the
+    notice says so. Merged bursts are not offered it, nor engine-1 versions, which have "Develop
+    with the new engine".
+  - "Delete old versions" is a button of its own. It names what it would delete and deletes after
+    a yes, all or none. It only offers versions whose copy it finds by name on the newest engine: one
+    whose copy was renamed stays, and can be deleted in the inspector.
 - **Revision 11** puts right three faults, on Bayer frames only (X-Trans pictures
   are revision 10's, byte for byte), each read off the frame itself:
   - *The two greens* (`rawdev/green.rs`). On some bodies the green photosites beside red read

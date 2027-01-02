@@ -13,6 +13,7 @@ use chairphoto_model::editing::{for_linear_engine, frame_of};
 use chairphoto_model::presets::{
     add_user_preset, all_presets, delete_user_preset, rename_user_preset, serialize_user_presets,
 };
+use chairphoto_model::darkroom::upgrade::{loses_framing, stamps_newest, superseded, upgradable, upgraded, upgraded_name};
 use gpui_kit::EventEmitter;
 use std::rc::Rc;
 
@@ -95,7 +96,10 @@ impl Darkroom {
                         Err(e) => this.model.update(cx, |m, cx| m.set_status(format!("Darkroom: {e}"), cx)),
                     }
                 }
-                this.idle(seq, false, cx);
+                // `done` may have begun the next operation: that one's answer goes on from here.
+                if !this.photo_mut(seq).is_some_and(|o| o.committing) {
+                    this.idle(seq, false, cx);
+                }
                 cx.notify();
             })
             .ok();
@@ -197,6 +201,8 @@ impl Darkroom {
     fn switch_now(&mut self, seq: u64, target: Option<i64>, cx: &mut Context<Self>) {
         let Some(open) = self.open.as_ref() else { return };
         let (from, photo_id) = (open.from, open.photo.id);
+        // An upgrade under way is given up: its version is as it was.
+        self.open.as_mut().expect("open").upgrading = None;
         // Replaces the record: changes are refused until the other version is on screen.
         self.run_op(
             seq,
@@ -235,8 +241,12 @@ impl Darkroom {
                     this.show_version(v, cx);
                     this.follow_engine(false, cx);
                     this.restage(before, cx);
+                    this.finish_upgrade(cx);
                 }
-                Err(e) => this.error = Some(format!("Could not switch versions: {e}")),
+                Err(e) => {
+                    this.open.as_mut().expect("open").upgrading = None;
+                    this.error = Some(format!("Could not switch versions: {e}"));
+                }
             },
             cx,
         );
@@ -307,6 +317,153 @@ impl Darkroom {
                 }
                 Err(e) => this.error = Some(format!("Could not create the version: {e}")),
             },
+            cx,
+        );
+    }
+
+    // --- upgrading ---------------------------------------------------------------------------
+
+    /// The newest engine, when the version shown was made by an older one and can be upgraded
+    /// ("Upgrade"): new edits must be made with engine 3, and the file be a RAW.
+    pub fn upgrade_offered(&self) -> Option<u32> {
+        let open = self.open.as_ref().filter(|o| o.loaded && o.version_id.is_some() && o.upgrading.is_none())?;
+        let raw = matches!(open.source.source, Some(DevelopSource::Raw { .. } | DevelopSource::Preview { .. } | DevelopSource::Failed { .. }));
+        newest_revision().filter(|&newest| raw && self.new_edit_engine == Some(3) && upgradable(&open.working, newest))
+    }
+
+    /// "Upgrade": a copy of the version shown, with its settings, on the newest engine. The
+    /// version stays as it was. The copy starts from what a new edit of the photo starts from
+    /// (the camera's look is measured on the engine's own picture), so the Original is shown
+    /// until that is known: as soon as its draft is there.
+    pub fn upgrade_version(&mut self, cx: &mut Context<Self>) {
+        self.after_save(
+            Box::new(|this, seq, cx| {
+                let Some(newest) = this.upgrade_offered() else { return };
+                let Some(open) = this.open.as_ref() else { return };
+                let Some((version_id, name)) = open.version().map(|v| (v.id, upgraded_name(&v.name, newest))) else { return };
+                let upgrade = Upgrade { version_id, name, record: open.working.clone() };
+                this.switch_now(seq, None, cx);
+                // Only now: the switch gives up an upgrade before it.
+                this.open.as_mut().expect("open").upgrading = Some(upgrade);
+            }),
+            cx,
+        );
+    }
+
+    /// Write the upgraded copy once the Original's engine and look are known, or go back to the
+    /// version when the newest engine cannot take the photo.
+    pub(super) fn finish_upgrade(&mut self, cx: &mut Context<Self>) {
+        let Some(open) = self.open.as_mut().filter(|o| o.upgrading.is_some() && o.version_id.is_none() && !o.committing) else { return };
+        let stamp = open.source.stamp().filter(|s| newest_revision().is_some_and(|newest| stamps_newest(s, newest)));
+        if stamp.is_none() && (open.source.source.is_none() || open.preparing() || open.source.draft_token.is_some()) {
+            return;
+        }
+        let Upgrade { version_id, name, record } = open.upgrading.take().expect("upgrading");
+        let (from, photo_id, seq) = (open.from, open.photo.id, open.seq);
+        let Some(stamp) = stamp else {
+            let why = match &open.source.source {
+                Some(DevelopSource::Raw { engine_note: Some(why), .. }) => why.clone(),
+                Some(DevelopSource::Unsupported { reason, .. } | DevelopSource::Failed { reason }) => reason.clone(),
+                _ => "the RAW is not on the newest engine".into(),
+            };
+            self.error = Some(format!("Could not upgrade this version: {why}"));
+            self.switch_version(Some(version_id), cx);
+            return;
+        };
+        let dropped = loses_framing(&record);
+        let record = upgraded(&record, &stamp);
+        let json = record.to_json();
+        let (saved, left_record, notice) = (json.clone(), record.clone(), format!("Saved “{name}”. The old version is still there."));
+        self.run_op(
+            seq,
+            true,
+            Self::create_with(from, photo_id, name, json, NewVersion::Change),
+            move |open, (id, versions)| Self::forked(open, true, &left_record, id, versions),
+            move |this, result, cx| match result {
+                Ok((id, versions)) => {
+                    let open = this.open.as_mut().expect("open");
+                    let before = (open.stage_token().map(str::to_string), open.stage_json());
+                    let created = versions.iter().find(|v| v.id == id).map(|v| PhotoVersion { edit_json: saved, ..v.clone() });
+                    Self::forked(open, true, &record, id, versions);
+                    this.show_version(created, cx);
+                    // Its own amount of sharpening may be another than a new edit's.
+                    this.follow_engine(true, cx);
+                    this.restage(before, cx);
+                    this.shell.update(cx, |s, cx| s.refresh_rows(cx));
+                    this.set_notice(if dropped { format!("{notice} Crop the new one again: the old crop does not fit it.") } else { notice }, cx);
+                }
+                Err(e) => {
+                    this.error = Some(format!("Could not upgrade this version: {e}"));
+                    this.switch_version(Some(version_id), cx);
+                }
+            },
+            cx,
+        );
+    }
+
+    /// The versions that have an upgraded copy: what "Delete old versions" offers.
+    pub fn old_versions(&self) -> Option<DeleteOld> {
+        let open = self.open.as_ref().filter(|o| o.loaded && o.upgrading.is_none())?;
+        let old = superseded(&open.versions, newest_revision()?);
+        let instead = old.iter().find(|(v, _)| Some(v.id) == open.version_id).map(|(_, copy)| copy.id);
+        let (ids, names) = old.iter().map(|(v, _)| (v.id, v.name.clone())).unzip::<_, _, Vec<_>, Vec<_>>();
+        (!ids.is_empty()).then_some(DeleteOld { ids, names, instead })
+    }
+
+    /// "Delete old versions": ask first. `false` is "Keep them".
+    pub fn ask_delete_old(&mut self, ask: bool, cx: &mut Context<Self>) {
+        let old = self.old_versions().filter(|_| ask);
+        if let Some(open) = self.open.as_mut() {
+            open.delete_asked = old;
+        }
+        cx.notify();
+    }
+
+    /// The answer "Delete": exactly the versions that were named, all or none.
+    pub fn delete_old_versions(&mut self, cx: &mut Context<Self>) {
+        let Some(asked) = self.open.as_mut().and_then(|o| o.delete_asked.take()) else { return };
+        cx.notify();
+        self.after_save(
+            Box::new(move |this, seq, cx| {
+                // What changed since the question was put is not what was agreed to.
+                if this.old_versions().is_none_or(|now| now.ids != asked.ids || now.names != asked.names) {
+                    this.error = Some("The versions have changed. Nothing was deleted.".into());
+                    cx.notify();
+                    return;
+                }
+                let Some(open) = this.open.as_ref() else { return };
+                let (from, photo_id) = (open.from, open.photo.id);
+                let ids = asked.ids.clone();
+                this.run_op(
+                    seq,
+                    true,
+                    move |state| {
+                        with_catalog_as(state, from, |c| {
+                            c.delete_versions(photo_id, &ids)?;
+                            Ok((c.list_versions(photo_id)?, c.cover_pin(photo_id)?))
+                        })
+                    },
+                    |_, _| {},
+                    move |this, result, cx| match result {
+                        Ok((versions, pin)) => {
+                            let open = this.open.as_mut().expect("open");
+                            let gone = open.version_id.is_some_and(|id| asked.ids.contains(&id));
+                            open.versions_len = versions.len();
+                            (open.versions, open.pin) = (versions, pin);
+                            this.shell.update(cx, |s, cx| s.refresh_rows(cx));
+                            this.set_notice(match asked.ids.len() {
+                                1 => "Deleted 1 old version.".into(),
+                                n => format!("Deleted {n} old versions."),
+                            }, cx);
+                            if gone {
+                                this.switch_now(seq, asked.instead, cx);
+                            }
+                        }
+                        Err(e) => this.error = Some(format!("Could not delete the old versions: {e}")),
+                    },
+                    cx,
+                );
+            }),
             cx,
         );
     }

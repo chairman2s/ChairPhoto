@@ -126,7 +126,7 @@ use crate::storage::Runner;
 use chairphoto_core::app::editing::{self, Around, DevelopTicket, Shown};
 use chairphoto_core::app::{with_catalog_as, AppState, CatalogIdentity, CoreEvent};
 use chairphoto_core::catalog::{CoverPin, NewVersion, Photo, PhotoVersion, VersionHistory};
-use chairphoto_core::develop_source::{new_edit_engine, opens_alike, DevelopSource, Sharpen, NEW_EDIT_ENGINE_KEY};
+use chairphoto_core::develop_source::{new_edit_engine, newest_revision, opens_alike, DevelopSource, Sharpen, NEW_EDIT_ENGINE_KEY};
 use chairphoto_core::plugins::edit::SourceToken;
 use chairphoto_model::darkroom::develop_source::{badge_for, badge_for_sharpening, badge_for_undrawn, is_preparing, reduce_source, BadgeTone, SourceBadge, SourceState};
 use chairphoto_model::darkroom::filmstrip::{around, cover_look, nearest_first, window_around, CoverLook, STRIP_RADIUS};
@@ -135,6 +135,7 @@ use chairphoto_model::darkroom::kelvin::{KelvinContext, WbPrefer, WB_SLIDER_KEY}
 use chairphoto_model::darkroom::render_timing::{RENDER_TIMING_KEY, RENDER_TIMING_SUMMARY_KEY};
 use chairphoto_model::darkroom::stage_json::stage_json_for;
 use chairphoto_model::darkroom::geometry::OVERLAY_KEY;
+use chairphoto_model::darkroom::upgrade::stamps_newest;
 use chairphoto_model::editing::{
     as_linear_record, frame_of, is_burst, is_engine1_version, is_linear, parse_edit, sharpening, with_sharpening, CropOverlay, Field, RawStamp, VersionEdit, ENGINE_RAWDEV,
 };
@@ -232,6 +233,23 @@ impl Default for DevelopCalls {
     }
 }
 
+/// See [`OpenPhoto::upgrading`].
+pub(super) struct Upgrade {
+    /// The version it started from: what is shown again if it cannot be done.
+    pub version_id: i64,
+    pub name: String,
+    pub record: VersionEdit,
+}
+
+/// The versions "Delete old versions" names, as they were when it was clicked.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DeleteOld {
+    pub ids: Vec<i64>,
+    pub names: Vec<String>,
+    /// The upgraded copy to show instead, when the version on the stage is one of them.
+    pub instead: Option<i64>,
+}
+
 /// One photo in the Darkroom.
 pub struct OpenPhoto {
     /// Bumped per open: a worker's answer for an earlier open is dropped.
@@ -298,6 +316,11 @@ pub struct OpenPhoto {
     resharpen: Option<Resharpen>,
     /// The version was made on engine 1 (the camera preview): it keeps rendering there.
     pub engine1_version: bool,
+    /// A version on its way to the newest engine (`Darkroom::upgrade_version`): the Original is
+    /// shown while its picture, which the copy starts from, is prepared. Changes are refused.
+    pub(super) upgrading: Option<Upgrade>,
+    /// "Delete old versions" was clicked: what it would delete, until the user answers.
+    pub delete_asked: Option<DeleteOld>,
     pub stage: Entity<DarkroomStage>,
     /// The sensor-clipping layer, while it is on.
     pub clip_stage: Option<Entity<DarkroomStage>>,
@@ -515,7 +538,7 @@ impl OpenPhoto {
     /// Changes are taken: no operation that replaces the working record is on the worker,
     /// and — re-opened during its earlier open's commit — the versions have been read.
     pub fn editable(&self) -> bool {
-        !self.replacing && !(self.reopened_during_commit && !self.loaded)
+        !self.replacing && self.upgrading.is_none() && !(self.reopened_during_commit && !self.loaded)
     }
 }
 
@@ -758,6 +781,8 @@ impl Darkroom {
             asked_ticket: None,
             resharpen: None,
             engine1_version,
+            upgrading: None,
+            delete_asked: None,
             stage,
             clip_stage: None,
             show_clipping: false,
@@ -1024,7 +1049,10 @@ impl Darkroom {
             (Some(_), Some(DevelopSource::Raw { engine_note: Some(_), .. })) => true,
             // Nor on another version's sharpening.
             (Some(stamp), _) => {
-                self.new_edit_engine.is_none_or(|n| stamp.engine == f64::from(n)) && stamp.sharpening().is_none_or(|p| p == Sharpen::AUTOMATIC.amount)
+                // Nor on an older revision of the engine, which only its versions are drawn by.
+                self.new_edit_engine.is_none_or(|n| stamp.engine == f64::from(n))
+                    && (stamp.engine != ENGINE_RAWDEV || newest_revision().is_none_or(|rev| stamps_newest(&stamp, rev)))
+                    && stamp.sharpening().is_none_or(|p| p == Sharpen::AUTOMATIC.amount)
             }
             // The other record's image could not be made; this one's may.
             (None, Some(DevelopSource::Unsupported { .. } | DevelopSource::Failed { .. })) => {
@@ -1268,6 +1296,7 @@ impl Darkroom {
             // The RAW is decided: a change made while it prepared can be saved now.
             self.schedule_autosave(cx);
         }
+        self.finish_upgrade(cx);
         cx.notify();
     }
 
